@@ -392,6 +392,14 @@
         "capabilities": {
           "properties": {
             "encryption": {"type": "boolean"}
+          },
+          "optionalProperties": {
+            "videoCodecs": {
+              "elements": {"type": "string"},
+              "metadata": {
+                "format": "video codecs whose frames the client encrypts and decrypts, in the order of preference, e.g. [\"h264\", \"vp8\"]; absent means [\"vp8\"]"
+              }
+            }
           }
         }
       }

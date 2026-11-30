@@ -4,6 +4,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.platform.LocalUriHandler
 import chat.simplex.common.model.*
+import chat.simplex.common.model.ChatController.appPrefs
 import chat.simplex.common.platform.*
 import chat.simplex.common.views.helpers.*
 import chat.simplex.res.*
@@ -46,16 +47,16 @@ actual fun ActiveCallView() {
           CallSoundsPlayer.startConnectingCallSound(scope)
           activeCallWaitDeliveryReceipt(scope)
         }
-        is WCallResponse.Offer -> withBGApi {
+        is WCallResponse.Offer -> withCallApi {
           chatModel.controller.apiSendCallOffer(callRh, call.contact, r.offer, r.iceCandidates, call.initialCallType, r.capabilities)
           chatModel.activeCall.value = call.copy(callState = CallState.OfferSent, localCapabilities = r.capabilities)
         }
-        is WCallResponse.Answer -> withBGApi {
+        is WCallResponse.Answer -> withCallApi {
           chatModel.controller.apiSendCallAnswer(callRh, call.contact, r.answer, r.iceCandidates)
           chatModel.activeCall.value = call.copy(callState = CallState.Negotiated)
           CallSoundsPlayer.stop()
         }
-        is WCallResponse.Ice -> withBGApi {
+        is WCallResponse.Ice -> withCallApi {
           chatModel.controller.apiSendCallExtraInfo(callRh, call.contact, r.session, r.iceCandidates)
         }
         is WCallResponse.Connection ->
@@ -81,6 +82,9 @@ actual fun ActiveCallView() {
           }
         is WCallResponse.Connected -> {
           chatModel.activeCall.value = call.copy(callState = CallState.Connected, connectionInfo = r.connectionInfo)
+          if (appPrefs.developerTools.get()) {
+            chatModel.callCommand.add(WCallCommand.Stats(enable = true))
+          }
         }
         is WCallResponse.PeerMedia -> {
           val sources = call.peerMediaSources
@@ -91,6 +95,7 @@ actual fun ActiveCallView() {
             CallMediaSource.ScreenVideo -> call.copy(peerMediaSources = sources.copy(screenVideo = r.enabled))
           }
         }
+        is WCallResponse.Stats -> Log.d(TAG, "call stats: ${r.lines.joinToString(" | ")}")
         is WCallResponse.End -> {
           withBGApi { chatModel.callManager.endCall(call) }
         }
