@@ -108,11 +108,25 @@ The `actual` platform implementation of `ActiveCallView()` and supporting compos
 
 | Component | Purpose |
 |---|---|
-| `proximityLock` | `PROXIMITY_SCREEN_OFF_WAKE_LOCK` -- turns screen off when phone is held to ear |
+| `proximityLock` | `PROXIMITY_SCREEN_OFF_WAKE_LOCK` -- turns screen off when phone is held to ear; held only in calls without video |
 | `callAudioDeviceManager` | Manages audio routing between earpiece, speaker, Bluetooth, wired headset |
 | `CallSoundsPlayer` | Plays connecting/ringing sounds and vibration patterns |
 | `wasConnected` | Tracks if call ever connected (for end-of-call vibration) |
 | `close()` | Stops sounds, vibrates on disconnect, releases proximity lock, clears audio manager overrides |
+
+### 3.5 CallTelecom
+
+[`CallTelecom`](../../common/src/androidMain/kotlin/chat/simplex/common/views/call/CallTelecom.kt) reports calls to Android Telecom (`androidx.core:core-telecom`, self-managed calls), started in `SimplexApp.onCreate`:
+
+- The Telecom calls follow `ChatModel` (`callInvitations` that ring, `activeCall`) via `snapshotFlow`: added when they appear, answered when an incoming call is accepted in the app, set active when an outgoing call connects, disconnected when they disappear.
+- Telecom ending a call (an answered phone call, a headset, car or watch) ends it in the app with `CallManager.endCall`; calls have no hold capability, so answering a phone call ends the SimpleX call.
+- Telecom answering an incoming call (`answeredBySystem`) accepts it with `CallManager.acceptIncomingCall`; on a locked device only when **Calls on lock screen** is **Accept**, otherwise the answer is refused: the Telecom call is disconnected and the call keeps ringing in the app.
+- With the app in foreground and the device unlocked, the call screen opens as for an answer in the app. Otherwise the call starts without the call screen and without the camera (`withScreen = false`): Android doesn't let the app open an activity from background, and on the lock screen the phone may be in a pocket, so `CallActivity` closes. The call is then shown collapsed (`activeCallViewIsCollapsed`), and the call screen is opened from `ActiveCallInteractiveArea`.
+- A call without the call screen runs in the WebView of `activeCallWebView`, which lives outside `CallActivity` and processes the commands and responses of the call (`processWebViewResponse`). The microphone is used in background through `CallService` with the microphone type: Telecom allows it while the call has a call-style notification, so the incoming call notification is kept until `CallService` shows its notification and cancels it. On Android 14+ the incoming call notification of an unlocked device and the `CallService` notification are call-style (`NotificationCompat.CallStyle`).
+- Telecom routes the audio of its calls, so the audio devices of a call are its endpoints, selected with `requestEndpointChange` (`CallAudioDeviceManager`, Android 12+).
+- Telecom holds the audio focus in the call, and the WebView pauses a media element with an audio track without it, so on Android the video elements of call.ts have only video tracks, and the contact's audio is played by Web Audio, with a muted audio element that makes Chromium deliver the remote audio.
+- The display name follows `NotificationPreviewMode` (hidden: "Contact hidden:"), the address identifies no contact, and calls are not added to the system call log.
+- Ringing and the call screen stay in the app; if Telecom is unavailable or refuses a call, calls work as without it.
 
 ---
 

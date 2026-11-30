@@ -23,7 +23,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -52,6 +51,7 @@ import dev.icerock.moko.resources.StringResource
 import dev.icerock.moko.resources.compose.painterResource
 import dev.icerock.moko.resources.compose.stringResource
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.datetime.Clock
 import kotlinx.serialization.encodeToString
@@ -60,11 +60,15 @@ import java.io.Closeable
 // Should be destroy()'ed and set as null when call is ended. Otherwise, it will be a leak
 @SuppressLint("StaticFieldLeak")
 private var staticWebView: WebView? = null
+private var webViewCommands: Job? = null
 
 // WebView methods must be called on Main thread
 fun activeCallDestroyWebView() = withApi {
   // Stop it when call ended
   platform.androidCallServiceSafeStop()
+  webViewCommands?.cancel()
+  webViewCommands = null
+  chatModel.callCommand.clear()
   staticWebView?.destroy()
   staticWebView = null
   Log.d(TAG, "CallView: webview was destroyed")
@@ -74,6 +78,8 @@ class ActiveCallState: Closeable {
   val proximityLock: WakeLock? = screenOffWakeLock()
   var wasConnected = false
   val callAudioDeviceManager = CallAudioDeviceManagerInterface.new()
+  // for the responses of the call's WebView, which works with and without the call screen
+  val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
   private var closed = false
 
   init {
@@ -85,6 +91,7 @@ class ActiveCallState: Closeable {
   override fun close() {
     if (closed) return
     closed = true
+    scope.cancel()
     CallSoundsPlayer.stop()
     if (wasConnected) {
       CallSoundsPlayer.vibrate()
@@ -113,16 +120,16 @@ class ActiveCallState: Closeable {
 actual fun ActiveCallView() {
   val call = remember { chatModel.activeCall }.value
   val callState = call?.androidCallState as ActiveCallState?
-  val scope = rememberCoroutineScope()
   LaunchedEffect(call) {
     if (call?.callState == CallState.Connected && callState != null && !callState.wasConnected) {
       CallSoundsPlayer.vibrate(2)
       callState.wasConnected = true
     }
   }
-  LaunchedEffect(callState, chatModel.activeCallViewIsCollapsed.value) {
+  val hasVideo = call?.hasVideo == true
+  LaunchedEffect(callState, chatModel.activeCallViewIsCollapsed.value, hasVideo) {
     callState ?: return@LaunchedEffect
-    if (chatModel.activeCallViewIsCollapsed.value) {
+    if (chatModel.activeCallViewIsCollapsed.value || hasVideo) {
       if (callState.proximityLock?.isHeld == true) callState.proximityLock.release()
     } else {
       delay(1000)
@@ -130,122 +137,7 @@ actual fun ActiveCallView() {
     }
   }
   Box(Modifier.fillMaxSize()) {
-    WebRTCView(chatModel.callCommand) { apiMsg ->
-      Log.d(TAG, "received from WebRTCView: ${apiMsg.resp.javaClass.simpleName}")
-      val call = chatModel.activeCall.value
-      if (call != null) {
-        val callState = call.androidCallState as ActiveCallState
-        Log.d(TAG, "has active call $call")
-        val callRh = call.remoteHostId
-        when (val r = apiMsg.resp) {
-          is WCallResponse.Capabilities -> withBGApi {
-            val callType = CallType(call.initialCallType, r.capabilities)
-            chatModel.controller.apiSendCallInvitation(callRh, call.contact, callType)
-            updateActiveCall(call) { it.copy(callState = CallState.InvitationSent, localCapabilities = r.capabilities) }
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-              // Starting is delayed to make Android <= 11 working good with Bluetooth
-              callState.callAudioDeviceManager.start()
-            } else {
-              callState.callAudioDeviceManager.selectLastExternalDeviceOrDefault(call.hasVideo, true)
-            }
-            CallSoundsPlayer.startConnectingCallSound(scope)
-            activeCallWaitDeliveryReceipt(scope)
-          }
-          is WCallResponse.Offer -> withBGApi {
-            chatModel.controller.apiSendCallOffer(callRh, call.contact, r.offer, r.iceCandidates, call.initialCallType, r.capabilities)
-            updateActiveCall(call) { it.copy(callState = CallState.OfferSent, localCapabilities = r.capabilities) }
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-              // Starting is delayed to make Android <= 11 working good with Bluetooth
-              callState.callAudioDeviceManager.start()
-            } else {
-              callState.callAudioDeviceManager.selectLastExternalDeviceOrDefault(call.hasVideo, true)
-            }
-          }
-          is WCallResponse.Answer -> withBGApi {
-            chatModel.controller.apiSendCallAnswer(callRh, call.contact, r.answer, r.iceCandidates)
-            updateActiveCall(call) { it.copy(callState = CallState.Negotiated) }
-            CallSoundsPlayer.stop()
-          }
-          is WCallResponse.Ice -> withBGApi {
-            chatModel.controller.apiSendCallExtraInfo(callRh, call.contact, r.session, r.iceCandidates)
-          }
-          is WCallResponse.Connection ->
-            // the call is restored and NOT sent to the core
-            // Makes sure the core DOES NOT record the duration wrong if a reconnect happens
-            if (r.state.connectionState == "reconnecting") {
-              if (call.callState != CallState.Reconnecting) {
-                CallSoundsPlayer.startConnectingCallSound(scope)
-              }
-              updateActiveCall(call) { it.copy(callState = CallState.Reconnecting) }
-            } else try {
-              val callStatus = json.decodeFromString<WebRTCCallStatus>("\"${r.state.connectionState}\"")
-              if (callStatus == WebRTCCallStatus.Connected) {
-                if (call.callState == CallState.Reconnecting) {
-                  CallSoundsPlayer.stop()
-                }
-                // connectedAt is only set ONCE, this way call duration is NOT reset when the call is restored from reconnecting
-                updateActiveCall(call) { it.copy(callState = CallState.Connected, connectedAt = it.connectedAt ?: Clock.System.now()) }
-              }
-              withBGApi { chatModel.controller.apiCallStatus(callRh, call.contact, callStatus) }
-            } catch (e: Throwable) {
-              Log.d(TAG,"call status ${r.state.connectionState} not used")
-            }
-          is WCallResponse.Connected -> {
-            updateActiveCall(call) { it.copy(callState = CallState.Connected, connectionInfo = r.connectionInfo) }
-          }
-          is WCallResponse.PeerMedia -> {
-            updateActiveCall(call) {
-              val sources = it.peerMediaSources
-              when (r.source) {
-                CallMediaSource.Mic -> it.copy(peerMediaSources = sources.copy(mic = r.enabled))
-                CallMediaSource.Camera -> it.copy(peerMediaSources = sources.copy(camera = r.enabled))
-                CallMediaSource.ScreenAudio -> it.copy(peerMediaSources = sources.copy(screenAudio = r.enabled))
-                CallMediaSource.ScreenVideo -> it.copy(peerMediaSources = sources.copy(screenVideo = r.enabled))
-              }
-            }
-          }
-          is WCallResponse.End -> {
-            withBGApi { chatModel.callManager.endCall(call) }
-          }
-          is WCallResponse.Ended -> {
-            updateActiveCall(call) { it.copy(callState = CallState.Ended) }
-            withBGApi { chatModel.callManager.endCall(call) }
-          }
-          is WCallResponse.Ok -> when (val cmd = apiMsg.command) {
-            is WCallCommand.Answer ->
-              updateActiveCall(call) { it.copy(callState = CallState.Negotiated) }
-            is WCallCommand.Media -> {
-              updateActiveCall(call) {
-                val sources = it.localMediaSources
-                when (cmd.source) {
-                  CallMediaSource.Mic -> {
-                    val am = androidAppContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                    am.isMicrophoneMute = !cmd.enable
-                    it.copy(localMediaSources = sources.copy(mic = cmd.enable))
-                  }
-                  CallMediaSource.Camera -> it.copy(localMediaSources = sources.copy(camera = cmd.enable))
-                  CallMediaSource.ScreenAudio -> it.copy(localMediaSources = sources.copy(screenAudio = cmd.enable))
-                  CallMediaSource.ScreenVideo -> it.copy(localMediaSources = sources.copy(screenVideo = cmd.enable))
-                }
-              }
-            }
-            is WCallCommand.Camera -> {
-              updateActiveCall(call) { it.copy(localCamera = cmd.camera) }
-              if (!call.localMediaSources.mic) {
-                chatModel.callCommand.add(WCallCommand.Media(CallMediaSource.Mic, enable = false))
-              }
-            }
-            is WCallCommand.End -> {
-              withBGApi { chatModel.callManager.endCall(call) }
-            }
-            else -> {}
-          }
-          is WCallResponse.Error -> {
-            Log.e(TAG, "ActiveCallView: command error ${r.message}")
-          }
-        }
-      }
-    }
+    WebRTCView()
     val showOverlay = when {
       call == null -> false
       !platform.androidPictureInPictureAllowed() -> true
@@ -268,14 +160,129 @@ actual fun ActiveCallView() {
     val prevVolumeControlStream = activity.volumeControlStream
     activity.volumeControlStream = AudioManager.STREAM_VOICE_CALL
     chatModel.activeCallViewIsVisible.value = true
-    // After the first call, End command gets added to the list which prevents making another calls
-    chatModel.callCommand.removeAll { it is WCallCommand.End }
     keepScreenOn(true)
     onDispose {
       activity.volumeControlStream = prevVolumeControlStream
       chatModel.activeCallViewIsVisible.value = false
-      chatModel.callCommand.clear()
       keepScreenOn(false)
+    }
+  }
+}
+
+private fun processWebViewResponse(apiMsg: WVAPIMessage) {
+  Log.d(TAG, "received from WebRTCView: ${apiMsg.resp.javaClass.simpleName}")
+  val call = chatModel.activeCall.value
+  if (call != null) {
+    val callState = call.androidCallState as ActiveCallState
+    val scope = callState.scope
+    Log.d(TAG, "has active call $call")
+    val callRh = call.remoteHostId
+    when (val r = apiMsg.resp) {
+      is WCallResponse.Capabilities -> withBGApi {
+        val callType = CallType(call.initialCallType, r.capabilities)
+        chatModel.controller.apiSendCallInvitation(callRh, call.contact, callType)
+        updateActiveCall(call) { it.copy(callState = CallState.InvitationSent, localCapabilities = r.capabilities) }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+          // Starting is delayed to make Android <= 11 working good with Bluetooth
+          callState.callAudioDeviceManager.start()
+        } else {
+          callState.callAudioDeviceManager.selectLastExternalDeviceOrDefault(call.hasVideo, true)
+        }
+        CallSoundsPlayer.startConnectingCallSound(scope)
+        activeCallWaitDeliveryReceipt(scope)
+      }
+      is WCallResponse.Offer -> withCallApi {
+        chatModel.controller.apiSendCallOffer(callRh, call.contact, r.offer, r.iceCandidates, call.initialCallType, r.capabilities)
+        updateActiveCall(call) { it.copy(callState = CallState.OfferSent, localCapabilities = r.capabilities) }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+          // Starting is delayed to make Android <= 11 working good with Bluetooth
+          callState.callAudioDeviceManager.start()
+        } else {
+          callState.callAudioDeviceManager.selectLastExternalDeviceOrDefault(call.hasVideo, true)
+        }
+      }
+      is WCallResponse.Answer -> withCallApi {
+        chatModel.controller.apiSendCallAnswer(callRh, call.contact, r.answer, r.iceCandidates)
+        updateActiveCall(call) { it.copy(callState = CallState.Negotiated) }
+        CallSoundsPlayer.stop()
+      }
+      is WCallResponse.Ice -> withCallApi {
+        chatModel.controller.apiSendCallExtraInfo(callRh, call.contact, r.session, r.iceCandidates)
+      }
+      is WCallResponse.Connection ->
+        // the call is restored and NOT sent to the core
+        // Makes sure the core DOES NOT record the duration wrong if a reconnect happens
+        if (r.state.connectionState == "reconnecting") {
+          if (call.callState != CallState.Reconnecting) {
+            CallSoundsPlayer.startConnectingCallSound(scope)
+          }
+          updateActiveCall(call) { it.copy(callState = CallState.Reconnecting) }
+        } else try {
+          val callStatus = json.decodeFromString<WebRTCCallStatus>("\"${r.state.connectionState}\"")
+          if (callStatus == WebRTCCallStatus.Connected) {
+            if (call.callState == CallState.Reconnecting) {
+              CallSoundsPlayer.stop()
+            }
+            // connectedAt is only set ONCE, this way call duration is NOT reset when the call is restored from reconnecting
+            updateActiveCall(call) { it.copy(callState = CallState.Connected, connectedAt = it.connectedAt ?: Clock.System.now()) }
+          }
+          withBGApi { chatModel.controller.apiCallStatus(callRh, call.contact, callStatus) }
+        } catch (e: Throwable) {
+          Log.d(TAG,"call status ${r.state.connectionState} not used")
+        }
+      is WCallResponse.Connected -> {
+        updateActiveCall(call) { it.copy(callState = CallState.Connected, connectionInfo = r.connectionInfo) }
+      }
+      is WCallResponse.PeerMedia -> {
+        updateActiveCall(call) {
+          val sources = it.peerMediaSources
+          when (r.source) {
+            CallMediaSource.Mic -> it.copy(peerMediaSources = sources.copy(mic = r.enabled))
+            CallMediaSource.Camera -> it.copy(peerMediaSources = sources.copy(camera = r.enabled))
+            CallMediaSource.ScreenAudio -> it.copy(peerMediaSources = sources.copy(screenAudio = r.enabled))
+            CallMediaSource.ScreenVideo -> it.copy(peerMediaSources = sources.copy(screenVideo = r.enabled))
+          }
+        }
+      }
+      is WCallResponse.End -> {
+        withBGApi { chatModel.callManager.endCall(call) }
+      }
+      is WCallResponse.Ended -> {
+        updateActiveCall(call) { it.copy(callState = CallState.Ended) }
+        withBGApi { chatModel.callManager.endCall(call) }
+      }
+      is WCallResponse.Ok -> when (val cmd = apiMsg.command) {
+        is WCallCommand.Answer ->
+          updateActiveCall(call) { it.copy(callState = CallState.Negotiated) }
+        is WCallCommand.Media -> {
+          updateActiveCall(call) {
+            val sources = it.localMediaSources
+            when (cmd.source) {
+              CallMediaSource.Mic -> {
+                val am = androidAppContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                am.isMicrophoneMute = !cmd.enable
+                it.copy(localMediaSources = sources.copy(mic = cmd.enable))
+              }
+              CallMediaSource.Camera -> it.copy(localMediaSources = sources.copy(camera = cmd.enable))
+              CallMediaSource.ScreenAudio -> it.copy(localMediaSources = sources.copy(screenAudio = cmd.enable))
+              CallMediaSource.ScreenVideo -> it.copy(localMediaSources = sources.copy(screenVideo = cmd.enable))
+            }
+          }
+        }
+        is WCallCommand.Camera -> {
+          updateActiveCall(call) { it.copy(localCamera = cmd.camera) }
+          if (!call.localMediaSources.mic) {
+            chatModel.callCommand.add(WCallCommand.Media(CallMediaSource.Mic, enable = false))
+          }
+        }
+        is WCallCommand.End -> {
+          withBGApi { chatModel.callManager.endCall(call) }
+        }
+        else -> {}
+      }
+      is WCallResponse.Error -> {
+        Log.e(TAG, "ActiveCallView: command error ${r.message}")
+      }
     }
   }
 }
@@ -697,87 +704,98 @@ private fun MultiplePermissionsState.launchMultiplePermissionRequestWithFallback
   launchMultiplePermissionRequest()
 }
 
-@Composable
-fun WebRTCView(callCommand: SnapshotStateList<WCallCommand>, onResponse: (WVAPIMessage) -> Unit) {
-  val webView = remember { mutableStateOf<WebView?>(null) }
-  fun processCommand(wv: WebView, cmd: WCallCommand) {
-    val apiCall = WVAPICall(command = cmd)
-    wv.evaluateJavascript("processCommand(${json.encodeToString(apiCall)})", null)
-  }
-  DisposableEffect(Unit) {
-    onDispose {
-      //      val wv = webView.value
-      //      if (wv != null) processCommand(wv, WCallCommand.End)
-      //      webView.value?.destroy()
-      webView.value = null
-    }
-  }
-  val wv = webView.value
-  if (wv != null) {
-    LaunchedEffect(Unit) {
-      while (isActive) {
-        // waiting for the first command would miss a command equal to the previous one
-        snapshotFlow { callCommand.isNotEmpty() }.first { it }
-        while (callCommand.isNotEmpty()) {
-          val cmd = callCommand.removeFirstOrNull()
-          Log.d(TAG, "WebRTCView LaunchedEffect executing ${cmd?.javaClass?.simpleName}")
-          if (cmd != null) {
-            processCommand(wv, cmd)
+// The call runs in this WebView with or without the call screen, as a call answered with a headset while the app
+// is in background has no call screen until the user opens it. Main thread only.
+fun activeCallWebView(): WebView? {
+  staticWebView?.let { return it }
+  val loaded = MutableStateFlow(false)
+  val wv = try {
+    WebView(androidAppContext).apply {
+      reapplyLocale()
+      layoutParams = ViewGroup.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.MATCH_PARENT,
+      )
+      this.webChromeClient = object: WebChromeClient() {
+        override fun onPermissionRequest(request: PermissionRequest) {
+          if (request.origin.toString().startsWith("file:/")) {
+            request.grant(request.resources)
+          } else {
+            Log.d(TAG, "Permission request from webview denied.")
+            request.deny()
           }
+        }
+      }
+      val assetLoader = WebViewAssetLoader.Builder()
+        .addPathHandler("/assets/www/", WebViewAssetLoader.AssetsPathHandler(androidAppContext))
+        .build()
+      this.webViewClient = LocalContentWebViewClient(loaded, assetLoader)
+      this.clearHistory()
+      this.clearCache(true)
+      this.addJavascriptInterface(WebRTCInterface(::processWebViewResponse), "WebRTCInterface")
+      this.setBackgroundColor(android.graphics.Color.BLACK)
+      val webViewSettings = this.settings
+      webViewSettings.allowFileAccess = true
+      webViewSettings.allowContentAccess = true
+      webViewSettings.javaScriptEnabled = true
+      webViewSettings.mediaPlaybackRequiresUserGesture = false
+      webViewSettings.cacheMode = WebSettings.LOAD_NO_CACHE
+      this.loadUrl("file:android_asset/www/android/call.html")
+    }
+  } catch (e: Exception) {
+    Log.e(TAG, "Error initializing WebView: ${e.stackTraceToString()}")
+    if (e.stackTraceToString().contains("/lib64")) {
+      AlertManager.shared.showAlertMsg(generalGetString(MR.strings.error), generalGetString(MR.strings.error_initializing_web_view_wrong_arch).format(e.stackTraceToString()))
+    } else {
+      AlertManager.shared.showAlertMsg(generalGetString(MR.strings.error), generalGetString(MR.strings.error_initializing_web_view).format(e.stackTraceToString()))
+    }
+    return null
+  }
+  staticWebView = wv
+  // After the first call, End command gets added to the list which prevents making another calls
+  chatModel.callCommand.removeAll { it is WCallCommand.End }
+  webViewCommands = CoroutineScope(Dispatchers.Main).launch {
+    loaded.first { it }
+    val callCommand = chatModel.callCommand
+    while (isActive) {
+      // waiting for the first command would miss a command equal to the previous one
+      snapshotFlow { callCommand.isNotEmpty() }.first { it }
+      while (callCommand.isNotEmpty()) {
+        val cmd = callCommand.removeFirstOrNull()
+        Log.d(TAG, "WebRTCView executing ${cmd?.javaClass?.simpleName}")
+        if (cmd != null) {
+          val apiCall = WVAPICall(command = cmd)
+          wv.evaluateJavascript("processCommand(${json.encodeToString(apiCall)})", null)
         }
       }
     }
   }
-  val assetLoader = WebViewAssetLoader.Builder()
-    .addPathHandler("/assets/www/", WebViewAssetLoader.AssetsPathHandler(LocalContext.current))
-    .build()
+  return wv
+}
 
+// A call answered with a headset, car or watch while the app is in background (CallTelecom.kt) runs without
+// the call screen until the user opens it.
+fun activeCallStartWithoutScreen(contactId: String) = withApi {
+  val call = withTimeoutOrNull(10_000) {
+    snapshotFlow { chatModel.activeCall.value }.first { it?.contact?.id == contactId }
+  }
+  if (call == null) {
+    Log.e(TAG, "activeCallStartWithoutScreen: the call was not accepted")
+    return@withApi
+  }
+  platform.androidCallServiceStart()
+  activeCallWebView()
+}
+
+@Composable
+fun WebRTCView() {
   Box(Modifier.fillMaxSize()) {
     AndroidView(
       factory = {
-        try {
-          (staticWebView ?: WebView(androidAppContext)).apply {
-            reapplyLocale()
-            layoutParams = ViewGroup.LayoutParams(
-              ViewGroup.LayoutParams.MATCH_PARENT,
-              ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            this.webChromeClient = object: WebChromeClient() {
-              override fun onPermissionRequest(request: PermissionRequest) {
-                if (request.origin.toString().startsWith("file:/")) {
-                  request.grant(request.resources)
-                } else {
-                  Log.d(TAG, "Permission request from webview denied.")
-                  request.deny()
-                }
-              }
-            }
-            this.webViewClient = LocalContentWebViewClient(webView, assetLoader)
-            this.clearHistory()
-            this.clearCache(true)
-            this.addJavascriptInterface(WebRTCInterface(onResponse), "WebRTCInterface")
-            this.setBackgroundColor(android.graphics.Color.BLACK)
-            val webViewSettings = this.settings
-            webViewSettings.allowFileAccess = true
-            webViewSettings.allowContentAccess = true
-            webViewSettings.javaScriptEnabled = true
-            webViewSettings.mediaPlaybackRequiresUserGesture = false
-            webViewSettings.cacheMode = WebSettings.LOAD_NO_CACHE
-            if (staticWebView == null) {
-              this.loadUrl("file:android_asset/www/android/call.html")
-            } else {
-              webView.value = this
-            }
-          }
-        } catch (e: Exception) {
-          Log.e(TAG, "Error initializing WebView: ${e.stackTraceToString()}")
-          if (e.stackTraceToString().contains("/lib64")) {
-            AlertManager.shared.showAlertMsg(generalGetString(MR.strings.error), generalGetString(MR.strings.error_initializing_web_view_wrong_arch).format(e.stackTraceToString()))
-          } else {
-            AlertManager.shared.showAlertMsg(generalGetString(MR.strings.error), generalGetString(MR.strings.error_initializing_web_view).format(e.stackTraceToString()))
-          }
-          return@AndroidView View(androidAppContext)
-        }
+        val wv = activeCallWebView() ?: return@AndroidView View(androidAppContext)
+        // the call screen may be opened again in the call
+        (wv.parent as? ViewGroup)?.removeView(wv)
+        wv
       }
     ) { /* WebView */ }
   }
@@ -818,7 +836,7 @@ private fun reapplyLocale() {
   callActivity.get()?.applyAppLocale(appPrefs.appLanguage)
 }
 
-private class LocalContentWebViewClient(val webView: MutableState<WebView?>, private val assetLoader: WebViewAssetLoader) : WebViewClientCompat() {
+private class LocalContentWebViewClient(val loaded: MutableStateFlow<Boolean>, private val assetLoader: WebViewAssetLoader) : WebViewClientCompat() {
   override fun shouldInterceptRequest(
     view: WebView,
     request: WebResourceRequest
@@ -829,8 +847,7 @@ private class LocalContentWebViewClient(val webView: MutableState<WebView?>, pri
   override fun onPageFinished(view: WebView, url: String) {
     super.onPageFinished(view, url)
     view.evaluateJavascript("sendMessageToNative = (msg) => WebRTCInterface.postMessage(JSON.stringify(msg))", null)
-    webView.value = view
-    staticWebView = view
+    loaded.value = true
     Log.d(TAG, "WebRTCView: webview ready")
     // for debugging
     // view.evaluateJavascript("sendMessageToNative = ({resp}) => WebRTCInterface.postMessage(JSON.stringify({command: resp}))", null)

@@ -24,25 +24,26 @@ class CallManager(val chatModel: ChatModel) {
     }
   }
 
-  fun acceptIncomingCall(invitation: RcvCallInvitation) = withBGApi {
+  // Android: withScreen = false when the call is answered without the call screen (CallTelecom.kt)
+  fun acceptIncomingCall(invitation: RcvCallInvitation, camera: Boolean = true, withScreen: Boolean = true) = withBGApi {
     val call = chatModel.activeCall.value
     val contactInfo = chatModel.controller.apiContactInfo(invitation.remoteHostId, invitation.contact.contactId)
     val profile = contactInfo?.second ?: invitation.user.profile.toProfile()
     // In case the same contact calling while previous call didn't end yet (abnormal ending of call from the other side)
     if (call == null || (call.remoteHostId == invitation.remoteHostId && call.contact.id == invitation.contact.id)) {
-      justAcceptIncomingCall(invitation = invitation, profile)
+      justAcceptIncomingCall(invitation = invitation, profile, camera, withScreen)
     } else {
       chatModel.switchingCall.value = true
       try {
         endCall(call = call)
-        justAcceptIncomingCall(invitation = invitation, profile)
+        justAcceptIncomingCall(invitation = invitation, profile, camera, withScreen)
       } finally {
         chatModel.switchingCall.value = false
       }
     }
   }
 
-  private fun justAcceptIncomingCall(invitation: RcvCallInvitation, userProfile: Profile) {
+  private fun justAcceptIncomingCall(invitation: RcvCallInvitation, userProfile: Profile, camera: Boolean, withScreen: Boolean) {
     with (chatModel) {
       activeCall.value?.androidCallState?.close()
       activeCall.value = Call(
@@ -52,9 +53,12 @@ class CallManager(val chatModel: ChatModel) {
         callUUID = invitation.callUUID,
         callState = CallState.InvitationAccepted,
         initialCallType = invitation.callType.media,
+        localMediaSources = CallMediaSources(mic = true, camera = camera && invitation.callType.media == CallMediaType.Video),
         hasSharedKey = invitation.sharedKey != null,
         androidCallState = platform.androidCreateActiveCallState()
       )
+      // the call screen is opened from the app (ActiveCallInteractiveArea)
+      if (!withScreen) activeCallViewIsCollapsed.value = true
       showCallView.value = true
       val useRelay = controller.appPrefs.webrtcPolicyRelay.get()
       val iceServers = getIceServers()
@@ -64,12 +68,15 @@ class CallManager(val chatModel: ChatModel) {
         iceServers = iceServers,
         relay = useRelay,
         canReconnect = invitation.contact.callReconnectSupported,
+        camera = camera,
         capabilities = invitation.callType.capabilities
       ))
       callInvitations.remove(invitation.contact.id)
       if (invitation.contact.id == activeCallInvitation.value?.contact?.id) {
         activeCallInvitation.value = null
-        ntfManager.cancelCallNotification()
+        // without the call screen, Android allows the microphone in background while the call has a notification,
+        // so the call service cancels it once it shows its own (CallService.kt)
+        if (withScreen) ntfManager.cancelCallNotification()
       }
     }
   }
