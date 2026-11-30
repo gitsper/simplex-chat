@@ -109,6 +109,9 @@ kotlin {
 
         implementation("androidx.webkit:webkit:1.11.0")
 
+        // Calls reported to the system
+        implementation("androidx.core:core-telecom:1.0.1")
+
         // GIFs support
         implementation("io.coil-kt:coil-compose:2.6.0")
         implementation("io.coil-kt:coil-gif:2.6.0")

@@ -2,10 +2,10 @@
 // Media can only flow through UDP relays controlled by the test, so outages and path changes are simulated
 // by dropping packets in the relays, and slow or lossy networks by delaying and dropping them.
 const http = require("http")
+const crypto = require("crypto")
 const fs = require("fs")
 const path = require("path")
 const dgram = require("dgram")
-const crypto = require("crypto")
 const {chromium} = require("playwright-core")
 const LZString = require("lz-string")
 
@@ -127,8 +127,8 @@ class Network {
 
   // Returns the rewritten candidate, or undefined if the candidate cannot be relayed.
   async route(side, candidate) {
-    const [, component, protocol, , ip, port, , type] = candidate.candidate.split(" ")
-    if (protocol.toLowerCase() !== "udp" || type !== "host" || ip.includes(":") || component !== "1") return
+    const [, component, protocol, , ip, port] = candidate.candidate.split(" ")
+    if (protocol.toLowerCase() !== "udp" || ip.includes(":") || component !== "1") return
     const ufrag = candidate.usernameFragment
     if (this.relays.some((r) => r.ufrag[side] === ufrag)) return
     let relay = this.relays.find((r) => !r.dead && r.ufrag[side] === undefined)
@@ -179,7 +179,11 @@ class Peer {
 
   async open(url) {
     await this.page.exposeFunction("sendToTest", (json) => this.receive(JSON.parse(json)))
-    this.page.on("console", (m) => log(`${this.name} console:`, m.text().slice(0, 200)))
+    this.consoleLog = []
+    this.page.on("console", (m) => {
+      this.consoleLog.push(m.text())
+      log(`${this.name} console:`, m.text().slice(0, 200))
+    })
     this.page.on("pageerror", (e) => log(`${this.name} page error:`, e.message))
     await this.page.goto(url)
     await this.page.evaluate(() => {
@@ -188,6 +192,7 @@ class Peer {
   }
 
   receive(msg) {
+    msg.time = Date.now()
     const resp = msg.resp
     log(`${this.name} <-`, resp.type, resp.state?.connectionState ?? "", resp.session ? "with session" : "")
     this.messages.push(msg)
@@ -321,6 +326,25 @@ class Peer {
     })
   }
 
+  // the codecs of the received and sent camera video, and the number of received frames that were decoded,
+  // i.e. decrypted with the right key
+  inboundVideo() {
+    return this.page.evaluate(async () => {
+      const stats = await activeCall.connection.getStats()
+      let video
+      let sent
+      stats.forEach((s) => {
+        if (s.type === "inbound-rtp" && s.kind === "video" && (!video || s.bytesReceived > video.bytesReceived)) video = s
+        if (s.type === "outbound-rtp" && s.kind === "video" && (!sent || s.bytesSent > sent.bytesSent)) sent = s
+      })
+      return {
+        codec: stats.get(video?.codecId)?.mimeType,
+        sentCodec: stats.get(sent?.codecId)?.mimeType,
+        framesDecoded: video?.framesDecoded ?? 0,
+      }
+    })
+  }
+
   inboundAudio() {
     return this.page.evaluate(async () => {
       let audio
@@ -394,9 +418,32 @@ async function openPeers({useWorker, fakeVideo = process.env.FAKE_VIDEO, link, p
 // timing has the times in ms from the call start (as B accepts the invitation) to B's offer, A's answer, both
 // peers connected and, once mediaDecoded resolves, both peers decoding the other's media.
 // encrypt sets a shared key, as the chat core does, so that media frames are encrypted.
-async function startCall({media = "audio", canReconnect = true, encrypt = false, ...opts} = {}) {
+// hardwareH264 sets whether each peer encodes H.264 in hardware ({A: true}); peerCapabilities changes the capabilities
+// that the other peer receives, e.g. to remove the video codecs as an older version would; wrongKey gives A another key;
+// noCodecCapabilities makes getCapabilities return null for video, as in some Android WebViews ({A: true}).
+async function startCall({
+  media = "audio",
+  canReconnect = true,
+  encrypt = false,
+  hardwareH264 = {},
+  peerCapabilities = (c) => c,
+  wrongKey = false,
+  noCodecCapabilities = {},
+  ...opts
+} = {}) {
   const peers = await openPeers(opts)
   const {a, b, network, signaling, close} = peers
+  for (const p of [a, b]) {
+    await p.page.evaluate((hw) => (encodesH264InHardware = async () => hw), !!hardwareH264[p.name])
+    if (noCodecCapabilities[p.name]) {
+      await p.page.evaluate(() => {
+        for (const c of [RTCRtpSender, RTCRtpReceiver]) {
+          const get = c.getCapabilities.bind(c)
+          c.getCapabilities = (kind) => (kind === "video" ? null : get(kind))
+        }
+      })
+    }
+  }
   const relayIce = (from, to) => async (resp) => {
     if (resp.type !== "ice") return
     const {session, iceCandidates} = await network.routeSignal(from.name, resp.session, resp.iceCandidates)
@@ -405,15 +452,24 @@ async function startCall({media = "audio", canReconnect = true, encrypt = false,
   a.onResponse = relayIce(a, b)
   b.onResponse = relayIce(b, a)
 
-  const aesKey = encrypt ? crypto.randomBytes(32).toString("base64").replace(/\+/g, "-").replace(/\//g, "_") : undefined
+  const newKey = () => crypto.randomBytes(32).toString("base64").replace(/\+/g, "-").replace(/\//g, "_")
+  const aesKey = encrypt ? newKey() : undefined
   const start = Date.now()
   const since = (t) => t && t - start
   const timing = (peers.timing = {})
   const firstMedia = Promise.all([a.firstMedia(media, 30000), b.firstMedia(media, 30000)])
   peers.mediaDecoded = firstMedia.then((ts) => (timing.media = ts.every((t) => t) ? since(Math.max(...ts)) : undefined))
   try {
-    await a.command({type: "capabilities", media})
-    const offer = await b.command({type: "start", media, aesKey, iceServers: [], canReconnect})
+    const capabilities = await a.command({type: "capabilities", media, iceServers: []})
+    if (capabilities.resp.type !== "capabilities") throw new Error(`A capabilities: ${JSON.stringify(capabilities.resp)}`)
+    const offer = await b.command({
+      type: "start",
+      media,
+      aesKey,
+      iceServers: [],
+      canReconnect,
+      capabilities: peerCapabilities(capabilities.resp.capabilities),
+    })
     if (offer.resp.type !== "offer") throw new Error(`B start: ${JSON.stringify(offer.resp)}`)
     timing.offer = since(Date.now())
     const offerSignal = await network.routeSignal("B", offer.resp.offer, offer.resp.iceCandidates)
@@ -422,9 +478,10 @@ async function startCall({media = "audio", canReconnect = true, encrypt = false,
       offer: offerSignal.session,
       iceCandidates: offerSignal.iceCandidates,
       media,
-      aesKey,
+      aesKey: wrongKey ? newKey() : aesKey,
       iceServers: [],
       canReconnect,
+      capabilities: peerCapabilities(offer.resp.capabilities),
     })
     if (answer.resp.type !== "answer") throw new Error(`A offer: ${JSON.stringify(answer.resp)}`)
     timing.answer = since(Date.now())

@@ -18,6 +18,7 @@ type WCallCommand =
   | WCToggleCamera
   | WCDescription
   | WCLayout
+  | WCNetworkChanged
   | WCEndCall
 
 type WCallResponse =
@@ -45,6 +46,7 @@ type WCallCommandTag =
   | "camera"
   | "description"
   | "layout"
+  | "network"
   | "end"
 
 type WCallResponseTag =
@@ -102,6 +104,8 @@ interface IWCallResponse {
 interface WCCapabilities extends IWCallCommand {
   type: "capabilities"
   media: CallMediaType
+  iceServers?: RTCIceServer[]
+  relay?: boolean
 }
 
 interface WCStartCall extends IWCallCommand {
@@ -111,10 +115,19 @@ interface WCStartCall extends IWCallCommand {
   iceServers?: RTCIceServer[]
   relay?: boolean
   canReconnect?: boolean
+  // Android: false when the call is answered without the call screen, as the camera can't be used in background
+  camera?: boolean
+  // capabilities of the peer, from the call invitation
+  capabilities?: CallCapabilities
 }
 
 interface WCEndCall extends IWCallCommand {
   type: "end"
+}
+
+// the device switched to another network
+interface WCNetworkChanged extends IWCallCommand {
+  type: "network"
 }
 
 interface WCAcceptOffer extends IWCallCommand {
@@ -126,6 +139,8 @@ interface WCAcceptOffer extends IWCallCommand {
   iceServers?: RTCIceServer[]
   relay?: boolean
   canReconnect?: boolean
+  // capabilities of the peer, from the offer
+  capabilities?: CallCapabilities
 }
 
 interface WCallOffer extends IWCallResponse {
@@ -183,6 +198,8 @@ interface WRCapabilities extends IWCallResponse {
 
 interface CallCapabilities {
   encryption: boolean
+  // video codecs whose frames this client encrypts and decrypts, in the order of preference; absent means ["vp8"]
+  videoCodecs?: string[]
 }
 
 interface WRConnection extends IWCallResponse {
@@ -285,6 +302,7 @@ interface Call {
   cameraTrackWasSetBefore: boolean
   peerHasOldVersion: boolean
   receiveRestartSession: (session: string, iceCandidates: RTCIceCandidateInit[]) => Promise<void>
+  networkChanged: () => void
 }
 
 interface NotConnectedCall {
@@ -309,10 +327,15 @@ let inactiveCallMediaSources: CallMediaSources = {
 }
 let activeCall: Call | undefined
 let notConnectedCall: NotConnectedCall | undefined
+// The caller's connection, created while the contact's phone rings, so that ICE candidates are gathered before the offer arrives
+let prewarmedConnection: {connection: RTCPeerConnection; config: string} | undefined
 let answerTimeout = 30_000
 let reconnectTimeout = 30_000
-let iceRestartInterval = 10_000
+let iceRestartInterval = 3_000
 let workerStartTimeout = 2_000
+// Media packets arrive every 20 ms, so a longer gap means the path is lost;
+// Chrome reports "disconnected" only about 7 seconds after packets stop.
+let noPacketsTimeout = 2_000
 // Android WebView encrypts frames in the worker only with RTCRtpScriptTransform, as the worker with encoded streams crashed it
 var useWorker = "RTCRtpScriptTransform" in window
 var isDesktop = false
@@ -325,6 +348,28 @@ const allowSendScreenAudio = false
 let afterCallInitializedCandidates: RTCIceCandidateInit[] = []
 
 const stopTrackOnAndroid = false
+
+// H.264 is preferred when the device encodes it in hardware; tests replace this function, as their browser encodes in software.
+// The call does not wait for the answer longer than 1 second.
+async function encodesH264InHardware(): Promise<boolean> {
+  try {
+    const info = navigator.mediaCapabilities.encodingInfo({
+      type: "webrtc",
+      video: {
+        contentType: "video/H264;profile-level-id=42e01f;packetization-mode=1",
+        width: 1280,
+        height: 720,
+        bitrate: 2_000_000,
+        framerate: 30,
+      },
+    } as unknown as MediaEncodingConfiguration)
+    const timeout = new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 1000))
+    const result = await Promise.race([info, timeout])
+    return !!result && result.supported && result.powerEfficient
+  } catch (e) {
+    return false
+  }
+}
 
 const processCommand = (function () {
   type RTCRtpSenderWithEncryption = RTCRtpSender & {
@@ -349,7 +394,7 @@ const processCommand = (function () {
     peerConnectionConfig: RTCConfigurationWithEncryption & RTCConfigurationWithSdpSemantics
     iceCandidates: {
       delay: number
-      extrasInterval: number
+      debounce: number
       extrasTimeout: number
     }
   }
@@ -374,52 +419,54 @@ const processCommand = (function () {
       },
       iceCandidates: {
         delay: 750,
-        extrasInterval: 1500,
+        debounce: 100,
         extrasTimeout: 12000,
       },
     }
   }
 
+  // The offer or answer is sent once the first server reflexive or relay candidate is gathered, as host candidates
+  // are gathered at once, and the gathering with STUN and TURN servers may not complete for many seconds.
   function getIceCandidates(conn: RTCPeerConnection, config: CallConfig) {
+    const {delay, debounce, extrasTimeout} = config.iceCandidates
     return new Promise<string>((resolve, _) => {
       let candidates: RTCIceCandidate[] = []
       let resolved = false
-      let extrasInterval: number | undefined
-      let extrasTimeout: number | undefined
-      const delay = setTimeout(() => {
-        if (!resolved) {
-          resolveIceCandidates()
-          extrasInterval = setInterval(() => {
-            sendIceCandidates()
-          }, config.iceCandidates.extrasInterval)
-          extrasTimeout = setTimeout(() => {
-            clearInterval(extrasInterval)
-            sendIceCandidates()
-          }, config.iceCandidates.extrasTimeout)
-        }
-      }, config.iceCandidates.delay)
+      let stopped = false
+      let pending: number | undefined
+      let stopTimeout: number | undefined
+      const delayTimeout = setTimeout(resolveIceCandidates, delay)
 
-      conn.onicecandidate = ({candidate: c}) => c && candidates.push(c)
+      conn.onicecandidate = ({candidate: c}) => {
+        if (!c || stopped) return
+        candidates.push(c)
+        if (pending === undefined && (resolved || / typ (srflx|relay)\b/.test(c.candidate))) {
+          pending = setTimeout(() => {
+            pending = undefined
+            if (resolved) sendIceCandidates()
+            else resolveIceCandidates()
+          }, debounce)
+        }
+      }
       conn.onicegatheringstatechange = () => {
         if (conn.iceGatheringState == "complete") {
-          if (resolved) {
-            if (extrasInterval) clearInterval(extrasInterval)
-            if (extrasTimeout) clearTimeout(extrasTimeout)
-            sendIceCandidates()
-          } else {
-            resolveIceCandidates()
-          }
+          resolveIceCandidates()
+          stop()
         }
       }
 
       function resolveIceCandidates() {
-        if (delay) clearTimeout(delay)
+        if (resolved) return
+        clearTimeout(delayTimeout)
+        clearTimeout(pending)
+        pending = undefined
         resolved = true
         // console.log("resolveIceCandidates", JSON.stringify(candidates))
         console.log("resolveIceCandidates")
         const iceCandidates = serialize(candidates)
         candidates = []
         resolve(iceCandidates)
+        stopTimeout = setTimeout(stop, extrasTimeout)
       }
 
       function sendIceCandidates() {
@@ -430,21 +477,56 @@ const processCommand = (function () {
         candidates = []
         sendMessageToNative({resp: {type: "ice", iceCandidates}})
       }
+
+      function stop() {
+        if (stopped) return
+        clearTimeout(pending)
+        clearTimeout(stopTimeout)
+        stopped = true
+        sendIceCandidates()
+      }
     })
   }
 
-  async function initializeCall(config: CallConfig, mediaType: CallMediaType, aesKey?: string, canReconnect?: boolean): Promise<Call> {
-    let pc: RTCPeerConnection
+  function createPeerConnection(config: CallConfig): RTCPeerConnection {
     try {
-      pc = new RTCPeerConnection(config.peerConnectionConfig)
+      return new RTCPeerConnection(config.peerConnectionConfig)
     } catch (e) {
       console.log("Error while constructing RTCPeerConnection, will try without 'stuns' specified: " + e)
       const withoutStuns = config.peerConnectionConfig.iceServers?.filter((elem) =>
         typeof elem.urls === "string" ? !elem.urls.startsWith("stuns:") : !elem.urls.some((url) => url.startsWith("stuns:"))
       )
       config.peerConnectionConfig.iceServers = withoutStuns
-      pc = new RTCPeerConnection(config.peerConnectionConfig)
+      return new RTCPeerConnection(config.peerConnectionConfig)
     }
+  }
+
+  // The candidates pool makes the connection gather candidates when it is created.
+  // On the side that sends ICE restart offers the pool breaks a restart while the call is still connected,
+  // the caller only answers them.
+  function prewarmConnection(config: CallConfig) {
+    closePrewarmedConnection()
+    const key = JSON.stringify(config.peerConnectionConfig)
+    const connection = createPeerConnection({...config, peerConnectionConfig: {...config.peerConnectionConfig, iceCandidatePoolSize: 1}})
+    prewarmedConnection = {connection, config: key}
+  }
+
+  // Returns the prewarmed connection when it was created with the same configuration, otherwise closes it
+  function takePrewarmedConnection(config: CallConfig): RTCPeerConnection | undefined {
+    const prewarmed = prewarmedConnection
+    prewarmedConnection = undefined
+    if (prewarmed?.config === JSON.stringify(config.peerConnectionConfig)) return prewarmed.connection
+    prewarmed?.connection.close()
+    return undefined
+  }
+
+  function closePrewarmedConnection() {
+    prewarmedConnection?.connection.close()
+    prewarmedConnection = undefined
+  }
+
+  async function initializeCall(config: CallConfig, mediaType: CallMediaType, aesKey?: string, canReconnect?: boolean): Promise<Call> {
+    const pc = takePrewarmedConnection(config) ?? createPeerConnection(config)
     const remoteStream = new MediaStream()
     const remoteScreenStream = new MediaStream()
     const localCamera = notConnectedCall?.localCamera ?? VideoCamera.User
@@ -496,12 +578,15 @@ const processCommand = (function () {
       cameraTrackWasSetBefore: localStream.getVideoTracks().length > 0,
       peerHasOldVersion: false,
       receiveRestartSession,
+      networkChanged,
     }
     localOrPeerMediaSourcesChanged(call)
     await setupMediaStreams(call)
     let connectionTimeout: number | undefined = setTimeout(connectionHandler, answerTimeout)
     let reconnectingTimeout: number | undefined
     let iceRestartTimeout: number | undefined
+    let noPackets = false
+    let restartAfterAnswer = false
     let wasConnected = false
     if (pc.connectionState) {
       pc.addEventListener("connectionstatechange", connectionStateChange)
@@ -532,7 +617,7 @@ const processCommand = (function () {
         } else if (state == "disconnected" || state == "failed") {
           if (reconnectingTimeout !== undefined) return
           reconnectingTimeout = setTimeout(() => connectionHandler(true), reconnectTimeout)
-          if (isIceRestarter()) restartIce()
+          if (isIceRestarter() && iceRestartTimeout === undefined) restartIce()
           state = "reconnecting"
         } else if (state == "connecting" || state == "new") {
           return
@@ -564,6 +649,7 @@ const processCommand = (function () {
       } else if (state == "connected") {
         clearConnectionTimeout()
         clearReconnecting()
+        if (!wasConnected && canReconnect && isIceRestarter()) watchIncomingPackets()
         wasConnected = true
         const stats = (await pc.getStats()) as Map<string, any>
         for (const stat of stats.values()) {
@@ -604,12 +690,57 @@ const processCommand = (function () {
       return pc.localDescription?.type == "offer"
     }
 
-    async function restartIce() {
-      if (activeCall !== call || reconnectingTimeout === undefined) return
+    function watchIncomingPackets() {
+      let bytesReceived = 0
+      let receivedAt = Date.now()
+      const timer = setInterval(async () => {
+        if (activeCall !== call) return clearInterval(timer)
+        let bytes = 0
+        try {
+          const stats = await pc.getStats()
+          stats.forEach((s) => {
+            if (s.type == "transport") bytes += s.bytesReceived ?? 0
+          })
+        } catch (e) {
+          return
+        }
+        if (bytes > bytesReceived) {
+          bytesReceived = bytes
+          receivedAt = Date.now()
+          noPackets = false
+        } else if (!noPackets && Date.now() - receivedAt >= noPacketsTimeout) {
+          noPackets = true
+          console.log("No packets received, restarting ICE")
+          if (iceRestartTimeout === undefined) restartIce()
+        }
+      }, 500)
+    }
+
+    // the candidates of a restart offer sent before the change are of the previous network
+    function networkChanged() {
+      if (!wasConnected || !canReconnect || !isIceRestarter()) return
+      console.log("Network changed, restarting ICE")
+      if (pc.signalingState == "stable") {
+        clearTimeout(iceRestartTimeout)
+        restartIce(true)
+      } else {
+        restartAfterAnswer = true
+      }
+    }
+
+    async function restartIce(force = false) {
+      if (activeCall !== call || (!force && reconnectingTimeout === undefined && !noPackets)) {
+        iceRestartTimeout = undefined
+        return
+      }
       iceRestartTimeout = setTimeout(restartIce, iceRestartInterval)
-      // the previous restart offer is not answered yet
-      if (pc.signalingState != "stable") return
       try {
+        if (pc.signalingState == "have-local-offer") {
+          // the offer or its answer was lost, so the same offer is sent again; an answer after the first is ignored
+          if (pc.localDescription) sendDescriptionAgain(pc.localDescription)
+          return
+        }
+        if (pc.signalingState != "stable") return
         const iceCandidates = getIceCandidates(pc, config)
         const offer = await pc.createOffer({iceRestart: true})
         await pc.setLocalDescription(offer)
@@ -619,10 +750,37 @@ const processCommand = (function () {
       }
     }
 
+    // Candidates gathered so far are in the description; they are sent separately, as with the first offer or answer.
+    function sendDescriptionAgain(desc: RTCSessionDescription) {
+      const usernameFragment = iceUfrag(desc.sdp)
+      const candidates: RTCIceCandidateInit[] = []
+      let sdpMLineIndex = -1
+      const lines = desc.sdp.split("\r\n").filter((line) => {
+        if (line.startsWith("m=")) sdpMLineIndex++
+        if (line.startsWith("a=candidate:")) candidates.push({candidate: line.slice(2), sdpMLineIndex, usernameFragment})
+        return !line.startsWith("a=candidate:") && line != "a=end-of-candidates"
+      })
+      const session = serialize({type: desc.type, sdp: lines.join("\r\n")})
+      sendMessageToNative({resp: {type: "ice", session, iceCandidates: serialize(candidates)}})
+    }
+
+    function iceUfrag(sdp?: string) {
+      return sdp?.match(/^a=ice-ufrag:(\S+)/m)?.[1]
+    }
+
     async function receiveRestartSession(session: string, iceCandidates: RTCIceCandidateInit[]) {
       const desc: RTCSessionDescriptionInit = parse(session)
       const remoteDesc = new RTCSessionDescription(!webView69Or70() ? desc : adaptSdpToOldWebView(desc))
-      if (desc.type == "offer" && !isIceRestarter()) {
+      if (
+        desc.type == "offer" &&
+        !isIceRestarter() &&
+        pc.signalingState == "stable" &&
+        pc.localDescription &&
+        iceUfrag(desc.sdp) == iceUfrag(pc.remoteDescription?.sdp)
+      ) {
+        // the same offer again: the answer to it was lost
+        sendDescriptionAgain(pc.localDescription)
+      } else if (desc.type == "offer" && !isIceRestarter()) {
         await pc.setRemoteDescription(remoteDesc)
         const localIceCandidates = getIceCandidates(pc, config)
         const answer = await pc.createAnswer()
@@ -632,6 +790,15 @@ const processCommand = (function () {
       } else if (desc.type == "answer" && pc.signalingState == "have-local-offer") {
         await pc.setRemoteDescription(remoteDesc)
         addIceCandidates(pc, iceCandidates)
+        if (restartAfterAnswer) {
+          restartAfterAnswer = false
+          clearTimeout(iceRestartTimeout)
+          restartIce(true)
+        } else if (iceRestartTimeout !== undefined) {
+          // the next restart waits for the checks with the new candidates, however long the answer took
+          clearTimeout(iceRestartTimeout)
+          iceRestartTimeout = setTimeout(restartIce, iceRestartInterval)
+        }
       } else {
         throw new Error(`unexpected ICE restart ${desc.type} in ${pc.signalingState} state`)
       }
@@ -668,7 +835,7 @@ const processCommand = (function () {
             const videos = getVideoElements()
             if (videos) {
               setupLocalVideoRatio(videos.local)
-              videos.local.srcObject = localStream
+              setLocalVideoSource(videos.local, localStream)
               videos.local.play().catch((e) => console.log(e))
             }
           } catch (e) {
@@ -690,7 +857,12 @@ const processCommand = (function () {
             layout: LayoutType.Default,
           }
           const encryption = supportsInsertableStreams(useWorker)
-          resp = {type: "capabilities", capabilities: {encryption}}
+          try {
+            prewarmConnection(getCallConfig(encryption, command.iceServers, command.relay))
+          } catch (e) {
+            console.log("Error while prewarming RTCPeerConnection", e)
+          }
+          resp = {type: "capabilities", capabilities: {encryption, videoCodecs: await localVideoCodecs(await videoCodecCapabilities())}}
           break
         case "start": {
           console.log("starting incoming call - create webrtc session")
@@ -700,7 +872,7 @@ const processCommand = (function () {
           // Stop its preview tracks before clearing, otherwise camera/mic stay live
           stopNotConnectedCall()
           inactiveCallMediaSources.mic = true
-          inactiveCallMediaSources.camera = command.media == CallMediaType.Video
+          inactiveCallMediaSources.camera = command.media == CallMediaType.Video && command.camera !== false
           inactiveCallMediaSourcesChanged(inactiveCallMediaSources)
           setupLocalVideoRatio(getVideoElements()!.local)
 
@@ -709,7 +881,9 @@ const processCommand = (function () {
           const aesKey = encryption ? command.aesKey : undefined
           activeCall = await initializeCall(getCallConfig(encryption && !!aesKey, iceServers, relay), media, aesKey, canReconnect)
           await setupLocalStream(true, activeCall)
-          setupCodecPreferences(activeCall)
+          const codecs = await videoCodecCapabilities()
+          const videoCodecs = await localVideoCodecs(codecs)
+          setupCodecPreferences(activeCall, codecs, videoCodecs, command.capabilities?.videoCodecs)
 
           const pc = activeCall.connection
           const offer = await pc.createOffer()
@@ -733,7 +907,7 @@ const processCommand = (function () {
             type: "offer",
             offer: serialize(offer),
             iceCandidates: await activeCall.iceCandidates,
-            capabilities: {encryption},
+            capabilities: {encryption, videoCodecs},
           }
           // console.log("offer response", JSON.stringify(resp))
           break
@@ -754,7 +928,8 @@ const processCommand = (function () {
             // setting up local stream only after setRemoteDescription in order to have transceivers set
             await setupLocalStream(false, activeCall)
             setupEncryptionForLocalStream(activeCall)
-            setupCodecPreferences(activeCall)
+            const codecs = await videoCodecCapabilities()
+            setupCodecPreferences(activeCall, codecs, await localVideoCodecs(codecs), command.capabilities?.videoCodecs)
 
             // enable using the same transceivers for sending media too, so total number of transceivers will be: audio, camera, screen audio, screen video
             pc.getTransceivers().forEach((elem) => (elem.direction = "sendrecv"))
@@ -892,6 +1067,10 @@ const processCommand = (function () {
           endCall()
           resp = {type: "ok"}
           break
+        case "network":
+          activeCall?.networkChanged()
+          resp = {type: "ok"}
+          break
         case "permission":
           failedToGetPermissions(command.title, permissionDescription(command))
           resp = {type: "ok"}
@@ -903,12 +1082,14 @@ const processCommand = (function () {
     } catch (e) {
       resp = {type: "error", message: `${command.type}: ${(e as Error).message}`}
     }
+    syncLocalVideo()
     const apiResp = {corrId, resp, command}
     sendMessageToNative(apiResp)
     return apiResp
   }
 
   function endCall() {
+    closePrewarmedConnection()
     shutdownCameraAndMic()
     try {
       activeCall?.connection?.close()
@@ -1010,7 +1191,7 @@ const processCommand = (function () {
 
     // src can be set to notConnectedCall.localStream which is the same as call.localStream
     if (!videos.local.srcObject) {
-      videos.local.srcObject = call.localStream
+      setLocalVideoSource(videos.local, call.localStream)
     }
     // Without doing it manually Firefox shows black screen but video can be played in Picture-in-Picture
     videos.local.play().catch((e) => console.log(e))
@@ -1072,6 +1253,7 @@ const processCommand = (function () {
           )
         }
         setupMuteUnmuteListener(event.transceiver, track)
+        if (!isDesktop && track.kind == "audio") playRemoteAudio(track)
 
         const mediaSource = mediaSourceFromTransceiverMid(event.transceiver.mid)
         call.remoteTracks.set(mediaSource, track)
@@ -1082,7 +1264,91 @@ const processCommand = (function () {
     }
   }
 
-  function setupCodecPreferences(call: Call) {
+  // Video codecs whose frames are encrypted and decrypted, H.264 first when it is encoded in hardware.
+  // H.264 needs packetization mode 1 for frames larger than one packet, and the encoded streams of Chromium:
+  // frames of other browsers were not tested.
+  async function localVideoCodecs(codecs: RTCRtpCodecCapability[]): Promise<string[]> {
+    const h264 = (c: RTCRtpCodecCapability) => c.mimeType == "video/H264" && !!c.sdpFmtpLine?.includes("packetization-mode=1")
+    const supported = "createEncodedStreams" in RTCRtpSender.prototype && codecs.some(h264)
+    if (!supported) return ["vp8"]
+    return (await encodesH264InHardware()) ? ["h264", "vp8"] : ["vp8", "h264"]
+  }
+
+  // getCapabilities returns null in some Android WebViews (Chromium 137 built from source, while it offers VP8, VP9
+  // and H.264), so then the codecs are taken from the SDP of an offer.
+  async function videoCodecCapabilities(): Promise<RTCRtpCodecCapability[]> {
+    const capabilities = RTCRtpReceiver.getCapabilities?.("video")
+    if (capabilities) return capabilities.codecs
+    const pc = new RTCPeerConnection()
+    try {
+      pc.addTransceiver("video")
+      const lines = (await pc.createOffer()).sdp?.split("\r\n") ?? []
+      const codecs: RTCRtpCodecCapability[] = []
+      for (const line of lines) {
+        const rtpmap = line.match(/^a=rtpmap:(\d+) ([^/]+)\/(\d+)/)
+        if (!rtpmap) continue
+        const mimeType = `video/${rtpmap[2]}`
+        const fmtp = lines.find((l) => l.startsWith(`a=fmtp:${rtpmap[1]} `))
+        // as in getCapabilities, retransmission (with a payload type per codec) is one codec without parameters
+        const sdpFmtpLine = fmtp && mimeType != "video/rtx" ? fmtp.slice(fmtp.indexOf(" ") + 1) : undefined
+        if (codecs.some((c) => c.mimeType == mimeType && c.sdpFmtpLine == sdpFmtpLine)) continue
+        codecs.push(sdpFmtpLine ? {mimeType, clockRate: +rtpmap[3], sdpFmtpLine} : {mimeType, clockRate: +rtpmap[3]})
+      }
+      return codecs
+    } catch (e) {
+      console.log(`video codecs error: ${e}`)
+      return []
+    } finally {
+      pc.close()
+    }
+  }
+
+  // Both clients make the same choice: H.264 when both support it and either encodes it in hardware.
+  // A peer without the list (an older version) supports only VP8.
+  function preferH264(localCodecs: string[], peerCodecs: string[] | undefined): boolean {
+    return localCodecs.includes("h264") && !!peerCodecs?.includes("h264") && (localCodecs[0] == "h264" || peerCodecs[0] == "h264")
+  }
+
+  // H.264 is sent when either device encodes it in hardware. When this device expected to, but WebRTC encodes H.264
+  // in software (the hardware encoder is busy or failed), its video is sent in VP8, which is cheaper to encode
+  // in software. The peer decrypts and decodes the frames of both codecs, as both were negotiated.
+  function sendVP8WithoutHardwareH264(call: Call, videoCodecs: RTCRtpCodecCapability[]) {
+    const vp8 = videoCodecs.find((c) => c.mimeType == "video/VP8")
+    if (!vp8) return
+    const switched = new Set<RTCRtpSender>()
+    const interval = setInterval(async () => {
+      if (activeCall != call) return clearInterval(interval)
+      for (const sender of call.connection.getSenders()) {
+        if (sender.track?.kind != "video" || switched.has(sender)) continue
+        const stats = await sender.getStats()
+        let softwareH264 = false
+        stats.forEach((s: any) => {
+          if (s.type == "outbound-rtp" && s.framesEncoded > 0 && s.powerEfficientEncoder === false) {
+            if ((stats as any).get(s.codecId)?.mimeType == "video/H264") softwareH264 = true
+          }
+        })
+        if (!softwareH264) continue
+        switched.add(sender)
+        try {
+          const params = sender.getParameters()
+          params.encodings = params.encodings.map((e) => ({...e, codec: vp8} as RTCRtpEncodingParameters))
+          await sender.setParameters(params)
+          console.log("H.264 is encoded in software, video is sent in VP8")
+        } catch (e) {
+          console.log(`switch to VP8 error: ${e}`)
+        }
+      }
+    }, 2000)
+  }
+
+  function setupCodecPreferences(
+    call: Call,
+    videoCodecs: RTCRtpCodecCapability[],
+    localCodecs: string[],
+    peerCodecs: string[] | undefined
+  ) {
+    const h264 = preferH264(localCodecs, peerCodecs)
+    if (h264 && localCodecs[0] == "h264") sendVP8WithoutHardwareH264(call, videoCodecs)
     // We assume VP8 encoding in the decode/encode stages to get the initial
     // bytes to pass as plaintext so we enforce that here.
     // VP8 is supported by all supports of webrtc.
@@ -1100,22 +1366,37 @@ const processCommand = (function () {
     // -    if (!is_recv_codec && !is_send_codec) {
     // +    if (!is_recv_codec) {
     // https://webrtc.googlesource.com/src.git/+/db2f52ba88cf9f98211df2dabb3f8aca9251c4a2%5E%21/
-    const capabilities = RTCRtpReceiver.getCapabilities("video")
-    if (capabilities) {
-      const {codecs} = capabilities
+    const codecs = [...videoCodecs]
+    if (codecs.length > 0) {
       const selectedCodecIndex = codecs.findIndex((c) => c.mimeType === "video/VP8")
       const selectedCodec = codecs[selectedCodecIndex]
       codecs.splice(selectedCodecIndex, 1)
       codecs.unshift(selectedCodec)
+      if (h264) {
+        const h264Codecs = codecs.filter((c) => c.mimeType === "video/H264" && c.sdpFmtpLine?.includes("packetization-mode=1"))
+        codecs.splice(0, codecs.length, ...h264Codecs, ...codecs.filter((c) => !h264Codecs.includes(c)))
+      }
+      // RED (RFC 2198) repeats the previous Opus frame in each audio packet, so a single lost packet is not heard.
+      // Frames are encrypted after RED is added, here and on iOS, so the receiver decrypts the whole RED payload.
+      // With a peer that has no RED in its SDP, plain Opus is negotiated.
+      const audioCodecs = RTCRtpReceiver.getCapabilities("audio")?.codecs
+      const redIndex = audioCodecs?.findIndex((c) => c.mimeType === "audio/red") ?? -1
+      if (redIndex > 0) audioCodecs?.unshift(...audioCodecs.splice(redIndex, 1))
       // On this stage transceiver.mid may not be set so using a sequence starting from 0 to decide which track.kind is inside
       let mid = 0
       for (const t of call.connection.getTransceivers()) {
         // Firefox doesn't have this function implemented:
         // https://bugzilla.mozilla.org/show_bug.cgi?id=1396922
         const source = mediaSourceFromTransceiverMid(mid.toString())
-        if ((source == CallMediaSource.Camera || source == CallMediaSource.ScreenVideo) && t.setCodecPreferences) {
+        const preferred =
+          source == CallMediaSource.Camera || source == CallMediaSource.ScreenVideo
+            ? codecs
+            : source == CallMediaSource.Mic && redIndex > 0
+            ? audioCodecs
+            : undefined
+        if (preferred && t.setCodecPreferences) {
           try {
-            t.setCodecPreferences(codecs)
+            t.setCodecPreferences(preferred)
           } catch (error) {
             // Shouldn't be here but in case something goes wrong, it will allow to make a call with auto-selected codecs
             console.log("Failed to set codec preferences, trying without any preferences: " + error)
@@ -1188,6 +1469,7 @@ const processCommand = (function () {
           console.log("Replaced audio screen track")
         } else if (source == CallMediaSource.ScreenVideo && screenVideoTrack) {
           elem.sender.replaceTrack(screenVideoTrack)
+          prioritizeScreenVideo(elem.sender)
           screenVideoTrack.onended = () => {
             console.log("Ended screen video track")
             toggleScreenShare()
@@ -1215,6 +1497,19 @@ const processCommand = (function () {
     call.localMediaSources.screenVideo = !call.localMediaSources.screenVideo
     localOrPeerMediaSourcesChanged(call)
     changeLayout(call.layout)
+  }
+
+  // Camera and screen share the bandwidth equally by default, so on slow networks text on the screen is blurry
+  async function prioritizeScreenVideo(sender: RTCRtpSender) {
+    const params = sender.getParameters()
+    const encoding = params.encodings?.[0] as (RTCRtpEncodingParameters & {priority?: string}) | undefined
+    if (!encoding || encoding.priority == "high") return
+    encoding.priority = "high"
+    try {
+      await sender.setParameters(params)
+    } catch (e) {
+      console.log("Failed to set screen video priority: " + e)
+    }
   }
 
   async function replaceMedia(call: Call, source: CallMediaSource, enable: boolean, camera: VideoCamera): Promise<boolean> {
@@ -1308,7 +1603,7 @@ const processCommand = (function () {
       })
       .catch((e) => console.log("Error while enabling camera in not connected call", e))
     if (!videos.local.srcObject && localStream.getTracks().length > 0) {
-      videos.local.srcObject = localStream
+      setLocalVideoSource(videos.local, localStream)
     }
     videos.local.play().catch((e) => console.log(e))
   }
@@ -1456,7 +1751,8 @@ const processCommand = (function () {
     const track = call.remoteTracks.get(source)
     if (track) {
       const stream = source == CallMediaSource.Mic || source == CallMediaSource.Camera ? call.remoteStream : call.remoteScreenStream
-      stream.addTrack(track)
+      // Android: audio is played by playRemoteAudio
+      if (isDesktop || track.kind == "video") stream.addTrack(track)
       call.remoteTracks.delete(source)
     }
   }
@@ -1503,13 +1799,15 @@ const processCommand = (function () {
       video: !camera
         ? false
         : {
-            frameRate: 24,
+            frameRate: 30,
             width: {
               min: 480,
-              ideal: 720,
+              ideal: 1280,
               max: 1280,
             },
-            aspectRatio: 1.33,
+            height: {
+              ideal: 720,
+            },
             facingMode,
           },
     }
@@ -1547,13 +1845,58 @@ const processCommand = (function () {
 
   // Call on any path that abandons notConnectedCall, otherwise its preview camera/mic tracks stay live.
   function stopNotConnectedCall() {
+    closePrewarmedConnection()
     if (notConnectedCall) {
       notConnectedCall.localStream.getTracks().forEach((track) => track.stop())
       notConnectedCall = undefined
     }
   }
 
+  // Android: the WebView pauses a media element with an audio track, muted too, when it can't get audio focus,
+  // and Telecom holds audio focus during the call (CallTelecom.kt). So the video elements get only video tracks,
+  // and the contact's audio is played by Web Audio.
+  let remoteAudio: AudioContext | undefined
+  let localVideoSource: MediaStream | undefined
+
+  function setLocalVideoSource(local: HTMLVideoElement, stream: MediaStream) {
+    if (isDesktop) {
+      local.srcObject = stream
+    } else {
+      localVideoSource = stream
+      local.srcObject = new MediaStream(stream.getVideoTracks())
+    }
+  }
+
+  // the tracks of the local stream change with commands
+  function syncLocalVideo() {
+    const shown = getVideoElements()?.local.srcObject
+    if (isDesktop || !localVideoSource || !(shown instanceof MediaStream)) return
+    const tracks = localVideoSource.getVideoTracks()
+    shown.getVideoTracks().forEach((t) => tracks.includes(t) || shown.removeTrack(t))
+    tracks.forEach((t) => shown.getVideoTracks().includes(t) || shown.addTrack(t))
+  }
+
+  // Chromium gives Web Audio the samples of a remote track only while a media element plays it,
+  // so a muted audio element plays it too; that element may be paused without audio focus.
+  let remoteAudioElements: HTMLAudioElement[] = []
+  function playRemoteAudio(track: MediaStreamTrack) {
+    const stream = new MediaStream([track])
+    const el = new Audio()
+    el.muted = true
+    el.srcObject = stream
+    el.play().catch((e) => console.log(e))
+    remoteAudioElements.push(el)
+    if (!remoteAudio) remoteAudio = new AudioContext()
+    remoteAudio.createMediaStreamSource(stream).connect(remoteAudio.destination)
+    remoteAudio.resume().catch((e) => console.log(e))
+  }
+
   function resetVideoElements() {
+    remoteAudio?.close().catch((e) => console.log(e))
+    remoteAudio = undefined
+    remoteAudioElements.forEach((el) => (el.srcObject = null))
+    remoteAudioElements = []
+    localVideoSource = undefined
     const videos = getVideoElements()
     if (!videos) return
     videos.local.srcObject = null
@@ -1660,12 +2003,12 @@ const processCommand = (function () {
 
 function toggleRemoteVideoFitFill() {
   const remote = document.getElementById("remote-video-stream")!
-  remote.style.objectFit = remote.style.objectFit != "contain" ? "contain" : "cover"
+  remote.style.objectFit = getComputedStyle(remote).objectFit != "contain" ? "contain" : "cover"
 }
 
 function toggleRemoteScreenVideoFitFill() {
   const remoteScreen = document.getElementById("remote-screen-video-stream")!
-  remoteScreen.style.objectFit = remoteScreen.style.objectFit != "contain" ? "contain" : "cover"
+  remoteScreen.style.objectFit = getComputedStyle(remoteScreen).objectFit != "contain" ? "contain" : "cover"
 }
 
 function togglePeerMedia(s: MediaStream, media: CallMediaType): boolean {
@@ -1799,9 +2142,112 @@ function callCryptoFunction(): CallCrypto {
 
   const IV_LENGTH = 12
 
+  // H.264 frames are in Annex B format: NAL units after start codes (00 00 01, or 00 00 00 01 before NAL units of
+  // a new frame). WebRTC packetizes and depacketizes them by NAL units, and it parses slice headers when receiving.
+  // So NAL headers, NAL units without image data (SPS, PPS, SEI) and the first bytes of slice headers stay in clear,
+  // and the rest of all slices is encrypted with one IV. The authentication tag and IV are appended to the frame,
+  // as for VP8. Encrypted bytes must not contain start codes, or the frame would be split into other NAL units.
+  const TAG_LENGTH = 16
+  const H264_SLICE_CLEAR_BYTES = 8
+  const H264_ATTEMPTS = 8
+
+  // VP8 frames never start with a start code followed by a valid NAL header (VP8 key frames have 0x9d in the 4th byte)
+  function isH264(data: Uint8Array): boolean {
+    return (
+      data.length > 4 &&
+      data[0] == 0 &&
+      data[1] == 0 &&
+      ((data[2] == 1 && data[3] < 0x80) || (data[2] == 0 && data[3] == 1 && data[4] < 0x80))
+    )
+  }
+
+  // [start, end) of NAL units in data[0..end), found as WebRTC finds them (H264::FindNaluIndices)
+  function h264Nalus(data: Uint8Array, end: number): [number, number][] {
+    const nalus: [number, number][] = []
+    let start = -1
+    let i = 0
+    while (i + 2 < end) {
+      if (data[i + 2] > 1) {
+        i += 3
+      } else if (data[i + 2] == 1 && data[i + 1] == 0 && data[i] == 0) {
+        if (start >= 0) nalus.push([start, i > 0 && data[i - 1] == 0 ? i - 1 : i])
+        start = i + 3
+        i += 3
+      } else {
+        i++
+      }
+    }
+    if (start >= 0) nalus.push([start, end])
+    return nalus
+  }
+
+  // encrypted parts of coded slices (NAL unit types 1-5)
+  function h264EncryptedParts(data: Uint8Array, nalus: [number, number][]): [number, number][] {
+    const parts: [number, number][] = []
+    for (const [start, end] of nalus) {
+      const type = data[start] & 0x1f
+      const partStart = start + 1 + H264_SLICE_CLEAR_BYTES
+      if (type >= 1 && type <= 5 && partStart < end) parts.push([partStart, end])
+    }
+    return parts
+  }
+
+  function sameNalus(nalus1: [number, number][], nalus2: [number, number][], lastEnd: number): boolean {
+    return (
+      nalus1.length == nalus2.length &&
+      nalus1.every(([start, end], i) => start == nalus2[i][0] && (i == nalus1.length - 1 ? lastEnd : end) == nalus2[i][1])
+    )
+  }
+
+  async function encryptH264(key: CryptoKey, data: Uint8Array): Promise<Uint8Array | undefined> {
+    const nalus = h264Nalus(data, data.length)
+    const parts = h264EncryptedParts(data, nalus)
+    const plaintext = concatN(...parts.map(([start, end]) => data.subarray(start, end)))
+    const frameLength = data.length + TAG_LENGTH + IV_LENGTH
+    for (let attempt = 0; attempt < H264_ATTEMPTS; attempt++) {
+      const iv = randomIV()
+      const ciphertext = new Uint8Array(await crypto.subtle.encrypt({name: "AES-GCM", iv: iv.buffer}, key, plaintext))
+      const frame = new Uint8Array(frameLength)
+      frame.set(data)
+      let offset = 0
+      for (const [start, end] of parts) {
+        frame.set(ciphertext.subarray(offset, offset + end - start), start)
+        offset += end - start
+      }
+      frame.set(ciphertext.subarray(offset), data.length)
+      frame.set(iv, data.length + TAG_LENGTH)
+      if (sameNalus(nalus, h264Nalus(frame, frameLength), frameLength)) return frame
+    }
+    return undefined
+  }
+
+  async function decryptH264(key: CryptoKey, data: Uint8Array): Promise<Uint8Array> {
+    const end = data.length - TAG_LENGTH - IV_LENGTH
+    if (end < 0) throw new Error("H.264 frame is too short")
+    const parts = h264EncryptedParts(data, h264Nalus(data, end))
+    const ciphertext = concatN(...parts.map(([start, end]) => data.subarray(start, end)), data.subarray(end, end + TAG_LENGTH))
+    const iv = data.subarray(end + TAG_LENGTH)
+    const plaintext = new Uint8Array(await crypto.subtle.decrypt({name: "AES-GCM", iv}, key, ciphertext))
+    const frame = data.slice(0, end)
+    let offset = 0
+    for (const [start, end] of parts) {
+      frame.set(plaintext.subarray(offset, offset + end - start), start)
+      offset += end - start
+    }
+    return frame
+  }
+
   function encryptFrame(key: CryptoKey): (frame: RTCEncodedVideoFrame, controller: TransformStreamDefaultController) => Promise<void> {
     return async (frame, controller) => {
       const data = new Uint8Array(frame.data)
+      if (frame.type && isH264(data)) {
+        const encrypted = await encryptH264(key, data)
+        // all attempts had start codes in encrypted bytes, the frame is not sent
+        if (!encrypted) return
+        frame.data = encrypted.buffer
+        controller.enqueue(frame)
+        return
+      }
       const n = initialPlainTextRequired[frame.type] || 1
       const iv = randomIV()
       const initial = data.subarray(0, n)
@@ -1822,6 +2268,16 @@ function callCryptoFunction(): CallCrypto {
   function decryptFrame(key: CryptoKey): (frame: RTCEncodedVideoFrame, controller: TransformStreamDefaultController) => Promise<void> {
     return async (frame, controller) => {
       const data = new Uint8Array(frame.data)
+      if (frame.type && isH264(data)) {
+        // a frame that fails to decrypt is dropped, and the decoder requests a key frame
+        try {
+          frame.data = (await decryptH264(key, data)).buffer
+          controller.enqueue(frame)
+        } catch (e) {
+          console.log(`H.264 decryption error ${e}`)
+        }
+        return
+      }
       const n = initialPlainTextRequired[frame.type] || 1
       const initial = data.subarray(0, n)
       const ciphertext = data.subarray(n, data.byteLength - IV_LENGTH)
