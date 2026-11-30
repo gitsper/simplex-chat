@@ -928,7 +928,7 @@ fun startChatCall(remoteHostId: Long?, chatInfo: ChatInfo, media: CallMediaType)
       activeCall.value?.androidCallState?.close()
       chatModel.activeCall.value = Call(remoteHostId = remoteHostId, contact = chatInfo.contact, callUUID = null, callState = CallState.WaitCapabilities, initialCallType = media, userProfile = profile, androidCallState = platform.androidCreateActiveCallState())
       chatModel.showCallView.value = true
-      chatModel.callCommand.add(WCallCommand.Capabilities(media))
+      chatModel.callCommand.add(WCallCommand.Capabilities(media, iceServers = getIceServers(), relay = chatModel.controller.appPrefs.webrtcPolicyRelay.get()))
     }
   }
 }

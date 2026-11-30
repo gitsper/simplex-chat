@@ -4,11 +4,20 @@ import androidx.compose.runtime.Composable
 import chat.simplex.common.model.*
 import chat.simplex.common.model.ChatModel.controller
 import chat.simplex.common.platform.*
+import chat.simplex.common.views.helpers.withBGApi
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 // Spec: spec/services/calls.md#ActiveCallView
 @Composable
 expect fun ActiveCallView()
+
+private val callApiLock = Mutex()
+
+// Sends WebRTC responses to the core in the order they are received: the core rejects ICE candidates
+// sent before the offer or answer. Mutex is fair, and withBGApi starts coroutines in order on one thread.
+fun withCallApi(action: suspend CoroutineScope.() -> Unit): Job = withBGApi { callApiLock.withLock { action() } }
 
 fun activeCallWaitDeliveryReceipt(scope: CoroutineScope) = scope.launch(Dispatchers.Default) {
   for (msg in controller.messagesChannel) {
