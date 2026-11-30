@@ -7,6 +7,8 @@ import chat.simplex.common.model.ChatModel.controller
 import chat.simplex.common.model.UserNetworkInfo
 import chat.simplex.common.model.UserNetworkType
 import chat.simplex.common.platform.*
+import chat.simplex.common.views.call.CallState
+import chat.simplex.common.views.call.WCallCommand
 import chat.simplex.common.views.helpers.withBGApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -77,6 +79,7 @@ class NetworkObserver {
     Log.d(TAG, "Network changed: $info")
     noNetworkJob.cancel()
     if (info.online) {
+      callNetworkChanged()
       withBGApi {
         if (controller.hasChatCtrl() && controller.apiSetNetworkInfo(info)) {
           chatModel.networkInfo.value = info
@@ -89,6 +92,14 @@ class NetworkObserver {
           chatModel.networkInfo.value = info
         }
       }
+    }
+  }
+
+  // the call restarts ICE on the new network without waiting for packets to stop on the previous one
+  private fun callNetworkChanged() {
+    val state = chatModel.activeCall.value?.callState
+    if (state == CallState.Connected || state == CallState.Reconnecting) {
+      chatModel.callCommand.add(WCallCommand.NetworkChanged)
     }
   }
 

@@ -78,8 +78,12 @@ camera on and off, switch the speaker, flip the camera and end the call. To use
 the app during a call, tap the back button on the call screen. Tap the green bar
 at the top of the app to return to the call.
 
+On Android, the screen turns off when you hold the phone to your ear in audio
+calls. In video calls it stays on.
+
 On desktop, the call opens in a tab of your default web browser. Closing the tab
-ends the call.
+ends the call. The video of your contact is shown whole; click it to fill the
+window with it, cutting off its edges, and click it again to show it whole.
 
 ## Advanced call settings
 

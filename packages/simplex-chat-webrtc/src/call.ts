@@ -18,6 +18,7 @@ type WCallCommand =
   | WCToggleCamera
   | WCDescription
   | WCLayout
+  | WCNetworkChanged
   | WCEndCall
 
 type WCallResponse =
@@ -45,6 +46,7 @@ type WCallCommandTag =
   | "camera"
   | "description"
   | "layout"
+  | "network"
   | "end"
 
 type WCallResponseTag =
@@ -115,6 +117,11 @@ interface WCStartCall extends IWCallCommand {
 
 interface WCEndCall extends IWCallCommand {
   type: "end"
+}
+
+// the device switched to another network
+interface WCNetworkChanged extends IWCallCommand {
+  type: "network"
 }
 
 interface WCAcceptOffer extends IWCallCommand {
@@ -285,6 +292,7 @@ interface Call {
   cameraTrackWasSetBefore: boolean
   peerHasOldVersion: boolean
   receiveRestartSession: (session: string, iceCandidates: RTCIceCandidateInit[]) => Promise<void>
+  networkChanged: () => void
 }
 
 interface NotConnectedCall {
@@ -311,7 +319,10 @@ let activeCall: Call | undefined
 let notConnectedCall: NotConnectedCall | undefined
 let answerTimeout = 30_000
 let reconnectTimeout = 30_000
-let iceRestartInterval = 10_000
+let iceRestartInterval = 3_000
+// Media packets arrive every 20 ms, so a longer gap means the path is lost;
+// Chrome reports "disconnected" only about 7 seconds after packets stop.
+let noPacketsTimeout = 2_000
 var useWorker = false
 var isDesktop = false
 var localizedState = ""
@@ -347,7 +358,7 @@ const processCommand = (function () {
     peerConnectionConfig: RTCConfigurationWithEncryption & RTCConfigurationWithSdpSemantics
     iceCandidates: {
       delay: number
-      extrasInterval: number
+      debounce: number
       extrasTimeout: number
     }
   }
@@ -372,52 +383,54 @@ const processCommand = (function () {
       },
       iceCandidates: {
         delay: 750,
-        extrasInterval: 1500,
+        debounce: 100,
         extrasTimeout: 12000,
       },
     }
   }
 
+  // The offer or answer is sent once the first server reflexive or relay candidate is gathered, as host candidates
+  // are gathered at once, and the gathering with STUN and TURN servers may not complete for many seconds.
   function getIceCandidates(conn: RTCPeerConnection, config: CallConfig) {
+    const {delay, debounce, extrasTimeout} = config.iceCandidates
     return new Promise<string>((resolve, _) => {
       let candidates: RTCIceCandidate[] = []
       let resolved = false
-      let extrasInterval: number | undefined
-      let extrasTimeout: number | undefined
-      const delay = setTimeout(() => {
-        if (!resolved) {
-          resolveIceCandidates()
-          extrasInterval = setInterval(() => {
-            sendIceCandidates()
-          }, config.iceCandidates.extrasInterval)
-          extrasTimeout = setTimeout(() => {
-            clearInterval(extrasInterval)
-            sendIceCandidates()
-          }, config.iceCandidates.extrasTimeout)
-        }
-      }, config.iceCandidates.delay)
+      let stopped = false
+      let pending: number | undefined
+      let stopTimeout: number | undefined
+      const delayTimeout = setTimeout(resolveIceCandidates, delay)
 
-      conn.onicecandidate = ({candidate: c}) => c && candidates.push(c)
+      conn.onicecandidate = ({candidate: c}) => {
+        if (!c || stopped) return
+        candidates.push(c)
+        if (pending === undefined && (resolved || / typ (srflx|relay)\b/.test(c.candidate))) {
+          pending = setTimeout(() => {
+            pending = undefined
+            if (resolved) sendIceCandidates()
+            else resolveIceCandidates()
+          }, debounce)
+        }
+      }
       conn.onicegatheringstatechange = () => {
         if (conn.iceGatheringState == "complete") {
-          if (resolved) {
-            if (extrasInterval) clearInterval(extrasInterval)
-            if (extrasTimeout) clearTimeout(extrasTimeout)
-            sendIceCandidates()
-          } else {
-            resolveIceCandidates()
-          }
+          resolveIceCandidates()
+          stop()
         }
       }
 
       function resolveIceCandidates() {
-        if (delay) clearTimeout(delay)
+        if (resolved) return
+        clearTimeout(delayTimeout)
+        clearTimeout(pending)
+        pending = undefined
         resolved = true
         // console.log("resolveIceCandidates", JSON.stringify(candidates))
         console.log("resolveIceCandidates")
         const iceCandidates = serialize(candidates)
         candidates = []
         resolve(iceCandidates)
+        stopTimeout = setTimeout(stop, extrasTimeout)
       }
 
       function sendIceCandidates() {
@@ -427,6 +440,14 @@ const processCommand = (function () {
         const iceCandidates = serialize(candidates)
         candidates = []
         sendMessageToNative({resp: {type: "ice", iceCandidates}})
+      }
+
+      function stop() {
+        if (stopped) return
+        clearTimeout(pending)
+        clearTimeout(stopTimeout)
+        stopped = true
+        sendIceCandidates()
       }
     })
   }
@@ -494,12 +515,15 @@ const processCommand = (function () {
       cameraTrackWasSetBefore: localStream.getVideoTracks().length > 0,
       peerHasOldVersion: false,
       receiveRestartSession,
+      networkChanged,
     }
     localOrPeerMediaSourcesChanged(call)
     await setupMediaStreams(call)
     let connectionTimeout: number | undefined = setTimeout(connectionHandler, answerTimeout)
     let reconnectingTimeout: number | undefined
     let iceRestartTimeout: number | undefined
+    let noPackets = false
+    let restartAfterAnswer = false
     let wasConnected = false
     if (pc.connectionState) {
       pc.addEventListener("connectionstatechange", connectionStateChange)
@@ -530,7 +554,7 @@ const processCommand = (function () {
         } else if (state == "disconnected" || state == "failed") {
           if (reconnectingTimeout !== undefined) return
           reconnectingTimeout = setTimeout(() => connectionHandler(true), reconnectTimeout)
-          if (isIceRestarter()) restartIce()
+          if (isIceRestarter() && iceRestartTimeout === undefined) restartIce()
           state = "reconnecting"
         } else if (state == "connecting" || state == "new") {
           return
@@ -562,6 +586,7 @@ const processCommand = (function () {
       } else if (state == "connected") {
         clearConnectionTimeout()
         clearReconnecting()
+        if (!wasConnected && canReconnect && isIceRestarter()) watchIncomingPackets()
         wasConnected = true
         const stats = (await pc.getStats()) as Map<string, any>
         for (const stat of stats.values()) {
@@ -602,12 +627,57 @@ const processCommand = (function () {
       return pc.localDescription?.type == "offer"
     }
 
-    async function restartIce() {
-      if (activeCall !== call || reconnectingTimeout === undefined) return
+    function watchIncomingPackets() {
+      let bytesReceived = 0
+      let receivedAt = Date.now()
+      const timer = setInterval(async () => {
+        if (activeCall !== call) return clearInterval(timer)
+        let bytes = 0
+        try {
+          const stats = await pc.getStats()
+          stats.forEach((s) => {
+            if (s.type == "transport") bytes += s.bytesReceived ?? 0
+          })
+        } catch (e) {
+          return
+        }
+        if (bytes > bytesReceived) {
+          bytesReceived = bytes
+          receivedAt = Date.now()
+          noPackets = false
+        } else if (!noPackets && Date.now() - receivedAt >= noPacketsTimeout) {
+          noPackets = true
+          console.log("No packets received, restarting ICE")
+          if (iceRestartTimeout === undefined) restartIce()
+        }
+      }, 500)
+    }
+
+    // the candidates of a restart offer sent before the change are of the previous network
+    function networkChanged() {
+      if (!wasConnected || !canReconnect || !isIceRestarter()) return
+      console.log("Network changed, restarting ICE")
+      if (pc.signalingState == "stable") {
+        clearTimeout(iceRestartTimeout)
+        restartIce(true)
+      } else {
+        restartAfterAnswer = true
+      }
+    }
+
+    async function restartIce(force = false) {
+      if (activeCall !== call || (!force && reconnectingTimeout === undefined && !noPackets)) {
+        iceRestartTimeout = undefined
+        return
+      }
       iceRestartTimeout = setTimeout(restartIce, iceRestartInterval)
-      // the previous restart offer is not answered yet
-      if (pc.signalingState != "stable") return
       try {
+        if (pc.signalingState == "have-local-offer") {
+          // the offer or its answer was lost, so the same offer is sent again; an answer after the first is ignored
+          if (pc.localDescription) sendDescriptionAgain(pc.localDescription)
+          return
+        }
+        if (pc.signalingState != "stable") return
         const iceCandidates = getIceCandidates(pc, config)
         const offer = await pc.createOffer({iceRestart: true})
         await pc.setLocalDescription(offer)
@@ -617,10 +687,37 @@ const processCommand = (function () {
       }
     }
 
+    // Candidates gathered so far are in the description; they are sent separately, as with the first offer or answer.
+    function sendDescriptionAgain(desc: RTCSessionDescription) {
+      const usernameFragment = iceUfrag(desc.sdp)
+      const candidates: RTCIceCandidateInit[] = []
+      let sdpMLineIndex = -1
+      const lines = desc.sdp.split("\r\n").filter((line) => {
+        if (line.startsWith("m=")) sdpMLineIndex++
+        if (line.startsWith("a=candidate:")) candidates.push({candidate: line.slice(2), sdpMLineIndex, usernameFragment})
+        return !line.startsWith("a=candidate:") && line != "a=end-of-candidates"
+      })
+      const session = serialize({type: desc.type, sdp: lines.join("\r\n")})
+      sendMessageToNative({resp: {type: "ice", session, iceCandidates: serialize(candidates)}})
+    }
+
+    function iceUfrag(sdp?: string) {
+      return sdp?.match(/^a=ice-ufrag:(\S+)/m)?.[1]
+    }
+
     async function receiveRestartSession(session: string, iceCandidates: RTCIceCandidateInit[]) {
       const desc: RTCSessionDescriptionInit = parse(session)
       const remoteDesc = new RTCSessionDescription(!webView69Or70() ? desc : adaptSdpToOldWebView(desc))
-      if (desc.type == "offer" && !isIceRestarter()) {
+      if (
+        desc.type == "offer" &&
+        !isIceRestarter() &&
+        pc.signalingState == "stable" &&
+        pc.localDescription &&
+        iceUfrag(desc.sdp) == iceUfrag(pc.remoteDescription?.sdp)
+      ) {
+        // the same offer again: the answer to it was lost
+        sendDescriptionAgain(pc.localDescription)
+      } else if (desc.type == "offer" && !isIceRestarter()) {
         await pc.setRemoteDescription(remoteDesc)
         const localIceCandidates = getIceCandidates(pc, config)
         const answer = await pc.createAnswer()
@@ -630,6 +727,15 @@ const processCommand = (function () {
       } else if (desc.type == "answer" && pc.signalingState == "have-local-offer") {
         await pc.setRemoteDescription(remoteDesc)
         addIceCandidates(pc, iceCandidates)
+        if (restartAfterAnswer) {
+          restartAfterAnswer = false
+          clearTimeout(iceRestartTimeout)
+          restartIce(true)
+        } else if (iceRestartTimeout !== undefined) {
+          // the next restart waits for the checks with the new candidates, however long the answer took
+          clearTimeout(iceRestartTimeout)
+          iceRestartTimeout = setTimeout(restartIce, iceRestartInterval)
+        }
       } else {
         throw new Error(`unexpected ICE restart ${desc.type} in ${pc.signalingState} state`)
       }
@@ -890,6 +996,10 @@ const processCommand = (function () {
           endCall()
           resp = {type: "ok"}
           break
+        case "network":
+          activeCall?.networkChanged()
+          resp = {type: "ok"}
+          break
         case "permission":
           failedToGetPermissions(command.title, permissionDescription(command))
           resp = {type: "ok"}
@@ -1098,15 +1208,27 @@ const processCommand = (function () {
       const selectedCodec = codecs[selectedCodecIndex]
       codecs.splice(selectedCodecIndex, 1)
       codecs.unshift(selectedCodec)
+      // RED (RFC 2198) repeats the previous Opus frame in each audio packet, so a single lost packet is not heard.
+      // Frames are encrypted after RED is added, here and on iOS, so the receiver decrypts the whole RED payload.
+      // With a peer that has no RED in its SDP, plain Opus is negotiated.
+      const audioCodecs = RTCRtpReceiver.getCapabilities("audio")?.codecs
+      const redIndex = audioCodecs?.findIndex((c) => c.mimeType === "audio/red") ?? -1
+      if (redIndex > 0) audioCodecs?.unshift(...audioCodecs.splice(redIndex, 1))
       // On this stage transceiver.mid may not be set so using a sequence starting from 0 to decide which track.kind is inside
       let mid = 0
       for (const t of call.connection.getTransceivers()) {
         // Firefox doesn't have this function implemented:
         // https://bugzilla.mozilla.org/show_bug.cgi?id=1396922
         const source = mediaSourceFromTransceiverMid(mid.toString())
-        if ((source == CallMediaSource.Camera || source == CallMediaSource.ScreenVideo) && t.setCodecPreferences) {
+        const preferred =
+          source == CallMediaSource.Camera || source == CallMediaSource.ScreenVideo
+            ? codecs
+            : source == CallMediaSource.Mic && redIndex > 0
+            ? audioCodecs
+            : undefined
+        if (preferred && t.setCodecPreferences) {
           try {
-            t.setCodecPreferences(codecs)
+            t.setCodecPreferences(preferred)
           } catch (error) {
             // Shouldn't be here but in case something goes wrong, it will allow to make a call with auto-selected codecs
             console.log("Failed to set codec preferences, trying without any preferences: " + error)
@@ -1179,6 +1301,7 @@ const processCommand = (function () {
           console.log("Replaced audio screen track")
         } else if (source == CallMediaSource.ScreenVideo && screenVideoTrack) {
           elem.sender.replaceTrack(screenVideoTrack)
+          prioritizeScreenVideo(elem.sender)
           screenVideoTrack.onended = () => {
             console.log("Ended screen video track")
             toggleScreenShare()
@@ -1206,6 +1329,19 @@ const processCommand = (function () {
     call.localMediaSources.screenVideo = !call.localMediaSources.screenVideo
     localOrPeerMediaSourcesChanged(call)
     changeLayout(call.layout)
+  }
+
+  // Camera and screen share the bandwidth equally by default, so on slow networks text on the screen is blurry
+  async function prioritizeScreenVideo(sender: RTCRtpSender) {
+    const params = sender.getParameters()
+    const encoding = params.encodings?.[0] as (RTCRtpEncodingParameters & {priority?: string}) | undefined
+    if (!encoding || encoding.priority == "high") return
+    encoding.priority = "high"
+    try {
+      await sender.setParameters(params)
+    } catch (e) {
+      console.log("Failed to set screen video priority: " + e)
+    }
   }
 
   async function replaceMedia(call: Call, source: CallMediaSource, enable: boolean, camera: VideoCamera): Promise<boolean> {
@@ -1494,13 +1630,15 @@ const processCommand = (function () {
       video: !camera
         ? false
         : {
-            frameRate: 24,
+            frameRate: 30,
             width: {
               min: 480,
-              ideal: 720,
+              ideal: 1280,
               max: 1280,
             },
-            aspectRatio: 1.33,
+            height: {
+              ideal: 720,
+            },
             facingMode,
           },
     }
@@ -1635,12 +1773,12 @@ const processCommand = (function () {
 
 function toggleRemoteVideoFitFill() {
   const remote = document.getElementById("remote-video-stream")!
-  remote.style.objectFit = remote.style.objectFit != "contain" ? "contain" : "cover"
+  remote.style.objectFit = getComputedStyle(remote).objectFit != "contain" ? "contain" : "cover"
 }
 
 function toggleRemoteScreenVideoFitFill() {
   const remoteScreen = document.getElementById("remote-screen-video-stream")!
-  remoteScreen.style.objectFit = remoteScreen.style.objectFit != "contain" ? "contain" : "cover"
+  remoteScreen.style.objectFit = getComputedStyle(remoteScreen).objectFit != "contain" ? "contain" : "cover"
 }
 
 function togglePeerMedia(s: MediaStream, media: CallMediaType): boolean {
