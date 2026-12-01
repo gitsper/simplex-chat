@@ -1494,13 +1494,15 @@ const processCommand = (function () {
       video: !camera
         ? false
         : {
-            frameRate: 24,
+            frameRate: 30,
             width: {
               min: 480,
-              ideal: 720,
+              ideal: 1280,
               max: 1280,
             },
-            aspectRatio: 1.33,
+            height: {
+              ideal: 720,
+            },
             facingMode,
           },
     }
