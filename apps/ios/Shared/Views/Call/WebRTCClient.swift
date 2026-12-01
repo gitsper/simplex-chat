@@ -724,7 +724,13 @@ final class WebRTCClient: NSObject, RTCVideoViewDelegate, RTCFrameEncryptorDeleg
 
         let supported = RTCCameraVideoCapturer.supportedFormats(for: camera)
         let height: (AVCaptureDevice.Format) -> Int32 = { (format: AVCaptureDevice.Format) in CMVideoFormatDescriptionGetDimensions(format.formatDescription).height }
-        let format = supported.first(where: { height($0) == 1280 })
+        // camera formats are landscape, 1280x720 is the same in portrait
+        let is720p: (AVCaptureDevice.Format) -> Bool = { (format: AVCaptureDevice.Format) in
+            let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            return size.width == 1280 && size.height == 720
+        }
+        let format = supported.first(where: { is720p($0) && !$0.isVideoBinned })
+                    ?? supported.first(where: is720p)
                     ?? supported.first(where: { height($0) >= 480 && height($0) < 1280 })
                     ?? supported.first(where: { height($0) > 1280 })
         guard
@@ -740,7 +746,7 @@ final class WebRTCClient: NSObject, RTCVideoViewDelegate, RTCFrameEncryptorDeleg
         capturer.stopCapture()
         capturer.startCapture(with: camera,
             format: format,
-            fps: Int(min(24, fps.maxFrameRate)))
+            fps: Int(min(30, fps.maxFrameRate)))
 #endif
     }
 
