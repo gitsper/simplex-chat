@@ -886,6 +886,7 @@ const processCommand = (function () {
                 }
                 else if (source == CallMediaSource.ScreenVideo && screenVideoTrack) {
                     elem.sender.replaceTrack(screenVideoTrack);
+                    prioritizeScreenVideo(elem.sender);
                     screenVideoTrack.onended = () => {
                         console.log("Ended screen video track");
                         toggleScreenShare();
@@ -916,6 +917,21 @@ const processCommand = (function () {
         localOrPeerMediaSourcesChanged(call);
         changeLayout(call.layout);
     };
+    // Camera and screen share the bandwidth equally by default, so on slow networks text on the screen is blurry
+    async function prioritizeScreenVideo(sender) {
+        var _a;
+        const params = sender.getParameters();
+        const encoding = (_a = params.encodings) === null || _a === void 0 ? void 0 : _a[0];
+        if (!encoding || encoding.priority == "high")
+            return;
+        encoding.priority = "high";
+        try {
+            await sender.setParameters(params);
+        }
+        catch (e) {
+            console.log("Failed to set screen video priority: " + e);
+        }
+    }
     async function replaceMedia(call, source, enable, camera) {
         const videos = getVideoElements();
         if (!videos)
