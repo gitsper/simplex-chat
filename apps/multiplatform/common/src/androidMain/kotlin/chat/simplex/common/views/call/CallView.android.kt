@@ -722,6 +722,7 @@ fun WebRTCView(callCommand: SnapshotStateList<WCallCommand>, onResponse: (WVAPIM
         while (callCommand.isNotEmpty()) {
           val cmd = callCommand.removeFirstOrNull()
           Log.d(TAG, "WebRTCView LaunchedEffect executing ${cmd?.javaClass?.simpleName}")
+          android.util.Log.i("CALLJS", "command ${cmd?.javaClass?.simpleName}")
           if (cmd != null) {
             processCommand(wv, cmd)
           }
@@ -751,6 +752,10 @@ fun WebRTCView(callCommand: SnapshotStateList<WCallCommand>, onResponse: (WVAPIM
                   Log.d(TAG, "Permission request from webview denied.")
                   request.deny()
                 }
+              }
+              override fun onConsoleMessage(m: android.webkit.ConsoleMessage): Boolean {
+                android.util.Log.i("CALLJS", m.message().take(400))
+                return true
               }
             }
             this.webViewClient = LocalContentWebViewClient(webView, assetLoader)

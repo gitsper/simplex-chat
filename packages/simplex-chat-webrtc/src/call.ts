@@ -533,6 +533,7 @@ const processCommand = (function () {
     return call
 
     async function connectionStateChange() {
+      console.log(`DBG state conn=${pc.connectionState} ice=${pc.iceConnectionState} signaling=${pc.signalingState}`)
       // "failed" means the second party did not answer in time (15 sec timeout in Chrome WebView)
       // See https://source.chromium.org/chromium/chromium/src/+/main:third_party/webrtc/p2p/base/p2p_constants.cc;l=70)
       if (pc.connectionState !== "failed" || wasConnected) connectionHandler()
@@ -627,7 +628,33 @@ const processCommand = (function () {
       return pc.localDescription?.type == "offer"
     }
 
+    function logStats(stats: Map<string, any>) {
+      const parts: string[] = []
+      stats.forEach((s) => {
+        if (s.type == "transport") {
+          const pair = stats.get(s.selectedCandidatePairId)
+          const l = pair && stats.get(pair.localCandidateId)
+          const r = pair && stats.get(pair.remoteCandidateId)
+          parts.push(
+            `in=${s.bytesReceived} out=${s.bytesSent} pair=${l?.candidateType}/${l?.protocol}/${l?.relayProtocol ?? "-"}>${
+              r?.candidateType
+            } pairState=${pair?.state} rtt=${pair?.currentRoundTripTime} reqSent=${pair?.requestsSent} respRcvd=${
+              pair?.responsesReceived
+            } reqRcvd=${pair?.requestsReceived}`
+          )
+        } else if (s.type == "remote-inbound-rtp" && s.kind == "audio") {
+          parts.push(`peerLost=${s.packetsLost} peerRtt=${s.roundTripTime}`)
+        } else if (s.type == "outbound-rtp" && s.kind == "audio") {
+          parts.push(`audioSent=${s.packetsSent}`)
+        } else if (s.type == "inbound-rtp" && s.kind == "audio") {
+          parts.push(`audioRcvd=${s.packetsReceived}`)
+        }
+      })
+      console.log("DBG stats " + parts.join(" "))
+    }
+
     function watchIncomingPackets() {
+      let ticks = 0
       let bytesReceived = 0
       let receivedAt = Date.now()
       const timer = setInterval(async () => {
@@ -638,6 +665,7 @@ const processCommand = (function () {
           stats.forEach((s) => {
             if (s.type == "transport") bytes += s.bytesReceived ?? 0
           })
+          if (++ticks % 4 == 0) logStats(stats as any)
         } catch (e) {
           return
         }
@@ -666,6 +694,11 @@ const processCommand = (function () {
     }
 
     async function restartIce(force = false) {
+      console.log(
+        `DBG restartIce force=${force} reconnecting=${reconnectingTimeout !== undefined} noPackets=${noPackets} signaling=${
+          pc.signalingState
+        } conn=${pc.connectionState}`
+      )
       if (activeCall !== call || (!force && reconnectingTimeout === undefined && !noPackets)) {
         iceRestartTimeout = undefined
         return
@@ -707,6 +740,7 @@ const processCommand = (function () {
 
     async function receiveRestartSession(session: string, iceCandidates: RTCIceCandidateInit[]) {
       const desc: RTCSessionDescriptionInit = parse(session)
+      console.log(`DBG restart session ${desc.type} signaling=${pc.signalingState} candidates=${iceCandidates.length}`)
       const remoteDesc = new RTCSessionDescription(!webView69Or70() ? desc : adaptSdpToOldWebView(desc))
       if (
         desc.type == "offer" &&
