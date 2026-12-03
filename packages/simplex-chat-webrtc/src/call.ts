@@ -18,6 +18,7 @@ type WCallCommand =
   | WCToggleCamera
   | WCDescription
   | WCLayout
+  | WCNetworkChanged
   | WCEndCall
 
 type WCallResponse =
@@ -45,6 +46,7 @@ type WCallCommandTag =
   | "camera"
   | "description"
   | "layout"
+  | "network"
   | "end"
 
 type WCallResponseTag =
@@ -115,6 +117,11 @@ interface WCStartCall extends IWCallCommand {
 
 interface WCEndCall extends IWCallCommand {
   type: "end"
+}
+
+// the device switched to another network
+interface WCNetworkChanged extends IWCallCommand {
+  type: "network"
 }
 
 interface WCAcceptOffer extends IWCallCommand {
@@ -285,6 +292,7 @@ interface Call {
   cameraTrackWasSetBefore: boolean
   peerHasOldVersion: boolean
   receiveRestartSession: (session: string, iceCandidates: RTCIceCandidateInit[]) => Promise<void>
+  networkChanged: () => void
 }
 
 interface NotConnectedCall {
@@ -497,6 +505,7 @@ const processCommand = (function () {
       cameraTrackWasSetBefore: localStream.getVideoTracks().length > 0,
       peerHasOldVersion: false,
       receiveRestartSession,
+      networkChanged,
     }
     localOrPeerMediaSourcesChanged(call)
     await setupMediaStreams(call)
@@ -504,6 +513,7 @@ const processCommand = (function () {
     let reconnectingTimeout: number | undefined
     let iceRestartTimeout: number | undefined
     let noPackets = false
+    let restartAfterAnswer = false
     let wasConnected = false
     if (pc.connectionState) {
       pc.addEventListener("connectionstatechange", connectionStateChange)
@@ -627,13 +637,26 @@ const processCommand = (function () {
           noPackets = false
         } else if (!noPackets && Date.now() - receivedAt >= noPacketsTimeout) {
           noPackets = true
+          console.log("No packets received, restarting ICE")
           if (iceRestartTimeout === undefined) restartIce()
         }
       }, 500)
     }
 
-    async function restartIce() {
-      if (activeCall !== call || (reconnectingTimeout === undefined && !noPackets)) {
+    // the candidates of a restart offer sent before the change are of the previous network
+    function networkChanged() {
+      if (!wasConnected || !canReconnect || !isIceRestarter()) return
+      console.log("Network changed, restarting ICE")
+      if (pc.signalingState == "stable") {
+        clearTimeout(iceRestartTimeout)
+        restartIce(true)
+      } else {
+        restartAfterAnswer = true
+      }
+    }
+
+    async function restartIce(force = false) {
+      if (activeCall !== call || (!force && reconnectingTimeout === undefined && !noPackets)) {
         iceRestartTimeout = undefined
         return
       }
@@ -694,8 +717,12 @@ const processCommand = (function () {
       } else if (desc.type == "answer" && pc.signalingState == "have-local-offer") {
         await pc.setRemoteDescription(remoteDesc)
         addIceCandidates(pc, iceCandidates)
-        // the next restart waits for the checks with the new candidates, however long the answer took
-        if (iceRestartTimeout !== undefined) {
+        if (restartAfterAnswer) {
+          restartAfterAnswer = false
+          clearTimeout(iceRestartTimeout)
+          restartIce(true)
+        } else if (iceRestartTimeout !== undefined) {
+          // the next restart waits for the checks with the new candidates, however long the answer took
           clearTimeout(iceRestartTimeout)
           iceRestartTimeout = setTimeout(restartIce, iceRestartInterval)
         }
@@ -957,6 +984,10 @@ const processCommand = (function () {
           break
         case "end":
           endCall()
+          resp = {type: "ok"}
+          break
+        case "network":
+          activeCall?.networkChanged()
           resp = {type: "ok"}
           break
         case "permission":
