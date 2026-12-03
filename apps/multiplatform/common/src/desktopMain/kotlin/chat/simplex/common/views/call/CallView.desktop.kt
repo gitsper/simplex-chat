@@ -46,16 +46,16 @@ actual fun ActiveCallView() {
           CallSoundsPlayer.startConnectingCallSound(scope)
           activeCallWaitDeliveryReceipt(scope)
         }
-        is WCallResponse.Offer -> withBGApi {
+        is WCallResponse.Offer -> withCallApi {
           chatModel.controller.apiSendCallOffer(callRh, call.contact, r.offer, r.iceCandidates, call.initialCallType, r.capabilities)
           chatModel.activeCall.value = call.copy(callState = CallState.OfferSent, localCapabilities = r.capabilities)
         }
-        is WCallResponse.Answer -> withBGApi {
+        is WCallResponse.Answer -> withCallApi {
           chatModel.controller.apiSendCallAnswer(callRh, call.contact, r.answer, r.iceCandidates)
           chatModel.activeCall.value = call.copy(callState = CallState.Negotiated)
           CallSoundsPlayer.stop()
         }
-        is WCallResponse.Ice -> withBGApi {
+        is WCallResponse.Ice -> withCallApi {
           chatModel.controller.apiSendCallExtraInfo(callRh, call.contact, r.session, r.iceCandidates)
         }
         is WCallResponse.Connection ->
