@@ -127,8 +127,8 @@ class Network {
 
   // Returns the rewritten candidate, or undefined if the candidate cannot be relayed.
   async route(side, candidate) {
-    const [, component, protocol, , ip, port, , type] = candidate.candidate.split(" ")
-    if (protocol.toLowerCase() !== "udp" || type !== "host" || ip.includes(":") || component !== "1") return
+    const [, component, protocol, , ip, port] = candidate.candidate.split(" ")
+    if (protocol.toLowerCase() !== "udp" || ip.includes(":") || component !== "1") return
     const ufrag = candidate.usernameFragment
     if (this.relays.some((r) => r.ufrag[side] === ufrag)) return
     let relay = this.relays.find((r) => !r.dead && r.ufrag[side] === undefined)
@@ -188,6 +188,7 @@ class Peer {
   }
 
   receive(msg) {
+    msg.time = Date.now()
     const resp = msg.resp
     log(`${this.name} <-`, resp.type, resp.state?.connectionState ?? "", resp.session ? "with session" : "")
     this.messages.push(msg)
@@ -350,8 +351,9 @@ class Signaling {
 
 // useWorker encrypts media in a worker with RTCRtpScriptTransform, as the desktop app does;
 // fakeVideo is a .y4m or .mjpeg file that the fake camera plays in a loop instead of a test pattern;
-// link sets the network conditions in both directions (Link).
-async function openPeers({useWorker = false, fakeVideo = process.env.FAKE_VIDEO, link} = {}) {
+// link sets the network conditions in both directions (Link);
+// pageInit is a function, with its argument, that runs in both pages before call.js (addInitScript of Playwright).
+async function openPeers({useWorker = false, fakeVideo = process.env.FAKE_VIDEO, link, pageInit} = {}) {
   const server = await servePage()
   const url = `http://localhost:${server.address().port}/android/call.html`
   const browser = await chromium.launch({
@@ -366,6 +368,7 @@ async function openPeers({useWorker = false, fakeVideo = process.env.FAKE_VIDEO,
   })
   const newPeer = async (name) => {
     const context = await browser.newContext({permissions: ["camera", "microphone"]})
+    if (pageInit) await context.addInitScript(...pageInit)
     const peer = new Peer(name, await context.newPage())
     await peer.open(url)
     if (useWorker) await peer.page.evaluate(() => (useWorker = true))
