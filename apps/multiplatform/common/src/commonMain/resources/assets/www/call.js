@@ -259,6 +259,7 @@ const processCommand = (function () {
         }
         return call;
         async function connectionStateChange() {
+            console.log(`DBG state conn=${pc.connectionState} ice=${pc.iceConnectionState} signaling=${pc.signalingState}`);
             // "failed" means the second party did not answer in time (15 sec timeout in Chrome WebView)
             // See https://source.chromium.org/chromium/chromium/src/+/main:third_party/webrtc/p2p/base/p2p_constants.cc;l=70)
             if (pc.connectionState !== "failed" || wasConnected)
@@ -357,7 +358,30 @@ const processCommand = (function () {
             var _a;
             return ((_a = pc.localDescription) === null || _a === void 0 ? void 0 : _a.type) == "offer";
         }
+        function logStats(stats) {
+            const parts = [];
+            stats.forEach((s) => {
+                var _a;
+                if (s.type == "transport") {
+                    const pair = stats.get(s.selectedCandidatePairId);
+                    const l = pair && stats.get(pair.localCandidateId);
+                    const r = pair && stats.get(pair.remoteCandidateId);
+                    parts.push(`in=${s.bytesReceived} out=${s.bytesSent} pair=${l === null || l === void 0 ? void 0 : l.candidateType}/${l === null || l === void 0 ? void 0 : l.protocol}/${(_a = l === null || l === void 0 ? void 0 : l.relayProtocol) !== null && _a !== void 0 ? _a : "-"}>${r === null || r === void 0 ? void 0 : r.candidateType} pairState=${pair === null || pair === void 0 ? void 0 : pair.state} rtt=${pair === null || pair === void 0 ? void 0 : pair.currentRoundTripTime} reqSent=${pair === null || pair === void 0 ? void 0 : pair.requestsSent} respRcvd=${pair === null || pair === void 0 ? void 0 : pair.responsesReceived} reqRcvd=${pair === null || pair === void 0 ? void 0 : pair.requestsReceived}`);
+                }
+                else if (s.type == "remote-inbound-rtp" && s.kind == "audio") {
+                    parts.push(`peerLost=${s.packetsLost} peerRtt=${s.roundTripTime}`);
+                }
+                else if (s.type == "outbound-rtp" && s.kind == "audio") {
+                    parts.push(`audioSent=${s.packetsSent}`);
+                }
+                else if (s.type == "inbound-rtp" && s.kind == "audio") {
+                    parts.push(`audioRcvd=${s.packetsReceived}`);
+                }
+            });
+            console.log("DBG stats " + parts.join(" "));
+        }
         function watchIncomingPackets() {
+            let ticks = 0;
             let bytesReceived = 0;
             let receivedAt = Date.now();
             const timer = setInterval(async () => {
@@ -371,6 +395,8 @@ const processCommand = (function () {
                         if (s.type == "transport")
                             bytes += (_a = s.bytesReceived) !== null && _a !== void 0 ? _a : 0;
                     });
+                    if (++ticks % 4 == 0)
+                        logStats(stats);
                 }
                 catch (e) {
                     return;
@@ -402,6 +428,7 @@ const processCommand = (function () {
             }
         }
         async function restartIce(force = false) {
+            console.log(`DBG restartIce force=${force} reconnecting=${reconnectingTimeout !== undefined} noPackets=${noPackets} signaling=${pc.signalingState} conn=${pc.connectionState}`);
             if (activeCall !== call || (!force && reconnectingTimeout === undefined && !noPackets)) {
                 iceRestartTimeout = undefined;
                 return;
@@ -447,6 +474,7 @@ const processCommand = (function () {
         async function receiveRestartSession(session, iceCandidates) {
             var _a;
             const desc = parse(session);
+            console.log(`DBG restart session ${desc.type} signaling=${pc.signalingState} candidates=${iceCandidates.length}`);
             const remoteDesc = new RTCSessionDescription(!webView69Or70() ? desc : adaptSdpToOldWebView(desc));
             if (desc.type == "offer" &&
                 !isIceRestarter() &&

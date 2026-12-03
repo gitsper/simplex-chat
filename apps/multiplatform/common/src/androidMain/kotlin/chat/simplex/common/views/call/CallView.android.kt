@@ -725,6 +725,10 @@ fun activeCallWebView(): WebView? {
             request.deny()
           }
         }
+        override fun onConsoleMessage(m: android.webkit.ConsoleMessage): Boolean {
+          android.util.Log.i("CALLJS", m.message().take(400))
+          return true
+        }
       }
       val assetLoader = WebViewAssetLoader.Builder()
         .addPathHandler("/assets/www/", WebViewAssetLoader.AssetsPathHandler(androidAppContext))
@@ -763,6 +767,7 @@ fun activeCallWebView(): WebView? {
       while (callCommand.isNotEmpty()) {
         val cmd = callCommand.removeFirstOrNull()
         Log.d(TAG, "WebRTCView executing ${cmd?.javaClass?.simpleName}")
+        android.util.Log.i("CALLJS", "command ${cmd?.javaClass?.simpleName}")
         if (cmd != null) {
           val apiCall = WVAPICall(command = cmd)
           wv.evaluateJavascript("processCommand(${json.encodeToString(apiCall)})", null)
