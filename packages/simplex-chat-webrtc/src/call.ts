@@ -111,6 +111,8 @@ interface WCStartCall extends IWCallCommand {
   iceServers?: RTCIceServer[]
   relay?: boolean
   canReconnect?: boolean
+  // Android: false when the call is answered without the call screen, as the camera can't be used in background
+  camera?: boolean
 }
 
 interface WCEndCall extends IWCallCommand {
@@ -666,7 +668,7 @@ const processCommand = (function () {
             const videos = getVideoElements()
             if (videos) {
               setupLocalVideoRatio(videos.local)
-              videos.local.srcObject = localStream
+              setLocalVideoSource(videos.local, localStream)
               videos.local.play().catch((e) => console.log(e))
             }
           } catch (e) {
@@ -698,7 +700,7 @@ const processCommand = (function () {
           // Stop its preview tracks before clearing, otherwise camera/mic stay live
           stopNotConnectedCall()
           inactiveCallMediaSources.mic = true
-          inactiveCallMediaSources.camera = command.media == CallMediaType.Video
+          inactiveCallMediaSources.camera = command.media == CallMediaType.Video && command.camera !== false
           inactiveCallMediaSourcesChanged(inactiveCallMediaSources)
           setupLocalVideoRatio(getVideoElements()!.local)
 
@@ -901,6 +903,7 @@ const processCommand = (function () {
     } catch (e) {
       resp = {type: "error", message: `${command.type}: ${(e as Error).message}`}
     }
+    syncLocalVideo()
     const apiResp = {corrId, resp, command}
     sendMessageToNative(apiResp)
     return apiResp
@@ -1001,7 +1004,7 @@ const processCommand = (function () {
 
     // src can be set to notConnectedCall.localStream which is the same as call.localStream
     if (!videos.local.srcObject) {
-      videos.local.srcObject = call.localStream
+      setLocalVideoSource(videos.local, call.localStream)
     }
     // Without doing it manually Firefox shows black screen but video can be played in Picture-in-Picture
     videos.local.play().catch((e) => console.log(e))
@@ -1063,6 +1066,7 @@ const processCommand = (function () {
           )
         }
         setupMuteUnmuteListener(event.transceiver, track)
+        if (!isDesktop && track.kind == "audio") playRemoteAudio(track)
 
         const mediaSource = mediaSourceFromTransceiverMid(event.transceiver.mid)
         call.remoteTracks.set(mediaSource, track)
@@ -1299,7 +1303,7 @@ const processCommand = (function () {
       })
       .catch((e) => console.log("Error while enabling camera in not connected call", e))
     if (!videos.local.srcObject && localStream.getTracks().length > 0) {
-      videos.local.srcObject = localStream
+      setLocalVideoSource(videos.local, localStream)
     }
     videos.local.play().catch((e) => console.log(e))
   }
@@ -1447,7 +1451,8 @@ const processCommand = (function () {
     const track = call.remoteTracks.get(source)
     if (track) {
       const stream = source == CallMediaSource.Mic || source == CallMediaSource.Camera ? call.remoteStream : call.remoteScreenStream
-      stream.addTrack(track)
+      // Android: audio is played by playRemoteAudio
+      if (isDesktop || track.kind == "video") stream.addTrack(track)
       call.remoteTracks.delete(source)
     }
   }
@@ -1528,7 +1533,51 @@ const processCommand = (function () {
     }
   }
 
+  // Android: the WebView pauses a media element with an audio track, muted too, when it can't get audio focus,
+  // and Telecom holds audio focus during the call (CallTelecom.kt). So the video elements get only video tracks,
+  // and the contact's audio is played by Web Audio.
+  let remoteAudio: AudioContext | undefined
+  let localVideoSource: MediaStream | undefined
+
+  function setLocalVideoSource(local: HTMLVideoElement, stream: MediaStream) {
+    if (isDesktop) {
+      local.srcObject = stream
+    } else {
+      localVideoSource = stream
+      local.srcObject = new MediaStream(stream.getVideoTracks())
+    }
+  }
+
+  // the tracks of the local stream change with commands
+  function syncLocalVideo() {
+    const shown = getVideoElements()?.local.srcObject
+    if (isDesktop || !localVideoSource || !(shown instanceof MediaStream)) return
+    const tracks = localVideoSource.getVideoTracks()
+    shown.getVideoTracks().forEach((t) => tracks.includes(t) || shown.removeTrack(t))
+    tracks.forEach((t) => shown.getVideoTracks().includes(t) || shown.addTrack(t))
+  }
+
+  // Chromium gives Web Audio the samples of a remote track only while a media element plays it,
+  // so a muted audio element plays it too; that element may be paused without audio focus.
+  let remoteAudioElements: HTMLAudioElement[] = []
+  function playRemoteAudio(track: MediaStreamTrack) {
+    const stream = new MediaStream([track])
+    const el = new Audio()
+    el.muted = true
+    el.srcObject = stream
+    el.play().catch((e) => console.log(e))
+    remoteAudioElements.push(el)
+    if (!remoteAudio) remoteAudio = new AudioContext()
+    remoteAudio.createMediaStreamSource(stream).connect(remoteAudio.destination)
+    remoteAudio.resume().catch((e) => console.log(e))
+  }
+
   function resetVideoElements() {
+    remoteAudio?.close().catch((e) => console.log(e))
+    remoteAudio = undefined
+    remoteAudioElements.forEach((el) => (el.srcObject = null))
+    remoteAudioElements = []
+    localVideoSource = undefined
     const videos = getVideoElements()
     if (!videos) return
     videos.local.srcObject = null

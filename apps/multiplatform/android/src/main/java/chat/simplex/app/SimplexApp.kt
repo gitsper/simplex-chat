@@ -89,6 +89,7 @@ class SimplexApp: Application(), LifecycleEventObserver {
       initChatControllerOnStart()
     }
     ProcessLifecycleOwner.get().lifecycle.addObserver(this@SimplexApp)
+    CallTelecom.start()
   }
 
   override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
@@ -211,6 +212,15 @@ class SimplexApp: Application(), LifecycleEventObserver {
 
       override fun androidServiceSafeStop() {
         SimplexService.safeStopService()
+      }
+
+      override fun androidCallServiceStart() {
+        try {
+          CallService.startService()
+        } catch (e: Exception) {
+          Log.e(TAG, "CallService was not started: ${e.stackTraceToString()}")
+          NtfManager.cancelCallNotification()
+        }
       }
 
       override fun androidCallServiceSafeStop() {
