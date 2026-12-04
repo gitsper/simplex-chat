@@ -450,15 +450,13 @@ const processCommand = (function () {
     try {
       localStream = notConnectedCall?.localStream
         ? notConnectedCall.localStream
-        : await getLocalMediaStream(
-            inactiveCallMediaSources.mic,
-            inactiveCallMediaSources.camera && (await browserHasCamera()),
-            localCamera
-          )
+        : await getCallMediaStream(inactiveCallMediaSources.mic, inactiveCallMediaSources.camera && (await browserHasCamera()), localCamera)
     } catch (e) {
       console.log("Error while getting local media stream", e)
       if (isDesktop) {
-        desktopShowPermissionsAlert(mediaType)
+        // getCallMediaStream already tried without the camera, so a device error is about the mic
+        const deviceError = inactiveCallMediaSources.mic && mediaErrorName(e) != "NotAllowedError"
+        desktopShowPermissionsAlert(deviceError ? CallMediaType.Audio : mediaType, e)
         localStream = new MediaStream()
       } else {
         // On Android all streams should be present
@@ -658,7 +656,7 @@ const processCommand = (function () {
 
           let localStream: MediaStream | null = null
           try {
-            localStream = await getLocalMediaStream(
+            localStream = await getCallMediaStream(
               true,
               command.media == CallMediaType.Video && (await browserHasCamera()),
               VideoCamera.User
@@ -672,7 +670,7 @@ const processCommand = (function () {
           } catch (e) {
             console.log(e)
             // Do not allow to continue the call without audio permission
-            resp = {type: "error", message: "capabilities: no permissions were granted for mic and/or camera"}
+            resp = {type: "error", message: `capabilities: no access to mic and/or camera: ${mediaErrorName(e)}`}
             break
             localStream = new MediaStream()
             // Will be shown on the next stage of call estabilishing, can work without any streams
@@ -1143,7 +1141,7 @@ const processCommand = (function () {
       changeLayout(call.layout)
     } catch (e: any) {
       console.log("Start sending camera error", e)
-      desktopShowPermissionsAlert(CallMediaType.Video)
+      desktopShowPermissionsAlert(CallMediaType.Video, e)
       return
     }
 
@@ -1229,7 +1227,7 @@ const processCommand = (function () {
       )
     } catch (e: any) {
       console.log("Replace media error", e)
-      desktopShowPermissionsAlert(source == CallMediaSource.Mic ? CallMediaType.Audio : CallMediaType.Video)
+      desktopShowPermissionsAlert(source == CallMediaSource.Mic ? CallMediaType.Audio : CallMediaType.Video, e)
       return false
     }
     for (const t of localStream.getTracks()) {
@@ -1449,6 +1447,17 @@ const processCommand = (function () {
       const stream = source == CallMediaSource.Mic || source == CallMediaSource.Camera ? call.remoteStream : call.remoteScreenStream
       stream.addTrack(track)
       call.remoteTracks.delete(source)
+    }
+  }
+
+  // On desktop a call goes on without the camera when only the camera can't be used (not found, in use, unsupported resolution)
+  async function getCallMediaStream(mic: boolean, camera: boolean, facingMode: VideoCamera): Promise<MediaStream> {
+    try {
+      return await getLocalMediaStream(mic, camera, facingMode)
+    } catch (e) {
+      if (!isDesktop || !mic || !camera || mediaErrorName(e) == "NotAllowedError") throw e
+      console.log("Camera can't be used, continuing without it", e)
+      return await getLocalMediaStream(mic, false, facingMode)
     }
   }
 
@@ -1728,10 +1737,22 @@ function resetLocalVideoElementHeight(local: HTMLVideoElement) {
   local.style.height = ""
 }
 
-function desktopShowPermissionsAlert(mediaType: CallMediaType) {
+function mediaErrorName(e: any): string {
+  return e instanceof Error || e instanceof DOMException ? e.name : "" + e
+}
+
+function desktopShowPermissionsAlert(mediaType: CallMediaType, e?: any) {
   if (!isDesktop) return
 
-  if (mediaType == CallMediaType.Audio) {
+  const device = mediaType == CallMediaType.Audio ? "mic" : "camera"
+  const error = e === undefined ? "" : mediaErrorName(e)
+  if (error == "NotFoundError") {
+    window.alert(`No ${device} found. Please, connect it, or restart the browser if it is connected. Don't reload the page.`)
+  } else if (error == "NotReadableError" || error == "AbortError") {
+    window.alert(
+      `The ${device} can't be used: it may be in use by another app. Please, close that app or restart the browser. Don't reload the page.`
+    )
+  } else if (mediaType == CallMediaType.Audio) {
     window.alert("Permissions denied. Please, allow access to mic to make the call working and hit unmute button. Don't reload the page.")
   } else {
     window.alert(

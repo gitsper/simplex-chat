@@ -123,11 +123,19 @@ actual fun ActiveCallView() {
         }
         is WCallResponse.Error -> {
           when (apiMsg.command) {
-            is WCallCommand.Capabilities -> chatModel.callCommand.add(WCallCommand.Permission(
-              title = generalGetString(MR.strings.call_desktop_permission_denied_title),
-              chrome = generalGetString(MR.strings.call_desktop_permission_denied_chrome),
-              safari = generalGetString(MR.strings.call_desktop_permission_denied_safari)
-            ))
+            is WCallCommand.Capabilities -> chatModel.callCommand.add(
+              when {
+                "NotFoundError" in r.message ->
+                  WCallCommand.Permission(title = generalGetString(MR.strings.call_desktop_mic_not_found_title), chrome = "", safari = "")
+                "NotReadableError" in r.message || "AbortError" in r.message ->
+                  WCallCommand.Permission(title = generalGetString(MR.strings.call_desktop_mic_not_readable_title), chrome = "", safari = "")
+                else -> WCallCommand.Permission(
+                  title = generalGetString(MR.strings.call_desktop_permission_denied_title),
+                  chrome = generalGetString(MR.strings.call_desktop_permission_denied_chrome),
+                  safari = generalGetString(MR.strings.call_desktop_permission_denied_safari)
+                )
+              }
+            )
             else -> {}
           }
           Log.e(TAG, "ActiveCallView: command error ${r.message}")

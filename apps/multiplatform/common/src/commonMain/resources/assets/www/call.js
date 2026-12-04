@@ -164,12 +164,14 @@ const processCommand = (function () {
         try {
             localStream = (notConnectedCall === null || notConnectedCall === void 0 ? void 0 : notConnectedCall.localStream)
                 ? notConnectedCall.localStream
-                : await getLocalMediaStream(inactiveCallMediaSources.mic, inactiveCallMediaSources.camera && (await browserHasCamera()), localCamera);
+                : await getCallMediaStream(inactiveCallMediaSources.mic, inactiveCallMediaSources.camera && (await browserHasCamera()), localCamera);
         }
         catch (e) {
             console.log("Error while getting local media stream", e);
             if (isDesktop) {
-                desktopShowPermissionsAlert(mediaType);
+                // getCallMediaStream already tried without the camera, so a device error is about the mic
+                const deviceError = inactiveCallMediaSources.mic && mediaErrorName(e) != "NotAllowedError";
+                desktopShowPermissionsAlert(deviceError ? CallMediaType.Audio : mediaType, e);
                 localStream = new MediaStream();
             }
             else {
@@ -375,7 +377,7 @@ const processCommand = (function () {
                     stopNotConnectedCall();
                     let localStream = null;
                     try {
-                        localStream = await getLocalMediaStream(true, command.media == CallMediaType.Video && (await browserHasCamera()), VideoCamera.User);
+                        localStream = await getCallMediaStream(true, command.media == CallMediaType.Video && (await browserHasCamera()), VideoCamera.User);
                         const videos = getVideoElements();
                         if (videos) {
                             setupLocalVideoRatio(videos.local);
@@ -386,7 +388,7 @@ const processCommand = (function () {
                     catch (e) {
                         console.log(e);
                         // Do not allow to continue the call without audio permission
-                        resp = { type: "error", message: "capabilities: no permissions were granted for mic and/or camera" };
+                        resp = { type: "error", message: `capabilities: no access to mic and/or camera: ${mediaErrorName(e)}` };
                         break;
                         localStream = new MediaStream();
                         // Will be shown on the next stage of call estabilishing, can work without any streams
@@ -850,7 +852,7 @@ const processCommand = (function () {
         }
         catch (e) {
             console.log("Start sending camera error", e);
-            desktopShowPermissionsAlert(CallMediaType.Video);
+            desktopShowPermissionsAlert(CallMediaType.Video, e);
             return;
         }
         // Without doing it manually Firefox shows black screen but video can be played in Picture-in-Picture
@@ -937,7 +939,7 @@ const processCommand = (function () {
         }
         catch (e) {
             console.log("Replace media error", e);
-            desktopShowPermissionsAlert(source == CallMediaSource.Mic ? CallMediaType.Audio : CallMediaType.Video);
+            desktopShowPermissionsAlert(source == CallMediaSource.Mic ? CallMediaType.Audio : CallMediaType.Video, e);
             return false;
         }
         for (const t of localStream.getTracks()) {
@@ -1149,6 +1151,18 @@ const processCommand = (function () {
             const stream = source == CallMediaSource.Mic || source == CallMediaSource.Camera ? call.remoteStream : call.remoteScreenStream;
             stream.addTrack(track);
             call.remoteTracks.delete(source);
+        }
+    }
+    // On desktop a call goes on without the camera when only the camera can't be used (not found, in use, unsupported resolution)
+    async function getCallMediaStream(mic, camera, facingMode) {
+        try {
+            return await getLocalMediaStream(mic, camera, facingMode);
+        }
+        catch (e) {
+            if (!isDesktop || !mic || !camera || mediaErrorName(e) == "NotAllowedError")
+                throw e;
+            console.log("Camera can't be used, continuing without it", e);
+            return await getLocalMediaStream(mic, false, facingMode);
         }
     }
     async function getLocalMediaStream(mic, camera, facingMode) {
@@ -1408,10 +1422,21 @@ function getVideoElements() {
 function resetLocalVideoElementHeight(local) {
     local.style.height = "";
 }
-function desktopShowPermissionsAlert(mediaType) {
+function mediaErrorName(e) {
+    return e instanceof Error || e instanceof DOMException ? e.name : "" + e;
+}
+function desktopShowPermissionsAlert(mediaType, e) {
     if (!isDesktop)
         return;
-    if (mediaType == CallMediaType.Audio) {
+    const device = mediaType == CallMediaType.Audio ? "mic" : "camera";
+    const error = e === undefined ? "" : mediaErrorName(e);
+    if (error == "NotFoundError") {
+        window.alert(`No ${device} found. Please, connect it, or restart the browser if it is connected. Don't reload the page.`);
+    }
+    else if (error == "NotReadableError" || error == "AbortError") {
+        window.alert(`The ${device} can't be used: it may be in use by another app. Please, close that app or restart the browser. Don't reload the page.`);
+    }
+    else if (mediaType == CallMediaType.Audio) {
         window.alert("Permissions denied. Please, allow access to mic to make the call working and hit unmute button. Don't reload the page.");
     }
     else {
