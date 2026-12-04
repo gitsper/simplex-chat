@@ -53,6 +53,14 @@ SimpleX Chat shows an incoming call on your device's lock screen by default. How
 
 **Please note**: some Android systems/devices prohibit full screen views on lock screen - in this case the call will show as a usual notification.
 
+### Phone calls, headsets, cars and watches on Android
+
+Android knows about SimpleX Chat calls, as it does about phone calls:
+- when you answer a phone call during a SimpleX Chat call, the SimpleX Chat call ends;
+- you can answer and end calls with the buttons of a Bluetooth headset, a car or a watch. On a locked device a call is accepted this way only when **Calls on lock screen** is set to **Accept**.
+
+The name of the contact shown by the device follows the notification preview setting, and the calls are not added to the phone's call history.
+
 ### Calls on lock screen on iOS
 
 By default, SimpleX Chat uses native iOS call interface, where allowed, to show incoming calls on the lock screen. You can disable it:
