@@ -106,7 +106,7 @@ The `actual` platform implementation of `ActiveCallView()` and supporting compos
 
 | Component | Purpose |
 |---|---|
-| `proximityLock` | `PROXIMITY_SCREEN_OFF_WAKE_LOCK` -- turns screen off when phone is held to ear |
+| `proximityLock` | `PROXIMITY_SCREEN_OFF_WAKE_LOCK` -- turns screen off when phone is held to ear; held only in calls without video |
 | `callAudioDeviceManager` | Manages audio routing between earpiece, speaker, Bluetooth, wired headset |
 | `CallSoundsPlayer` | Plays connecting/ringing sounds and vibration patterns |
 | `wasConnected` | Tracks if call ever connected (for end-of-call vibration) |
