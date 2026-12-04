@@ -71,7 +71,8 @@ the app during a call, tap the back button on the call screen. Tap the green bar
 at the top of the app to return to the call.
 
 On desktop, the call opens in a tab of your default web browser. Closing the tab
-ends the call.
+ends the call. The video of your contact is shown whole; click it to fill the
+window with it, cutting off its edges, and click it again to show it whole.
 
 ## Advanced call settings
 
