@@ -112,6 +112,16 @@ The `actual` platform implementation of `ActiveCallView()` and supporting compos
 | `wasConnected` | Tracks if call ever connected (for end-of-call vibration) |
 | `close()` | Stops sounds, vibrates on disconnect, releases proximity lock, clears audio manager overrides |
 
+### 3.5 CallTelecom
+
+[`CallTelecom`](../../common/src/androidMain/kotlin/chat/simplex/common/views/call/CallTelecom.kt) reports calls to Android Telecom (`androidx.core:core-telecom`, self-managed calls), started in `SimplexApp.onCreate`:
+
+- The Telecom calls follow `ChatModel` (`callInvitations` that ring, `activeCall`) via `snapshotFlow`: added when they appear, answered when an incoming call is accepted in the app, set active when an outgoing call connects, disconnected when they disappear.
+- Telecom ending a call (an answered phone call, a headset, car or watch) ends it in the app with `CallManager.endCall`; calls have no hold capability, so answering a phone call ends the SimpleX call.
+- Telecom answering an incoming call opens `CallActivity` with `AcceptCallAction`; on a locked device only when **Calls on lock screen** is **Accept**, otherwise the answer is refused and the call keeps ringing in the app.
+- The display name follows `NotificationPreviewMode` (hidden: "Contact hidden:"), the address identifies no contact, and calls are not added to the system call log.
+- Ringing, the call screen and audio routing stay in the app; if Telecom is unavailable or refuses a call, calls work as without it.
+
 ---
 
 ## 4. Desktop Implementation

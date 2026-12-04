@@ -89,6 +89,7 @@ class SimplexApp: Application(), LifecycleEventObserver {
       initChatControllerOnStart()
     }
     ProcessLifecycleOwner.get().lifecycle.addObserver(this@SimplexApp)
+    CallTelecom.start()
   }
 
   override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
@@ -320,9 +321,11 @@ class SimplexApp: Application(), LifecycleEventObserver {
       }
 
       override fun androidStartCallActivity(acceptCall: Boolean, remoteHostId: Long?, chatId: ChatId?) {
-        val context = mainActivity.get() ?: return
+        // without the main activity, as when the call is answered with a headset, car or watch
+        val context = mainActivity.get() ?: androidAppContext
         val intent = Intent(context, CallActivity::class.java)
           .addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+        if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (acceptCall) {
           intent.setAction(AcceptCallAction)
             .putExtra("remoteHostId", remoteHostId)
