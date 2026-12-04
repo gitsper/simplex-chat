@@ -10,7 +10,7 @@ body {
   position: absolute;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
 }
 
 #remote-video-stream.collapsed {
@@ -40,7 +40,7 @@ body {
   position: absolute;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
 }
 
 #local-video-stream.inline {
@@ -71,14 +71,14 @@ body {
   position: absolute;
   height: 100%;
   width: 100%;
-  object-fit: cover;
+  object-fit: contain;
 }
 
 #remote-screen-video-stream.fullscreen {
   position: absolute;
   height: 100%;
   width: 100%;
-  object-fit: cover;
+  object-fit: contain;
 }
 
 #local-video-stream.fullscreen {
@@ -167,6 +167,7 @@ body {
   height: 100%;
   align-content: center;
   color: white;
+  pointer-events: none;
 }
 
 #permission-denied-title {

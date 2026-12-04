@@ -1635,12 +1635,12 @@ const processCommand = (function () {
 
 function toggleRemoteVideoFitFill() {
   const remote = document.getElementById("remote-video-stream")!
-  remote.style.objectFit = remote.style.objectFit != "contain" ? "contain" : "cover"
+  remote.style.objectFit = getComputedStyle(remote).objectFit != "contain" ? "contain" : "cover"
 }
 
 function toggleRemoteScreenVideoFitFill() {
   const remoteScreen = document.getElementById("remote-screen-video-stream")!
-  remoteScreen.style.objectFit = remoteScreen.style.objectFit != "contain" ? "contain" : "cover"
+  remoteScreen.style.objectFit = getComputedStyle(remoteScreen).objectFit != "contain" ? "contain" : "cover"
 }
 
 function togglePeerMedia(s: MediaStream, media: CallMediaType): boolean {
