@@ -141,7 +141,7 @@ sealed class WCallResponse {
   // Shows whether notification was shown or not to prevent playing sound twice in both notification and in-app
   var sentNotification: Boolean = false
 }
-@Serializable data class CallCapabilities(val encryption: Boolean)
+@Serializable data class CallCapabilities(val encryption: Boolean, val videoCodecs: List<String>? = null)
 @Serializable data class ConnectionInfo(private val localCandidate: RTCIceCandidate?, private val remoteCandidate: RTCIceCandidate?) {
   val text: String get() {
     val local = localCandidate?.candidateType
