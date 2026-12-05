@@ -183,6 +183,8 @@ interface WRCapabilities extends IWCallResponse {
 
 interface CallCapabilities {
   encryption: boolean
+  // video codecs whose frames this client encrypts and decrypts, in the order of preference; absent means ["vp8"]
+  videoCodecs?: string[]
 }
 
 interface WRConnection extends IWCallResponse {
