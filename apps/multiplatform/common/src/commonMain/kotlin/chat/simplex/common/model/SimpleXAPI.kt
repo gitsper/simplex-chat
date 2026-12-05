@@ -3792,7 +3792,8 @@ object ChatController {
       aesKey = r.sharedKey,
       iceServers = iceServers,
       relay = useRelay,
-      canReconnect = r.contact.callReconnectSupported
+      canReconnect = r.contact.callReconnectSupported,
+      capabilities = r.callType.capabilities
     ))
   }
 

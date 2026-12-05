@@ -63,7 +63,8 @@ class CallManager(val chatModel: ChatModel) {
         aesKey = invitation.sharedKey,
         iceServers = iceServers,
         relay = useRelay,
-        canReconnect = invitation.contact.callReconnectSupported
+        canReconnect = invitation.contact.callReconnectSupported,
+        capabilities = invitation.callType.capabilities
       ))
       callInvitations.remove(invitation.contact.id)
       if (invitation.contact.id == activeCallInvitation.value?.contact?.id) {
