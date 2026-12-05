@@ -66,6 +66,28 @@ const allowSendScreenAudio = false;
 // will be stored here and then set when the call will be ready to process them
 let afterCallInitializedCandidates = [];
 const stopTrackOnAndroid = false;
+// H.264 is preferred when the device encodes it in hardware; tests replace this function, as their browser encodes in software.
+// The call does not wait for the answer longer than 1 second.
+async function encodesH264InHardware() {
+    try {
+        const info = navigator.mediaCapabilities.encodingInfo({
+            type: "webrtc",
+            video: {
+                contentType: "video/H264;profile-level-id=42e01f;packetization-mode=1",
+                width: 1280,
+                height: 720,
+                bitrate: 2000000,
+                framerate: 30,
+            },
+        });
+        const timeout = new Promise((resolve) => setTimeout(() => resolve(undefined), 1000));
+        const result = await Promise.race([info, timeout]);
+        return !!result && result.supported && result.powerEfficient;
+    }
+    catch (e) {
+        return false;
+    }
+}
 const processCommand = (function () {
     const defaultIceServers = [
         { urls: ["stuns:stun.simplex.im:443"] },
@@ -361,7 +383,7 @@ const processCommand = (function () {
         return JSON.parse(LZString.decompressFromBase64(s));
     }
     async function processCommand(body) {
-        var _a;
+        var _a, _b, _c;
         const { corrId, command } = body;
         const pc = activeCall === null || activeCall === void 0 ? void 0 : activeCall.connection;
         let resp;
@@ -402,7 +424,7 @@ const processCommand = (function () {
                         layout: LayoutType.Default,
                     };
                     const encryption = supportsInsertableStreams(useWorker);
-                    resp = { type: "capabilities", capabilities: { encryption } };
+                    resp = { type: "capabilities", capabilities: { encryption, videoCodecs: await localVideoCodecs(await videoCodecCapabilities()) } };
                     break;
                 case "start": {
                     console.log("starting incoming call - create webrtc session");
@@ -420,7 +442,9 @@ const processCommand = (function () {
                     const aesKey = encryption ? command.aesKey : undefined;
                     activeCall = await initializeCall(getCallConfig(encryption && !!aesKey, iceServers, relay), media, aesKey, canReconnect);
                     await setupLocalStream(true, activeCall);
-                    setupCodecPreferences(activeCall);
+                    const codecs = await videoCodecCapabilities();
+                    const videoCodecs = await localVideoCodecs(codecs);
+                    setupCodecPreferences(activeCall, codecs, preferH264(videoCodecs, (_a = command.capabilities) === null || _a === void 0 ? void 0 : _a.videoCodecs));
                     const pc = activeCall.connection;
                     const offer = await pc.createOffer();
                     await pc.setLocalDescription(offer);
@@ -443,7 +467,7 @@ const processCommand = (function () {
                         type: "offer",
                         offer: serialize(offer),
                         iceCandidates: await activeCall.iceCandidates,
-                        capabilities: { encryption },
+                        capabilities: { encryption, videoCodecs },
                     };
                     // console.log("offer response", JSON.stringify(resp))
                     break;
@@ -466,7 +490,8 @@ const processCommand = (function () {
                         // setting up local stream only after setRemoteDescription in order to have transceivers set
                         await setupLocalStream(false, activeCall);
                         setupEncryptionForLocalStream(activeCall);
-                        setupCodecPreferences(activeCall);
+                        const codecs = await videoCodecCapabilities();
+                        setupCodecPreferences(activeCall, codecs, preferH264(await localVideoCodecs(codecs), (_b = command.capabilities) === null || _b === void 0 ? void 0 : _b.videoCodecs));
                         // enable using the same transceivers for sending media too, so total number of transceivers will be: audio, camera, screen audio, screen video
                         pc.getTransceivers().forEach((elem) => (elem.direction = "sendrecv"));
                         // setting media streams after remote description in order to have all transceivers ready (so ordering will be preserved)
@@ -549,7 +574,7 @@ const processCommand = (function () {
                                 break;
                         }
                         inactiveCallMediaSourcesChanged(inactiveCallMediaSources);
-                        recreateLocalStreamWhileNotConnected((_a = notConnectedCall === null || notConnectedCall === void 0 ? void 0 : notConnectedCall.localCamera) !== null && _a !== void 0 ? _a : VideoCamera.User);
+                        recreateLocalStreamWhileNotConnected((_c = notConnectedCall === null || notConnectedCall === void 0 ? void 0 : notConnectedCall.localCamera) !== null && _c !== void 0 ? _c : VideoCamera.User);
                         resp = { type: "ok" };
                     }
                     else if (activeCall.peerHasOldVersion && command.source == CallMediaSource.Camera && !activeCall.peerMediaSources.camera) {
@@ -779,7 +804,56 @@ const processCommand = (function () {
             }
         };
     }
-    function setupCodecPreferences(call) {
+    // Video codecs whose frames are encrypted and decrypted, H.264 first when it is encoded in hardware.
+    // H.264 needs packetization mode 1 for frames larger than one packet, and the encoded streams of Chromium:
+    // frames of other browsers were not tested.
+    async function localVideoCodecs(codecs) {
+        const h264 = (c) => { var _a; return c.mimeType == "video/H264" && !!((_a = c.sdpFmtpLine) === null || _a === void 0 ? void 0 : _a.includes("packetization-mode=1")); };
+        const supported = "createEncodedStreams" in RTCRtpSender.prototype && codecs.some(h264);
+        if (!supported)
+            return ["vp8"];
+        return (await encodesH264InHardware()) ? ["h264", "vp8"] : ["vp8", "h264"];
+    }
+    // getCapabilities returns null in some Android WebViews (Chromium 137 built from source, while it offers VP8, VP9
+    // and H.264), so then the codecs are taken from the SDP of an offer.
+    async function videoCodecCapabilities() {
+        var _a, _b, _c;
+        const capabilities = (_a = RTCRtpReceiver.getCapabilities) === null || _a === void 0 ? void 0 : _a.call(RTCRtpReceiver, "video");
+        if (capabilities)
+            return capabilities.codecs;
+        const pc = new RTCPeerConnection();
+        try {
+            pc.addTransceiver("video");
+            const lines = (_c = (_b = (await pc.createOffer()).sdp) === null || _b === void 0 ? void 0 : _b.split("\r\n")) !== null && _c !== void 0 ? _c : [];
+            const codecs = [];
+            for (const line of lines) {
+                const rtpmap = line.match(/^a=rtpmap:(\d+) ([^/]+)\/(\d+)/);
+                if (!rtpmap)
+                    continue;
+                const mimeType = `video/${rtpmap[2]}`;
+                const fmtp = lines.find((l) => l.startsWith(`a=fmtp:${rtpmap[1]} `));
+                // as in getCapabilities, retransmission (with a payload type per codec) is one codec without parameters
+                const sdpFmtpLine = fmtp && mimeType != "video/rtx" ? fmtp.slice(fmtp.indexOf(" ") + 1) : undefined;
+                if (codecs.some((c) => c.mimeType == mimeType && c.sdpFmtpLine == sdpFmtpLine))
+                    continue;
+                codecs.push(sdpFmtpLine ? { mimeType, clockRate: +rtpmap[3], sdpFmtpLine } : { mimeType, clockRate: +rtpmap[3] });
+            }
+            return codecs;
+        }
+        catch (e) {
+            console.log(`video codecs error: ${e}`);
+            return [];
+        }
+        finally {
+            pc.close();
+        }
+    }
+    // Both clients make the same choice: H.264 when both support it and either encodes it in hardware.
+    // A peer without the list (an older version) supports only VP8.
+    function preferH264(localCodecs, peerCodecs) {
+        return localCodecs.includes("h264") && !!(peerCodecs === null || peerCodecs === void 0 ? void 0 : peerCodecs.includes("h264")) && (localCodecs[0] == "h264" || peerCodecs[0] == "h264");
+    }
+    function setupCodecPreferences(call, videoCodecs, h264) {
         // We assume VP8 encoding in the decode/encode stages to get the initial
         // bytes to pass as plaintext so we enforce that here.
         // VP8 is supported by all supports of webrtc.
@@ -796,13 +870,16 @@ const processCommand = (function () {
         // -    if (!is_recv_codec && !is_send_codec) {
         // +    if (!is_recv_codec) {
         // https://webrtc.googlesource.com/src.git/+/db2f52ba88cf9f98211df2dabb3f8aca9251c4a2%5E%21/
-        const capabilities = RTCRtpReceiver.getCapabilities("video");
-        if (capabilities) {
-            const { codecs } = capabilities;
+        const codecs = [...videoCodecs];
+        if (codecs.length > 0) {
             const selectedCodecIndex = codecs.findIndex((c) => c.mimeType === "video/VP8");
             const selectedCodec = codecs[selectedCodecIndex];
             codecs.splice(selectedCodecIndex, 1);
             codecs.unshift(selectedCodec);
+            if (h264) {
+                const h264Codecs = codecs.filter((c) => { var _a; return c.mimeType === "video/H264" && ((_a = c.sdpFmtpLine) === null || _a === void 0 ? void 0 : _a.includes("packetization-mode=1")); });
+                codecs.splice(0, codecs.length, ...h264Codecs, ...codecs.filter((c) => !h264Codecs.includes(c)));
+            }
             // On this stage transceiver.mid may not be set so using a sequence starting from 0 to decide which track.kind is inside
             let mid = 0;
             for (const t of call.connection.getTransceivers()) {
@@ -1438,9 +1515,109 @@ function callCryptoFunction() {
         empty: 1,
     };
     const IV_LENGTH = 12;
+    // H.264 frames are in Annex B format: NAL units after start codes (00 00 01, or 00 00 00 01 before NAL units of
+    // a new frame). WebRTC packetizes and depacketizes them by NAL units, and it parses slice headers when receiving.
+    // So NAL headers, NAL units without image data (SPS, PPS, SEI) and the first bytes of slice headers stay in clear,
+    // and the rest of all slices is encrypted with one IV. The authentication tag and IV are appended to the frame,
+    // as for VP8. Encrypted bytes must not contain start codes, or the frame would be split into other NAL units.
+    const TAG_LENGTH = 16;
+    const H264_SLICE_CLEAR_BYTES = 8;
+    const H264_ATTEMPTS = 8;
+    // VP8 frames never start with a start code followed by a valid NAL header (VP8 key frames have 0x9d in the 4th byte)
+    function isH264(data) {
+        return (data.length > 4 &&
+            data[0] == 0 &&
+            data[1] == 0 &&
+            ((data[2] == 1 && data[3] < 0x80) || (data[2] == 0 && data[3] == 1 && data[4] < 0x80)));
+    }
+    // [start, end) of NAL units in data[0..end), found as WebRTC finds them (H264::FindNaluIndices)
+    function h264Nalus(data, end) {
+        const nalus = [];
+        let start = -1;
+        let i = 0;
+        while (i + 2 < end) {
+            if (data[i + 2] > 1) {
+                i += 3;
+            }
+            else if (data[i + 2] == 1 && data[i + 1] == 0 && data[i] == 0) {
+                if (start >= 0)
+                    nalus.push([start, i > 0 && data[i - 1] == 0 ? i - 1 : i]);
+                start = i + 3;
+                i += 3;
+            }
+            else {
+                i++;
+            }
+        }
+        if (start >= 0)
+            nalus.push([start, end]);
+        return nalus;
+    }
+    // encrypted parts of coded slices (NAL unit types 1-5)
+    function h264EncryptedParts(data, nalus) {
+        const parts = [];
+        for (const [start, end] of nalus) {
+            const type = data[start] & 0x1f;
+            const partStart = start + 1 + H264_SLICE_CLEAR_BYTES;
+            if (type >= 1 && type <= 5 && partStart < end)
+                parts.push([partStart, end]);
+        }
+        return parts;
+    }
+    function sameNalus(nalus1, nalus2, lastEnd) {
+        return (nalus1.length == nalus2.length &&
+            nalus1.every(([start, end], i) => start == nalus2[i][0] && (i == nalus1.length - 1 ? lastEnd : end) == nalus2[i][1]));
+    }
+    async function encryptH264(key, data) {
+        const nalus = h264Nalus(data, data.length);
+        const parts = h264EncryptedParts(data, nalus);
+        const plaintext = concatN(...parts.map(([start, end]) => data.subarray(start, end)));
+        const frameLength = data.length + TAG_LENGTH + IV_LENGTH;
+        for (let attempt = 0; attempt < H264_ATTEMPTS; attempt++) {
+            const iv = randomIV();
+            const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv.buffer }, key, plaintext));
+            const frame = new Uint8Array(frameLength);
+            frame.set(data);
+            let offset = 0;
+            for (const [start, end] of parts) {
+                frame.set(ciphertext.subarray(offset, offset + end - start), start);
+                offset += end - start;
+            }
+            frame.set(ciphertext.subarray(offset), data.length);
+            frame.set(iv, data.length + TAG_LENGTH);
+            if (sameNalus(nalus, h264Nalus(frame, frameLength), frameLength))
+                return frame;
+        }
+        return undefined;
+    }
+    async function decryptH264(key, data) {
+        const end = data.length - TAG_LENGTH - IV_LENGTH;
+        if (end < 0)
+            throw new Error("H.264 frame is too short");
+        const parts = h264EncryptedParts(data, h264Nalus(data, end));
+        const ciphertext = concatN(...parts.map(([start, end]) => data.subarray(start, end)), data.subarray(end, end + TAG_LENGTH));
+        const iv = data.subarray(end + TAG_LENGTH);
+        const plaintext = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext));
+        const frame = data.slice(0, end);
+        let offset = 0;
+        for (const [start, end] of parts) {
+            frame.set(plaintext.subarray(offset, offset + end - start), start);
+            offset += end - start;
+        }
+        return frame;
+    }
     function encryptFrame(key) {
         return async (frame, controller) => {
             const data = new Uint8Array(frame.data);
+            if (frame.type && isH264(data)) {
+                const encrypted = await encryptH264(key, data);
+                // all attempts had start codes in encrypted bytes, the frame is not sent
+                if (!encrypted)
+                    return;
+                frame.data = encrypted.buffer;
+                controller.enqueue(frame);
+                return;
+            }
             const n = initialPlainTextRequired[frame.type] || 1;
             const iv = randomIV();
             const initial = data.subarray(0, n);
@@ -1461,6 +1638,17 @@ function callCryptoFunction() {
     function decryptFrame(key) {
         return async (frame, controller) => {
             const data = new Uint8Array(frame.data);
+            if (frame.type && isH264(data)) {
+                // a frame that fails to decrypt is dropped, and the decoder requests a key frame
+                try {
+                    frame.data = (await decryptH264(key, data)).buffer;
+                    controller.enqueue(frame);
+                }
+                catch (e) {
+                    console.log(`H.264 decryption error ${e}`);
+                }
+                return;
+            }
             const n = initialPlainTextRequired[frame.type] || 1;
             const initial = data.subarray(0, n);
             const ciphertext = data.subarray(n, data.byteLength - IV_LENGTH);
