@@ -53,6 +53,8 @@ let inactiveCallMediaSources = {
 };
 let activeCall;
 let notConnectedCall;
+// The caller's connection, created while the contact's phone rings, so that ICE candidates are gathered before the offer arrives
+let prewarmedConnection;
 let answerTimeout = 30000;
 let reconnectTimeout = 30000;
 let iceRestartInterval = 10000;
@@ -145,18 +147,43 @@ const processCommand = (function () {
             }
         });
     }
-    async function initializeCall(config, mediaType, aesKey, canReconnect) {
-        var _a, _b, _c;
-        let pc;
+    function createPeerConnection(config) {
+        var _a;
         try {
-            pc = new RTCPeerConnection(config.peerConnectionConfig);
+            return new RTCPeerConnection(config.peerConnectionConfig);
         }
         catch (e) {
             console.log("Error while constructing RTCPeerConnection, will try without 'stuns' specified: " + e);
             const withoutStuns = (_a = config.peerConnectionConfig.iceServers) === null || _a === void 0 ? void 0 : _a.filter((elem) => typeof elem.urls === "string" ? !elem.urls.startsWith("stuns:") : !elem.urls.some((url) => url.startsWith("stuns:")));
             config.peerConnectionConfig.iceServers = withoutStuns;
-            pc = new RTCPeerConnection(config.peerConnectionConfig);
+            return new RTCPeerConnection(config.peerConnectionConfig);
         }
+    }
+    // The candidates pool makes the connection gather candidates when it is created.
+    // On the side that sends ICE restart offers the pool breaks a restart while the call is still connected,
+    // the caller only answers them.
+    function prewarmConnection(config) {
+        closePrewarmedConnection();
+        const key = JSON.stringify(config.peerConnectionConfig);
+        const connection = createPeerConnection({ ...config, peerConnectionConfig: { ...config.peerConnectionConfig, iceCandidatePoolSize: 1 } });
+        prewarmedConnection = { connection, config: key };
+    }
+    // Returns the prewarmed connection when it was created with the same configuration, otherwise closes it
+    function takePrewarmedConnection(config) {
+        const prewarmed = prewarmedConnection;
+        prewarmedConnection = undefined;
+        if ((prewarmed === null || prewarmed === void 0 ? void 0 : prewarmed.config) === JSON.stringify(config.peerConnectionConfig))
+            return prewarmed.connection;
+        prewarmed === null || prewarmed === void 0 ? void 0 : prewarmed.connection.close();
+        return undefined;
+    }
+    function closePrewarmedConnection() {
+        prewarmedConnection === null || prewarmedConnection === void 0 ? void 0 : prewarmedConnection.connection.close();
+        prewarmedConnection = undefined;
+    }
+    async function initializeCall(config, mediaType, aesKey, canReconnect) {
+        var _a, _b, _c;
+        const pc = (_a = takePrewarmedConnection(config)) !== null && _a !== void 0 ? _a : createPeerConnection(config);
         const remoteStream = new MediaStream();
         const remoteScreenStream = new MediaStream();
         const localCamera = (_b = notConnectedCall === null || notConnectedCall === void 0 ? void 0 : notConnectedCall.localCamera) !== null && _b !== void 0 ? _b : VideoCamera.User;
@@ -402,6 +429,12 @@ const processCommand = (function () {
                         layout: LayoutType.Default,
                     };
                     const encryption = supportsInsertableStreams(useWorker);
+                    try {
+                        prewarmConnection(getCallConfig(encryption, command.iceServers, command.relay));
+                    }
+                    catch (e) {
+                        console.log("Error while prewarming RTCPeerConnection", e);
+                    }
                     resp = { type: "capabilities", capabilities: { encryption } };
                     break;
                 case "start": {
@@ -633,6 +666,7 @@ const processCommand = (function () {
     }
     function endCall() {
         var _a;
+        closePrewarmedConnection();
         shutdownCameraAndMic();
         try {
             (_a = activeCall === null || activeCall === void 0 ? void 0 : activeCall.connection) === null || _a === void 0 ? void 0 : _a.close();
@@ -1215,6 +1249,7 @@ const processCommand = (function () {
     }
     // Call on any path that abandons notConnectedCall, otherwise its preview camera/mic tracks stay live.
     function stopNotConnectedCall() {
+        closePrewarmedConnection();
         if (notConnectedCall) {
             notConnectedCall.localStream.getTracks().forEach((track) => track.stop());
             notConnectedCall = undefined;

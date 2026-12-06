@@ -56,6 +56,8 @@ State transitions are driven by `WCallResponse` messages from the WebRTC layer. 
 
 **Reconnection**: `Connected` -> `Reconnecting` -> `Connected` or `Ended`. When a connected call loses its WebRTC connection, `call.js` reports `"reconnecting"` connection state instead of ending the call. The app sets `CallState.Reconnecting` and plays the connecting sound; this state is not sent to the core with `apiCallStatus`, so the call item duration is not affected, and `connectedAt` is kept. The party that sent the initial offer (callee) restarts ICE every 10 seconds until reconnected: the restart offer and the answer are sent as `WCallResponse.Ice` / `WCallCommand.Ice` with `session`, via `apiSendCallExtraInfo` (`x.call.extra` with `rtcSession`). If the connection is not restored in 30 seconds, `call.js` reports `"disconnected"` and ends the call. Reconnection is enabled by `canReconnect` in `WCallCommand.Start` / `WCallCommand.Offer`, set when the contact's peer chat version is at least `CALL_RECONNECT_VERSION` (22); otherwise the call ends as soon as the connection is lost.
 
+**ICE gathering in advance**: `WCallCommand.Capabilities` carries the ICE servers and the relay policy, so that `call.js` of the caller creates its `RTCPeerConnection` when the invitation is sent and gathers ICE candidates (`iceCandidatePoolSize: 1`) while the contact's phone rings; the connection is used for the answer when `WCallCommand.Offer` has the same configuration (servers, relay policy, encryption), otherwise it is closed and a new one is created. The callee's connection has no candidates pool: the pool breaks the first ICE restart on the side that sends restart offers.
+
 ---
 
 <a id="ActiveCallView"></a>
