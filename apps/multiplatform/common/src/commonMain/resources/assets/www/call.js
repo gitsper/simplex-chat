@@ -444,7 +444,7 @@ const processCommand = (function () {
                     await setupLocalStream(true, activeCall);
                     const codecs = await videoCodecCapabilities();
                     const videoCodecs = await localVideoCodecs(codecs);
-                    setupCodecPreferences(activeCall, codecs, preferH264(videoCodecs, (_a = command.capabilities) === null || _a === void 0 ? void 0 : _a.videoCodecs));
+                    setupCodecPreferences(activeCall, codecs, videoCodecs, (_a = command.capabilities) === null || _a === void 0 ? void 0 : _a.videoCodecs);
                     const pc = activeCall.connection;
                     const offer = await pc.createOffer();
                     await pc.setLocalDescription(offer);
@@ -491,7 +491,7 @@ const processCommand = (function () {
                         await setupLocalStream(false, activeCall);
                         setupEncryptionForLocalStream(activeCall);
                         const codecs = await videoCodecCapabilities();
-                        setupCodecPreferences(activeCall, codecs, preferH264(await localVideoCodecs(codecs), (_b = command.capabilities) === null || _b === void 0 ? void 0 : _b.videoCodecs));
+                        setupCodecPreferences(activeCall, codecs, await localVideoCodecs(codecs), (_b = command.capabilities) === null || _b === void 0 ? void 0 : _b.videoCodecs);
                         // enable using the same transceivers for sending media too, so total number of transceivers will be: audio, camera, screen audio, screen video
                         pc.getTransceivers().forEach((elem) => (elem.direction = "sendrecv"));
                         // setting media streams after remote description in order to have all transceivers ready (so ordering will be preserved)
@@ -853,7 +853,49 @@ const processCommand = (function () {
     function preferH264(localCodecs, peerCodecs) {
         return localCodecs.includes("h264") && !!(peerCodecs === null || peerCodecs === void 0 ? void 0 : peerCodecs.includes("h264")) && (localCodecs[0] == "h264" || peerCodecs[0] == "h264");
     }
-    function setupCodecPreferences(call, videoCodecs, h264) {
+    // H.264 is sent when either device encodes it in hardware. When this device expected to, but WebRTC encodes H.264
+    // in software (the hardware encoder is busy or failed), its video is sent in VP8, which is cheaper to encode
+    // in software. The peer decrypts and decodes the frames of both codecs, as both were negotiated.
+    function sendVP8WithoutHardwareH264(call, videoCodecs) {
+        const vp8 = videoCodecs.find((c) => c.mimeType == "video/VP8");
+        if (!vp8)
+            return;
+        const switched = new Set();
+        const interval = setInterval(async () => {
+            var _a;
+            if (activeCall != call)
+                return clearInterval(interval);
+            for (const sender of call.connection.getSenders()) {
+                if (((_a = sender.track) === null || _a === void 0 ? void 0 : _a.kind) != "video" || switched.has(sender))
+                    continue;
+                const stats = await sender.getStats();
+                let softwareH264 = false;
+                stats.forEach((s) => {
+                    var _a;
+                    if (s.type == "outbound-rtp" && s.framesEncoded > 0 && s.powerEfficientEncoder === false) {
+                        if (((_a = stats.get(s.codecId)) === null || _a === void 0 ? void 0 : _a.mimeType) == "video/H264")
+                            softwareH264 = true;
+                    }
+                });
+                if (!softwareH264)
+                    continue;
+                switched.add(sender);
+                try {
+                    const params = sender.getParameters();
+                    params.encodings = params.encodings.map((e) => ({ ...e, codec: vp8 }));
+                    await sender.setParameters(params);
+                    console.log("H.264 is encoded in software, video is sent in VP8");
+                }
+                catch (e) {
+                    console.log(`switch to VP8 error: ${e}`);
+                }
+            }
+        }, 2000);
+    }
+    function setupCodecPreferences(call, videoCodecs, localCodecs, peerCodecs) {
+        const h264 = preferH264(localCodecs, peerCodecs);
+        if (h264 && localCodecs[0] == "h264")
+            sendVP8WithoutHardwareH264(call, videoCodecs);
         // We assume VP8 encoding in the decode/encode stages to get the initial
         // bytes to pass as plaintext so we enforce that here.
         // VP8 is supported by all supports of webrtc.
