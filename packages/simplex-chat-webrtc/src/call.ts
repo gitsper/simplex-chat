@@ -737,7 +737,7 @@ const processCommand = (function () {
           await setupLocalStream(true, activeCall)
           const codecs = await videoCodecCapabilities()
           const videoCodecs = await localVideoCodecs(codecs)
-          setupCodecPreferences(activeCall, codecs, preferH264(videoCodecs, command.capabilities?.videoCodecs))
+          setupCodecPreferences(activeCall, codecs, videoCodecs, command.capabilities?.videoCodecs)
 
           const pc = activeCall.connection
           const offer = await pc.createOffer()
@@ -783,7 +783,7 @@ const processCommand = (function () {
             await setupLocalStream(false, activeCall)
             setupEncryptionForLocalStream(activeCall)
             const codecs = await videoCodecCapabilities()
-            setupCodecPreferences(activeCall, codecs, preferH264(await localVideoCodecs(codecs), command.capabilities?.videoCodecs))
+            setupCodecPreferences(activeCall, codecs, await localVideoCodecs(codecs), command.capabilities?.videoCodecs)
 
             // enable using the same transceivers for sending media too, so total number of transceivers will be: audio, camera, screen audio, screen video
             pc.getTransceivers().forEach((elem) => (elem.direction = "sendrecv"))
@@ -1149,7 +1149,46 @@ const processCommand = (function () {
     return localCodecs.includes("h264") && !!peerCodecs?.includes("h264") && (localCodecs[0] == "h264" || peerCodecs[0] == "h264")
   }
 
-  function setupCodecPreferences(call: Call, videoCodecs: RTCRtpCodecCapability[], h264: boolean) {
+  // H.264 is sent when either device encodes it in hardware. When this device expected to, but WebRTC encodes H.264
+  // in software (the hardware encoder is busy or failed), its video is sent in VP8, which is cheaper to encode
+  // in software. The peer decrypts and decodes the frames of both codecs, as both were negotiated.
+  function sendVP8WithoutHardwareH264(call: Call, videoCodecs: RTCRtpCodecCapability[]) {
+    const vp8 = videoCodecs.find((c) => c.mimeType == "video/VP8")
+    if (!vp8) return
+    const switched = new Set<RTCRtpSender>()
+    const interval = setInterval(async () => {
+      if (activeCall != call) return clearInterval(interval)
+      for (const sender of call.connection.getSenders()) {
+        if (sender.track?.kind != "video" || switched.has(sender)) continue
+        const stats = await sender.getStats()
+        let softwareH264 = false
+        stats.forEach((s: any) => {
+          if (s.type == "outbound-rtp" && s.framesEncoded > 0 && s.powerEfficientEncoder === false) {
+            if ((stats as any).get(s.codecId)?.mimeType == "video/H264") softwareH264 = true
+          }
+        })
+        if (!softwareH264) continue
+        switched.add(sender)
+        try {
+          const params = sender.getParameters()
+          params.encodings = params.encodings.map((e) => ({...e, codec: vp8} as RTCRtpEncodingParameters))
+          await sender.setParameters(params)
+          console.log("H.264 is encoded in software, video is sent in VP8")
+        } catch (e) {
+          console.log(`switch to VP8 error: ${e}`)
+        }
+      }
+    }, 2000)
+  }
+
+  function setupCodecPreferences(
+    call: Call,
+    videoCodecs: RTCRtpCodecCapability[],
+    localCodecs: string[],
+    peerCodecs: string[] | undefined
+  ) {
+    const h264 = preferH264(localCodecs, peerCodecs)
+    if (h264 && localCodecs[0] == "h264") sendVP8WithoutHardwareH264(call, videoCodecs)
     // We assume VP8 encoding in the decode/encode stages to get the initial
     // bytes to pass as plaintext so we enforce that here.
     // VP8 is supported by all supports of webrtc.

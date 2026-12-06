@@ -2,12 +2,13 @@ const {test} = require("node:test")
 const assert = require("node:assert/strict")
 const {startCall, openPeers, sleep} = require("./harness")
 
-async function assertVideo(a, b, codec) {
+// codecA and codecB are the codecs of video received by A and B
+async function assertVideo(a, b, codecA, codecB = codecA) {
   const before = [await a.inboundVideo(), await b.inboundVideo()]
   await sleep(3000)
   const after = [await a.inboundVideo(), await b.inboundVideo()]
   for (const [i, name] of ["A", "B"].entries()) {
-    assert.equal(after[i].codec, codec, `${name} receives ${after[i].codec}`)
+    assert.equal(after[i].codec, [codecA, codecB][i], `${name} receives ${after[i].codec}`)
     assert.ok(
       after[i].framesDecoded > before[i].framesDecoded + 30,
       `${name} decoded ${before[i].framesDecoded} -> ${after[i].framesDecoded}`
@@ -25,24 +26,49 @@ async function withVideoCall(opts, run) {
 }
 
 test("video codecs", {concurrency: true}, async (t) => {
+  // The browser of the tests encodes H.264 in software: the app that expected to encode it in hardware sends VP8,
+  // and the other app sends H.264.
   await t.test("H.264 when both apps support it and one encodes it in hardware", () =>
-    withVideoCall({hardwareH264: {A: true}}, ({a, b}) => assertVideo(a, b, "video/H264"))
+    withVideoCall({hardwareH264: {A: true}}, async ({a, b}) => {
+      await sleep(2000)
+      await assertVideo(a, b, "video/H264", "video/VP8")
+    })
   )
 
   await t.test("H.264 with encryption in a worker, as on desktop", () =>
-    withVideoCall({hardwareH264: {B: true}, useWorker: true}, ({a, b}) => assertVideo(a, b, "video/H264"))
+    withVideoCall({hardwareH264: {B: true}, useWorker: true}, async ({a, b}) => {
+      await sleep(2000)
+      await assertVideo(a, b, "video/VP8", "video/H264")
+    })
+  )
+
+  await t.test("video switches to VP8 when hardware H.264 encoder is not available", () =>
+    withVideoCall({hardwareH264: {A: true}}, async ({a, b}) => {
+      const sent = (await a.inboundVideo()).sentCodec
+      assert.equal(sent, "video/H264", `A sends ${sent} at first`)
+      await sleep(2000)
+      await assertVideo(a, b, "video/H264", "video/VP8")
+      assert.ok(
+        a.consoleLog.some((l) => l.includes("video is sent in VP8")),
+        "A logged the switch"
+      )
+    })
   )
 
   await t.test("H.264 when the browser does not report codec capabilities, as some Android WebViews", () =>
-    withVideoCall({hardwareH264: {A: true}, noCodecCapabilities: {A: true, B: true}}, ({a, b}) => assertVideo(a, b, "video/H264"))
+    withVideoCall({hardwareH264: {A: true}, noCodecCapabilities: {A: true, B: true}}, async ({a, b}) => {
+      await sleep(2000)
+      await assertVideo(a, b, "video/H264", "video/VP8")
+    })
   )
 
   await t.test("H.264 frames are not decoded with another key", () =>
     withVideoCall({hardwareH264: {A: true}, wrongKey: true}, async ({a, b}) => {
       await sleep(3000)
+      const {sentCodec} = await b.inboundVideo()
+      assert.equal(sentCodec, "video/H264", `B sends ${sentCodec}`)
       for (const p of [a, b]) {
-        const {sentCodec, framesDecoded} = await p.inboundVideo()
-        assert.equal(sentCodec, "video/H264", `${p.name} sends ${sentCodec}`)
+        const {framesDecoded} = await p.inboundVideo()
         assert.equal(framesDecoded, 0, `${p.name} decoded ${framesDecoded} frames`)
       }
     })
