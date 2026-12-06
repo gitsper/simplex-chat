@@ -18,6 +18,7 @@ type WCallCommand =
   | WCToggleCamera
   | WCDescription
   | WCLayout
+  | WCStats
   | WCEndCall
 
 type WCallResponse =
@@ -28,6 +29,7 @@ type WCallResponse =
   | WRConnection
   | WRCallConnected
   | WRPeerMedia
+  | WRStats
   | WRCallEnd
   | WRCallEnded
   | WROk
@@ -45,6 +47,7 @@ type WCallCommandTag =
   | "camera"
   | "description"
   | "layout"
+  | "stats"
   | "end"
 
 type WCallResponseTag =
@@ -55,6 +58,7 @@ type WCallResponseTag =
   | "connection"
   | "connected"
   | "peerMedia"
+  | "stats"
   | "end"
   | "ended"
   | "ok"
@@ -169,6 +173,12 @@ interface WCLayout extends IWCallCommand {
   layout: LayoutType
 }
 
+// enable starts sending technical statistics of the call every second, as "stats" responses
+interface WCStats extends IWCallCommand {
+  type: "stats"
+  enable: boolean
+}
+
 interface WCPermission extends IWCallCommand {
   type: "permission"
   title: string
@@ -204,6 +214,11 @@ interface WRPeerMedia extends IWCallResponse {
   type: "peerMedia"
   source: CallMediaSource
   enabled: boolean
+}
+
+interface WRStats extends IWCallResponse {
+  type: "stats"
+  lines: string[]
 }
 
 interface WRCallEnd extends IWCallResponse {
@@ -243,6 +258,7 @@ var toggleScreenShare = async () => {}
 var localOrPeerMediaSourcesChanged = (_call: Call) => {}
 var inactiveCallMediaSourcesChanged = (_inactiveCallMediaSources: CallMediaSources) => {}
 var failedToGetPermissions = (_title: string, _description: string) => {}
+var callStatsChanged = (_lines: string[]) => {}
 
 // Global object with cryptrographic/encoding functions
 const callCrypto = callCryptoFunction()
@@ -886,6 +902,10 @@ const processCommand = (function () {
           changeLayout(command.layout)
           resp = {type: "ok"}
           break
+        case "stats":
+          enableCallStats(command.enable)
+          resp = {type: "ok"}
+          break
         case "end":
           endCall()
           resp = {type: "ok"}
@@ -907,6 +927,7 @@ const processCommand = (function () {
   }
 
   function endCall() {
+    enableCallStats(false)
     shutdownCameraAndMic()
     try {
       activeCall?.connection?.close()
@@ -915,6 +936,99 @@ const processCommand = (function () {
     }
     activeCall = undefined
     resetVideoElements()
+  }
+
+  let callStatsInterval: number | undefined
+  let lastCallStats: {pc: RTCPeerConnection; report: Map<string, any>} | undefined
+
+  function enableCallStats(enable: boolean) {
+    clearInterval(callStatsInterval)
+    callStatsInterval = enable ? window.setInterval(sendCallStats, 1000) : undefined
+    lastCallStats = undefined
+    if (!enable) callStatsChanged([])
+  }
+
+  async function sendCallStats() {
+    const pc = activeCall?.connection
+    if (!pc) return
+    const report = (await pc.getStats()) as Map<string, any>
+    if (callStatsInterval === undefined) return
+    const prev = lastCallStats?.pc === pc ? lastCallStats.report : undefined
+    lastCallStats = {pc, report}
+    const lines = callStatsLines(report, prev)
+    sendMessageToNative({resp: {type: "stats", lines}})
+    callStatsChanged(lines)
+  }
+
+  // Technical terms only, not translated: the network path with round-trip time,
+  // then sent (up arrow) and received (down arrow) audio and video with codec, resolution, frame rate, bitrate and loss.
+  function callStatsLines(report: Map<string, any>, prev?: Map<string, any>): string[] {
+    const lines: string[] = []
+    let pair: any
+    report.forEach((s) => {
+      if (s.type === "transport" && s.selectedCandidatePairId) pair = report.get(s.selectedCandidatePairId)
+    })
+    if (!pair) {
+      report.forEach((s) => {
+        if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded") pair = s
+      })
+    }
+    if (pair) {
+      const candidate = (id: string) => {
+        const c = report.get(id)
+        return c ? `${c.candidateType}/${c.relayProtocol ?? c.protocol}` : "?"
+      }
+      const rtt = pair.currentRoundTripTime === undefined ? "" : ` \u00b7 RTT ${Math.round(pair.currentRoundTripTime * 1000)} ms`
+      lines.push(`${candidate(pair.localCandidateId)} \u2194 ${candidate(pair.remoteCandidateId)}${rtt}`)
+    }
+    const main: {[key: string]: any} = {}
+    report.forEach((s) => {
+      const bytes = s.type === "outbound-rtp" ? s.bytesSent : s.type === "inbound-rtp" ? s.bytesReceived : undefined
+      const key = `${s.type}-${s.kind}`
+      if (bytes > 0 && !(main[key]?.bytes >= bytes)) main[key] = {s, bytes}
+    })
+    for (const kind of ["audio", "video"]) {
+      const out = main[`outbound-rtp-${kind}`]?.s
+      if (out)
+        lines.push(`${kind} ${codec(out)} \u2191 ${videoFormat(out)}${kbps(out, "bytesSent", "retransmittedBytesSent")}${limitation(out)}`)
+      const inb = main[`inbound-rtp-${kind}`]?.s
+      if (inb) {
+        const jitter = kind === "audio" && inb.jitter !== undefined ? ` \u00b7 jitter ${Math.round(inb.jitter * 1000)} ms` : ""
+        const freezes = inb.freezeCount ? ` \u00b7 freezes ${inb.freezeCount}` : ""
+        lines.push(
+          `${kind} ${codec(inb)} \u2193 ${videoFormat(inb)}${kbps(inb, "bytesReceived", "retransmittedBytesReceived")}${loss(
+            inb
+          )}${jitter}${freezes}`
+        )
+      }
+    }
+    return lines
+
+    function codec(s: any): string {
+      const mimeType: string | undefined = report.get(s.codecId)?.mimeType
+      return mimeType?.replace(/^(audio|video)\//, "") ?? "?"
+    }
+    function videoFormat(s: any): string {
+      if (s.kind !== "video" || !s.frameWidth) return ""
+      return `${s.frameWidth}x${s.frameHeight} ${Math.round(s.framesPerSecond ?? 0)} fps \u00b7 `
+    }
+    function kbps(s: any, bytes: string, retransmitted: string): string {
+      const p = prev?.get(s.id)
+      if (!p) return "\u2026 kbps"
+      const media = (r: any) => r[bytes] - (r[retransmitted] ?? 0)
+      return `${Math.round(((media(s) - media(p)) * 8) / (s.timestamp - p.timestamp))} kbps`
+    }
+    function loss(s: any): string {
+      const p = prev?.get(s.id)
+      if (!p) return ""
+      const lost = s.packetsLost - p.packetsLost
+      const total = lost + s.packetsReceived - p.packetsReceived
+      return total > 0 ? ` \u00b7 loss ${((100 * Math.max(0, lost)) / total).toFixed(1)}%` : ""
+    }
+    function limitation(s: any): string {
+      const reason = s.qualityLimitationReason
+      return reason && reason !== "none" ? ` \u00b7 ${reason}` : ""
+    }
   }
 
   function addIceCandidates(conn: RTCPeerConnection, iceCandidates: RTCIceCandidateInit[]) {
