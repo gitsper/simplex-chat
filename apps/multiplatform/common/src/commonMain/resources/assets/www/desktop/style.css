@@ -215,6 +215,25 @@ body {
   top: 2px;
 }
 
+#call-stats {
+  font-size: 12px;
+  white-space: nowrap;
+  width: max-content;
+  background-color: rgba(0, 0, 0, 0.6);
+  border-radius: 6px;
+  padding: 4px 6px;
+}
+
+#call-stats:empty {
+  display: none;
+}
+
+#info-block.audio #call-stats {
+  position: relative;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
 #audio-call-icon {
   position: absolute;
   display: none;

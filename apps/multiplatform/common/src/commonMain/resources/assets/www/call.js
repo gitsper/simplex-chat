@@ -32,6 +32,7 @@ var toggleScreenShare = async () => { };
 var localOrPeerMediaSourcesChanged = (_call) => { };
 var inactiveCallMediaSourcesChanged = (_inactiveCallMediaSources) => { };
 var failedToGetPermissions = (_title, _description) => { };
+var callStatsChanged = (_lines) => { };
 // Global object with cryptrographic/encoding functions
 const callCrypto = callCryptoFunction();
 var TransformOperation;
@@ -611,6 +612,10 @@ const processCommand = (function () {
                     changeLayout(command.layout);
                     resp = { type: "ok" };
                     break;
+                case "stats":
+                    enableCallStats(command.enable);
+                    resp = { type: "ok" };
+                    break;
                 case "end":
                     endCall();
                     resp = { type: "ok" };
@@ -633,6 +638,7 @@ const processCommand = (function () {
     }
     function endCall() {
         var _a;
+        enableCallStats(false);
         shutdownCameraAndMic();
         try {
             (_a = activeCall === null || activeCall === void 0 ? void 0 : activeCall.connection) === null || _a === void 0 ? void 0 : _a.close();
@@ -642,6 +648,104 @@ const processCommand = (function () {
         }
         activeCall = undefined;
         resetVideoElements();
+    }
+    let callStatsInterval;
+    let lastCallStats;
+    function enableCallStats(enable) {
+        clearInterval(callStatsInterval);
+        callStatsInterval = enable ? window.setInterval(sendCallStats, 1000) : undefined;
+        lastCallStats = undefined;
+        if (!enable)
+            callStatsChanged([]);
+    }
+    async function sendCallStats() {
+        const pc = activeCall === null || activeCall === void 0 ? void 0 : activeCall.connection;
+        if (!pc)
+            return;
+        const report = (await pc.getStats());
+        if (callStatsInterval === undefined)
+            return;
+        const prev = (lastCallStats === null || lastCallStats === void 0 ? void 0 : lastCallStats.pc) === pc ? lastCallStats.report : undefined;
+        lastCallStats = { pc, report };
+        const lines = callStatsLines(report, prev);
+        sendMessageToNative({ resp: { type: "stats", lines } });
+        callStatsChanged(lines);
+    }
+    // Technical terms only, not translated: the network path with round-trip time,
+    // then sent (up arrow) and received (down arrow) audio and video with codec, resolution, frame rate, bitrate and loss.
+    function callStatsLines(report, prev) {
+        var _a, _b;
+        const lines = [];
+        let pair;
+        report.forEach((s) => {
+            if (s.type === "transport" && s.selectedCandidatePairId)
+                pair = report.get(s.selectedCandidatePairId);
+        });
+        if (!pair) {
+            report.forEach((s) => {
+                if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded")
+                    pair = s;
+            });
+        }
+        if (pair) {
+            const candidate = (id) => {
+                var _a;
+                const c = report.get(id);
+                return c ? `${c.candidateType}/${(_a = c.relayProtocol) !== null && _a !== void 0 ? _a : c.protocol}` : "?";
+            };
+            const rtt = pair.currentRoundTripTime === undefined ? "" : ` \u00b7 RTT ${Math.round(pair.currentRoundTripTime * 1000)} ms`;
+            lines.push(`${candidate(pair.localCandidateId)} \u2194 ${candidate(pair.remoteCandidateId)}${rtt}`);
+        }
+        const main = {};
+        report.forEach((s) => {
+            var _a;
+            const bytes = s.type === "outbound-rtp" ? s.bytesSent : s.type === "inbound-rtp" ? s.bytesReceived : undefined;
+            const key = `${s.type}-${s.kind}`;
+            if (bytes > 0 && !(((_a = main[key]) === null || _a === void 0 ? void 0 : _a.bytes) >= bytes))
+                main[key] = { s, bytes };
+        });
+        for (const kind of ["audio", "video"]) {
+            const out = (_a = main[`outbound-rtp-${kind}`]) === null || _a === void 0 ? void 0 : _a.s;
+            if (out)
+                lines.push(`${kind} ${codec(out)} \u2191 ${videoFormat(out)}${kbps(out, "bytesSent", "retransmittedBytesSent")}${limitation(out)}`);
+            const inb = (_b = main[`inbound-rtp-${kind}`]) === null || _b === void 0 ? void 0 : _b.s;
+            if (inb) {
+                const jitter = kind === "audio" && inb.jitter !== undefined ? ` \u00b7 jitter ${Math.round(inb.jitter * 1000)} ms` : "";
+                const freezes = inb.freezeCount ? ` \u00b7 freezes ${inb.freezeCount}` : "";
+                lines.push(`${kind} ${codec(inb)} \u2193 ${videoFormat(inb)}${kbps(inb, "bytesReceived", "retransmittedBytesReceived")}${loss(inb)}${jitter}${freezes}`);
+            }
+        }
+        return lines;
+        function codec(s) {
+            var _a, _b;
+            const mimeType = (_a = report.get(s.codecId)) === null || _a === void 0 ? void 0 : _a.mimeType;
+            return (_b = mimeType === null || mimeType === void 0 ? void 0 : mimeType.replace(/^(audio|video)\//, "")) !== null && _b !== void 0 ? _b : "?";
+        }
+        function videoFormat(s) {
+            var _a;
+            if (s.kind !== "video" || !s.frameWidth)
+                return "";
+            return `${s.frameWidth}x${s.frameHeight} ${Math.round((_a = s.framesPerSecond) !== null && _a !== void 0 ? _a : 0)} fps \u00b7 `;
+        }
+        function kbps(s, bytes, retransmitted) {
+            const p = prev === null || prev === void 0 ? void 0 : prev.get(s.id);
+            if (!p)
+                return "\u2026 kbps";
+            const media = (r) => { var _a; return r[bytes] - ((_a = r[retransmitted]) !== null && _a !== void 0 ? _a : 0); };
+            return `${Math.round(((media(s) - media(p)) * 8) / (s.timestamp - p.timestamp))} kbps`;
+        }
+        function loss(s) {
+            const p = prev === null || prev === void 0 ? void 0 : prev.get(s.id);
+            if (!p)
+                return "";
+            const lost = s.packetsLost - p.packetsLost;
+            const total = lost + s.packetsReceived - p.packetsReceived;
+            return total > 0 ? ` \u00b7 loss ${((100 * Math.max(0, lost)) / total).toFixed(1)}%` : "";
+        }
+        function limitation(s) {
+            const reason = s.qualityLimitationReason;
+            return reason && reason !== "none" ? ` \u00b7 ${reason}` : "";
+        }
     }
     function addIceCandidates(conn, iceCandidates) {
         for (const c of iceCandidates) {

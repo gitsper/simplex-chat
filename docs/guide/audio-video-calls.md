@@ -73,6 +73,13 @@ at the top of the app to return to the call.
 On desktop, the call opens in a tab of your default web browser. Closing the tab
 ends the call.
 
+With [Developer tools](./app-settings.md#developer-tools) enabled, Android and
+desktop apps show the technical statistics of the call: the network path
+(direct, or via a relay server, and its protocol) with the round-trip time, then
+the sent (↑) and received (↓) audio and video with codec, resolution, frame rate,
+bitrate and packet loss. On Android, tap the call status to show or hide them; on
+desktop, they are shown under the call status, and clicking it hides or shows them.
+
 ## Advanced call settings
 
 ### WebRTC ICE servers
