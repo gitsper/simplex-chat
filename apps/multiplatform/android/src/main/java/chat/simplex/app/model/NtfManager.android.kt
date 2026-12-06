@@ -9,9 +9,12 @@ import android.graphics.BitmapFactory
 import android.hardware.display.DisplayManager
 import android.media.AudioAttributes
 import android.net.Uri
+import android.os.Build
 import android.view.Display
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.core.app.*
+import androidx.core.app.Person
+import androidx.core.graphics.drawable.IconCompat
 import chat.simplex.app.*
 import chat.simplex.app.TAG
 import chat.simplex.app.views.call.CallActivity
@@ -172,6 +175,11 @@ object NtfManager {
     val image = invitation.contact.image
     val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
     val screenOff = displayManager.displays.all { it.state != Display.STATE_ON }
+    val acceptPendingIntent = chatPendingIntent(AcceptCallAction, invitation.user.userId, contactId)
+    val rejectPendingIntent = chatPendingIntent(RejectCallAction, invitation.user.userId, contactId, true)
+    // Telecom lets the app use the microphone in background in a call only while it has a call-style notification,
+    // as when the call is answered with a headset (CallTelecom.kt)
+    var callStyle = false
     var ntfBuilder =
       if ((keyguardManager.isKeyguardLocked || screenOff) && appPreferences.callOnLockScreen.get() != CallOnLockScreen.DISABLE) {
         val fullScreenIntent = Intent(context, CallActivity::class.java)
@@ -181,10 +189,15 @@ object NtfManager {
       } else {
         val soundUri = Uri.parse(ContentResolver.SCHEME_ANDROID_RESOURCE + "://" + context.packageName + "/raw/ring_once")
         val fullScreenPendingIntent = PendingIntent.getActivity(context, 0, Intent(), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        callStyle = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
         NotificationCompat.Builder(context, CallChannel)
           .setContentIntent(chatPendingIntent(OpenChatAction, invitation.user.userId, invitation.contact.id))
-          .addAction(R.drawable.ntf_icon, generalGetString(MR.strings.accept), chatPendingIntent(AcceptCallAction, invitation.user.userId, contactId))
-          .addAction(R.drawable.ntf_icon, generalGetString(MR.strings.reject), chatPendingIntent(RejectCallAction, invitation.user.userId, contactId, true))
+          .apply {
+            if (!callStyle) {
+              addAction(R.drawable.ntf_icon, generalGetString(MR.strings.accept), acceptPendingIntent)
+              addAction(R.drawable.ntf_icon, generalGetString(MR.strings.reject), rejectPendingIntent)
+            }
+          }
           .setFullScreenIntent(fullScreenPendingIntent, true)
           .setSound(soundUri)
       }
@@ -214,6 +227,10 @@ object NtfManager {
       .setLargeIcon(largeIcon)
       .setColor(0x88FFFF)
       .setAutoCancel(true)
+    if (callStyle) {
+      val caller = Person.Builder().setName(title).setIcon(IconCompat.createWithBitmap(largeIcon)).build()
+      ntfBuilder = ntfBuilder.setStyle(NotificationCompat.CallStyle.forIncomingCall(caller, rejectPendingIntent, acceptPendingIntent))
+    }
     val notification = ntfBuilder.build()
     // This makes notification sound and vibration repeat endlessly
     notification.flags = notification.flags or NotificationCompat.FLAG_INSISTENT
