@@ -102,6 +102,8 @@ interface IWCallResponse {
 interface WCCapabilities extends IWCallCommand {
   type: "capabilities"
   media: CallMediaType
+  iceServers?: RTCIceServer[]
+  relay?: boolean
 }
 
 interface WCStartCall extends IWCallCommand {
@@ -309,6 +311,8 @@ let inactiveCallMediaSources: CallMediaSources = {
 }
 let activeCall: Call | undefined
 let notConnectedCall: NotConnectedCall | undefined
+// The caller's connection, created while the contact's phone rings, so that ICE candidates are gathered before the offer arrives
+let prewarmedConnection: {connection: RTCPeerConnection; config: string} | undefined
 let answerTimeout = 30_000
 let reconnectTimeout = 30_000
 let iceRestartInterval = 10_000
@@ -431,18 +435,45 @@ const processCommand = (function () {
     })
   }
 
-  async function initializeCall(config: CallConfig, mediaType: CallMediaType, aesKey?: string, canReconnect?: boolean): Promise<Call> {
-    let pc: RTCPeerConnection
+  function createPeerConnection(config: CallConfig): RTCPeerConnection {
     try {
-      pc = new RTCPeerConnection(config.peerConnectionConfig)
+      return new RTCPeerConnection(config.peerConnectionConfig)
     } catch (e) {
       console.log("Error while constructing RTCPeerConnection, will try without 'stuns' specified: " + e)
       const withoutStuns = config.peerConnectionConfig.iceServers?.filter((elem) =>
         typeof elem.urls === "string" ? !elem.urls.startsWith("stuns:") : !elem.urls.some((url) => url.startsWith("stuns:"))
       )
       config.peerConnectionConfig.iceServers = withoutStuns
-      pc = new RTCPeerConnection(config.peerConnectionConfig)
+      return new RTCPeerConnection(config.peerConnectionConfig)
     }
+  }
+
+  // The candidates pool makes the connection gather candidates when it is created.
+  // On the side that sends ICE restart offers the pool breaks a restart while the call is still connected,
+  // the caller only answers them.
+  function prewarmConnection(config: CallConfig) {
+    closePrewarmedConnection()
+    const key = JSON.stringify(config.peerConnectionConfig)
+    const connection = createPeerConnection({...config, peerConnectionConfig: {...config.peerConnectionConfig, iceCandidatePoolSize: 1}})
+    prewarmedConnection = {connection, config: key}
+  }
+
+  // Returns the prewarmed connection when it was created with the same configuration, otherwise closes it
+  function takePrewarmedConnection(config: CallConfig): RTCPeerConnection | undefined {
+    const prewarmed = prewarmedConnection
+    prewarmedConnection = undefined
+    if (prewarmed?.config === JSON.stringify(config.peerConnectionConfig)) return prewarmed.connection
+    prewarmed?.connection.close()
+    return undefined
+  }
+
+  function closePrewarmedConnection() {
+    prewarmedConnection?.connection.close()
+    prewarmedConnection = undefined
+  }
+
+  async function initializeCall(config: CallConfig, mediaType: CallMediaType, aesKey?: string, canReconnect?: boolean): Promise<Call> {
+    const pc = takePrewarmedConnection(config) ?? createPeerConnection(config)
     const remoteStream = new MediaStream()
     const remoteScreenStream = new MediaStream()
     const localCamera = notConnectedCall?.localCamera ?? VideoCamera.User
@@ -688,6 +719,11 @@ const processCommand = (function () {
             layout: LayoutType.Default,
           }
           const encryption = supportsInsertableStreams(useWorker)
+          try {
+            prewarmConnection(getCallConfig(encryption, command.iceServers, command.relay))
+          } catch (e) {
+            console.log("Error while prewarming RTCPeerConnection", e)
+          }
           resp = {type: "capabilities", capabilities: {encryption}}
           break
         case "start": {
@@ -907,6 +943,7 @@ const processCommand = (function () {
   }
 
   function endCall() {
+    closePrewarmedConnection()
     shutdownCameraAndMic()
     try {
       activeCall?.connection?.close()
@@ -1522,6 +1559,7 @@ const processCommand = (function () {
 
   // Call on any path that abandons notConnectedCall, otherwise its preview camera/mic tracks stay live.
   function stopNotConnectedCall() {
+    closePrewarmedConnection()
     if (notConnectedCall) {
       notConnectedCall.localStream.getTracks().forEach((track) => track.stop())
       notConnectedCall = undefined
