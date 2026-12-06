@@ -79,31 +79,37 @@ class Relay {
   }
 }
 
+// paths: the number of relays, each advertised as a separate candidate, for one candidate of each ICE generation
 class Network {
-  constructor() {
+  constructor(paths = 1) {
     this.down = false
     this.relays = []
+    this.paths = paths
   }
 
-  // Returns the rewritten candidate, or undefined if the candidate cannot be relayed.
+  // Returns the rewritten candidates, none if the candidate cannot be relayed.
   async route(side, candidate) {
     const [, component, protocol, , ip, port, , type] = candidate.candidate.split(" ")
-    if (protocol.toLowerCase() !== "udp" || type !== "host" || ip.includes(":") || component !== "1") return
+    if (protocol.toLowerCase() !== "udp" || type !== "host" || ip.includes(":") || component !== "1") return []
     const ufrag = candidate.usernameFragment
-    if (this.relays.some((r) => r.ufrag[side] === ufrag)) return
-    let relay = this.relays.find((r) => !r.dead && r.ufrag[side] === undefined)
-    if (!relay) {
-      relay = new Relay(this, ip)
-      await relay.open()
-      this.relays.push(relay)
+    if (this.relays.some((r) => r.ufrag[side] === ufrag)) return []
+    const routed = []
+    for (let path = 0; path < this.paths; path++) {
+      let relay = this.relays.find((r) => !r.dead && r.ufrag[side] === undefined)
+      if (!relay) {
+        relay = new Relay(this, ip)
+        await relay.open()
+        this.relays.push(relay)
+      }
+      relay.ufrag[side] = ufrag
+      relay.real[side] = {address: ip, port: +port}
+      log(`relay ${this.relays.indexOf(relay)}: ${side} ${ip}:${port} -> ${relay.ip}:${relay.port(side)}`)
+      const parts = candidate.candidate.split(" ")
+      parts[4] = relay.ip
+      parts[5] = String(relay.port(side))
+      routed.push({...candidate, candidate: parts.join(" ")})
     }
-    relay.ufrag[side] = ufrag
-    relay.real[side] = {address: ip, port: +port}
-    log(`relay ${this.relays.indexOf(relay)}: ${side} ${ip}:${port} -> ${relay.ip}:${relay.port(side)}`)
-    const parts = candidate.candidate.split(" ")
-    parts[4] = relay.ip
-    parts[5] = String(relay.port(side))
-    return {...candidate, candidate: parts.join(" ")}
+    return routed
   }
 
   // Takes and returns compressed session description and candidates, as in signaling messages
@@ -112,8 +118,7 @@ class Network {
     if (session && decode(session).sdp.includes("a=candidate:")) throw new Error(`${side}: SDP has ICE candidates`)
     const routed = []
     for (const c of decode(iceCandidates)) {
-      const r = c?.candidate && (await this.route(side, c))
-      if (r) routed.push(r)
+      if (c?.candidate) routed.push(...(await this.route(side, c)))
     }
     return {session, iceCandidates: encode(routed)}
   }
@@ -157,6 +162,20 @@ class Peer {
 
   connectionStates() {
     return this.messages.filter((m) => m.resp.type === "connection").map((m) => m.resp.state.connectionState)
+  }
+
+  connectedPairs() {
+    return this.messages.filter((m) => m.resp.type === "connected").map((m) => m.resp.connectionInfo.iceCandidatePair.id)
+  }
+
+  selectedPair() {
+    return this.page.evaluate(async () => {
+      let id
+      ;(await activeCall.connection.getStats()).forEach((s) => {
+        if (s.type === "transport") id = s.selectedCandidatePairId
+      })
+      return id
+    })
   }
 
   sessionsSent() {
@@ -244,7 +263,7 @@ class Signaling {
 }
 
 // useWorker encrypts media in a worker with RTCRtpScriptTransform, as the desktop app does
-async function openPeers({useWorker = false} = {}) {
+async function openPeers({useWorker = false, paths = 1} = {}) {
   const server = await servePage()
   const url = `http://localhost:${server.address().port}/android/call.html`
   const browser = await chromium.launch({
@@ -266,7 +285,7 @@ async function openPeers({useWorker = false} = {}) {
   // A sends the call invitation and B accepts it, so B sends the WebRTC offer, as "start" command in the apps
   const a = await newPeer("A")
   const b = await newPeer("B")
-  const network = new Network()
+  const network = new Network(paths)
   const signaling = new Signaling(network)
   const close = async () => {
     signaling.closed = true
@@ -278,8 +297,8 @@ async function openPeers({useWorker = false} = {}) {
 }
 
 // The test relays signaling between the peers directly, as the apps and the chat core would do.
-async function startCall({media = "audio", canReconnect = true} = {}) {
-  const peers = await openPeers()
+async function startCall({media = "audio", canReconnect = true, paths = 1} = {}) {
+  const peers = await openPeers({paths})
   const {a, b, network, signaling, close} = peers
   const relayIce = (from, to) => async (resp) => {
     if (resp.type !== "ice") return
