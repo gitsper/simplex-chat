@@ -56,7 +56,9 @@ let notConnectedCall;
 let answerTimeout = 30000;
 let reconnectTimeout = 30000;
 let iceRestartInterval = 10000;
-var useWorker = false;
+let workerStartTimeout = 2000;
+// Android WebView encrypts frames in the worker only with RTCRtpScriptTransform, as the worker with encoded streams crashed it
+var useWorker = "RTCRtpScriptTransform" in window;
 var isDesktop = false;
 var localizedState = "";
 var localizedDescription = "";
@@ -669,9 +671,17 @@ const processCommand = (function () {
                 call.key = await callCrypto.decodeAesKey(call.aesKey);
             if (useWorker && !call.worker) {
                 const workerCode = `const callCrypto = (${callCryptoFunction.toString()})(); (${workerFunction.toString()})()`;
-                call.worker = new Worker(URL.createObjectURL(new Blob([workerCode], { type: "text/javascript" })));
-                call.worker.onerror = ({ error, filename, lineno, message }) => console.log({ error, filename, lineno, message });
+                const worker = new Worker(URL.createObjectURL(new Blob([workerCode], { type: "text/javascript" })));
+                worker.onerror = ({ error, filename, lineno, message }) => console.log({ error, filename, lineno, message });
                 // call.worker.onmessage = ({data}) => console.log(JSON.stringify({message: data}))
+                // A worker that did not start would stop all media, so frames are encrypted in this page instead, when it can
+                if ((await workerStarted(worker)) || !supportsEncodedStreams()) {
+                    call.worker = worker;
+                }
+                else {
+                    console.log("worker did not start, encryption without worker");
+                    worker.terminate();
+                }
             }
         }
     }
@@ -1204,8 +1214,24 @@ const processCommand = (function () {
         };
     }
     function supportsInsertableStreams(useWorker) {
-        return (("createEncodedStreams" in RTCRtpSender.prototype && "createEncodedStreams" in RTCRtpReceiver.prototype) ||
-            (!!useWorker && "RTCRtpScriptTransform" in window));
+        return supportsEncodedStreams() || (!!useWorker && "RTCRtpScriptTransform" in window);
+    }
+    function supportsEncodedStreams() {
+        return "createEncodedStreams" in RTCRtpSender.prototype && "createEncodedStreams" in RTCRtpReceiver.prototype;
+    }
+    function workerStarted(worker) {
+        return new Promise((resolve) => {
+            const timeout = setTimeout(() => resolve(false), workerStartTimeout);
+            const listener = ({ data }) => {
+                if (data === null || data === void 0 ? void 0 : data.started) {
+                    clearTimeout(timeout);
+                    worker.removeEventListener("message", listener);
+                    resolve(true);
+                }
+            };
+            worker.addEventListener("message", listener);
+            worker.addEventListener("error", () => resolve(false));
+        });
     }
     function shutdownCameraAndMic() {
         if (activeCall) {
@@ -1566,7 +1592,6 @@ function callCryptoFunction() {
     };
 }
 // If the worker is used for decryption, this function code (as string) is used to load the worker via Blob
-// We have to use worker optionally, as it crashes in Android web view, regardless of how it is loaded
 function workerFunction() {
     // encryption with createEncodedStreams support
     self.addEventListener("message", async ({ data }) => {
@@ -1586,6 +1611,7 @@ function workerFunction() {
             }
         });
     }
+    self.postMessage({ started: true });
     async function setupTransform({ operation, aesKey, readable, writable }) {
         const key = await callCrypto.decodeAesKey(aesKey);
         const transform = callCrypto.transformFrame[operation](key);
