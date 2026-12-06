@@ -213,6 +213,7 @@ const processCommand = (function () {
         let reconnectingTimeout;
         let iceRestartTimeout;
         let wasConnected = false;
+        let connectionInfoPairId;
         if (pc.connectionState) {
             pc.addEventListener("connectionstatechange", connectionStateChange);
         }
@@ -280,25 +281,39 @@ const processCommand = (function () {
             else if (state == "connected") {
                 clearConnectionTimeout();
                 clearReconnecting();
+                if (!wasConnected)
+                    watchSelectedCandidatePair();
                 wasConnected = true;
-                const stats = (await pc.getStats());
-                for (const stat of stats.values()) {
-                    const { type, state } = stat;
-                    if (type === "candidate-pair" && state === "succeeded") {
-                        const iceCandidatePair = stat;
-                        const resp = {
-                            type: "connected",
-                            connectionInfo: {
-                                iceCandidatePair,
-                                localCandidate: stats.get(iceCandidatePair.localCandidateId),
-                                remoteCandidate: stats.get(iceCandidatePair.remoteCandidateId),
-                            },
-                        };
-                        setTimeout(() => sendMessageToNative({ resp }), 500);
-                        break;
-                    }
-                }
+                setTimeout(() => sendConnectionInfo(true), 500);
             }
+        }
+        // The connection type shown in the apps follows the candidate pair in use, which can change while connected.
+        // Stats can still have the previous pair when the event is sent.
+        function watchSelectedCandidatePair() {
+            var _a, _b;
+            const iceTransport = (_b = (_a = pc.getSenders().find((s) => s.transport)) === null || _a === void 0 ? void 0 : _a.transport) === null || _b === void 0 ? void 0 : _b.iceTransport;
+            iceTransport === null || iceTransport === void 0 ? void 0 : iceTransport.addEventListener("selectedcandidatepairchange", () => setTimeout(() => sendConnectionInfo(false), 500));
+        }
+        async function sendConnectionInfo(always) {
+            const connected = pc.connectionState
+                ? pc.connectionState == "connected"
+                : pc.iceConnectionState == "connected" || pc.iceConnectionState == "completed";
+            if (!connected)
+                return;
+            const stats = (await pc.getStats());
+            const iceCandidatePair = selectedCandidatePair(stats);
+            if (!iceCandidatePair || (!always && iceCandidatePair.id == connectionInfoPairId))
+                return;
+            connectionInfoPairId = iceCandidatePair.id;
+            const resp = {
+                type: "connected",
+                connectionInfo: {
+                    iceCandidatePair,
+                    localCandidate: stats.get(iceCandidatePair.localCandidateId),
+                    remoteCandidate: stats.get(iceCandidatePair.remoteCandidateId),
+                },
+            };
+            sendMessageToNative({ resp });
         }
         function clearConnectionTimeout() {
             if (connectionTimeout) {
@@ -353,6 +368,19 @@ const processCommand = (function () {
                 throw new Error(`unexpected ICE restart ${desc.type} in ${pc.signalingState} state`);
             }
         }
+    }
+    // The pair in use is in transport stats, or marked as selected in Firefox
+    function selectedCandidatePair(stats) {
+        let succeeded;
+        for (const stat of stats.values()) {
+            if (stat.type == "transport" && stat.selectedCandidatePairId)
+                return stats.get(stat.selectedCandidatePairId);
+            if (stat.type == "candidate-pair" && stat.selected)
+                return stat;
+            if (stat.type == "candidate-pair" && stat.state == "succeeded")
+                succeeded !== null && succeeded !== void 0 ? succeeded : (succeeded = stat);
+        }
+        return succeeded;
     }
     function serialize(x) {
         return LZString.compressToBase64(JSON.stringify(x));
