@@ -102,6 +102,20 @@ test("call reconnection", {concurrency: true}, async (t) => {
       })
     )
 
+  await t.test("restarts ICE at once when the network changes", () =>
+    withCall({}, async ({a, b, network}) => {
+      await assertMediaFlows(a, b)
+      const from = b.messages.length
+      network.changePath()
+      // A did not send the WebRTC offer, so it does not restart ICE
+      assert.equal((await a.command({type: "network"})).resp.type, "ok")
+      assert.equal((await b.command({type: "network"})).resp.type, "ok")
+      await b.waitFor((m) => b.messages.indexOf(m) >= from && m.resp.type === "ice" && m.resp.session, 1000, "ICE restart")
+      await assertMediaFlows(a, b)
+      assert.equal(a.sessionsSent(), b.sessionsSent(), "A sent ICE restart offers")
+    })
+  )
+
   await t.test("ends the call when reconnection times out", () =>
     withCall({}, async ({a, b, network}) => {
       await Promise.all([a.setTimeouts({reconnectTimeout: 5000}), b.setTimeouts({reconnectTimeout: 5000})])
