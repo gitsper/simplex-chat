@@ -13,10 +13,12 @@ import SimpleXChat
 final class WebRTCClient: NSObject, RTCVideoViewDelegate, RTCFrameEncryptorDelegate, RTCFrameDecryptorDelegate {
     private static let factory: RTCPeerConnectionFactory = {
         RTCInitializeSSL()
-        return RTCPeerConnectionFactory(encoderFactory: VP8EncoderFactory(), decoderFactory: VP8DecoderFactory())
+        return RTCPeerConnectionFactory(encoderFactory: VideoEncoderFactory(), decoderFactory: VideoDecoderFactory())
     }()
     private static let ivTagBytes: Int = 28
     private static let enableEncryption: Bool = true
+    // H.264 is encoded in hardware (VideoToolbox), so it is listed first
+    private static let videoCodecs = ["h264", "vp8"]
     private static let reconnectTimeout: UInt64 = 30_000_000_000
     private static let iceRestartInterval: UInt64 = 10_000_000_000
     private var chat_ctrl = getChatCtrl()
@@ -185,27 +187,28 @@ final class WebRTCClient: NSObject, RTCVideoViewDelegate, RTCFrameEncryptorDeleg
             ? createVideoTrackAndStartCapture(.front)
             : nil
             notConnectedCall = NotConnectedCall(audioTrack: createAudioTrack(), localCameraAndTrack: localCameraAndTrack, device: .front)
-            resp = .capabilities(capabilities: CallCapabilities(encryption: WebRTCClient.enableEncryption))
-        case let .start(media: media, aesKey, iceServers, relay): // incoming
+            resp = .capabilities(capabilities: CallCapabilities(encryption: WebRTCClient.enableEncryption, videoCodecs: WebRTCClient.videoCodecs))
+        case let .start(media: media, aesKey, iceServers, relay, capabilities): // incoming
             logger.debug("starting incoming call - create webrtc session")
             if activeCall != nil { endCall() }
             let encryption = WebRTCClient.enableEncryption
             let call = initializeCall(iceServers?.toWebRTCIceServers(), media, encryption ? aesKey : nil, relay)
             activeCall = call
             setupLocalTracks(true, call)
+            setupCodecPreferences(call, h264: preferH264(capabilities?.videoCodecs))
             let (offer, error) = await call.connection.offer()
             if let offer = offer {
                 setupEncryptionForLocalTracks(call)
                 resp = .offer(
                     offer: compressToBase64(input: encodeJSON(CustomRTCSessionDescription(type: offer.type.toSdpType(), sdp: offer.sdp))),
                     iceCandidates: compressToBase64(input: encodeJSON(await self.getInitialIceCandidates())),
-                    capabilities: CallCapabilities(encryption: encryption)
+                    capabilities: CallCapabilities(encryption: encryption, videoCodecs: WebRTCClient.videoCodecs)
                 )
                 self.waitForMoreIceCandidates()
             } else {
                 resp = .error(message: "offer error: \(error?.localizedDescription ?? "unknown error")")
             }
-        case let .offer(offer, iceCandidates, media, aesKey, iceServers, relay): // outgoing
+        case let .offer(offer, iceCandidates, media, aesKey, iceServers, relay, capabilities): // outgoing
             if activeCall != nil {
                 resp = .error(message: "accept: call already started")
             } else if !WebRTCClient.enableEncryption && aesKey != nil {
@@ -219,6 +222,7 @@ final class WebRTCClient: NSObject, RTCVideoViewDelegate, RTCFrameEncryptorDeleg
                     if (try? await pc.setRemoteDescription(RTCSessionDescription(type: type.toWebRTCSdpType(), sdp: sdp))) != nil {
                         setupLocalTracks(false, call)
                         setupEncryptionForLocalTracks(call)
+                        setupCodecPreferences(call, h264: preferH264(capabilities?.videoCodecs))
                         pc.transceivers.forEach { transceiver in
                             transceiver.setDirection(.sendRecv, error: nil)
                         }
@@ -615,6 +619,29 @@ final class WebRTCClient: NSObject, RTCVideoViewDelegate, RTCFrameEncryptorDeleg
         }
     }
 
+    // Both apps make the same choice, as in call.js: H.264 when both support it and either encodes it in hardware.
+    // A peer without the list (an older version) supports only VP8.
+    private func preferH264(_ peerCodecs: [String]?) -> Bool {
+        let localCodecs = WebRTCClient.videoCodecs
+        return localCodecs.contains("h264") && (peerCodecs?.contains("h264") ?? false) && (localCodecs.first == "h264" || peerCodecs?.first == "h264")
+    }
+
+    // VP8 is the first codec of the factories, as older versions of the apps send and receive VP8 only
+    func setupCodecPreferences(_ call: Call, h264: Bool) {
+        guard h264 else { return }
+        let isH264 = { (c: RTCRtpCodecCapability) in c.name == kRTCVideoCodecH264Name && c.parameters["packetization-mode"] == "1" }
+        let codecs = WebRTCClient.factory.rtpReceiverCapabilities(forKind: kRTCMediaStreamTrackKindVideo).codecs
+        let preferred = codecs.filter(isH264) + codecs.filter { !isH264($0) }
+        for transceiver in call.connection.transceivers where transceiver.mediaType == .video {
+            do {
+                // the variant with error, imported as throwing; the variant without it is deprecated
+                try transceiver.setCodecPreferences(preferred, error: ())
+            } catch {
+                logger.error("setCodecPreferences error: \(error.localizedDescription)")
+            }
+        }
+    }
+
     // Should be called after local description set
     // Spec: spec/services/calls.md#setupEncryptionForLocalTracks
     func setupEncryptionForLocalTracks(_ call: Call) {
@@ -625,6 +652,14 @@ final class WebRTCClient: NSObject, RTCVideoViewDelegate, RTCFrameEncryptorDeleg
 
     func frameDecryptor(_ decryptor: RTCFrameDecryptor, mediaType: RTCRtpMediaType, withFrame encrypted: Data) -> Data? {
         guard encrypted.count > 0 else { return nil }
+        if mediaType == .video && H264Frame.isH264(encrypted) {
+            guard var key: [CChar] = activeCall?.aesKey?.cString(using: .utf8) else { return nil }
+            return H264Frame.decrypt([UInt8](encrypted), ivTagBytes: WebRTCClient.ivTagBytes) { buf in
+                buf.withUnsafeMutableBytes { b in
+                    checkCrypto("decrypt", chat_decrypt_media(&key, b.baseAddress?.assumingMemoryBound(to: CChar.self), Int32(b.count)))
+                }
+            }.map { Data($0) }
+        }
         let isKeyFrame = encrypted[0] & 1 == 0
         let clearTextBytesSize = mediaType.rawValue == 0 ? 1 : isKeyFrame ? 10 : 3
         guard encrypted.count >= clearTextBytesSize + WebRTCClient.ivTagBytes else { return nil }
@@ -643,6 +678,14 @@ final class WebRTCClient: NSObject, RTCVideoViewDelegate, RTCFrameEncryptorDeleg
 
     func frameEncryptor(_ encryptor: RTCFrameEncryptor, mediaType: RTCRtpMediaType, withFrame unencrypted: Data) -> Data? {
         guard unencrypted.count > 0 else { return nil }
+        if mediaType == .video && H264Frame.isH264(unencrypted) {
+            guard var key: [CChar] = activeCall?.aesKey?.cString(using: .utf8) else { return nil }
+            return H264Frame.encrypt([UInt8](unencrypted), ivTagBytes: WebRTCClient.ivTagBytes) { buf in
+                buf.withUnsafeMutableBytes { b in
+                    checkCrypto("encrypt", chat_encrypt_media(chat_ctrl, &key, b.baseAddress?.assumingMemoryBound(to: CChar.self), Int32(b.count)))
+                }
+            }.map { Data($0) }
+        }
         let isKeyFrame = unencrypted[0] & 1 == 0
         let clearTextBytesSize = mediaType.rawValue == 0 ? 1 : isKeyFrame ? 10 : 3
         guard unencrypted.count >= clearTextBytesSize else { return nil }
@@ -1273,16 +1316,115 @@ extension RTCSignalingState {
     }
 }
 
-// The frame encryption leaves only VP8's header in the clear for WebRTC's packetizer, so calls send and receive VP8 alone:
-// with the default factories two apps on WebRTC M156 chose H.264, and no video arrived.
-private final class VP8EncoderFactory: NSObject, RTCVideoEncoderFactory {
-    func createEncoder(_ info: RTCVideoCodecInfo) -> RTCVideoEncoder? { RTCVideoEncoderVP8.vp8Encoder() }
-
-    func supportedCodecs() -> [RTCVideoCodecInfo] { RTCVideoEncoderVP8.supportedCodecs() }
+// Calls send VP8 and H.264, the codecs whose frames are encrypted, with VP8 first: older versions of the apps send and
+// receive VP8 only, and H.264 is put first by setupCodecPreferences when both apps support it.
+private func vp8AndH264(_ codecs: [RTCVideoCodecInfo]) -> [RTCVideoCodecInfo] {
+    codecs.filter { $0.name == kRTCVideoCodecVp8Name } + codecs.filter { $0.name == kRTCVideoCodecH264Name }
 }
 
-private final class VP8DecoderFactory: NSObject, RTCVideoDecoderFactory {
-    func createDecoder(_ info: RTCVideoCodecInfo) -> RTCVideoDecoder? { RTCVideoDecoderVP8.vp8Decoder() }
+private final class VideoEncoderFactory: NSObject, RTCVideoEncoderFactory {
+    private let factory = RTCDefaultVideoEncoderFactory()
 
-    func supportedCodecs() -> [RTCVideoCodecInfo] { RTCVideoDecoderVP8.supportedCodecs() }
+    func createEncoder(_ info: RTCVideoCodecInfo) -> RTCVideoEncoder? { factory.createEncoder(info) }
+
+    func supportedCodecs() -> [RTCVideoCodecInfo] { vp8AndH264(factory.supportedCodecs()) }
+}
+
+private final class VideoDecoderFactory: NSObject, RTCVideoDecoderFactory {
+    private let factory = RTCDefaultVideoDecoderFactory()
+
+    func createDecoder(_ info: RTCVideoCodecInfo) -> RTCVideoDecoder? { factory.createDecoder(info) }
+
+    func supportedCodecs() -> [RTCVideoCodecInfo] { vp8AndH264(factory.supportedCodecs()) }
+}
+
+// H.264 frames are encrypted as in call.js: frames are in Annex B format, NAL units after start codes (00 00 01 or
+// 00 00 00 01). WebRTC packetizes and depacketizes them by NAL units, and it parses slice headers when receiving.
+// So NAL headers, NAL units without image data (SPS, PPS, SEI) and the first bytes of slice headers stay in clear,
+// and the rest of all slices is encrypted with one IV. The authentication tag and IV are appended to the frame,
+// as for VP8. Encrypted bytes must not contain start codes, or the frame would be split into other NAL units.
+enum H264Frame {
+    static let sliceClearBytes = 8
+    static let attempts = 8
+
+    // VP8 frames never start with a start code followed by a valid NAL header (VP8 key frames have 0x9d in the 4th byte)
+    static func isH264<D: RandomAccessCollection>(_ d: D) -> Bool where D.Element == UInt8, D.Index == Int {
+        let i = d.startIndex
+        return d.count > 4 && d[i] == 0 && d[i + 1] == 0
+            && ((d[i + 2] == 1 && d[i + 3] < 0x80) || (d[i + 2] == 0 && d[i + 3] == 1 && d[i + 4] < 0x80))
+    }
+
+    // NAL units in d[0..<end], found as WebRTC finds them (H264::FindNaluIndices)
+    static func nalus(_ d: [UInt8], _ end: Int) -> [Range<Int>] {
+        var nalus: [Range<Int>] = []
+        var start = -1
+        var i = 0
+        while i + 2 < end {
+            if d[i + 2] > 1 {
+                i += 3
+            } else if d[i + 2] == 1 && d[i + 1] == 0 && d[i] == 0 {
+                if start >= 0 { nalus.append(start ..< (i > 0 && d[i - 1] == 0 ? i - 1 : i)) }
+                start = i + 3
+                i += 3
+            } else {
+                i += 1
+            }
+        }
+        if start >= 0 { nalus.append(start ..< end) }
+        return nalus
+    }
+
+    // encrypted parts of coded slices (NAL unit types 1-5)
+    static func encryptedParts(_ d: [UInt8], _ nalus: [Range<Int>]) -> [Range<Int>] {
+        nalus.compactMap { nalu in
+            let partStart = nalu.lowerBound + 1 + sliceClearBytes
+            guard partStart < nalu.upperBound, (1 ... 5).contains(d[nalu.lowerBound] & 0x1f) else { return nil }
+            return partStart ..< nalu.upperBound
+        }
+    }
+
+    // crypt encrypts the plaintext followed by ivTagBytes bytes in place into ciphertext, tag and IV,
+    // as chat_encrypt_media does
+    static func encrypt(_ frame: [UInt8], ivTagBytes: Int, _ crypt: (inout [UInt8]) -> Bool) -> [UInt8]? {
+        let nalus = nalus(frame, frame.count)
+        let parts = encryptedParts(frame, nalus)
+        for _ in 0 ..< attempts {
+            var buf = parts.flatMap { frame[$0] } + [UInt8](repeating: 0, count: ivTagBytes)
+            guard crypt(&buf) else { return nil }
+            var encrypted = frame
+            var offset = 0
+            for part in parts {
+                encrypted.replaceSubrange(part, with: buf[offset ..< offset + part.count])
+                offset += part.count
+            }
+            encrypted += buf[offset...]
+            if sameNalus(nalus, H264Frame.nalus(encrypted, encrypted.count), lastEnd: encrypted.count) { return encrypted }
+        }
+        return nil
+    }
+
+    private static func sameNalus(_ nalus1: [Range<Int>], _ nalus2: [Range<Int>], lastEnd: Int) -> Bool {
+        guard nalus1.count == nalus2.count else { return false }
+        for i in nalus1.indices {
+            let end = i == nalus1.count - 1 ? lastEnd : nalus1[i].upperBound
+            if nalus1[i].lowerBound != nalus2[i].lowerBound || end != nalus2[i].upperBound { return false }
+        }
+        return true
+    }
+
+    // crypt decrypts ciphertext, tag and IV in place into the plaintext, as chat_decrypt_media does
+    static func decrypt(_ frame: [UInt8], ivTagBytes: Int, _ crypt: (inout [UInt8]) -> Bool) -> [UInt8]? {
+        let end = frame.count - ivTagBytes
+        guard end >= 0 else { return nil }
+        let parts = encryptedParts(frame, nalus(frame, end))
+        var buf = parts.flatMap { frame[$0] } + frame[end...]
+        guard crypt(&buf) else { return nil }
+        var decrypted = Array(frame[..<end])
+        var offset = 0
+        for part in parts {
+            decrypted.replaceSubrange(part, with: buf[offset ..< offset + part.count])
+            offset += part.count
+        }
+        return decrypted
+    }
 }
