@@ -104,6 +104,8 @@ stun:stun.example.com:5349
 turn:username:password@turn.example.com:5349
 ```
 
+3. Tap `Test servers` to check that each server replies and, for TURN servers, that the user name and password work (Android and desktop apps).
+
 This is it - you now can make audio and video calls via your own server, without sharing any data with our servers (other than the key exchange with your contact in E2E encrypted messages).
 
 ## Troubleshoot
