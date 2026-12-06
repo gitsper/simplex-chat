@@ -3236,7 +3236,8 @@ func processReceivedMsg(_ res: ChatEvent) async {
             iceCandidates: offer.rtcIceCandidates,
             media: callType.media, aesKey: sharedKey,
             iceServers: iceServers,
-            relay: useRelay
+            relay: useRelay,
+            capabilities: callType.capabilities
         ))
     }
 
