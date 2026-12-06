@@ -25,6 +25,8 @@ data class Call(
   var localCamera: VideoCamera = VideoCamera.User,
   val connectionInfo: ConnectionInfo? = null,
   var connectedAt: Instant? = null,
+  // technical statistics shown in developer tools, null when hidden
+  val callStats: List<String>? = null,
 
   // When a user has audio call, and then he wants to enable camera but didn't grant permissions for using camera yet,
   // we show permissions view without enabling camera before permissions are granted. After they are granted, enabling camera
@@ -98,6 +100,7 @@ sealed class WCallCommand {
   @Serializable @SerialName("camera") data class Camera(val camera: VideoCamera): WCallCommand()
   @Serializable @SerialName("description") data class Description(val state: String, val description: String): WCallCommand()
   @Serializable @SerialName("layout") data class Layout(val layout: LayoutType): WCallCommand()
+  @Serializable @SerialName("stats") data class Stats(val enable: Boolean): WCallCommand()
   @Serializable @SerialName("end") object End: WCallCommand()
 }
 
@@ -110,6 +113,7 @@ sealed class WCallResponse {
   @Serializable @SerialName("connection") data class Connection(val state: ConnectionState): WCallResponse()
   @Serializable @SerialName("connected") data class Connected(val connectionInfo: ConnectionInfo): WCallResponse()
   @Serializable @SerialName("peerMedia") data class PeerMedia(val source: CallMediaSource, val enabled: Boolean): WCallResponse()
+  @Serializable @SerialName("stats") data class Stats(val lines: List<String>): WCallResponse()
   @Serializable @SerialName("end") object End: WCallResponse()
   @Serializable @SerialName("ended") object Ended: WCallResponse()
   @Serializable @SerialName("ok") object Ok: WCallResponse()
