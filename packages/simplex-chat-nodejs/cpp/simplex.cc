@@ -107,30 +107,17 @@ static void ResolveRequired(LibHandle h, const char* name, F& fn, std::string& m
 }
 
 void haskell_init() {
-#ifdef _WIN32
-  // non-moving GC is broken on windows with GHC 9.4-9.6.3
-  int argc = 5;
   const char *argv[] = {
       "simplex",
-      "+RTS",  // requires `hs_init_with_rtsopts`
-      "-A64m", // chunk size for new allocations
-      "-H64m", // initial heap size
-      "--install-signal-handlers=no",
-      nullptr};
-#else
-  const char *argv[] = {
-      "simplex",
-      "+RTS",  // requires `hs_init_with_rtsopts`
-      "-A64m", // chunk size for new allocations
-      "-H64m", // initial heap size
-      "-xn",   // non-moving GC
+      "+RTS",   // requires `hs_init_with_rtsopts`
+      "-kc4k",  // stack chunk size: an agent worker thread per queue keeps one chunk
+      "-I0",    // no idle GC: the event loop ends an idle period at every poll, so it ran a major GC per poll
       "--install-signal-handlers=no",
 #if defined(__APPLE__) && defined(__x86_64__)
       "-xb0x500000000000", // heap above V8's addresses: GHC < 9.12.4 can loop reserving the heap on Intel macOS
 #endif
       nullptr};
   int argc = static_cast<int>(sizeof(argv) / sizeof(argv[0])) - 1;
-#endif
   char **pargv = const_cast<char **>(argv);
   lib.hs_init_with_rtsopts(&argc, &pargv);
 }
