@@ -264,9 +264,19 @@ jobs:
             hash: 'sha256:5c8b2c0a6c745bc177669abfaa716b4bc57d58e2ea3882fb5da67f4d59e3dda5'
             libs: true
             kotlin: ${{ needs.maybe-release.outputs.reduced == 'true' && needs.maybe-release.outputs.kotlin == 'true' }}
-            packages: ${{ needs.maybe-release.outputs.reduced == 'true' && needs.maybe-release.outputs.packages == 'true' }}
+            packages: true
             scope_tests: ${{ needs.maybe-release.outputs.scopes != '' }}
             vlc_checks: ${{ needs.maybe-release.outputs.vlc == 'true' && 'audio' || '' }}
+          - os: 22.04
+            os_underscore: 22_04
+            arch: aarch64
+            runner: "ubuntu-22.04-arm"
+            should_run: true
+            ghc: ${{ needs.variables.outputs.GHC_VER }}
+            hash: 'sha256:6a62a4157b8775eaf4959cb629e757d32d39d1f4c8ac1b0ddc2510b555cf72f3'
+            libs: true
+            kotlin: false
+            packages: true
     steps: &linux-steps
       - name: Checkout Code
         if: matrix.should_run == true || matrix.kotlin == true || matrix.packages == true || matrix.scope_tests == true || matrix.vlc_checks
@@ -418,7 +428,7 @@ jobs:
 
       - name: Restore library build directory from cache
         id: restore-build-lib
-        if: env.release != 'true' && matrix.libs && needs.maybe-release.outputs.core_changed && matrix.arch == 'x86_64' && (needs.maybe-release.outputs.reduced != 'true' || matrix.packages == true)
+        if: env.release != 'true' && matrix.libs && (needs.maybe-release.outputs.reduced != 'true' || matrix.packages == true)
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -464,7 +474,7 @@ jobs:
       # Also for pull requests that change the chat core, for the package tests.
       - name: Build library
         id: build-lib
-        if: matrix.libs && (needs.maybe-release.outputs.libs_tag || (needs.maybe-release.outputs.core_changed && matrix.arch == 'x86_64' && (needs.maybe-release.outputs.reduced != 'true' || matrix.packages == true)))
+        if: matrix.libs && (needs.maybe-release.outputs.libs_tag || ((needs.maybe-release.outputs.reduced != 'true' || matrix.packages == true)))
         shell: docker exec -t builder sh -eu {0}
         run: |
           scripts/ci/prune-old-builds.sh dist-lib
@@ -476,6 +486,19 @@ jobs:
           mkdir -p release-libs/$name/libs
           find apps/multiplatform/common/src/commonMain/cpp/desktop/libs/linux-${{ matrix.arch }} -maxdepth 1 -type f -exec cp {} release-libs/$name/libs/ \;
           (cd release-libs/$name && zip -r ../$name.zip libs)
+          du -sb release-libs/$name/libs release-libs/$name.zip
+          ls -la release-libs/$name/libs
+          readelf -d release-libs/$name/libs/libsimplex.so | grep -E "NEEDED|SONAME|RUNPATH"
+          readelf -SW release-libs/$name/libs/libsimplex.so | grep -E " \.(text|data|rodata|dynsym|dynstr|rela\.dyn) "
+          nm -D --defined-only release-libs/$name/libs/libsimplex.so | wc -l
+
+      - name: Upload library (S2 test)
+        if: steps.build-lib.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: libs-${{ matrix.arch }}
+          path: release-libs/*.zip
+          retention-days: 7
 
       - name: Record source hashes (GHC 8.10.7)
         if: matrix.should_run == true && matrix.ghc == '8.10.7'
