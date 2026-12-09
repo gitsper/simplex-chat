@@ -501,6 +501,7 @@ const processCommand = (function () {
     let reconnectingTimeout: number | undefined
     let iceRestartTimeout: number | undefined
     let wasConnected = false
+    let connectionInfoPairId: string | undefined
     if (pc.connectionState) {
       pc.addEventListener("connectionstatechange", connectionStateChange)
     } else {
@@ -562,25 +563,37 @@ const processCommand = (function () {
       } else if (state == "connected") {
         clearConnectionTimeout()
         clearReconnecting()
+        if (!wasConnected) watchSelectedCandidatePair()
         wasConnected = true
-        const stats = (await pc.getStats()) as Map<string, any>
-        for (const stat of stats.values()) {
-          const {type, state} = stat
-          if (type === "candidate-pair" && state === "succeeded") {
-            const iceCandidatePair = stat as RTCIceCandidatePairStats
-            const resp: WRCallConnected = {
-              type: "connected",
-              connectionInfo: {
-                iceCandidatePair,
-                localCandidate: stats.get(iceCandidatePair.localCandidateId),
-                remoteCandidate: stats.get(iceCandidatePair.remoteCandidateId),
-              },
-            }
-            setTimeout(() => sendMessageToNative({resp}), 500)
-            break
-          }
-        }
+        setTimeout(() => sendConnectionInfo(true), 500)
       }
+    }
+
+    // The connection type shown in the apps follows the candidate pair in use, which can change while connected.
+    // Stats can still have the previous pair when the event is sent.
+    function watchSelectedCandidatePair() {
+      const iceTransport = pc.getSenders().find((s) => s.transport)?.transport?.iceTransport
+      iceTransport?.addEventListener("selectedcandidatepairchange", () => setTimeout(() => sendConnectionInfo(false), 500))
+    }
+
+    async function sendConnectionInfo(always: boolean) {
+      const connected = pc.connectionState
+        ? pc.connectionState == "connected"
+        : pc.iceConnectionState == "connected" || pc.iceConnectionState == "completed"
+      if (!connected) return
+      const stats = (await pc.getStats()) as Map<string, any>
+      const iceCandidatePair = selectedCandidatePair(stats)
+      if (!iceCandidatePair || (!always && iceCandidatePair.id == connectionInfoPairId)) return
+      connectionInfoPairId = iceCandidatePair.id
+      const resp: WRCallConnected = {
+        type: "connected",
+        connectionInfo: {
+          iceCandidatePair,
+          localCandidate: stats.get(iceCandidatePair.localCandidateId),
+          remoteCandidate: stats.get(iceCandidatePair.remoteCandidateId),
+        },
+      }
+      sendMessageToNative({resp})
     }
 
     function clearConnectionTimeout() {
@@ -634,6 +647,17 @@ const processCommand = (function () {
         throw new Error(`unexpected ICE restart ${desc.type} in ${pc.signalingState} state`)
       }
     }
+  }
+
+  // The pair in use is in transport stats, or marked as selected in Firefox
+  function selectedCandidatePair(stats: Map<string, any>): RTCIceCandidatePairStats | undefined {
+    let succeeded: RTCIceCandidatePairStats | undefined
+    for (const stat of stats.values()) {
+      if (stat.type == "transport" && stat.selectedCandidatePairId) return stats.get(stat.selectedCandidatePairId)
+      if (stat.type == "candidate-pair" && stat.selected) return stat
+      if (stat.type == "candidate-pair" && stat.state == "succeeded") succeeded ??= stat
+    }
+    return succeeded
   }
 
   function serialize<T>(x: T): string {
