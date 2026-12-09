@@ -11,6 +11,10 @@ on:
         description: Start the test backend
         type: boolean
         default: false
+      device:
+        description: Build SimpleX Debug for a real iPhone (unsigned .ipa) instead of the simulator test
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       previews:
@@ -156,6 +160,61 @@ jobs:
           scripts/ci/ios-sim/prepare-libs.sh
           scripts/ios/update-pbxproj.sh
 
+      - name: Check device libraries
+        if: inputs.device
+        run: |
+          for f in apps/ios/Libraries/ios/*.a; do
+            platforms=$({ otool -l "$f" || true; } | awk '$1 == "platform" {print $2}' | sort | uniq -c)
+            echo "$f: $(du -h "$f" | cut -f1)"
+            echo "${platforms:-  no LC_BUILD_VERSION found}"
+            if echo "$platforms" | awk 'NF {print $2}' | grep -vE '^(2|IOS)$' > /dev/null; then
+              echo "error: $f has objects for a platform other than iOS"
+              exit 1
+            fi
+          done
+
+      # SimpleX Debug for free signing: no extensions (no push, fewer app IDs), its own bundle ID and name;
+      # the sideloading tool signs it and gives it the entitlements of the free team.
+      - name: Build device app
+        if: inputs.device
+        run: |
+          xcodebuild build -quiet \
+            -project apps/ios/SimpleX.xcodeproj \
+            -scheme "SimpleX (iOS)" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -onlyUsePackageVersionsFromResolvedFile \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            PROVISIONING_PROFILE_SPECIFIER=
+          app="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/SimpleX.app"
+          rm -rf "$app/PlugIns"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier chat.simplex.app.debug' "$app/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName SimpleX Debug' "$app/Info.plist" \
+            || /usr/libexec/PlistBuddy -c 'Add :CFBundleDisplayName string SimpleX Debug' "$app/Info.plist"
+          lipo -info "$app/SimpleX"
+          find "$app/Frameworks" -maxdepth 1
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$app" "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$RUNNER_TEMP/SimpleX-Debug.ipa" Payload)
+          ls -la "$RUNNER_TEMP/SimpleX-Debug.ipa"
+
+      - name: Upload device app
+        if: inputs.device
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-device-app
+          path: ${{ runner.temp }}/SimpleX-Debug.ipa
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
       - name: Build backend
         if: env.BUILD_BACKEND == 'true'
         run: scripts/ci/ios-sim/build-backend.sh ~/Downloads/${{ env.BACKEND_PKG }}
@@ -185,6 +244,7 @@ jobs:
         run: scripts/ci/ios-sim/backend.sh start ~/Downloads/${{ env.BACKEND_PKG }} "$RUNNER_TEMP/backend"
 
       - name: Build app
+        if: ${{ !inputs.device }}
         run: |
           xcodebuild build -quiet \
             -project apps/ios/SimpleX.xcodeproj \
@@ -203,9 +263,11 @@ jobs:
 
       # a tarball keeps the app's file modes, which an artifact drops
       - name: Pack app
+        if: ${{ !inputs.device }}
         run: tar -czf "$RUNNER_TEMP/SimpleX.app.tar.gz" -C "$RUNNER_TEMP/DerivedData/Build/Products/Debug-iphonesimulator" SimpleX.app
 
       - name: Upload app
+        if: ${{ !inputs.device }}
         uses: actions/upload-artifact@v7
         with:
           name: ios-sim-app
@@ -215,9 +277,11 @@ jobs:
           if-no-files-found: error
 
       - name: Install AXe
+        if: ${{ !inputs.device }}
         run: scripts/ci/ios-sim/install-axe.sh
 
       - name: Run smoke test
+        if: ${{ !inputs.device }}
         env:
           SNAPSHOT_TESTS: ${{ inputs.previews && 'SimpleX Snapshots/SnapshotTests/testPreviews,SimpleX Snapshots/VoicePlaybackTests' || '' }}
         run: scripts/ci/ios-sim/smoke-test.sh "$RUNNER_TEMP/DerivedData/Build/Products/Debug-iphonesimulator/SimpleX.app" "$RUNNER_TEMP/smoke-test" images
@@ -227,7 +291,7 @@ jobs:
         run: scripts/ci/ios-sim/backend.sh stop "$RUNNER_TEMP/backend"
 
       - name: Upload smoke test results
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !inputs.device }}
         uses: actions/upload-artifact@v7
         with:
           name: ios-sim-smoke-test
