@@ -86,6 +86,11 @@ SimpleX Chat uses a preset relay server to hide your IP address from your contac
 5. Enter your ICE server addresses (one per line).
 6. Tap **Save**.
 
+To check the servers, tap **Test servers** (Android and desktop apps). The app contacts each server from your
+device, and for TURN servers it creates a relay with your user name and password, then frees it. Each server shows
+whether it works, or why it does not: wrong password, no response (the port is wrong or your network blocks this
+transport), TLS error or server error. Nothing is sent to your contacts.
+
 **Please note**: the configuration of WebRTC ICE servers is saved with the other
 app settings in the exported chat database, and it is restored when you import
 the database or migrate to another device.
