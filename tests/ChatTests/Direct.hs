@@ -1564,7 +1564,7 @@ testFullAsyncFast ps = do
     bob <### ["subscribed 1 connections on server localhost", "alice (Alice): contact is connected"]
 
 testCallType :: CallType
-testCallType = CallType {media = CMVideo, capabilities = CallCapabilities {encryption = True}}
+testCallType = CallType {media = CMVideo, capabilities = CallCapabilities {encryption = True, videoCodecs = Just ["h264", "vp8"]}}
 
 testWebRTCSession :: WebRTCSession
 testWebRTCSession =
