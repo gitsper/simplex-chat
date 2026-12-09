@@ -140,7 +140,11 @@ class Peer {
 
   async open(url) {
     await this.page.exposeFunction("sendToTest", (json) => this.receive(JSON.parse(json)))
-    this.page.on("console", (m) => log(`${this.name} console:`, m.text().slice(0, 200)))
+    this.consoleLog = []
+    this.page.on("console", (m) => {
+      this.consoleLog.push(m.text())
+      log(`${this.name} console:`, m.text().slice(0, 200))
+    })
     this.page.on("pageerror", (e) => log(`${this.name} page error:`, e.message))
     await this.page.goto(url)
     await this.page.evaluate(() => {
