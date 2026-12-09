@@ -72,6 +72,36 @@ test("call reconnection", {concurrency: true}, async (t) => {
     })
   )
 
+  await t.test("restarts ICE before the connection is reported disconnected when packets stop", () =>
+    withCall({}, async ({a, b, network}) => {
+      await assertMediaFlows(a, b)
+      const from = b.messages.length
+      const states = [a.connectionStates().length, b.connectionStates().length]
+      network.changePath()
+      await b.waitFor((m) => b.messages.indexOf(m) >= from && m.resp.type === "ice" && m.resp.session, 4000, "ICE restart")
+      await assertMediaFlows(a, b)
+      assert.deepEqual(a.connectionStates().slice(states[0]), [])
+      assert.deepEqual(b.connectionStates().slice(states[1]), [])
+    })
+  )
+
+  // B sends the restart offers, A answers them
+  for (const lost of ["offer", "answer"])
+    await t.test(`recovers when the ICE restart ${lost} is lost`, () =>
+      withCall({}, async ({a, b, network}) => {
+        await assertMediaFlows(a, b)
+        const from = lost === "offer" ? b : a
+        const relay = from.onResponse
+        let sessions = 0
+        from.onResponse = (resp) => (resp.type === "ice" && resp.session && sessions++ == 0 ? Promise.resolve() : relay(resp))
+        network.changePath()
+        await from.waitFor((m) => m.resp.type === "ice" && m.resp.session && sessions > 1, 10000, `${lost} sent again`)
+        await sleep(3000)
+        await assertMediaFlows(a, b)
+        assert.ok(!a.ended() && !b.ended(), "call ended")
+      })
+    )
+
   await t.test("ends the call when reconnection times out", () =>
     withCall({}, async ({a, b, network}) => {
       await Promise.all([a.setTimeouts({reconnectTimeout: 5000}), b.setTimeouts({reconnectTimeout: 5000})])
