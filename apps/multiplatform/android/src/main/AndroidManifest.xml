@@ -20,6 +20,9 @@
       tools:ignore="ScopedStorage" />
   <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
   <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+  <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+  <!-- added by androidx.core:core-telecom, which works without it -->
+  <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" tools:node="remove" />
 
   <!-- Requirements that allows to specify foreground service types -->
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
