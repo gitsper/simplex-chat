@@ -45,7 +45,7 @@ ComposeView
 |-- ComposeActionButtons
 |   |-- CommandsButton                     [bot commands "//"]
 |   |-- AttachmentButton                   [paperclip icon]
-|   +-- ComposeEmojiButton                 [desktop emoji picker popup]
+|   +-- ComposeEmojiButton                 [desktop emoji picker popup; Android emoji panel toggle]
 +-- SendMsgView
     |-- PlatformTextField                  [multiline text input]
     |-- DeleteTextButton                   [clear text, shown on long text]
@@ -399,7 +399,7 @@ When a draft exists for a chat, `ChatPreviewView` shows a pencil icon with the d
 | `ComposeContextPendingMemberActionsView.kt` | Pending member compose actions |
 | `ComposeContextProfilePickerView.kt` | Profile picker in compose context |
 | `SelectableChatItemToolbars.kt` | Multi-select mode toolbar (delete, forward, moderate) |
-| `ComposeEmojiPicker.kt` (+ `.android.kt`, `.desktop.kt`) | Desktop emoji button and picker, emoji insertion |
+| `ComposeEmojiPicker.kt` (+ `.android.kt`, `.desktop.kt`) | Emoji button, desktop picker, Android emoji panel, emoji insertion, recently used emoji |
 
 ---
 
@@ -409,7 +409,7 @@ When a draft exists for a chat, `ChatPreviewView` shows a pencil icon with the d
 
 **Source:** [`ComposeEmojiPicker.kt`](../../common/src/commonMain/kotlin/chat/simplex/common/views/chat/ComposeEmojiPicker.kt), [`ComposeEmojiPicker.desktop.kt`](../../common/src/desktopMain/kotlin/chat/simplex/common/views/chat/ComposeEmojiPicker.desktop.kt)
 
-Desktop only; on Android the [`ComposeEmojiButton()`](../../common/src/androidMain/kotlin/chat/simplex/common/views/chat/ComposeEmojiPicker.android.kt) actual is empty, as keyboards have their own emoji panel.
+On Android, as keyboards have their own emoji panel, [`ComposeEmojiButton()`](../../common/src/androidMain/kotlin/chat/simplex/common/views/chat/ComposeEmojiPicker.android.kt) is shown only while the keyboard is open or the emoji panel is shown, so it takes no space from the message field otherwise. It hides the keyboard (the field keeps focus) and shows `ComposeEmojiPanel()` below the compose bar, in place of the keyboard: androidx `EmojiPickerView` (categories, skin tones on long press), at most 320 dp or 40% of the screen high, with the in-memory recently used emoji (`recentEmojis()`, `AppRecentEmojiProvider`) instead of the view's own store, which is kept in shared preferences. While the panel is shown the button shows a keyboard icon, which closes the panel and shows the keyboard for the focused field. Tapping the message field opens the keyboard, which closes the panel; Back closes it. On desktop `ComposeEmojiPanel()` is empty.
 
 An emoji button in [`ComposeActionButtons()`](../../common/src/commonMain/kotlin/chat/simplex/common/views/chat/ComposeView.kt#L1350-L1367) toggles `emojiPickerShown`, owned by `ComposeView`. A picked emoji goes through [`onEmoji()`](../../common/src/commonMain/kotlin/chat/simplex/common/views/chat/ComposeView.kt#L1294-L1296): [`insertingEmoji()`](../../common/src/commonMain/kotlin/chat/simplex/common/views/chat/ComposeEmojiPicker.kt#L10-L14) replaces the selection (clamped to the text) and moves the cursor after the emoji, then `onMessageChange` applies markdown parsing, link sanitizing and the large-emoji font. Emoji are ignored while a message is in progress. The picker stays open after picking. The text field collapses its selection to the end when the popup takes focus, so the emoji goes after selected text.
 

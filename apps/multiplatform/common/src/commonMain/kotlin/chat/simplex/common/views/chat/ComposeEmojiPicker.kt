@@ -7,6 +7,10 @@ import kotlin.math.min
 @Composable
 expect fun ComposeEmojiButton(pickerShown: MutableState<Boolean>, enabled: Boolean, onEmoji: (String) -> Unit)
 
+// below the compose bar, in place of the keyboard (Android); desktop shows the picker in a popup of the button
+@Composable
+expect fun ComposeEmojiPanel(pickerShown: MutableState<Boolean>, onEmoji: (String) -> Unit)
+
 fun ComposeMessage.insertingEmoji(emoji: String): ComposeMessage {
   val start = min(selection.min, text.length)
   val end = min(selection.max, text.length)

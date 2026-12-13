@@ -620,6 +620,7 @@
   <!-- ComposeView.kt, helpers -->
   <string name="attach">Attach</string>
   <string name="icon_descr_emoji">Emoji</string>
+  <string name="icon_descr_keyboard">Keyboard</string>
   <string name="emoji_category_smileys">Smileys &amp; emotion</string>
   <string name="emoji_category_people">People &amp; body</string>
   <string name="emoji_category_animals">Animals &amp; nature</string>

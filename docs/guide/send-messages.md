@@ -32,6 +32,10 @@ to search, use the arrow keys and Enter to insert an emoji, and choose a skin
 tone with the hand button. Recently used emoji are shown first; for privacy,
 they are not saved and are forgotten when the app is stopped.
 
+On Android, while you type, the emoji button next to the paperclip replaces the
+keyboard with an emoji panel; touch and hold an emoji to choose its skin tone.
+Tap the keyboard button or the message field to get the keyboard back.
+
 You can format messages with markdown. The formats are listed in the [app
 settings](./app-settings.md#opening-the-app-settings), in "Help & support" >
 "How to use it".

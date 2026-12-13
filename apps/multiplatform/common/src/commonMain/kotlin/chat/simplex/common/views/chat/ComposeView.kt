@@ -1893,6 +1893,7 @@ fun ComposeView(
         }
       }
     }
+    ComposeEmojiPanel(emojiPickerShown, ::onEmoji)
   }
 }
 

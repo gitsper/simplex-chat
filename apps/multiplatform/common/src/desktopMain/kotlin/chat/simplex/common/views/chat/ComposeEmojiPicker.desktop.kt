@@ -185,6 +185,9 @@ actual fun ComposeEmojiButton(pickerShown: MutableState<Boolean>, enabled: Boole
   }
 }
 
+@Composable
+actual fun ComposeEmojiPanel(pickerShown: MutableState<Boolean>, onEmoji: (String) -> Unit) {}
+
 private object AboveAnchorPositionProvider : PopupPositionProvider {
   override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize): IntOffset {
     val x = if (layoutDirection == LayoutDirection.Ltr) anchorBounds.left else anchorBounds.right - popupContentSize.width
