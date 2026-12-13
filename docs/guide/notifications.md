@@ -104,6 +104,10 @@ row in the settings is on iOS and Android only. When the app window is focused,
 message notifications are shown for chats other than the open one, and incoming
 calls are shown in the app window.
 
+Contact request notifications have **Accept**, which accepts the request. As on
+Android, it is not shown while SimpleX Lock is on: open the app to accept the
+request.
+
 To keep receiving messages after you close the window, turn on **Close to tray**
 in [Appearance](./app-settings.md#appearance), and the app keeps running in the
 system tray. The first time you close the window, the app asks **Minimize to
