@@ -204,6 +204,9 @@ actual fun ActiveCallView() {
               }
             }
           }
+          is WCallResponse.Stats -> {
+            updateActiveCall(call) { if (it.callStats != null) it.copy(callStats = r.lines) else it }
+          }
           is WCallResponse.End -> {
             withBGApi { chatModel.callManager.endCall(call) }
           }
@@ -475,24 +478,50 @@ fun controlButtonsBackground(): Color = if (chatModel.activeCall.value?.peerMedi
 
 @Composable
 fun AudioCallInfoView(call: Call) {
-  Column(horizontalAlignment = Alignment.CenterHorizontally) {
+  Column(Modifier.toggleCallStats(call), horizontalAlignment = Alignment.CenterHorizontally) {
     InfoText(call.contact.chatViewName, style = MaterialTheme.typography.h2)
     InfoText(call.callState.text)
 
     val connInfo = call.connectionInfo
     val connInfoText = if (connInfo == null) ""  else " (${connInfo.text})"
     InfoText(call.encryptionStatus + connInfoText)
+    CallStatsView(call)
   }
 }
 
 @Composable
 fun VideoCallInfoView(call: Call) {
-  Column(horizontalAlignment = Alignment.Start) {
+  Column(Modifier.toggleCallStats(call), horizontalAlignment = Alignment.Start) {
     InfoText(call.callState.text)
 
     val connInfo = call.connectionInfo
     val connInfoText = if (connInfo == null) ""  else " (${connInfo.text})"
     InfoText(call.encryptionStatus + connInfoText)
+    CallStatsView(call)
+  }
+}
+
+@Composable
+private fun Modifier.toggleCallStats(call: Call): Modifier =
+  if (remember { appPrefs.developerTools.state }.value) {
+    clickable {
+      val show = call.callStats == null
+      updateActiveCall(call) { it.copy(callStats = if (show) emptyList() else null) }
+      chatModel.callCommand.add(WCallCommand.Stats(enable = show))
+    }
+  } else this
+
+@Composable
+private fun CallStatsView(call: Call) {
+  val lines = call.callStats
+  if (lines.isNullOrEmpty()) return
+  Column(
+    Modifier
+      .padding(top = 4.dp)
+      .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+      .padding(horizontal = 6.dp, vertical = 4.dp)
+  ) {
+    lines.forEach { InfoText(it, style = MaterialTheme.typography.caption) }
   }
 }
 

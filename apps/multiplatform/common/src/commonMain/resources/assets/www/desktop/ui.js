@@ -50,6 +50,14 @@ function toggleCameraManually() {
 async function toggleScreenManually() {
     await toggleScreenShare();
 }
+function toggleCallStatsManually() {
+    const stats = document.getElementById("call-stats");
+    stats.style.display = stats.style.display == "none" ? "" : "none";
+}
+// override function in call.ts to show call statistics, when the app enables them
+callStatsChanged = (lines) => {
+    document.getElementById("call-stats").innerText = lines.join("\n");
+};
 // override function in call.ts to adapt UI to enabled media sources
 localOrPeerMediaSourcesChanged = (call) => {
     enableMicIcon(call.localMediaSources.mic);
