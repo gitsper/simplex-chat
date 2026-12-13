@@ -45,7 +45,7 @@ The global `ntfManager` instance is declared at [line 18](../../common/src/commo
 | `notifyContactRequestReceived` | [L28](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L28) | Shows contact request notification with an "Accept" action button |
 | `notifyMessageReceived` | [L39](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L39) | Conditionally shows message notification based on `ntfsEnabled`, `showNotification`, and whether user is viewing that chat; `showNotification` is false for a silent item (`CIMeta.silent`, priority -1). A high priority item has `userMention`, so it notifies also in mode "Mentions". For `chatItemUpdated`, `chatItemUpdateNotify` calls it for a raise to high priority (the new item is high priority and the previous one is not) and for an update as new (`ChatItem.isAsNew`: `itemTs` differs from the previous item), and in the active profile also when the update added the chat; a raise and an update as new notify once, for an unread and for a read item |
 | `chatActions` | [L59](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L59) | Actions of a message notification: none under SimpleX Lock (`performLA`), for a remote host, for a profile that is not active, for a chat other than a direct chat or the main scope of a group; `MARK_READ`, and `REPLY` when the preview mode is `MESSAGE` and the user can send to the chat |
-| `contactRequestActions` | [L73](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L73) | Actions of a contact request notification: `ACCEPT_CONTACT_REQUEST`, none under SimpleX Lock (`performLA`). Used on Android |
+| `contactRequestActions` | [L73](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L73) | Actions of a contact request notification: `ACCEPT_CONTACT_REQUEST`, none under SimpleX Lock (`performLA`). Used on Android and desktop |
 | `replyAction` | [L77](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L77) | Sends the text of a notification reply with `apiSendMessages` and adds the sent item to the chat model, after `chatActions` of the chat in the model allow `REPLY` again; when sent, marks the chat read and cancels its notifications, as `markReadAction` does |
 | `markReadAction` | [L107](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L107) | Marks the chat read with `markChatRead`, as the chat list does, and cancels its notifications |
 | `acceptContactRequestAction` | [L52](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L52) | Accepts a contact request from a notification action |
@@ -134,18 +134,19 @@ Channel creation happens in `createNtfChannelsMaybeShowAlert()` ([line 298](../.
 
 ## 4. Desktop Notification Manager
 
-[`NtfManager.desktop.kt`](../../common/src/desktopMain/kotlin/chat/simplex/common/model/NtfManager.desktop.kt) (193 lines)
+[`NtfManager.desktop.kt`](../../common/src/desktopMain/kotlin/chat/simplex/common/model/NtfManager.desktop.kt) (218 lines)
 
 Implemented as a Kotlin `object` using the [TwoSlices](https://github.com/sshtools/two-slices) library (`Toast` builder API) for cross-platform desktop notifications.
 
 ### displayNotification
 
-[Line 97](../../common/src/desktopMain/kotlin/chat/simplex/common/model/NtfManager.desktop.kt#L97):
+[Line 99](../../common/src/desktopMain/kotlin/chat/simplex/common/model/NtfManager.desktop.kt#L99):
 
 - Suppresses if `!user.showNotifications`.
 - Respects `NotificationPreviewMode` for title and content.
-- Calls `displayNotificationViaLib()` ([line 114](../../common/src/desktopMain/kotlin/chat/simplex/common/model/NtfManager.desktop.kt#L114)) which builds a `Toast` with title, content, icon, action buttons, and default action.
-- Icon images are written to a temporary PNG file via `prepareIconPath()` ([line 150](../../common/src/desktopMain/kotlin/chat/simplex/common/model/NtfManager.desktop.kt#L150)).
+- Calls `displayNotificationViaLib()` ([line 136](../../common/src/desktopMain/kotlin/chat/simplex/common/model/NtfManager.desktop.kt#L136)) which builds a `Toast` with title, content, icon, action buttons, and default action.
+- The action buttons are those of `allowedActions()` ([line 118](../../common/src/desktopMain/kotlin/chat/simplex/common/model/NtfManager.desktop.kt#L118)): `ACCEPT_CONTACT_REQUEST` only when `contactRequestActions()` allows it (not under SimpleX Lock), and its action checks `contactRequestActions()` again when clicked, so it does nothing when SimpleX Lock was turned on after the notification was shown. Without the button the notification keeps the contact request's large icon, which is chosen by the actions passed in.
+- Icon images are written to a temporary PNG file via `prepareIconPath()` ([line 175](../../common/src/desktopMain/kotlin/chat/simplex/common/model/NtfManager.desktop.kt#L175)).
 - Default action on click opens the relevant chat via `openChatAction()`.
 
 ### notifyCallInvitation
@@ -158,7 +159,7 @@ Implemented as a Kotlin `object` using the [TwoSlices](https://github.com/sshtoo
 
 ### OS-native fallbacks
 
-[Line 162](../../common/src/desktopMain/kotlin/chat/simplex/common/model/NtfManager.desktop.kt#L162): The `displayNotification` private method dispatches based on `desktopPlatform`:
+[Line 187](../../common/src/desktopMain/kotlin/chat/simplex/common/model/NtfManager.desktop.kt#L187): The `displayNotification` private method dispatches based on `desktopPlatform`:
 
 | Platform | Method |
 |---|---|
@@ -263,7 +264,7 @@ Both Android and Desktop implementations check `appPreferences.notificationPrevi
 |---|---|---|---|
 | `NtfManager.kt` | [`common/src/commonMain/.../platform/NtfManager.kt`](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt) | 139 | Abstract notification manager with shared logic |
 | `NtfManager.android.kt` | [`android/src/main/java/.../model/NtfManager.android.kt`](../../android/src/main/java/chat/simplex/app/model/NtfManager.android.kt) | 331 | Android notification channels, groups, call intents |
-| `NtfManager.desktop.kt` | [`common/src/desktopMain/.../model/NtfManager.desktop.kt`](../../common/src/desktopMain/kotlin/chat/simplex/common/model/NtfManager.desktop.kt) | 193 | Desktop notifications via TwoSlices/OS-native |
+| `NtfManager.desktop.kt` | [`common/src/desktopMain/.../model/NtfManager.desktop.kt`](../../common/src/desktopMain/kotlin/chat/simplex/common/model/NtfManager.desktop.kt) | 218 | Desktop notifications via TwoSlices/OS-native |
 | `SimplexService.kt` | [`android/src/main/java/.../SimplexService.kt`](../../android/src/main/java/chat/simplex/app/SimplexService.kt) | 734 | Android foreground service for background messaging |
 | `MessagesFetcherWorker.kt` | [`android/src/main/java/.../MessagesFetcherWorker.kt`](../../android/src/main/java/chat/simplex/app/MessagesFetcherWorker.kt) | 100 | WorkManager periodic message fetcher |
 | `ChatModel.kt` | [`common/src/commonMain/.../model/ChatModel.kt`](../../common/src/commonMain/kotlin/chat/simplex/common/model/ChatModel.kt) | -- | `NotificationPreviewMode` enum (L4823) |

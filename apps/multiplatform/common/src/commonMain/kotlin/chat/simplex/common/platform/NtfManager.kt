@@ -69,7 +69,7 @@ abstract class NtfManager {
     return if (canReply) listOf(NotificationAction.REPLY, NotificationAction.MARK_READ) else listOf(NotificationAction.MARK_READ)
   }
 
-  // No Accept on a contact request notification under SimpleX Lock, as it would accept the request without authentication (Android).
+  // No Accept on a contact request notification under SimpleX Lock, as it would accept the request without authentication (Android and desktop).
   fun contactRequestActions(): List<NotificationAction> =
     if (chatModel.controller.appPrefs.performLA.get()) emptyList() else listOf(NotificationAction.ACCEPT_CONTACT_REQUEST)
 

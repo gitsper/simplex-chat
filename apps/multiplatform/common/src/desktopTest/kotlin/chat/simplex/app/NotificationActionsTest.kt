@@ -75,4 +75,25 @@ class NotificationActionsTest {
     appPrefs.performLA.set(true)
     assertEquals(emptyList(), ntfManager.contactRequestActions())
   }
+
+  @Test
+  fun desktopAcceptContactRequestOnlyWithoutSimplexLock() {
+    var accepted = 0
+    var read = 0
+    val actions = listOf(
+      NotificationAction.ACCEPT_CONTACT_REQUEST to { accepted++; Unit },
+      NotificationAction.MARK_READ to { read++; Unit }
+    )
+    val allowed = chat.simplex.common.model.NtfManager.allowedActions(actions)
+    assertEquals(listOf(NotificationAction.ACCEPT_CONTACT_REQUEST, NotificationAction.MARK_READ), allowed.map { it.first })
+    allowed.forEach { it.second() }
+    assertEquals(1, accepted)
+    assertEquals(1, read)
+    // SimpleX Lock turned on after the notification was shown
+    appPrefs.performLA.set(true)
+    allowed.forEach { it.second() }
+    assertEquals(1, accepted)
+    assertEquals(2, read)
+    assertEquals(listOf(NotificationAction.MARK_READ), chat.simplex.common.model.NtfManager.allowedActions(actions).map { it.first })
+  }
 }
