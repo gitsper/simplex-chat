@@ -36,7 +36,7 @@ import qualified Data.IntSet as IS
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe, maybeToList)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeLatin1)
@@ -267,11 +267,11 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
             Nothing -> do
               withStore' $ \db -> createExtraSndFTDescrs db user fileId (map fileDescrText rfds)
               case rfds of
-                [] -> sendFileError (FileErrOther "no receiver descriptions") "no receiver descriptions" cxt ft
+                [] -> void $ sendFileError (FileErrOther "no receiver descriptions") "no receiver descriptions" cxt ft
                 rfd : _ -> case [fd | fd@(FD.ValidFileDescription FD.FileDescription {chunks = [_]}) <- rfds] of
                   [] -> case xftpRedirectFor of
                     Nothing -> xftpSndFileRedirect user fileId rfd >>= toView . CEvtSndFileRedirectStartXFTP user ft
-                    Just _ -> sendFileError (FileErrOther "chaining redirects") "Prohibit chaining redirects" cxt ft
+                    Just _ -> void $ sendFileError (FileErrOther "chaining redirects") "Prohibit chaining redirects" cxt ft
                   rfds' -> do
                     -- we have 1 chunk - use it as URI whether it is redirect or not
                     ft' <- maybe (pure ft) (\fId -> withStore $ \db -> getFileTransferMeta db user fId) xftpRedirectFor
@@ -338,8 +338,10 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
             liftIO $ updateCIFileStatus db user fileId (CIFSSndWarning $ agentFileError e)
             lookupChatItemByFileId db cxt user fileId
           toView $ CEvtSndFileWarning user ci ft err
-        SFERR e ->
-          sendFileError (agentFileError e) (tshow e) cxt ft
+        SFERR e -> do
+          ci_ <- sendFileError (agentFileError e) (tshow e) cxt ft
+          forM_ ci_ $ \(AChatItem _ _ cInfo ChatItem {meta = CIMeta {itemSharedMsgId}}) ->
+            sendSndFileCancels user cInfo (maybeToList itemSharedMsgId)
       where
         fileDescrText :: FilePartyI p => ValidFileDescription p -> T.Text
         fileDescrText = safeDecodeUtf8 . strEncode
@@ -364,13 +366,13 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
             toMsgReq :: (Connection, (ConnOrGroupId, Maybe MsgSigning, ChatMsgEvent 'Json)) -> SndMessage -> ChatMsgReq
             toMsgReq (conn, _) SndMessage {msgId, msgBody} =
               (conn, MsgFlags {notification = hasNotification XMsgFileDescr_}, (vrValue msgBody, [msgId]))
-        sendFileError :: FileError -> Text -> StoreCxt -> FileTransferMeta -> CM ()
+        sendFileError :: FileError -> Text -> StoreCxt -> FileTransferMeta -> CM (Maybe AChatItem)
         sendFileError ferr err cxt ft = do
           logError $ "Sent file error: " <> err
           ci <- withStore $ \db -> do
             liftIO $ updateFileCancelled db user fileId (CIFSSndError ferr)
             lookupChatItemByFileId db cxt user fileId
-          toView $ CEvtSndFileError user ci ft err
+          ci <$ toView (CEvtSndFileError user ci ft err)
 
 agentFileError :: AgentErrorType -> FileError
 agentFileError = \case

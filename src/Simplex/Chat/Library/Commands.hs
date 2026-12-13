@@ -919,8 +919,8 @@ processChatCommand cxt nm = \case
     CTDirect -> withContactLock "deleteChatItem" chatId $ do
       (ct, items) <- getCommandDirectChatItems user chatId itemIds
       deletions <- case mode of
-        CIDMInternal -> deleteDirectCIs user ct items
-        CIDMInternalMark -> markDirectCIsDeleted user ct items =<< liftIO getCurrentTime
+        CIDMInternal -> deleteDirectCIs user ct items <* sendSndFileCancels user (DirectChat ct) (sndFileInProgressMsgIds items)
+        CIDMInternalMark -> (markDirectCIsDeleted user ct items =<< liftIO getCurrentTime) <* sendSndFileCancels user (DirectChat ct) (sndFileInProgressMsgIds items)
         CIDMHistory -> throwChatError CEInvalidChatItemDelete
         CIDMBroadcast -> do
           assertDeletable (userEditTimeLimit $ DirectChat ct) items
@@ -940,9 +940,9 @@ processChatCommand cxt nm = \case
       deletions <- case mode of
         CIDMInternal
           | publicGroupEditor gInfo (membership gInfo) -> throwChatError CEInvalidChatItemDelete
-          | otherwise -> deleteGroupCIs user gInfo chatScopeInfo items Nothing =<< liftIO getCurrentTime
+          | otherwise -> (deleteGroupCIs user gInfo chatScopeInfo items Nothing =<< liftIO getCurrentTime) <* sendSndFileCancels user (GroupChat gInfo chatScopeInfo) (sndFileInProgressMsgIds items)
         CIDMInternalMark -> do
-          markGroupCIsDeleted user gInfo chatScopeInfo items Nothing =<< liftIO getCurrentTime
+          (markGroupCIsDeleted user gInfo chatScopeInfo items Nothing =<< liftIO getCurrentTime) <* sendSndFileCancels user (GroupChat gInfo chatScopeInfo) (sndFileInProgressMsgIds items)
         CIDMBroadcast -> do
           recipients <- getGroupRecipients cxt user gInfo chatScopeInfo groupKnockingVersion
           assertDeletable (userEditTimeLimit $ GroupChat gInfo chatScopeInfo) items
