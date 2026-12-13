@@ -45,7 +45,7 @@ The hspec suite `simplex-chat-test` of simplex-chat.cabal, with the entry point 
 | `/Random servers/` | RandomServers.hs | the random choice of preset servers |
 | `/Operators/` | OperatorTests.hs | server operators, usage conditions, validation of user servers |
 | `/Member relations/` | MemberRelationsTests.hs | member relation vectors |
-| `/Image resize/` | ImageTests.hs | image resizing |
+| `/Image resize/` | ImageTests.hs | image resizing; not built with `-f-image` |
 | `/Supporter badges/` | BadgeTests.hs | badge credentials and proofs |
 | `/WebRTC encryption/` | WebRTCTests.hs | encryption of call media frames; SQLite only |
 | `/Remote session/` | RemoteTests.hs | a desktop controlling a mobile: handshake, messages, files |

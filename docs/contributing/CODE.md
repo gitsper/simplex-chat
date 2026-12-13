@@ -108,6 +108,7 @@ cabal list-bin exe:simplex-chat
 - `swift`: Enable Swift JSON format
 - `client_library`: Build without server code
 - `client_postgres`: Use PostgreSQL instead of SQLite for agent persistence
+- `image` (on by default): image processing; `-f-image` builds without it (no image previews or profile images from files, no `chat_resize_image*` exports), for bots
 - `server_postgres`: PostgreSQL support for server queue/notification store
 
 ## External Dependencies

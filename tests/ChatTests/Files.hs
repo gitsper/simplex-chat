@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
@@ -48,6 +49,9 @@ import System.FilePath ((</>))
 import System.IO (IOMode (..), hClose)
 import System.Timeout (timeout)
 import Test.Hspec hiding (it)
+#if defined(noImage)
+import Simplex.Chat.Library.Commands (fixedImagePreview)
+#endif
 
 chatFileTests :: SpecWith TestParams
 chatFileTests = do
@@ -217,8 +221,12 @@ testSendImagePreview =
       bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
       alice <## "completed uploading file 1 (logo.jpg) for bob"
       preview <- lastImagePreview bob 2
+#if defined(noImage)
+      ImageData preview `shouldBe` fixedImagePreview
+#else
       T.length preview `shouldSatisfy` (<= 14000)
       preview `shouldSatisfy` ("data:image/jpg;base64," `T.isPrefixOf`)
+#endif
 
 lastImagePreview :: TestCC -> Int64 -> IO T.Text
 lastImagePreview TestCC {chatController = cc} contactId = do
