@@ -82,7 +82,6 @@ import Simplex.Chat.PaymentService (AppleTransactionFacts (..), ServicePayment (
 import Simplex.Chat.PaymentService.Types (PaymentProvider (..), StoreTransactionRef (..))
 import Simplex.Chat.ProfileGenerator (generateRandomProfile)
 import Simplex.Chat.Protocol
-import Simplex.Chat.Remote
 import Simplex.Chat.Remote.Types
 import Simplex.Chat.Library.Internal
 import Simplex.Chat.Stats
@@ -134,7 +133,6 @@ import qualified Simplex.Messaging.TMap as TM
 import Simplex.Messaging.Transport.Client (defaultSocksProxyWithAuth)
 import Simplex.Messaging.Util
 import Simplex.Messaging.Version
-import Simplex.RemoteControl.Invitation (RCInvitation (..), RCSignedInvitation (..))
 import Simplex.RemoteControl.Types (RCCtrlAddress (..))
 import System.Exit (ExitCode, exitSuccess)
 import System.FilePath (takeExtension, takeFileName, (</>))
@@ -162,6 +160,10 @@ import Simplex.Messaging.Agent.Store.SQLite.DB (SlowQueryStats (..))
 #endif
 #if !defined(noImage)
 import Simplex.Chat.Image (cropToSquare, decodeResizable, resizeImageDataUri)
+#endif
+#if !defined(noRemote)
+import Simplex.Chat.Remote
+import Simplex.RemoteControl.Invitation (RCInvitation (..), RCSignedInvitation (..))
 #endif
 
 _defaultNtfServers :: [NtfServer]
@@ -3809,6 +3811,22 @@ processChatCommand cxt nm = \case
     updateGroupProfileByName gName $ \p ->
       p {groupPreferences = Just . setGroupPreference' SGFTimedMessages pref $ groupPreferences p}
   SetLocalDeviceName name -> chatWriteVar localDeviceName name >> ok_
+#if defined(noRemote)
+  ListRemoteHosts -> noRemoteControl
+  SwitchRemoteHost _ -> noRemoteControl
+  StartRemoteHost {} -> noRemoteControl
+  StopRemoteHost _ -> noRemoteControl
+  DeleteRemoteHost _ -> noRemoteControl
+  StoreRemoteFile {} -> noRemoteControl
+  GetRemoteFile {} -> noRemoteControl
+  ConnectRemoteCtrl _ -> noRemoteControl
+  FindKnownRemoteCtrl -> noRemoteControl
+  ConfirmRemoteCtrl _ -> noRemoteControl
+  VerifyRemoteCtrlSession _ -> noRemoteControl
+  StopRemoteCtrl -> noRemoteControl
+  ListRemoteCtrls -> noRemoteControl
+  DeleteRemoteCtrl _ -> noRemoteControl
+#else
   ListRemoteHosts -> CRRemoteHostList <$> listRemoteHosts
   SwitchRemoteHost rh_ -> CRCurrentRemoteHost <$> switchRemoteHost rh_
   StartRemoteHost rh_ ca_ bp_ -> do
@@ -3829,6 +3847,7 @@ processChatCommand cxt nm = \case
   StopRemoteCtrl -> withUser_ $ stopRemoteCtrl >> ok_
   ListRemoteCtrls -> withUser_ $ CRRemoteCtrlList <$> listRemoteCtrls
   DeleteRemoteCtrl rc -> withUser_ $ deleteRemoteCtrl rc >> ok_
+#endif
   APIUploadStandaloneFile userId file@CryptoFile {filePath} -> withUserId userId $ \user -> do
     fsFilePath <- lift $ toFSFilePath filePath
     fileSize <- liftIO $ CF.getFileContentsSize file {filePath = fsFilePath}
@@ -7599,3 +7618,24 @@ mkValidName = noLdnSuffix . dropWhileEnd isSpace . take 50 . reverse . fst3 . fo
         validFirstNameChar = isLetter c || cat == DecimalNumber || cat == OtherSymbol
         validFirstChar = validFirstNameChar || cat == CurrencySymbol || cat == MathSymbol
         prohibited = ".,;/\\#@'\"`~" :: String
+
+#if defined(noRemote)
+-- Remote control is not in this build (-f-remote): remote sessions are never started.
+noRemoteControl :: CM a
+noRemoteControl = throwCmdError "remote control is not in this build"
+
+getRemoteHostClient :: RemoteHostId -> CM RemoteHostClient
+getRemoteHostClient rhId = throwError $ ChatErrorRemoteHost (RHId rhId) RHEMissing
+
+processRemoteCommand :: RemoteHostId -> RemoteHostClient -> ChatCommand -> ByteString -> Int -> CM ChatResponse
+processRemoteCommand _ _ _ _ _ = noRemoteControl
+
+cancelRemoteHost :: Bool -> RemoteHostSession -> IO ()
+cancelRemoteHost _ _ = pure ()
+
+stopRemoteCtrl :: CM ()
+stopRemoteCtrl = pure ()
+
+cancelRemoteCtrl :: Bool -> RemoteCtrlSession -> IO ()
+cancelRemoteCtrl _ _ = pure ()
+#endif

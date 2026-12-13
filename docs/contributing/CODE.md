@@ -109,6 +109,7 @@ cabal list-bin exe:simplex-chat
 - `client_library`: Build without server code
 - `client_postgres`: Use PostgreSQL instead of SQLite for agent persistence
 - `image` (on by default): image processing; `-f-image` builds without it (no image previews or profile images from files, no `chat_resize_image*` exports), for bots
+- `remote` (on by default): remote control of a mobile app from a desktop app; `-f-remote` builds without it (remote commands fail with "remote control is not in this build"), for bots
 - `server_postgres`: PostgreSQL support for server queue/notification store
 
 ## External Dependencies

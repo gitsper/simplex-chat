@@ -52,7 +52,6 @@ import MessageBatching
 import ProtocolTests
 import OperatorTests
 import RandomServers
-import RemoteTests
 import Test.Hspec hiding (it)
 #if !MIN_VERSION_hspec(2,10,10)
 import Test.Hspec.Core.Spec (sequential)
@@ -62,6 +61,9 @@ import ValidNames
 import ViewTests
 #if !defined(noImage)
 import ImageTests
+#endif
+#if !defined(noRemote)
+import RemoteTests
 #endif
 #if defined(dbPostgres)
 import Control.Exception (bracket_, finally)
@@ -203,7 +205,9 @@ main = do
           namesCodesChatTests
           namesRefundChatTests
           namesProfilesChatTests
+#if !defined(noRemote)
           describe "Remote session" remoteTests
+#endif
 #if !defined(dbPostgres)
           sequential $ (if os == "linux" then describe else xdescribe) "Save query plans" saveQueryPlans
 #endif
