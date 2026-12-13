@@ -120,9 +120,10 @@ actual fun ActiveCallView() {
       callState.wasConnected = true
     }
   }
-  LaunchedEffect(callState, chatModel.activeCallViewIsCollapsed.value) {
+  val hasVideo = call?.hasVideo == true
+  LaunchedEffect(callState, chatModel.activeCallViewIsCollapsed.value, hasVideo) {
     callState ?: return@LaunchedEffect
-    if (chatModel.activeCallViewIsCollapsed.value) {
+    if (chatModel.activeCallViewIsCollapsed.value || hasVideo) {
       if (callState.proximityLock?.isHeld == true) callState.proximityLock.release()
     } else {
       delay(1000)
