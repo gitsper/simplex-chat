@@ -119,6 +119,8 @@ library
           Simplex.Chat.Terminal.Notification
           Simplex.Chat.Terminal.Output
           Simplex.Chat.View
+      build-depends:
+          terminal ==0.2.*
   if flag(client_postgres)
       exposed-modules:
           Simplex.Chat.Options.Postgres
@@ -407,7 +409,6 @@ library
     , simple-logger ==0.1.*
     , simplexmq >=6.3
     , stm ==2.5.*
-    , terminal ==0.2.*
     , time ==1.12.*
     , unliftio ==0.2.*
     , unliftio-core ==0.2.*
