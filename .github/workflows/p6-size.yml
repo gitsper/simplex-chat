@@ -1,0 +1,108 @@
+# P6 (simplex-core): APK and installed size of a foss arm64 release with P1's core library and P3, built by
+# scripts/android/build-android.sh as is (nix and gradle stubbed), with and without STORE_CODE_UNCOMPRESSED=1, by the
+# gradle compressApk path with store_code_uncompressed=true, and repacked with only the libraries or only the dex
+# stored; installed in the x86_64 API 34 emulator. Lives only on the fork's core/p6-size branch; runs on push to it.
+name: p6-size
+on:
+  push:
+    branches: [core/p6-size]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  size:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Core library name (built by android-emu run 49167347727 on core/p1-android-exports)
+        id: core
+        run: echo "name=android-core-${{ hashFiles('src/**', 'cabal.project', 'simplex-chat.cabal', 'PRIVACY.md', 'flake.nix', 'flake.lock', 'scripts/nix/**', 'scripts/ci/android/build-core.sh') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ steps.core.outputs.name }}
+          path: ~/core
+          run-id: 49167347727
+          github-token: ${{ github.token }}
+      - uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: 17
+      - name: Tools for build-android.sh (nix and gradle stubs, the SDK's zipalign) and the core library as Hydra zips
+        run: |
+          b=$RUNNER_TEMP/bin; mkdir -p "$b" ~/.nix-profile/etc/profile.d "$RUNNER_TEMP/out" "$RUNNER_TEMP/apk" result
+          touch ~/.nix-profile/etc/profile.d/nix.sh
+          printf '#!/bin/sh\necho "nix stub: $*"\n' > "$b/nix"
+          printf '#!/bin/sh\nexec "%s/apps/multiplatform/gradlew" --no-daemon --console=plain "$@"\n' "$GITHUB_WORKSPACE" > "$b/gradle"
+          chmod +x "$b/nix" "$b/gradle"
+          bt=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          ln -s "$bt/zipalign" "$b/zipalign"
+          echo "$b" >> "$GITHUB_PATH"
+          echo "BT=$bt" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/core"; tar -C "$RUNNER_TEMP/core" -xzf ~/core/android-core-arm64-v8a.tar.gz
+          zip -j result/pkg-aarch64-android-libsimplex.zip "$RUNNER_TEMP/core/libsimplex.so"
+          zip -j result/pkg-aarch64-android-libsupport.zip "$RUNNER_TEMP/core/libsupport.so"
+          ls -l "$RUNNER_TEMP/core" result | tee "$RUNNER_TEMP/out/core.txt"
+          echo "core artifact ${{ steps.core.outputs.name }} from run 49167347727" >> "$RUNNER_TEMP/out/core.txt"
+          keytool -genkeypair -keystore "$RUNNER_TEMP/ks.jks" -storepass p6size -keypass p6size -alias p6 -keyalg RSA -keysize 2048 -validity 30 -dname CN=p6size
+      - name: build-android.sh, default packaging
+        run: |
+          USER=${USER:-runner} ARCHES=aarch64 ./scripts/android/build-android.sh -gs 405
+          mv simplex-chat-arm64-v8a.apk "$RUNNER_TEMP/apk/p1p3-unsigned.apk"
+          find apps/multiplatform -name '*.bak' -delete; git checkout -- apps/multiplatform; git status --short
+      - name: build-android.sh, STORE_CODE_UNCOMPRESSED=1
+        run: |
+          USER=${USER:-runner} STORE_CODE_UNCOMPRESSED=1 ARCHES=aarch64 ./scripts/android/build-android.sh -gs 405
+          mv simplex-chat-arm64-v8a.apk "$RUNNER_TEMP/apk/p6-unsigned.apk"
+          find apps/multiplatform -name '*.bak' -delete; git checkout -- apps/multiplatform; git status --short
+      - name: gradle compressApk path, compression.level=9 and store_code_uncompressed=true in local.properties
+        run: |
+          scripts/ci/android/install-core.sh ~/core/android-core-arm64-v8a.tar.gz
+          cd apps/multiplatform
+          printf 'compression.level=9\nstore_code_uncompressed=true\n' > local.properties
+          touch "$RUNNER_TEMP/marker"
+          ./gradlew --no-daemon --console=plain -Psimplex.assets.dir=../../assets -Pandroid.injected.build.abi=arm64-v8a \
+            -Pandroid.injected.signing.store.file="$RUNNER_TEMP/ks.jks" -Pandroid.injected.signing.store.password=p6size \
+            -Pandroid.injected.signing.key.alias=p6 -Pandroid.injected.signing.key.password=p6size :android:assembleFossRelease
+          find android/build -name '*.apk' -newer "$RUNNER_TEMP/marker" | tee "$RUNNER_TEMP/out/gradle-apks.txt"
+          apk=$(grep -m1 '/simplex.apk$' "$RUNNER_TEMP/out/gradle-apks.txt" || grep -m1 'release' "$RUNNER_TEMP/out/gradle-apks.txt")
+          cp "$apk" "$RUNNER_TEMP/apk/p6-gradle.apk"
+      - name: Sign, repack the libraries-only and dex-only variants, check packing
+        run: |
+          a=$RUNNER_TEMP/apk; o=$RUNNER_TEMP/out
+          for v in p1p3 p6; do
+            "$BT/apksigner" sign --ks "$RUNNER_TEMP/ks.jks" --ks-pass pass:p6size --key-pass pass:p6size --out "$a/$v.apk" "$a/$v-unsigned.apk"
+            rm -f "$a/$v.apk.idsig"
+          done
+          scripts/ci/p6/repack.sh "$a/p1p3-unsigned.apk" "$a/p1p3-libs-stored.apk" store deflate false "$RUNNER_TEMP/ks.jks"
+          scripts/ci/p6/repack.sh "$a/p1p3-unsigned.apk" "$a/p1p3-dex-stored.apk" deflate store keep "$RUNNER_TEMP/ks.jks"
+          scripts/ci/p6/repack.sh "$a/p1p3-unsigned.apk" "$a/p1p3-repacked.apk" deflate deflate keep "$RUNNER_TEMP/ks.jks"
+          for f in "$a"/*.apk; do
+            n=$(basename "$f" .apk)
+            {
+              echo "== $n $(stat -c %s "$f") B"
+              "$BT/aapt2" dump xmltree --file AndroidManifest.xml "$f" | grep -E 'extractNativeLibs|minSdk'
+              "$BT/zipalign" -c -P 16 -v 4 "$f" | grep -E 'lib/|\.dex|Verification' || true
+            } | tee -a "$o/packing.txt"
+            unzip -lv "$f" > "$o/$n-contents.txt"
+          done
+          ls -l "$a" | tee "$o/apks.txt"
+      - name: Emulator libraries
+        run: sudo apt-get update && sudo apt-get install -y libpulse0 libegl1
+      - name: Install emulator and system image
+        run: scripts/ci/android/install-sdk.sh "$RUNNER_TEMP/sdk"
+      - name: Boot emulator
+        run: scripts/ci/android/emulator.sh start "$RUNNER_TEMP/out"
+      - name: Measure
+        run: |
+          a=$RUNNER_TEMP/apk
+          scripts/ci/p6/size.sh "$RUNNER_TEMP/out" p1p3=$a/p1p3.apk p1p3-libs-stored=$a/p1p3-libs-stored.apk \
+            p1p3-dex-stored=$a/p1p3-dex-stored.apk p6-both-stored=$a/p6.apk p6-gradle=$a/p6-gradle.apk
+          adb logcat -d > "$RUNNER_TEMP/out/logcat.txt" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: p6-size
+          path: ${{ runner.temp }}/out

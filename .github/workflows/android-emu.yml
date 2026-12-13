@@ -110,7 +110,8 @@ jobs:
         id: core
         env:
           GH_TOKEN: ${{ github.token }}
-        run: scripts/ci/desktop-linux/earlier-run.sh "${{ steps.names.outputs.core }}"
+        # P6 test: P1's core library from android-emu run 49167347727 on core/p1-android-exports
+        run: echo "run-id=49167347727" >> "$GITHUB_OUTPUT"
 
       - name: Find core library for armv7a
         id: core32
@@ -348,11 +349,11 @@ jobs:
         if: ${{ !cancelled() && steps.core.outcome == 'success' }}
         working-directory: apps/multiplatform
         run: |
-          ./gradlew --no-daemon --console=plain -Psimplex.assets.dir=../../assets -Pandroid.injected.build.abi=arm64-v8a :android:assembleFossDebug
+          ./gradlew --no-daemon --console=plain -Psimplex.assets.dir=../../assets -Pandroid.injected.build.abi=arm64-v8a -Pstore_code_uncompressed=true :android:assembleFossDebug
           mkdir -p "$RUNNER_TEMP/apk"
           cp "android/build/intermediates/apk/foss/debug/$APK" "$RUNNER_TEMP/apk"
           ls -la "$RUNNER_TEMP/apk"
-          unzip -l "$RUNNER_TEMP/apk/$APK" | grep -E ' lib/'
+          unzip -lv "$RUNNER_TEMP/apk/$APK" | grep -E ' lib/|\.dex'
 
       - name: Upload app
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
