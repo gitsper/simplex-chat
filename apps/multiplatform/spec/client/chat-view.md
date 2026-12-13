@@ -174,6 +174,11 @@ The composable routes based on `cItem.content` and `cItem.meta.itemDeleted`:
 
 `ChatItemReactions` row renders below each message bubble, showing emoji reaction counts. Tapping own reactions removes them; tapping others' opens a member list dropdown.
 
+The emoji of a reaction is 16sp and its count 14sp.
+The space between reactions (14dp) is mostly padding inside each reaction (6dp), so that it is part of its touch target.
+The reaction row of the context menu (`MsgReactionsMenu`) has cells of at least 40dp × 48dp with 22sp emoji;
+they share the width of the menu, so that the row needs no scrolling.
+
 ### Context Menu
 
 Long-press or right-click opens a dropdown menu with context-sensitive actions (see section 6).
