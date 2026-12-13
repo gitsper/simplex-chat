@@ -54,6 +54,8 @@ enum class CallState {
 
 State transitions are driven by `WCallResponse` messages from the WebRTC layer. Each transition typically triggers a corresponding API command (e.g., `apiSendCallInvitation`, `apiSendCallOffer`).
 
+**Video codecs**: `call.js` reports the video codecs whose frames it encrypts in `videoCodecs` of `CallCapabilities` (`["h264", "vp8"]` when the device encodes H.264 in hardware, `["vp8", "h264"]` without it, `["vp8"]` outside Chromium), and the app passes the peer's capabilities from the invitation or the offer in `capabilities` of `WCallCommand.Start` / `WCallCommand.Offer`. Video is sent in H.264 when both lists contain it and one has it first, otherwise in VP8 (docs/rfcs/2026-12-05-call-video-codecs.md).
+
 **Reconnection**: `Connected` -> `Reconnecting` -> `Connected` or `Ended`. When a connected call loses its WebRTC connection, `call.js` reports `"reconnecting"` connection state instead of ending the call. The app sets `CallState.Reconnecting` and plays the connecting sound; this state is not sent to the core with `apiCallStatus`, so the call item duration is not affected, and `connectedAt` is kept. The party that sent the initial offer (callee) restarts ICE every 10 seconds until reconnected: the restart offer and the answer are sent as `WCallResponse.Ice` / `WCallCommand.Ice` with `session`, via `apiSendCallExtraInfo` (`x.call.extra` with `rtcSession`). If the connection is not restored in 30 seconds, `call.js` reports `"disconnected"` and ends the call. Reconnection is enabled by `canReconnect` in `WCallCommand.Start` / `WCallCommand.Offer`, set when the contact's peer chat version is at least `CALL_RECONNECT_VERSION` (22); otherwise the call ends as soon as the connection is lost.
 
 ---
