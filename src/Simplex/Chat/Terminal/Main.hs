@@ -12,6 +12,7 @@ import Network.Socket
 import Simplex.Chat.Controller (ChatConfig (..), ChatController (..), ChatError, ChatEvent (..), PresetServers (..), SimpleNetCfg (..), currentRemoteHost, versionNumber, versionString)
 import Simplex.Chat.Core
 import Simplex.Chat.Options
+import Simplex.Chat.Options.CLI (getChatOpts)
 import Simplex.Chat.Options.DB
 import Simplex.Chat.Terminal
 import Simplex.Chat.View (ChatResponseEvent, smpProxyModeStr)
