@@ -27,6 +27,11 @@ To save a message for yourself, forward it to "Private notes".
 
 In a group, type @ and choose a member to mention them.
 
+On desktop, the emoji button next to the paperclip opens an emoji picker. Type
+to search, use the arrow keys and Enter to insert an emoji, and choose a skin
+tone with the hand button. Recently used emoji are shown first; for privacy,
+they are not saved and are forgotten when the app is stopped.
+
 You can format messages with markdown. The formats are listed in the [app
 settings](./app-settings.md#opening-the-app-settings), in "Help & support" >
 "How to use it".
