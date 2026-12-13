@@ -68,4 +68,11 @@ class NotificationActionsTest {
     assertEquals(emptyList(), actions(ChatInfo.ContactRequest.sampleData))
     assertEquals(emptyList(), actions(ChatInfo.Local.sampleData))
   }
+
+  @Test
+  fun acceptContactRequestOnlyWithoutSimplexLock() {
+    assertEquals(listOf(NotificationAction.ACCEPT_CONTACT_REQUEST), ntfManager.contactRequestActions())
+    appPrefs.performLA.set(true)
+    assertEquals(emptyList(), ntfManager.contactRequestActions())
+  }
 }

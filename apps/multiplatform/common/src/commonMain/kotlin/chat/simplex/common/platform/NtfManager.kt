@@ -69,6 +69,10 @@ abstract class NtfManager {
     return if (canReply) listOf(NotificationAction.REPLY, NotificationAction.MARK_READ) else listOf(NotificationAction.MARK_READ)
   }
 
+  // No Accept on a contact request notification under SimpleX Lock, as it would accept the request without authentication (Android).
+  fun contactRequestActions(): List<NotificationAction> =
+    if (chatModel.controller.appPrefs.performLA.get()) emptyList() else listOf(NotificationAction.ACCEPT_CONTACT_REQUEST)
+
   // After a reply the chat is marked read and its notification removed, as by markReadAction; onResult updates the notification when the reply was not sent
   fun replyAction(userId: Long, chatId: ChatId, text: String, onResult: (sent: Boolean, chatActions: List<NotificationAction>) -> Unit) {
     withLongRunningApi {
