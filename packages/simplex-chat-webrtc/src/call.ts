@@ -1098,15 +1098,27 @@ const processCommand = (function () {
       const selectedCodec = codecs[selectedCodecIndex]
       codecs.splice(selectedCodecIndex, 1)
       codecs.unshift(selectedCodec)
+      // RED (RFC 2198) repeats the previous Opus frame in each audio packet, so a single lost packet is not heard.
+      // Frames are encrypted after RED is added, here and on iOS, so the receiver decrypts the whole RED payload.
+      // With a peer that has no RED in its SDP, plain Opus is negotiated.
+      const audioCodecs = RTCRtpReceiver.getCapabilities("audio")?.codecs
+      const redIndex = audioCodecs?.findIndex((c) => c.mimeType === "audio/red") ?? -1
+      if (redIndex > 0) audioCodecs?.unshift(...audioCodecs.splice(redIndex, 1))
       // On this stage transceiver.mid may not be set so using a sequence starting from 0 to decide which track.kind is inside
       let mid = 0
       for (const t of call.connection.getTransceivers()) {
         // Firefox doesn't have this function implemented:
         // https://bugzilla.mozilla.org/show_bug.cgi?id=1396922
         const source = mediaSourceFromTransceiverMid(mid.toString())
-        if ((source == CallMediaSource.Camera || source == CallMediaSource.ScreenVideo) && t.setCodecPreferences) {
+        const preferred =
+          source == CallMediaSource.Camera || source == CallMediaSource.ScreenVideo
+            ? codecs
+            : source == CallMediaSource.Mic && redIndex > 0
+            ? audioCodecs
+            : undefined
+        if (preferred && t.setCodecPreferences) {
           try {
-            t.setCodecPreferences(codecs)
+            t.setCodecPreferences(preferred)
           } catch (error) {
             // Shouldn't be here but in case something goes wrong, it will allow to make a call with auto-selected codecs
             console.log("Failed to set codec preferences, trying without any preferences: " + error)

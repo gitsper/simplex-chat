@@ -792,6 +792,7 @@ const processCommand = (function () {
         // which is 10 bytes for key frames and 3 bytes for delta frames.
         // For opus (where encodedFrame.type is not set) this is the TOC byte from
         //   https://tools.ietf.org/html/rfc6716#section-3.1
+        var _a, _b;
         // Using RTCRtpReceiver instead of RTCRtpSender, see these lines:
         // -    if (!is_recv_codec && !is_send_codec) {
         // +    if (!is_recv_codec) {
@@ -803,15 +804,27 @@ const processCommand = (function () {
             const selectedCodec = codecs[selectedCodecIndex];
             codecs.splice(selectedCodecIndex, 1);
             codecs.unshift(selectedCodec);
+            // RED (RFC 2198) repeats the previous Opus frame in each audio packet, so a single lost packet is not heard.
+            // Frames are encrypted after RED is added, here and on iOS, so the receiver decrypts the whole RED payload.
+            // With a peer that has no RED in its SDP, plain Opus is negotiated.
+            const audioCodecs = (_a = RTCRtpReceiver.getCapabilities("audio")) === null || _a === void 0 ? void 0 : _a.codecs;
+            const redIndex = (_b = audioCodecs === null || audioCodecs === void 0 ? void 0 : audioCodecs.findIndex((c) => c.mimeType === "audio/red")) !== null && _b !== void 0 ? _b : -1;
+            if (redIndex > 0)
+                audioCodecs === null || audioCodecs === void 0 ? void 0 : audioCodecs.unshift(...audioCodecs.splice(redIndex, 1));
             // On this stage transceiver.mid may not be set so using a sequence starting from 0 to decide which track.kind is inside
             let mid = 0;
             for (const t of call.connection.getTransceivers()) {
                 // Firefox doesn't have this function implemented:
                 // https://bugzilla.mozilla.org/show_bug.cgi?id=1396922
                 const source = mediaSourceFromTransceiverMid(mid.toString());
-                if ((source == CallMediaSource.Camera || source == CallMediaSource.ScreenVideo) && t.setCodecPreferences) {
+                const preferred = source == CallMediaSource.Camera || source == CallMediaSource.ScreenVideo
+                    ? codecs
+                    : source == CallMediaSource.Mic && redIndex > 0
+                        ? audioCodecs
+                        : undefined;
+                if (preferred && t.setCodecPreferences) {
                     try {
-                        t.setCodecPreferences(codecs);
+                        t.setCodecPreferences(preferred);
                     }
                     catch (error) {
                         // Shouldn't be here but in case something goes wrong, it will allow to make a call with auto-selected codecs
