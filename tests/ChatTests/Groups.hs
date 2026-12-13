@@ -19,7 +19,7 @@ import ChatTests.Profiles (addTestBadge, futureDate, invalidLink, issueTestBadge
 import ChatTests.Utils
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently_)
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO, writeTVar)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTMVar, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, void, when)
 import Control.Monad.Except (runExceptT)
 import Control.Monad.Reader (runReaderT)
@@ -37,7 +37,7 @@ import Data.List (find, intercalate, isInfixOf, isSubsequenceOf, isSuffixOf)
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 import Simplex.Chat.Badges (FileSizeLimits (..))
-import Simplex.Chat.Controller (ChatController (ChatController, chatStore, smpAgent, subscriptionMode), ChatConfig (..), ChatError (ChatErrorStore), ChatEvent (CEvtChatItemUpdated, CEvtDuplicateGroupMessage, CEvtNewChatItems), ChatHooks (..), ChatLogLevel (..), ChatResponse (CRApiChat, CRApiChats), defaultChatHooks, withAgent, withStore, withStore')
+import Simplex.Chat.Controller (ChatController (ChatController, chatStore, deliveryJobWorkers, deliveryTaskWorkers, smpAgent, subscriptionMode), ChatConfig (..), ChatError (ChatErrorStore), ChatEvent (CEvtChatItemUpdated, CEvtDuplicateGroupMessage, CEvtNewChatItems), ChatHooks (..), ChatLogLevel (..), ChatResponse (CRApiChat, CRApiChats), defaultChatHooks, withAgent, withStore, withStore')
 import Simplex.Chat.Core (sendChatCmdStr)
 import Simplex.Chat.Library.Internal (chatStoreCxt, encodeConnInfo, getShortLinkConnReq, memberInfo, sendDirectMemberMessage, sendGroupMessage', uniqueMsgMentions, updatedMentionNames)
 import Simplex.Chat.Markdown (parseMaybeMarkdownList)
@@ -243,6 +243,7 @@ chatGroupTests = do
     it "prohibited for member with previous version" testInviteMemberViaGroupPrevVersion
   describe "group message forwarding" $ do
     it "forward messages between invitee and introduced (x.msg.new)" testGroupMsgForwardMessage
+    it "stop delivery workers when they have no work" testGroupMsgForwardWorkersStop
     it "reject forwarded content attributed to own membership" testGroupMsgForwardOwnMembershipRejected
     it "forward batched messages" testGroupMsgForwardBatched
     it "forward reports to moderators, don't forward to members (x.msg.new, MCReport)" testGroupMsgForwardReport
@@ -6413,6 +6414,27 @@ testGroupMsgForwardMessage =
       cath ##> "/tail #team 2"
       cath <# "#team bob> hi there [>>]"
       cath <# "#team hey team"
+
+testGroupMsgForwardWorkersStop :: HasCallStack => TestParams -> IO ()
+testGroupMsgForwardWorkersStop =
+  testChat3 aliceProfile bobProfile cathProfile $
+    \alice bob cath -> do
+      createGroup3 "team" alice bob cath
+      setupGroupForwarding alice bob cath
+      -- the second message is forwarded by the workers started again
+      forM_ ["hi there", "hey again"] $ \msg -> do
+        bob #> ("#team " <> msg)
+        alice <# ("#team bob> " <> msg)
+        cath <# ("#team bob> " <> msg <> " [>>]")
+        deliveryWorkers alice `shouldEventuallyReturn` (True, 0)
+  where
+    -- whether there are delivery task and job workers, and how many of them have a running thread
+    deliveryWorkers :: TestCC -> IO (Bool, Int)
+    deliveryWorkers cc = atomically $ do
+      let ChatController {deliveryTaskWorkers, deliveryJobWorkers} = chatController cc
+      ws <- (<>) <$> (M.elems <$> readTVar deliveryTaskWorkers) <*> (M.elems <$> readTVar deliveryJobWorkers)
+      running <- length . filter isJust <$> mapM (readTMVar . action) ws
+      pure (length ws >= 2, running)
 
 testGroupMsgForwardOwnMembershipRejected :: HasCallStack => TestParams -> IO ()
 testGroupMsgForwardOwnMembershipRejected =
