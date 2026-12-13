@@ -264,7 +264,7 @@ jobs:
             hash: 'sha256:5c8b2c0a6c745bc177669abfaa716b4bc57d58e2ea3882fb5da67f4d59e3dda5'
             libs: true
             kotlin: ${{ needs.maybe-release.outputs.reduced == 'true' && needs.maybe-release.outputs.kotlin == 'true' }}
-            packages: ${{ needs.maybe-release.outputs.reduced == 'true' && needs.maybe-release.outputs.packages == 'true' }}
+            packages: true
             scope_tests: ${{ needs.maybe-release.outputs.scopes != '' }}
             vlc_checks: ${{ needs.maybe-release.outputs.vlc == 'true' && 'audio' || '' }}
     steps: &linux-steps
@@ -444,6 +444,8 @@ jobs:
           echo "ignore-project: False"    >> cabal.project.local
           echo "package direct-sqlcipher" >> cabal.project.local
           echo "    flags: +openssl"      >> cabal.project.local
+          echo "package simplex-chat"     >> cabal.project.local
+          echo "    flags: -image -remote" >> cabal.project.local
 
       - name: Build CLI
         id: build-cli
@@ -476,6 +478,8 @@ jobs:
           mkdir -p release-libs/$name/libs
           find apps/multiplatform/common/src/commonMain/cpp/desktop/libs/linux-${{ matrix.arch }} -maxdepth 1 -type f -exec cp {} release-libs/$name/libs/ \;
           (cd release-libs/$name && zip -r ../$name.zip libs)
+          echo "S5a test: chat_resize_image exports in libsimplex.so: $(nm -D --defined-only release-libs/$name/libs/libsimplex.so | grep -c chat_resize_image || true)"
+          echo "S5b test: Remote.Protocol symbols in the libs: $(for f in release-libs/$name/libs/*.so; do nm -D --defined-only "$f"; done | grep -c SimplexziChatziRemoteziProtocol_ || true), Remote.Types: $(for f in release-libs/$name/libs/*.so; do nm -D --defined-only "$f"; done | grep -c SimplexziChatziRemoteziTypes_ || true)"
 
       - name: Record source hashes (GHC 8.10.7)
         if: matrix.should_run == true && matrix.ghc == '8.10.7'
@@ -1030,6 +1034,8 @@ jobs:
           echo "ignore-project: False"    >> cabal.project.local
           echo "package direct-sqlcipher" >> cabal.project.local
           echo "    flags: +openssl"      >> cabal.project.local
+          echo "package simplex-chat"     >> cabal.project.local
+          echo "    flags: -image -remote" >> cabal.project.local
 
       - name: Build postgres library
         shell: docker exec -t builder sh -eu {0}
