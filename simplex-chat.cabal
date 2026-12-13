@@ -40,6 +40,11 @@ flag image
   manual: True
   default: True
 
+flag remote
+  description: Build remote control (a desktop app using a mobile app's profiles); bots can build without it.
+  manual: True
+  default: True
+
 library
   exposed-modules:
       Simplex.Chat
@@ -77,12 +82,7 @@ library
       Simplex.Chat.PaymentService.Types
       Simplex.Chat.ProfileGenerator
       Simplex.Chat.Protocol
-      Simplex.Chat.Remote
       Simplex.Chat.Remote.AppVersion
-      Simplex.Chat.Remote.Multicast
-      Simplex.Chat.Remote.Protocol
-      Simplex.Chat.Remote.RevHTTP
-      Simplex.Chat.Remote.Transport
       Simplex.Chat.Remote.Types
       Simplex.Chat.Stats
       Simplex.Chat.Store
@@ -98,7 +98,6 @@ library
       Simplex.Chat.Store.NoteFolders
       Simplex.Chat.Store.Profiles
       Simplex.Chat.Store.RelayRequests
-      Simplex.Chat.Store.Remote
       Simplex.Chat.Store.Shared
       Simplex.Chat.StoreService
       Simplex.Chat.Styled
@@ -404,7 +403,6 @@ library
     , memory ==0.18.*
     , mtl >=2.3.1 && <3.0
     , network >=3.1.2.7 && <3.2
-    , network-transport ==0.5.6
     , random >=1.1 && <1.3
     , record-hasfield ==1.0.*
     , simple-logger ==0.1.*
@@ -433,6 +431,18 @@ library
       , JuicyPixels-stbir ==0.1.*
   else
     cpp-options: -DnoImage
+  if flag(remote)
+    exposed-modules:
+        Simplex.Chat.Remote
+        Simplex.Chat.Remote.Multicast
+        Simplex.Chat.Remote.Protocol
+        Simplex.Chat.Remote.RevHTTP
+        Simplex.Chat.Remote.Transport
+        Simplex.Chat.Store.Remote
+    build-depends:
+        network-transport ==0.5.6
+  else
+    cpp-options: -DnoRemote
   if flag(client_postgres)
     build-depends:
         postgresql-libpq >=0.10.0.0
@@ -788,7 +798,6 @@ test-suite simplex-chat-test
       OperatorTests
       ProtocolTests
       RandomServers
-      RemoteTests
       ValidNames
       ViewTests
       API.Docs.Commands
@@ -981,6 +990,11 @@ test-suite simplex-chat-test
       , JuicyPixels-jpeg-turbo ==0.1.*
   else
     cpp-options: -DnoImage
+  if flag(remote)
+    other-modules:
+        RemoteTests
+  else
+    cpp-options: -DnoRemote
   if flag(client_postgres)
     other-modules:
         StoreService.Store.Postgres.Migrations
