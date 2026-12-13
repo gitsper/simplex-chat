@@ -315,6 +315,8 @@ Media frames are encrypted with AES-256-GCM using the key agreed via X25519 DH k
 - version 1: the key is the DH shared secret.
 - version 2: the key is 32 bytes of HKDF-SHA512 output, using the DH shared secret as input key material, call ID as salt and `SimpleXCallMediaKey` as info.
 
+Each client lists the video codecs whose frames it can encrypt and decrypt in `videoCodecs` property of `capabilities` in `callType` of `x.call.inv` and `x.call.offer`, in the order of its preference. A missing list means `["vp8"]`. Clients send video in H.264 only when both lists contain `"h264"` and one of them lists it first. The frame format of each codec is described in [the RFC](../rfcs/2026-12-05-call-video-codecs.md).
+
 ## Threat model
 
 This threat model complements SMP, XFTP, push notifications and XRCP protocols threat models, as well as the channel-specific threat model:
