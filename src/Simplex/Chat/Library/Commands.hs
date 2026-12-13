@@ -1495,14 +1495,16 @@ processChatCommand cxt nm = \case
     CTDirect -> do
       ct <- withFastStore $ \db -> getContact db cxt user chatId
       filesInfo <- withFastStore' $ \db -> getContactFileInfo db user ct
-      deleteCIFiles user filesInfo
-      withFastStore' $ \db -> deleteContactCIs db user ct
+      withSndFileCancels user filesInfo $ do
+        deleteCIFiles user filesInfo
+        withFastStore' $ \db -> deleteContactCIs db user ct
       pure $ CRChatCleared user (AChatInfo SCTDirect $ DirectChat ct)
     CTGroup | isNothing scope -> do
       gInfo <- withFastStore $ \db -> getGroupInfo db cxt user chatId
       filesInfo <- withFastStore' $ \db -> getGroupFileInfo db user gInfo
-      deleteCIFiles user filesInfo
-      withFastStore' $ \db -> deleteGroupChatItemsMessages db user gInfo
+      withSndFileCancels user filesInfo $ do
+        deleteCIFiles user filesInfo
+        withFastStore' $ \db -> deleteGroupChatItemsMessages db user gInfo
       membersToDelete <- withFastStore' $ \db -> getGroupMembersForExpiration db cxt user gInfo
       forM_ membersToDelete $ \m -> withFastStore' $ \db -> deleteGroupMember db user m
       pure $ CRChatCleared user (AChatInfo SCTGroup $ GroupChat gInfo Nothing)
@@ -6840,8 +6842,9 @@ expireContactChatItems user cxt globalTTL ctId =
       withExpirationDate globalTTL chatItemTTL $ \expirationDate -> do
         lift waitChatStartedAndActivated
         filesInfo <- withStore' $ \db -> getContactExpiredFileInfo db user ct expirationDate
-        deleteCIFiles user filesInfo
-        withStore' $ \db -> deleteContactExpiredCIs db user ct expirationDate
+        withSndFileCancels user filesInfo $ do
+          deleteCIFiles user filesInfo
+          withStore' $ \db -> deleteContactExpiredCIs db user ct expirationDate
 
 expireGroupChatItems :: User -> StoreCxt -> Int64 -> UTCTime -> GroupId -> CM ()
 expireGroupChatItems user cxt globalTTL createdAtCutoff groupId =
@@ -6851,8 +6854,9 @@ expireGroupChatItems user cxt globalTTL createdAtCutoff groupId =
       withExpirationDate globalTTL chatItemTTL $ \expirationDate -> do
         lift waitChatStartedAndActivated
         filesInfo <- withStore' $ \db -> getGroupExpiredFileInfo db user gInfo expirationDate createdAtCutoff
-        deleteCIFiles user filesInfo
-        withStore' $ \db -> deleteGroupExpiredCIs db user gInfo expirationDate createdAtCutoff
+        withSndFileCancels user filesInfo $ do
+          deleteCIFiles user filesInfo
+          withStore' $ \db -> deleteGroupExpiredCIs db user gInfo expirationDate createdAtCutoff
         membersToDelete <- withStore' $ \db -> getGroupMembersForExpiration db cxt user gInfo
         forM_ membersToDelete $ \m -> withStore' $ \db -> deleteGroupMember db user m
 

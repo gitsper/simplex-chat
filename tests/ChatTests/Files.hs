@@ -79,6 +79,9 @@ chatFileTests = do
     it "delete agent file when contact is deleted during upload" testXFTPContactDeletedDuringUpload
     it "delete agent file when item is marked deleted during upload" testXFTPMarkDeletedDuringUpload
     it "deleting item during upload cancels file for recipient" testXFTPDeleteItemDuringUpload
+    it "clearing chat during upload cancels file for recipient" testXFTPClearChatDuringUpload
+    it "clearing group during upload cancels file for members" testXFTPClearGroupDuringUpload
+    it "chat item TTL expiry during upload cancels file for recipient" testXFTPExpireItemDuringUpload
     it "delete agent file when file user is missing during upload" testXFTPMissingUserDuringUpload
     it "complete upload before chat is suspended" testXFTPSuspendDuringUpload
     it "record upload: send text" testXFTPRecordSendText
@@ -1215,6 +1218,59 @@ testXFTPDeleteItemDuringUpload =
     bob <## "alice cancelled sending file 1 (test.pdf)"
     bob ##> "/fs 1"
     bob <## "receiving file 1 (test.pdf) cancelled"
+
+testXFTPClearChatDuringUpload :: HasCallStack => TestParams -> IO ()
+testXFTPClearChatDuringUpload =
+  testChat2 aliceProfile bobProfile $ \alice bob -> do
+    connectUsers alice bob
+    alice #> "/f @bob ./tests/fixtures/test.pdf"
+    alice <## "use /fc 1 to cancel sending"
+    bob <# "alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+    bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
+    alice #$> ("/clear bob", id, "bob: all messages are removed locally ONLY")
+    bob <## "alice cancelled sending file 1 (test.pdf)"
+    bob ##> "/fs 1"
+    bob <## "receiving file 1 (test.pdf) cancelled"
+
+testXFTPClearGroupDuringUpload :: HasCallStack => TestParams -> IO ()
+testXFTPClearGroupDuringUpload =
+  testChat3 aliceProfile bobProfile cathProfile $ \alice bob cath -> do
+    createGroup3 "team" alice bob cath
+    alice #> "/f #team ./tests/fixtures/test.pdf"
+    alice <## "use /fc 1 to cancel sending"
+    concurrentlyN_
+      [ do
+          bob <# "#team alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+          bob <## "use /fr 1 [<dir>/ | <path>] to receive it",
+        do
+          cath <# "#team alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+          cath <## "use /fr 1 [<dir>/ | <path>] to receive it"
+      ]
+    alice #$> ("/clear #team", id, "#team: all messages are removed locally ONLY")
+    concurrentlyN_
+      [ bob <## "alice cancelled sending file 1 (test.pdf)",
+        cath <## "alice cancelled sending file 1 (test.pdf)"
+      ]
+    bob ##> "/fs 1"
+    bob <## "receiving file 1 (test.pdf) cancelled"
+    cath ##> "/fs 1"
+    cath <## "receiving file 1 (test.pdf) cancelled"
+
+testXFTPExpireItemDuringUpload :: HasCallStack => TestParams -> IO ()
+testXFTPExpireItemDuringUpload =
+  testChat2 aliceProfile bobProfile $ \alice bob -> do
+    connectUsers alice bob
+    alice #> "/f @bob ./tests/fixtures/test.pdf"
+    alice <## "use /fc 1 to cancel sending"
+    bob <# "alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+    bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
+    threadDelay 2000000
+    -- the first expiration after the TTL is set is synchronous
+    alice #$> ("/_ttl 1 1", id, "ok")
+    bob <## "alice cancelled sending file 1 (test.pdf)"
+    bob ##> "/fs 1"
+    bob <## "receiving file 1 (test.pdf) cancelled"
+    alice #$> ("/_get chat @2 count=100", chat, [(1, "chat banner")])
 
 testXFTPMissingUserDuringUpload :: HasCallStack => TestParams -> IO ()
 testXFTPMissingUserDuringUpload =
