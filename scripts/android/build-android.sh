@@ -98,8 +98,17 @@ checks() {
 
 build() {
   # Build preparations
-  sed -i.bak 's/${extract_native_libs}/true/' "$folder/apps/multiplatform/android/src/main/AndroidManifest.xml"
-  sed -i.bak 's/jniLibs.useLegacyPackaging =.*/jniLibs.useLegacyPackaging = true/' "$folder/apps/multiplatform/android/build.gradle.kts"
+  if [ "${STORE_CODE_UNCOMPRESSED:-}" = 1 ]; then
+    # Native libraries and dex are stored and used from the apk: smaller installed size, larger download.
+    # zipalign must support -P (build-tools 35+), as the libraries must be aligned for 16 KB pages
+    store_suffixes="-n .so:.dex"
+    page_align="-P 16"
+  else
+    sed -i.bak 's/${extract_native_libs}/true/' "$folder/apps/multiplatform/android/src/main/AndroidManifest.xml"
+    sed -i.bak 's/jniLibs.useLegacyPackaging =.*/jniLibs.useLegacyPackaging = true/' "$folder/apps/multiplatform/android/build.gradle.kts"
+    store_suffixes=""
+    page_align="-p"
+  fi
   sed -i.bak '/android {/a lint {abortOnError = false}' "$folder/apps/multiplatform/android/build.gradle.kts"
   sed -i.bak '/^tasks {/Q' "$folder/apps/multiplatform/android/build.gradle.kts"
   sed -i.bak "s/android.version_code=.*/android.version_code=${vercode}/" "$folder/apps/multiplatform/gradle.properties"
@@ -141,11 +150,11 @@ build() {
 
     (
      cd "$android_tmp_folder" && \
-     find . -type f -print0 | sort -z | xargs -0 zip -X -rq5 "$tmp/$android_apk_output_final" && \
+     find . -type f -print0 | sort -z | xargs -0 zip -X -rq5 $store_suffixes "$tmp/$android_apk_output_final" && \
      find res resources.arsc -type f -print0 | sort -z | xargs -0 zip -X -rq0 "$tmp/$android_apk_output_final"
     )
 
-    zipalign -p -f 4 "$tmp/$android_apk_output_final" "$PWD/$android_apk_output_final"
+    zipalign $page_align -f 4 "$tmp/$android_apk_output_final" "$PWD/$android_apk_output_final"
 
     rm -rf "$libs_folder/$android_arch"
   done

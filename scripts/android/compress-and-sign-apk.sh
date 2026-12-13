@@ -11,12 +11,22 @@ store_file=$4
 store_password=$5
 key_alias=$6
 key_password=$7
+store_code=${8:-false}
 
 if [ -z "${7}" ]; then echo "You didn't enter all required params:
 compress-and-sign-apk.sh level apk_parent_dir sdk_dir store_file store_password key_alias key_password"
 fi
 
 cd "$apk_parent_dir"
+
+if [ "$store_code" = true ]; then
+    # Native libraries and dex are used from the apk, page-aligned for 16 KB pages
+    deflated=(-not -name '*.so' -not -name '*.dex')
+    page_align="-P 16"
+else
+    deflated=()
+    page_align="-p"
+fi
 
 touch remove_this_file remove_this_FILE
 (( $(ls | grep "remove_this" | wc -l)==1 )) && case_insensitive=1 || case_insensitive=0
@@ -36,8 +46,16 @@ for ORIG_NAME in "${ORIG_NAMES[@]}"; do
 
     (
         cd apk
-        find . -not -path './res/*' -not -name 'resources.arsc' -type f -print0 | sort -z | xargs -0 zip -X -r -q -"$level" ../"$ORIG_NAME"
+        find . -not -path './res/*' -not -name 'resources.arsc' "${deflated[@]}" -type f -print0 | sort -z | xargs -0 zip -X -r -q -"$level" ../"$ORIG_NAME"
     )
+
+    # Added separately, as zip -9 would compress them even with -n
+    if [ "$store_code" = true ]; then
+        (
+            cd apk
+            find . \( -name '*.so' -o -name '*.dex' \) -type f -print0 | sort -z | xargs -0 zip -X -r -q -0 ../"$ORIG_NAME"
+        )
+    fi
 
     if [ $case_insensitive -eq 1 ]; then
         # For case-insensitive file systems
@@ -72,7 +90,7 @@ for ORIG_NAME in "${ORIG_NAMES[@]}"; do
     ALL_TOOLS=("$sdk_dir"/build-tools/*/)
     BIN_DIR="${ALL_TOOLS[${#ALL_TOOLS[@]}-1]}"
 
-    "$BIN_DIR"/zipalign -p -f 4 "$ORIG_NAME" "$ORIG_NAME"-2
+    "$BIN_DIR"/zipalign $page_align -f 4 "$ORIG_NAME" "$ORIG_NAME"-2
 
     mv "$ORIG_NAME"{-2,}
 

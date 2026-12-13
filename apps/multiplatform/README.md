@@ -81,6 +81,7 @@ The app calls into a Haskell core library via JNI/FFI:
 
 ```properties
 compression.level=0          # APK compression (0-9)
+store_code_uncompressed=false # Native libraries and dex uncompressed: smaller installed size, larger APK
 enable_debuggable=true       # Debug mode
 application_id.suffix=.debug # Multiple app instances on same device
 app.name=SimpleX Debug       # App name for debug builds

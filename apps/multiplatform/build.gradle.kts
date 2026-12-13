@@ -25,6 +25,9 @@ buildscript {
     extra.set("application_id.suffix", prop["application_id.suffix"] ?: "")
     // Compression level for debug AND release apk. 0 = disable compression. Max is 9
     extra.set("compression.level", (prop["compression.level"] as String?)?.toIntOrNull() ?: 0)
+    // Store native libraries and dex uncompressed, so Android uses them from the apk instead of installing a copy:
+    // smaller installed size, larger download. Also -Pstore_code_uncompressed=true
+    extra.set("store_code_uncompressed", (prop["store_code_uncompressed"] ?: gradle.startParameter.projectProperties["store_code_uncompressed"]) == "true")
     if (prop["simplex.assets.dir"] != null) {
         extra.set("simplex.assets.dir", prop["simplex.assets.dir"])
     }

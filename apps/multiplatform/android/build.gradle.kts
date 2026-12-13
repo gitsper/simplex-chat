@@ -32,7 +32,7 @@ android {
         }
         manifestPlaceholders["app_name"] = "@string/app_name"
         manifestPlaceholders["provider_authorities"] = "chat.simplex.app.provider"
-        manifestPlaceholders["extract_native_libs"] = rootProject.extra["compression.level"] as Int != 0
+        manifestPlaceholders["extract_native_libs"] = rootProject.extra["compression.level"] as Int != 0 && rootProject.extra["store_code_uncompressed"] != true
     }
 
     // `google` is distributed via Google Play as an app bundle and includes Play Billing.
@@ -90,7 +90,10 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
-        jniLibs.useLegacyPackaging = rootProject.extra["compression.level"] as Int != 0
+        jniLibs.useLegacyPackaging = rootProject.extra["compression.level"] as Int != 0 && rootProject.extra["store_code_uncompressed"] != true
+        if (rootProject.extra["store_code_uncompressed"] == true) {
+            dex.useLegacyPackaging = false
+        }
     }
     android.sourceSets["main"].assets.setSrcDirs(listOf("../common/src/commonMain/resources/assets"))
     val isRelease = gradle.startParameter.taskNames.find { it.lowercase().contains("release") } != null
@@ -238,7 +241,8 @@ tasks {
                         storeFile,
                         storePassword,
                         keyAlias,
-                        keyPassword
+                        keyPassword,
+                        "${rootProject.extra["store_code_uncompressed"]}"
                     )
                 }
 
