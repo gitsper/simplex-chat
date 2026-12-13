@@ -94,6 +94,9 @@ notification stays and shows "Error sending message".
 the chat. There are no buttons while SimpleX Lock is on, and for profiles other
 than the active one.
 
+Contact request notifications have **Accept**, which accepts the request. It is
+not shown while SimpleX Lock is on: open the app to accept the request.
+
 ## Notifications on desktop
 
 The desktop app shows system notifications while it runs. The **Notifications**

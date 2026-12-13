@@ -131,7 +131,8 @@ object NtfManager {
       actionIntent.putExtra(ChatIdKey, chatId)
       val actionPendingIntent: PendingIntent = PendingIntent.getBroadcast(SimplexApp.context, 0, actionIntent, flags)
       val actionButton = when (action) {
-        NotificationAction.ACCEPT_CONTACT_REQUEST -> generalGetString(MR.strings.accept)
+        // the notification keeps the contact request's icon and alert, only without the button
+        NotificationAction.ACCEPT_CONTACT_REQUEST -> if (action in ntfManager.contactRequestActions()) generalGetString(MR.strings.accept) else continue
         NotificationAction.REPLY, NotificationAction.MARK_READ -> continue
       }
       builder.addAction(0, actionButton, actionPendingIntent)
@@ -365,7 +366,14 @@ object NtfManager {
       val chatId = intent?.getStringExtra(ChatIdKey) ?: return
       val m = SimplexApp.context.chatModel
       when (intent.action) {
-        NotificationAction.ACCEPT_CONTACT_REQUEST.name -> ntfManager.acceptContactRequestAction(userId, incognito = false, chatId)
+        NotificationAction.ACCEPT_CONTACT_REQUEST.name ->
+          // SimpleX Lock may have been turned on after the notification was shown: don't accept without authentication,
+          // the notification stays, and tapping it opens the app through the lock screen
+          if (NotificationAction.ACCEPT_CONTACT_REQUEST in ntfManager.contactRequestActions()) {
+            ntfManager.acceptContactRequestAction(userId, incognito = false, chatId)
+          } else {
+            Log.d(TAG, "Contact request not accepted from notification: SimpleX Lock is on")
+          }
         NotificationAction.REPLY.name -> {
           val reply = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(ReplyKey)?.toString()
           if (userId != null && reply != null) {

@@ -45,8 +45,9 @@ The global `ntfManager` instance is declared at [line 18](../../common/src/commo
 | `notifyContactRequestReceived` | [L28](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L28) | Shows contact request notification with an "Accept" action button |
 | `notifyMessageReceived` | [L39](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L39) | Conditionally shows message notification based on `ntfsEnabled`, `showNotification`, and whether user is viewing that chat; `showNotification` is false for a silent item (`CIMeta.silent`, priority -1). A high priority item has `userMention`, so it notifies also in mode "Mentions". For `chatItemUpdated`, `chatItemUpdateNotify` calls it for a raise to high priority (the new item is high priority and the previous one is not) and for an update as new (`ChatItem.isAsNew`: `itemTs` differs from the previous item), and in the active profile also when the update added the chat; a raise and an update as new notify once, for an unread and for a read item |
 | `chatActions` | [L59](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L59) | Actions of a message notification: none under SimpleX Lock (`performLA`), for a remote host, for a profile that is not active, for a chat other than a direct chat or the main scope of a group; `MARK_READ`, and `REPLY` when the preview mode is `MESSAGE` and the user can send to the chat |
-| `replyAction` | [L73](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L73) | Sends the text of a notification reply with `apiSendMessages` and adds the sent item to the chat model, after `chatActions` of the chat in the model allow `REPLY` again; when sent, marks the chat read and cancels its notifications, as `markReadAction` does |
-| `markReadAction` | [L103](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L103) | Marks the chat read with `markChatRead`, as the chat list does, and cancels its notifications |
+| `contactRequestActions` | [L73](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L73) | Actions of a contact request notification: `ACCEPT_CONTACT_REQUEST`, none under SimpleX Lock (`performLA`). Used on Android |
+| `replyAction` | [L77](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L77) | Sends the text of a notification reply with `apiSendMessages` and adds the sent item to the chat model, after `chatActions` of the chat in the model allow `REPLY` again; when sent, marks the chat read and cancels its notifications, as `markReadAction` does |
+| `markReadAction` | [L107](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L107) | Marks the chat read with `markChatRead`, as the chat list does, and cancels its notifications |
 | `acceptContactRequestAction` | [L52](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L52) | Accepts a contact request from a notification action |
 | `openChatAction` | [L59](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L59) | Opens a specific chat from a notification tap, switching user if needed |
 | `showChatsAction` | [L74](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L74) | Opens the chat list, switching user if needed |
@@ -57,7 +58,7 @@ The global `ntfManager` instance is declared at [line 18](../../common/src/commo
 | Method | Line | Description |
 |---|---|---|
 | `notifyCallInvitation` | [L98](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L98) | Show call notification; returns `true` if notification was shown |
-| `displayMessageNotification` | [L178](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L178) | Open; displays a message notification with `chatActions`. The default calls `displayNotification` without actions (desktop); Android adds the actions |
+| `displayMessageNotification` | [L182](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L182) | Open; displays a message notification with `chatActions`. The default calls `displayNotification` without actions (desktop); Android adds the actions |
 | `displayNotification` | [L102](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L102) | Display a message notification with optional image and action buttons |
 | `cancelCallNotification` | [L103](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L103) | Cancel the active call notification |
 | `hasNotificationsForChat` | [L99](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L99) | Check if notifications exist for a given chat |
@@ -98,9 +99,9 @@ Channel creation happens in `createNtfChannelsMaybeShowAlert()` ([line 298](../.
 - Applies rate limiting: silent mode if notification for the same `(userId, chatId)` was shown within 30 seconds (`msgNtfTimeoutMs`).
 - Creates a group summary notification ([line 142](../../android/src/main/java/chat/simplex/app/model/NtfManager.android.kt#L142)) with `setGroupSummary(true)`.
 - Content intent uses `TaskStackBuilder` for proper back stack.
-- Supports `NotificationAction.ACCEPT_CONTACT_REQUEST` action buttons via `NtfActionReceiver` broadcast receiver.
-- Message notifications have the `chatActions` of common `NtfManager`, built by `messageNtfBuilder()` ([line 157](../../android/src/main/java/chat/simplex/app/model/NtfManager.android.kt#L157)): **Reply** with a `RemoteInput` (a mutable `PendingIntent` on Android 12+, as `RemoteInput` fills the intent) and **Mark read** (immutable). Their request code is `chatId.hashCode()`, so the actions of different chats don't replace each other's extras.
-- A sent reply marks the chat read and removes the notification. When the reply was not sent, `updateNotificationReplyNotSent()` ([line 200](../../android/src/main/java/chat/simplex/app/model/NtfManager.android.kt#L200)) posts the notification again, silently, with "Error sending message" as subtext, and the chat stays unread. Android shows a progress indicator on the reply until the notification is updated or removed.
+- Supports `NotificationAction.ACCEPT_CONTACT_REQUEST` action buttons via `NtfActionReceiver` broadcast receiver. The Accept button is added only when `contactRequestActions()` allows it (not under SimpleX Lock); without it the notification keeps the contact request's large icon and alert.
+- Message notifications have the `chatActions` of common `NtfManager`, built by `messageNtfBuilder()` ([line 158](../../android/src/main/java/chat/simplex/app/model/NtfManager.android.kt#L158)): **Reply** with a `RemoteInput` (a mutable `PendingIntent` on Android 12+, as `RemoteInput` fills the intent) and **Mark read** (immutable). Their request code is `chatId.hashCode()`, so the actions of different chats don't replace each other's extras.
+- A sent reply marks the chat read and removes the notification. When the reply was not sent, `updateNotificationReplyNotSent()` ([line 201](../../android/src/main/java/chat/simplex/app/model/NtfManager.android.kt#L201)) posts the notification again, silently, with "Error sending message" as subtext, and the chat stays unread. Android shows a progress indicator on the reply until the notification is updated or removed.
 
 ### notifyCallInvitation
 
@@ -124,7 +125,7 @@ Channel creation happens in `createNtfChannelsMaybeShowAlert()` ([line 298](../.
 ### NtfActionReceiver
 
 [Line 311](../../android/src/main/java/chat/simplex/app/model/NtfManager.android.kt#L311): A `BroadcastReceiver` that handles notification action intents:
-- `ACCEPT_CONTACT_REQUEST` -- calls `ntfManager.acceptContactRequestAction()`
+- `ACCEPT_CONTACT_REQUEST` -- calls `ntfManager.acceptContactRequestAction()` when `contactRequestActions()` still allows it; under SimpleX Lock (turned on after the notification was shown) it does nothing, and the notification stays, so tapping it opens the app through the lock screen
 - `REPLY` -- calls `ntfManager.replyAction()` with the `RemoteInput` text; updates the notification when the reply was not sent
 - `MARK_READ` -- calls `ntfManager.markReadAction()`
 - `RejectCallAction` -- calls `callManager.endCall()` on the invitation
