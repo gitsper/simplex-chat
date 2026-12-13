@@ -993,6 +993,46 @@ fun ChatLayout(
   val chatInfo = remember { derivedStateOf { chat.value?.chatInfo } }
   val scope = rememberCoroutineScope()
   val attachmentDisabled = remember { derivedStateOf { composeState.value.attachmentDisabled } }
+  // The soft keyboard would cover the attachment sheet: hide it while the sheet is shown,
+  // and bring it back when the sheet is dismissed, or after the chosen attachment is shown in compose.
+  val restoreKeyboard = remember { mutableStateOf(false) }
+  val restoreKeyboardAfterPick = remember { mutableStateOf(false) }
+  if (appPlatform.isAndroid) {
+    val view = LocalMultiplatformView()
+    val keyboardState = getKeyboardState()
+    LaunchedEffect(Unit) {
+      snapshotFlow { attachmentBottomSheetState.targetValue != ModalBottomSheetValue.Hidden || attachmentBottomSheetState.isVisible }
+        .distinctUntilChanged()
+        .collect { sheetShown ->
+          if (sheetShown) {
+            restoreKeyboardAfterPick.value = false
+            if (keyboardState.value == KeyboardState.Opened) {
+              hideKeyboard(view)
+              restoreKeyboard.value = true
+            }
+          } else if (restoreKeyboard.value) {
+            restoreKeyboard.value = false
+            showKeyboard(view)
+          }
+        }
+    }
+    LaunchedEffect(Unit) {
+      snapshotFlow { composeState.value.preview }
+        .distinctUntilChanged()
+        .collect { preview ->
+          if (restoreKeyboardAfterPick.value && (preview is ComposePreview.MediaPreview || preview is ComposePreview.FilePreview)) {
+            restoreKeyboardAfterPick.value = false
+            showKeyboard(view)
+          }
+        }
+    }
+    // a cancelled picker shows no preview: the request is dropped once the user opens the keyboard
+    LaunchedEffect(Unit) {
+      snapshotFlow { keyboardState.value }
+        .filter { it == KeyboardState.Opened }
+        .collect { restoreKeyboardAfterPick.value = false }
+    }
+  }
   Box(
     Modifier
       .fillMaxWidth()
@@ -1012,7 +1052,13 @@ fun ChatLayout(
       sheetContent = {
         ChooseAttachmentView(
           attachmentOption,
-          hide = { scope.launch { attachmentBottomSheetState.hide() } }
+          hide = {
+            if (attachmentOption.value != null && restoreKeyboard.value) {
+              restoreKeyboard.value = false
+              restoreKeyboardAfterPick.value = true
+            }
+            scope.launch { attachmentBottomSheetState.hide() }
+          }
         )
       },
       sheetState = attachmentBottomSheetState,
