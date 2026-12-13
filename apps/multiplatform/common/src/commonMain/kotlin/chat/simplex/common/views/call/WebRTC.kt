@@ -98,6 +98,7 @@ sealed class WCallCommand {
   @Serializable @SerialName("camera") data class Camera(val camera: VideoCamera): WCallCommand()
   @Serializable @SerialName("description") data class Description(val state: String, val description: String): WCallCommand()
   @Serializable @SerialName("layout") data class Layout(val layout: LayoutType): WCallCommand()
+  @Serializable @SerialName("network") object NetworkChanged: WCallCommand()
   @Serializable @SerialName("end") object End: WCallCommand()
 }
 
