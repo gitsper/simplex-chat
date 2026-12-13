@@ -1258,10 +1258,14 @@ testSetProfileImageFromFile ps = testChat aliceProfile test ps
     test alice = do
       -- set profile image from a .jpg file
       alice ##> "/set profile image file ./tests/fixtures/logo.jpg"
+#if defined(noImage)
+      alice <## "bad chat command: image file cannot be resized: ./tests/fixtures/logo.jpg (image processing is not in this build)"
+#else
       alice <## "profile image updated"
       Profile {image = Just (ImageData img)} <- withCCUser alice $ \User {profile} -> pure $ fromLocalProfile profile
       T.length img `shouldSatisfy` (<= 12500)
       img `shouldSatisfy` ("data:image/jpg;base64," `T.isPrefixOf`)
+#endif
       B.writeFile pngPath "fake png bytes"
       alice ##> ("/set profile image file " <> pngPath)
       alice <##. "bad chat command: image file cannot be resized"

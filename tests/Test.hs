@@ -45,7 +45,6 @@ import ChatTests.DBUtils
 import Control.Logger.Simple
 import Data.Time.Clock.System
 import BadgeTests
-import ImageTests
 import JSONTests
 import MarkdownTests
 import MemberRelationsTests
@@ -61,6 +60,9 @@ import Test.Hspec.Core.Spec (sequential)
 import UnliftIO.Temporary (withTempDirectory)
 import ValidNames
 import ViewTests
+#if !defined(noImage)
+import ImageTests
+#endif
 #if defined(dbPostgres)
 import Control.Exception (bracket_, finally)
 import PostgresSchemaDump
@@ -174,7 +176,9 @@ main = do
       describe "Message batching" batchingTests
       describe "Operators" operatorTests
       describe "Random servers" randomServersTests
+#if !defined(noImage)
       describe "Image resize" imageTests
+#endif
 #if !defined(dbPostgres)
       around (tmpTestBracket chatQueryStats agentQueryStats portBases) $ describe "names tests" chatNamesTests
       around (tmpTestBracket chatQueryStats agentQueryStats portBases) $ describe "SimpleX Directory names" directoryNameTests
