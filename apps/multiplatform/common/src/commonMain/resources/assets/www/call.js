@@ -55,7 +55,10 @@ let activeCall;
 let notConnectedCall;
 let answerTimeout = 30000;
 let reconnectTimeout = 30000;
-let iceRestartInterval = 10000;
+let iceRestartInterval = 3000;
+// Media packets arrive every 20 ms, so a longer gap means the path is lost;
+// Chrome reports "disconnected" only about 7 seconds after packets stop.
+let noPacketsTimeout = 2000;
 var useWorker = false;
 var isDesktop = false;
 var localizedState = "";
@@ -212,6 +215,7 @@ const processCommand = (function () {
         let connectionTimeout = setTimeout(connectionHandler, answerTimeout);
         let reconnectingTimeout;
         let iceRestartTimeout;
+        let noPackets = false;
         let wasConnected = false;
         if (pc.connectionState) {
             pc.addEventListener("connectionstatechange", connectionStateChange);
@@ -244,7 +248,7 @@ const processCommand = (function () {
                     if (reconnectingTimeout !== undefined)
                         return;
                     reconnectingTimeout = setTimeout(() => connectionHandler(true), reconnectTimeout);
-                    if (isIceRestarter())
+                    if (isIceRestarter() && iceRestartTimeout === undefined)
                         restartIce();
                     state = "reconnecting";
                 }
@@ -280,6 +284,8 @@ const processCommand = (function () {
             else if (state == "connected") {
                 clearConnectionTimeout();
                 clearReconnecting();
+                if (!wasConnected && canReconnect && isIceRestarter())
+                    watchIncomingPackets();
                 wasConnected = true;
                 const stats = (await pc.getStats());
                 for (const stat of stats.values()) {
@@ -317,14 +323,51 @@ const processCommand = (function () {
             var _a;
             return ((_a = pc.localDescription) === null || _a === void 0 ? void 0 : _a.type) == "offer";
         }
+        function watchIncomingPackets() {
+            let bytesReceived = 0;
+            let receivedAt = Date.now();
+            const timer = setInterval(async () => {
+                if (activeCall !== call)
+                    return clearInterval(timer);
+                let bytes = 0;
+                try {
+                    const stats = await pc.getStats();
+                    stats.forEach((s) => {
+                        var _a;
+                        if (s.type == "transport")
+                            bytes += (_a = s.bytesReceived) !== null && _a !== void 0 ? _a : 0;
+                    });
+                }
+                catch (e) {
+                    return;
+                }
+                if (bytes > bytesReceived) {
+                    bytesReceived = bytes;
+                    receivedAt = Date.now();
+                    noPackets = false;
+                }
+                else if (!noPackets && Date.now() - receivedAt >= noPacketsTimeout) {
+                    noPackets = true;
+                    if (iceRestartTimeout === undefined)
+                        restartIce();
+                }
+            }, 500);
+        }
         async function restartIce() {
-            if (activeCall !== call || reconnectingTimeout === undefined)
+            if (activeCall !== call || (reconnectingTimeout === undefined && !noPackets)) {
+                iceRestartTimeout = undefined;
                 return;
+            }
             iceRestartTimeout = setTimeout(restartIce, iceRestartInterval);
-            // the previous restart offer is not answered yet
-            if (pc.signalingState != "stable")
-                return;
             try {
+                if (pc.signalingState == "have-local-offer") {
+                    // the offer or its answer was lost, so the same offer is sent again; an answer after the first is ignored
+                    if (pc.localDescription)
+                        sendDescriptionAgain(pc.localDescription);
+                    return;
+                }
+                if (pc.signalingState != "stable")
+                    return;
                 const iceCandidates = getIceCandidates(pc, config);
                 const offer = await pc.createOffer({ iceRestart: true });
                 await pc.setLocalDescription(offer);
@@ -334,10 +377,38 @@ const processCommand = (function () {
                 console.log("ICE restart error", e);
             }
         }
+        // Candidates gathered so far are in the description; they are sent separately, as with the first offer or answer.
+        function sendDescriptionAgain(desc) {
+            const usernameFragment = iceUfrag(desc.sdp);
+            const candidates = [];
+            let sdpMLineIndex = -1;
+            const lines = desc.sdp.split("\r\n").filter((line) => {
+                if (line.startsWith("m="))
+                    sdpMLineIndex++;
+                if (line.startsWith("a=candidate:"))
+                    candidates.push({ candidate: line.slice(2), sdpMLineIndex, usernameFragment });
+                return !line.startsWith("a=candidate:") && line != "a=end-of-candidates";
+            });
+            const session = serialize({ type: desc.type, sdp: lines.join("\r\n") });
+            sendMessageToNative({ resp: { type: "ice", session, iceCandidates: serialize(candidates) } });
+        }
+        function iceUfrag(sdp) {
+            var _a;
+            return (_a = sdp === null || sdp === void 0 ? void 0 : sdp.match(/^a=ice-ufrag:(\S+)/m)) === null || _a === void 0 ? void 0 : _a[1];
+        }
         async function receiveRestartSession(session, iceCandidates) {
+            var _a;
             const desc = parse(session);
             const remoteDesc = new RTCSessionDescription(!webView69Or70() ? desc : adaptSdpToOldWebView(desc));
-            if (desc.type == "offer" && !isIceRestarter()) {
+            if (desc.type == "offer" &&
+                !isIceRestarter() &&
+                pc.signalingState == "stable" &&
+                pc.localDescription &&
+                iceUfrag(desc.sdp) == iceUfrag((_a = pc.remoteDescription) === null || _a === void 0 ? void 0 : _a.sdp)) {
+                // the same offer again: the answer to it was lost
+                sendDescriptionAgain(pc.localDescription);
+            }
+            else if (desc.type == "offer" && !isIceRestarter()) {
                 await pc.setRemoteDescription(remoteDesc);
                 const localIceCandidates = getIceCandidates(pc, config);
                 const answer = await pc.createAnswer();
@@ -348,6 +419,11 @@ const processCommand = (function () {
             else if (desc.type == "answer" && pc.signalingState == "have-local-offer") {
                 await pc.setRemoteDescription(remoteDesc);
                 addIceCandidates(pc, iceCandidates);
+                // the next restart waits for the checks with the new candidates, however long the answer took
+                if (iceRestartTimeout !== undefined) {
+                    clearTimeout(iceRestartTimeout);
+                    iceRestartTimeout = setTimeout(restartIce, iceRestartInterval);
+                }
             }
             else {
                 throw new Error(`unexpected ICE restart ${desc.type} in ${pc.signalingState} state`);
