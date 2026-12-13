@@ -1,0 +1,46 @@
+# P2 (simplex-core): installed size of the release APK and repacked variants in the x86_64 API 34 emulator.
+# Lives only on the fork's core/p2-size branch; runs on push to it.
+name: p2-size
+on:
+  push:
+    branches: [core/p2-size]
+permissions:
+  contents: read
+jobs:
+  size:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - name: Release APK
+        run: |
+          mkdir -p "$RUNNER_TEMP/apk"
+          curl -fsSL -o "$RUNNER_TEMP/apk/release.apk" https://github.com/simplex-chat/simplex-chat/releases/download/v7.1.7/simplex-aarch64.apk
+          echo "98630f27fd8736901b9c9a0c798e87ce6d27bdc00699c25f0f9731089fef761d  $RUNNER_TEMP/apk/release.apk" | sha256sum -c
+      - name: Repack variants
+        run: |
+          k=$RUNNER_TEMP/ks.jks
+          keytool -genkeypair -keystore "$k" -storepass p2size -keypass p2size -alias p2 -keyalg RSA -keysize 2048 -validity 30 -dname CN=p2size
+          r=scripts/ci/p2/repack.sh; a=$RUNNER_TEMP/apk
+          $r $a/release.apk $a/v0r.apk deflate deflate keep "$k"
+          $r $a/release.apk $a/v1.apk store deflate false "$k"
+          $r $a/release.apk $a/v2.apk deflate store keep "$k"
+          $r $a/release.apk $a/v3.apk store store false "$k"
+          ls -l $a
+      - name: Emulator libraries
+        run: sudo apt-get update && sudo apt-get install -y libpulse0 libegl1
+      - name: Install emulator and system image
+        run: scripts/ci/android/install-sdk.sh "$RUNNER_TEMP/sdk"
+      - name: Boot emulator
+        run: scripts/ci/android/emulator.sh start "$RUNNER_TEMP/out"
+      - name: Measure
+        run: |
+          a=$RUNNER_TEMP/apk
+          scripts/ci/p2/p2-size.sh "$RUNNER_TEMP/out" release=$a/release.apk v0r-repacked=$a/v0r.apk \
+            v1-libs-stored-noextract=$a/v1.apk v2-dex-stored=$a/v2.apk v3-both-stored=$a/v3.apk
+          ls -l $a > "$RUNNER_TEMP/out/apks.txt"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: p2-size
+          path: ${{ runner.temp }}/out
