@@ -81,7 +81,7 @@ import Simplex.FileTransfer.Protocol (FileParty (..), FilePartyI, GrantedStorage
 import qualified Simplex.FileTransfer.Transport as XFTP
 import Simplex.FileTransfer.Types (FileErrorType (..), RcvFileId, SndFileId)
 import Simplex.Messaging.Agent
-import Simplex.Messaging.Agent.Client (getAgentWorker, temporaryOrHostError, waitForUserNetwork, waitForWork, waitWhileSuspended, withWorkItems, withWork_)
+import Simplex.Messaging.Agent.Client (getAgentWorker, temporaryOrHostError, waitForUserNetwork, waitForWork, waitWhileSuspended, whileHasWork, withWorkItems, withWork_)
 import Simplex.Messaging.Agent.Env.SQLite (Worker (..))
 import Simplex.Messaging.Agent.Protocol
 import qualified Simplex.Messaging.Agent.Protocol as AP (AgentErrorType (..))
@@ -4320,7 +4320,7 @@ groupDeleted :: GroupId -> CM Bool
 groupDeleted groupId = isLeft <$> withStore' (\db -> runExceptT $ getUserByGroupId db groupId)
 
 runDeliveryTaskWorker :: AgentClient -> DeliveryWorkerKey -> Worker -> CM ()
-runDeliveryTaskWorker a deliveryKey Worker {doWork} = do
+runDeliveryTaskWorker a deliveryKey w@Worker {doWork} = do
   delay <- asks $ deliveryWorkerDelay . config
   cxt <- chatStoreCxt
   -- TODO [relays] in future may be required to read groupInfo and user on each iteration for up to date state
@@ -4328,9 +4328,8 @@ runDeliveryTaskWorker a deliveryKey Worker {doWork} = do
   gInfo <- withStore $ \db -> do
     user <- getUserByGroupId db groupId
     getGroupInfo db cxt user groupId
-  forever $ do
+  whileHasWork w $ do
     unless (delay == 0) $ liftIO $ threadDelay' delay
-    lift $ waitForWork doWork
     runDeliveryTaskOperation cxt gInfo
   where
     (groupId, workerScope) = deliveryKey
@@ -4414,16 +4413,15 @@ encodeMemberNew vr gInfo member = case encodeChatMessage maxBatchElementSize cha
         }
 
 runDeliveryJobWorker :: AgentClient -> DeliveryWorkerKey -> Worker -> CM ()
-runDeliveryJobWorker a deliveryKey Worker {doWork} = do
+runDeliveryJobWorker a deliveryKey w@Worker {doWork} = do
   delay <- asks $ deliveryWorkerDelay . config
   cxt <- chatStoreCxt
   (user, gInfo) <- withStore $ \db -> do
     user <- getUserByGroupId db groupId
     gInfo <- getGroupInfo db cxt user groupId
     pure (user, gInfo)
-  forever $ do
+  whileHasWork w $ do
     unless (delay == 0) $ liftIO $ threadDelay' delay
-    lift $ waitForWork doWork
     runDeliveryJobOperation cxt user gInfo
   where
     (groupId, workerScope) = deliveryKey
