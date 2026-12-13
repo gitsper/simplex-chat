@@ -65,8 +65,8 @@ data class ChatItemReactionMenuItem (
   val icon: ImageResource = MR.images.ic_account_circle_filled
 )
 
-// the space between reactions is inside the chips (REACTION_PADDING), so that they are easier to hit
-private val REACTION_SPACING = 1.dp
+// the space between reactions is mostly inside the pills (REACTION_PADDING), so that they are easier to hit
+private val REACTION_SPACING = 2.dp
 private val REACTION_PADDING = 6.dp
 private val REACTION_FONT_SIZE = 16.sp
 private val REACTION_MENU_CELL_WIDTH = 40.dp
@@ -148,9 +148,13 @@ fun ChatItemView(
       }
     } else { {} }
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     fun ChatItemReactions() {
-      Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.chatItemOffset(cItem, itemSeparation.largeGap, inverted = true, revealed = true).padding(start = if (layout == ChatLayoutMode.Terminal) CHAT_ITEM_TEXT_PADDING - REACTION_SPACING - REACTION_PADDING else 0.dp)) {
+      FlowRow(
+        modifier = Modifier.chatItemOffset(cItem, itemSeparation.largeGap, inverted = true, revealed = true).padding(start = if (layout == ChatLayoutMode.Terminal) CHAT_ITEM_TEXT_PADDING - REACTION_SPACING - REACTION_PADDING else 0.dp),
+        horizontalArrangement = if (alignEnd) Arrangement.End else Arrangement.Start
+      ) {
         cItem.reactions.forEach { r ->
           val showReactionMenu = remember { mutableStateOf(false) }
           val reactionMenuItems = remember { mutableStateOf(emptyList<ChatItemReactionMenuItem>()) }
@@ -164,7 +168,13 @@ fun ChatItemView(
             }
           }
 
-          var modifier = Modifier.padding(horizontal = REACTION_SPACING, vertical = 2.dp).clip(RoundedCornerShape(8.dp))
+          var modifier = Modifier
+            .padding(horizontal = REACTION_SPACING, vertical = 2.dp)
+            .clip(CircleShape)
+            .background(reactionPillColor(r.userReacted), CircleShape)
+          if (r.userReacted) {
+            modifier = modifier.border(1.dp, MaterialTheme.colors.primary.copy(alpha = 0.5f), CircleShape)
+          }
           if (cInfo.featureEnabled(ChatFeature.Reactions)) {
             fun showReactionsMenu() {
               when (cInfo) {
@@ -850,6 +860,13 @@ fun ChatItem.hasQuoteOrHeader(layout: ChatLayoutMode): Boolean =
 
 @Composable
 expect fun ReactionIcon(text: String, fontSize: TextUnit = TextUnit.Unspecified)
+
+// Opaque, so that the pill reads the same on a wallpaper, and based on the received bubble colour, so that it follows the theme.
+// Own reactions get the accent tint: tapping them removes them.
+@Composable
+private fun reactionPillColor(userReacted: Boolean): Color =
+  (if (userReacted) MaterialTheme.colors.primary.copy(alpha = 0.16f) else MaterialTheme.colors.secondary.copy(alpha = 0.12f))
+    .compositeOver(MaterialTheme.appColors.receivedMessage)
 
 @Composable
 expect fun SaveContentItemAction(cItem: ChatItem, saveFileLauncher: FileChooserLauncher, showMenu: MutableState<Boolean>)

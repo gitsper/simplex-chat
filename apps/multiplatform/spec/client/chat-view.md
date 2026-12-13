@@ -175,7 +175,9 @@ The composable routes based on `cItem.content` and `cItem.meta.itemDeleted`:
 `ChatItemReactions` row renders below each message bubble, showing emoji reaction counts. Tapping own reactions removes them; tapping others' opens a member list dropdown.
 
 The emoji of a reaction is 16sp and its count 14sp.
-The space between reactions (14dp) is mostly padding inside each reaction (6dp), so that it is part of its touch target.
+Each reaction is a pill (`reactionPillColor`): a neutral tint, or the accent tint and an accent outline for the user's own reactions, which a tap removes.
+The pill is the touch target; the space between two emoji (16dp) is mostly padding inside the pills (6dp each), with a 4dp gap between pills.
+The row wraps (`FlowRow`) when the reactions don't fit in one line; for sent messages in the bubble layout the lines align to the end.
 The reaction row of the context menu (`MsgReactionsMenu`) has cells of at least 40dp × 48dp with 22sp emoji;
 they share the width of the menu, so that the row needs no scrolling.
 
