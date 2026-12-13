@@ -9,9 +9,11 @@ import android.graphics.BitmapFactory
 import android.hardware.display.DisplayManager
 import android.media.AudioAttributes
 import android.net.Uri
+import android.os.Build
 import android.view.Display
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.core.app.*
+import androidx.core.app.RemoteInput
 import chat.simplex.app.*
 import chat.simplex.app.TAG
 import chat.simplex.app.views.call.CallActivity
@@ -39,6 +41,7 @@ object NtfManager {
   const val CallNotificationId: Int = -1
   private const val UserIdKey: String = "userId"
   private const val ChatIdKey: String = "chatId"
+  private const val ReplyKey: String = "replyText"
   private val appPreferences: AppPreferences = ChatController.appPrefs
   private val context: Context
     get() = SimplexApp.context
@@ -99,7 +102,7 @@ object NtfManager {
     }
   }
 
-  fun displayNotification(user: UserLike, chatId: String, displayName: String, msgText: String, image: String? = null, actions: List<NotificationAction> = emptyList()) {
+  fun displayNotification(user: UserLike, chatId: String, displayName: String, msgText: String, image: String? = null, actions: List<NotificationAction> = emptyList(), chatActions: List<NotificationAction> = emptyList()) {
     if (!user.showNotifications) return
     Log.d(TAG, "notifyMessageReceived $chatId")
     val now = Clock.System.now().toEpochMilliseconds()
@@ -113,18 +116,11 @@ object NtfManager {
       image == null || previewMode == NotificationPreviewMode.HIDDEN.name -> BitmapFactory.decodeResource(context.resources, R.drawable.icon)
       else -> base64ToBitmap(image).asAndroidBitmap()
     }
-    val builder = NotificationCompat.Builder(context, MessageChannel)
+    val builder = messageNtfBuilder(user.userId, chatId, chatActions)
       .setContentTitle(title)
       .setContentText(content)
-      .setPriority(NotificationCompat.PRIORITY_HIGH)
-      .setGroup(MessageGroup)
-      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
-      .setSmallIcon(R.drawable.ntf_icon)
       .setLargeIcon(largeIcon)
-      .setColor(0x88FFFF)
-      .setAutoCancel(true)
       .setVibrate(if (actions.isEmpty()) null else longArrayOf(0, 250, 250, 250))
-      .setContentIntent(chatPendingIntent(OpenChatAction, user.userId, chatId))
       .setSilent(if (actions.isEmpty()) recentNotification else false)
 
     for (action in actions) {
@@ -136,6 +132,7 @@ object NtfManager {
       val actionPendingIntent: PendingIntent = PendingIntent.getBroadcast(SimplexApp.context, 0, actionIntent, flags)
       val actionButton = when (action) {
         NotificationAction.ACCEPT_CONTACT_REQUEST -> generalGetString(MR.strings.accept)
+        NotificationAction.REPLY, NotificationAction.MARK_READ -> continue
       }
       builder.addAction(0, actionButton, actionPendingIntent)
     }
@@ -154,6 +151,61 @@ object NtfManager {
         notify(chatId.hashCode(), builder.build())
         notify(0, summary)
       }
+    }
+  }
+
+  private fun messageNtfBuilder(userId: Long, chatId: String, chatActions: List<NotificationAction>): NotificationCompat.Builder {
+    val builder = NotificationCompat.Builder(context, MessageChannel)
+      .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setGroup(MessageGroup)
+      .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+      .setSmallIcon(R.drawable.ntf_icon)
+      .setColor(0x88FFFF)
+      .setAutoCancel(true)
+      .setContentIntent(chatPendingIntent(OpenChatAction, userId, chatId))
+    for (action in chatActions) {
+      val actionIntent = Intent(context, NtfActionReceiver::class.java)
+        .setAction(action.name)
+        .putExtra(UserIdKey, userId)
+        .putExtra(ChatIdKey, chatId)
+      // request code per chat, so that the actions of different chats don't replace each other's extras
+      val requestCode = chatId.hashCode()
+      val ntfAction = when (action) {
+        NotificationAction.REPLY -> {
+          // RemoteInput fills the reply into the intent, so it must be mutable
+          val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
+          val remoteInput = RemoteInput.Builder(ReplyKey).setLabel(generalGetString(MR.strings.reply_verb)).build()
+          NotificationCompat.Action.Builder(0, generalGetString(MR.strings.reply_verb), PendingIntent.getBroadcast(context, requestCode, actionIntent, flags))
+            .addRemoteInput(remoteInput)
+            .setAllowGeneratedReplies(false)
+            .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
+            .setShowsUserInterface(false)
+            .build()
+        }
+        NotificationAction.MARK_READ -> {
+          val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+          NotificationCompat.Action.Builder(0, generalGetString(MR.strings.mark_read), PendingIntent.getBroadcast(context, requestCode, actionIntent, flags))
+            .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_MARK_AS_READ)
+            .setShowsUserInterface(false)
+            .build()
+        }
+        NotificationAction.ACCEPT_CONTACT_REQUEST -> continue
+      }
+      builder.addAction(ntfAction)
+    }
+    return builder
+  }
+
+  // Android shows a progress indicator on the reply until the notification is updated or removed
+  private fun updateNotificationReplyNotSent(userId: Long, chatId: String, chatActions: List<NotificationAction>) {
+    val prev = manager.activeNotifications.firstOrNull { it.id == chatId.hashCode() && it.notification.channelId == MessageChannel }?.notification ?: return
+    val builder = messageNtfBuilder(userId, chatId, chatActions)
+      .setSilent(true)
+      .setContentTitle(prev.extras.getCharSequence(NotificationCompat.EXTRA_TITLE))
+      .setContentText(prev.extras.getCharSequence(NotificationCompat.EXTRA_TEXT))
+      .setSubText(generalGetString(MR.strings.error_sending_message))
+    if (ActivityCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+      NotificationManagerCompat.from(context).notify(chatId.hashCode(), builder.build())
     }
   }
 
@@ -314,6 +366,15 @@ object NtfManager {
       val m = SimplexApp.context.chatModel
       when (intent.action) {
         NotificationAction.ACCEPT_CONTACT_REQUEST.name -> ntfManager.acceptContactRequestAction(userId, incognito = false, chatId)
+        NotificationAction.REPLY.name -> {
+          val reply = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(ReplyKey)?.toString()
+          if (userId != null && reply != null) {
+            ntfManager.replyAction(userId, chatId, reply) { sent, chatActions ->
+              if (!sent) updateNotificationReplyNotSent(userId, chatId, chatActions)
+            }
+          }
+        }
+        NotificationAction.MARK_READ.name -> if (userId != null) ntfManager.markReadAction(userId, chatId)
         RejectCallAction -> {
           val invitation = m.callInvitations[chatId]
           if (invitation != null) {

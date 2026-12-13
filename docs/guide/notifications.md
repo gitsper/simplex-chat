@@ -85,6 +85,15 @@ On Android 13 and later, the app asks for permission to show notifications when
 the chat list opens. The notification service starts after notifications are
 allowed.
 
+Message notifications in direct chats and groups have **Mark read**, which marks
+the chat as read, and **Reply**, which sends your reply to the chat without
+opening the app and marks the chat as read. If the reply can't be sent, the
+notification stays and shows "Error sending message".
+**Reply** is shown only when the notification shows the message text (see
+[Notification previews](#notification-previews)) and you can send messages to
+the chat. There are no buttons while SimpleX Lock is on, and for profiles other
+than the active one.
+
 ## Notifications on desktop
 
 The desktop app shows system notifications while it runs. The **Notifications**
