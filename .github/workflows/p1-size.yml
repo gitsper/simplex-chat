@@ -1,0 +1,64 @@
+# P1 (simplex-core): installed size of the release APK with the core libraries of master (before) and of the P1
+# branch (after), in the x86_64 API 34 emulator. Lives only on the fork's core/p1-size branch; runs on push to it.
+name: p1-size
+on:
+  push:
+    branches: [core/p1-size]
+permissions:
+  contents: read
+  actions: read
+env:
+  # android-emu runs on the fork and their core artifacts: before = master 7ef4af9b (core/p3-icons only changes Kotlin)
+  BEFORE_RUN: "49167041929"
+  AFTER_RUN: "49167347727"
+jobs:
+  size:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - name: Release APK and core libraries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          a=$RUNNER_TEMP/apk; mkdir -p "$a" "$RUNNER_TEMP/out"
+          curl -fsSL -o "$a/release.apk" https://github.com/simplex-chat/simplex-chat/releases/download/v7.1.7/simplex-aarch64.apk
+          echo "98630f27fd8736901b9c9a0c798e87ce6d27bdc00699c25f0f9731089fef761d  $a/release.apk" | sha256sum -c
+          for v in before:$BEFORE_RUN after:$AFTER_RUN; do
+            name=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/${v#*:}/artifacts" --jq '.artifacts[] | select(.name | test("^android-core-[0-9a-f]+$")) | .name')
+            echo "${v%%:*}: run ${v#*:} artifact $name" | tee -a "$RUNNER_TEMP/out/sources.txt"
+            gh run download "${v#*:}" -R "$GITHUB_REPOSITORY" -n "$name" -D "$a/${v%%:*}"
+            mkdir -p "$a/${v%%:*}/x"; tar -C "$a/${v%%:*}/x" -xzf "$a/${v%%:*}/android-core-arm64-v8a.tar.gz"
+            for f in "$a/${v%%:*}"/x/*.so; do
+              { echo "== ${v%%:*} $(basename "$f") $(stat -c %s "$f")"; readelf -lW "$f"; readelf -SW "$f"; readelf -d "$f";
+                echo "defined dynamic symbols: $(nm -D --defined-only "$f" | wc -l)"; } >> "$RUNNER_TEMP/out/libs.txt"
+            done
+            scripts/ci/p1/swap-libs.sh "$a/release.apk" "$a/${v%%:*}/android-core-arm64-v8a.tar.gz" "$a/${v%%:*}-in.apk"
+          done
+      - name: Repack variants
+        run: |
+          k=$RUNNER_TEMP/ks.jks
+          keytool -genkeypair -keystore "$k" -storepass p2size -keypass p2size -alias p2 -keyalg RSA -keysize 2048 -validity 30 -dname CN=p2size
+          r=scripts/ci/p2/repack.sh; a=$RUNNER_TEMP/apk
+          $r $a/before-in.apk $a/before.apk deflate deflate keep "$k"
+          $r $a/after-in.apk $a/after.apk deflate deflate keep "$k"
+          $r $a/after-in.apk $a/after-libs-stored.apk store deflate false "$k"
+          ls -l $a
+      - name: Emulator libraries
+        run: sudo apt-get update && sudo apt-get install -y libpulse0 libegl1
+      - name: Install emulator and system image
+        run: scripts/ci/android/install-sdk.sh "$RUNNER_TEMP/sdk"
+      - name: Boot emulator
+        run: scripts/ci/android/emulator.sh start "$RUNNER_TEMP/out"
+      - name: Measure
+        run: |
+          a=$RUNNER_TEMP/apk
+          scripts/ci/p2/p2-size.sh "$RUNNER_TEMP/out" release=$a/release.apk before-master-libs=$a/before.apk \
+            after-p1-libs=$a/after.apk after-p1-libs-stored-noextract=$a/after-libs-stored.apk
+          adb logcat -d > "$RUNNER_TEMP/out/logcat.txt" || true
+          ls -l $a > "$RUNNER_TEMP/out/apks.txt"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: p1-size
+          path: ${{ runner.temp }}/out
