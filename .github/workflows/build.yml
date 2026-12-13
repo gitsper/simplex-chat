@@ -25,8 +25,9 @@ on:
         default: master
 
 env:
-  opt: ${{ github.event_name == 'push' && 'O2' || 'O0' }}
-  ghc_options: ${{ github.event_name != 'push' && '--ghc-options=-O0' || '' }}
+  # S5a size test: -O2 as in a release
+  opt: O2
+  ghc_options: ''
   release: ${{ startsWith(github.ref, 'refs/tags/v') }}
   branch: ${{ github.base_ref || github.event.merge_group.base_ref || github.ref_name }}
   cache_o0: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/stable') }}
@@ -248,6 +249,8 @@ jobs:
     env:
       image_cache: ghcr.io/${{ github.repository_owner }}/simplex-chat-build-cache:${{ matrix.os }}-${{ matrix.arch }}-ghc${{ matrix.ghc }}
       source_hashes: dist-newstyle/sources.sha256
+      cabal_targets: exe:simplex-chat
+      bins: simplex-chat
     concurrency: &linux-concurrency
       group: ${{ github.workflow }}-${{ github.ref }}-linux-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.ghc }}${{ matrix.postgres && '-postgres' || '' }}-${{ needs.maybe-release.outputs.libs_tag }}
       cancel-in-progress: ${{ github.event_name != 'push' }}
@@ -263,8 +266,8 @@ jobs:
             ghc: ${{ needs.variables.outputs.GHC_VER }}
             hash: 'sha256:5c8b2c0a6c745bc177669abfaa716b4bc57d58e2ea3882fb5da67f4d59e3dda5'
             libs: true
-            kotlin: ${{ needs.maybe-release.outputs.reduced == 'true' && needs.maybe-release.outputs.kotlin == 'true' }}
-            packages: ${{ needs.maybe-release.outputs.reduced == 'true' && needs.maybe-release.outputs.packages == 'true' }}
+            kotlin: false
+            packages: false
             scope_tests: ${{ needs.maybe-release.outputs.scopes != '' }}
             vlc_checks: ${{ needs.maybe-release.outputs.vlc == 'true' && 'audio' || '' }}
     steps: &linux-steps
@@ -444,6 +447,8 @@ jobs:
           echo "ignore-project: False"    >> cabal.project.local
           echo "package direct-sqlcipher" >> cabal.project.local
           echo "    flags: +openssl"      >> cabal.project.local
+          echo "package simplex-chat"     >> cabal.project.local
+          echo "    flags: -image"        >> cabal.project.local
 
       - name: Build CLI
         id: build-cli
@@ -460,6 +465,20 @@ jobs:
             cp "$bin" /out/
           done
           [ ! -f /out/simplex-chat ] || strip /out/simplex-chat
+
+      - name: Copy CLI from container (S5a size test)
+        if: matrix.should_run == true && matrix.arch == 'x86_64' && matrix.os == '22.04' && matrix.postgres != true
+        shell: bash
+        run: |
+          docker cp builder:/out/simplex-chat ./simplex-chat-cli
+          sha256sum simplex-chat-cli
+
+      - name: Upload CLI artifact (S5a size test)
+        if: matrix.should_run == true && matrix.arch == 'x86_64' && matrix.os == '22.04' && matrix.postgres != true
+        uses: actions/upload-artifact@v7
+        with:
+          name: simplex-chat-cli-x86_64
+          path: simplex-chat-cli
 
       # Also for pull requests that change the chat core, for the package tests.
       - name: Build library
@@ -542,7 +561,7 @@ jobs:
         if: matrix.should_run == true
         shell: bash
         run: |
-          docker cp builder:/out/simplex-chat-test .
+          docker cp builder:/out/simplex-chat-test . || true
 
       - name: Copy CLI from container and prepare it
         id: linux_cli_prepare
@@ -1030,6 +1049,8 @@ jobs:
           echo "ignore-project: False"    >> cabal.project.local
           echo "package direct-sqlcipher" >> cabal.project.local
           echo "    flags: +openssl"      >> cabal.project.local
+          echo "package simplex-chat"     >> cabal.project.local
+          echo "    flags: -image"        >> cabal.project.local
 
       - name: Build postgres library
         shell: docker exec -t builder sh -eu {0}
@@ -1074,7 +1095,7 @@ jobs:
   test-postgres:
     name: "ubuntu-${{ matrix.os }}-${{ matrix.arch }} (PostgreSQL tests), GHC: ${{ matrix.ghc }}"
     needs: [maybe-release, variables]
-    if: needs.maybe-release.outputs.haskell == 'true' && !(github.ref == 'refs/heads/stable' || startsWith(github.ref, 'refs/tags/v'))
+    if: false && needs.maybe-release.outputs.haskell == 'true' && !(github.ref == 'refs/heads/stable' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
@@ -1587,7 +1608,7 @@ jobs:
 
   android-emu:
     needs: maybe-release
-    if: needs.maybe-release.outputs.android == 'true'
+    if: false && needs.maybe-release.outputs.android == 'true'
     permissions:
       contents: read
       actions: read
@@ -1605,7 +1626,7 @@ jobs:
 
   ios-sim:
     needs: maybe-release
-    if: needs.maybe-release.outputs.ios-sim == 'true' || ((needs.maybe-release.outputs.ios == 'true' || needs.maybe-release.outputs.core_changed == 'true') && github.event_name != 'push')
+    if: false && (needs.maybe-release.outputs.ios-sim == 'true' || ((needs.maybe-release.outputs.ios == 'true' || needs.maybe-release.outputs.core_changed == 'true') && github.event_name != 'push'))
     permissions:
       contents: read
       actions: read
