@@ -12,7 +12,7 @@ group = "chat.simplex"
 version = extra["android.version_name"] as String
 
 val simplexAssetsDir = rootProject.findProperty("simplex.assets.dir") as String?
-val simplexAssetsLocal = file("src/commonMain/resources/assets/simplex")
+val simplexAssetsLocal = layout.buildDirectory.dir("simplex-assets").get().asFile
 val hasSimplexAssets = simplexAssetsDir != null
 
 if (simplexAssetsDir != null) {
