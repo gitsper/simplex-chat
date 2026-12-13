@@ -1,0 +1,89 @@
+# P5 (simplex-core): size of a foss arm64 release APK with the SimpleX images copied into the build directory (P5) and
+# into common/src/commonMain/resources/assets/simplex (trunk), built like scripts/android/build-android.sh (extracted,
+# deflated libs; no compressApk task), its installed size in the x86_64 API 34 emulator, and the contents of the
+# desktop jar of common. Lives only on the fork's core/p5-size branch; runs on push to it.
+name: p5-size
+on:
+  push:
+    branches: [core/p5-size]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  size:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Core library name (built by android-emu run 49167041929 on core/p3-icons, same core sources)
+        id: core
+        run: echo "name=android-core-${{ hashFiles('src/**', 'cabal.project', 'simplex-chat.cabal', 'PRIVACY.md', 'flake.nix', 'flake.lock', 'scripts/nix/**', 'scripts/ci/android/build-core.sh') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ steps.core.outputs.name }}
+          path: ~/core
+          run-id: 49167041929
+          github-token: ${{ github.token }}
+      - name: Install core library
+        run: scripts/ci/android/install-core.sh ~/core/android-core-arm64-v8a.tar.gz
+      - uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: 17
+      - name: Build release APKs and desktop jars (P5 and trunk's assets location)
+        working-directory: apps/multiplatform
+        run: |
+          a=$RUNNER_TEMP/apk; o=$RUNNER_TEMP/out; mkdir -p "$a" "$o"
+          sed -i 's/${extract_native_libs}/true/' android/src/main/AndroidManifest.xml
+          sed -i 's/jniLibs.useLegacyPackaging =.*/jniLibs.useLegacyPackaging = true/' android/build.gradle.kts
+          sed -i '/android {/a lint {abortOnError = false}' android/build.gradle.kts
+          sed -i '/^tasks {/Q' android/build.gradle.kts
+          build() {
+            rm -rf android/build/outputs android/build/intermediates/apk common/build/libs
+            ./gradlew --no-daemon --console=plain -Psimplex.assets.dir=../../assets -Pandroid.injected.build.abi=arm64-v8a :android:assembleFossRelease :common:desktopJar
+            find android/build -name '*.apk' | tee /dev/stderr | grep -i release | head -n 1 | xargs -I{} cp {} "$a/$1-unsigned.apk"
+            find common/build/libs -name '*.jar' | tee /dev/stderr | head -n 1 | xargs -I{} cp {} "$a/$1-common-desktop.jar"
+            unzip -lv "$a/$1-common-desktop.jar" > "$o/$1-common-desktop-jar-contents.txt"
+            find common/src/commonMain/resources/assets common/build/simplex-assets -maxdepth 3 -type d > "$o/$1-asset-dirs.txt" 2>&1 || true
+          }
+          grep -n simplexAssetsLocal common/build.gradle.kts
+          build p5
+          sed -i 's|^val simplexAssetsLocal = .*|val simplexAssetsLocal = file("src/commonMain/resources/assets/simplex")|' common/build.gradle.kts
+          grep -n simplexAssetsLocal common/build.gradle.kts
+          build trunk
+          ls -l "$a" | tee "$o/built.txt"
+      - name: Sign
+        run: |
+          a=$RUNNER_TEMP/apk; k=$RUNNER_TEMP/ks.jks
+          bt=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          keytool -genkeypair -keystore "$k" -storepass p5size -keypass p5size -alias p5 -keyalg RSA -keysize 2048 -validity 30 -dname CN=p5size
+          mkdir -p "$RUNNER_TEMP/out"
+          for v in trunk p5; do
+            "$bt/zipalign" -P 16 -f 4 "$a/$v-unsigned.apk" "$a/$v-aligned.apk"
+            "$bt/apksigner" sign --ks "$k" --ks-pass pass:p5size --key-pass pass:p5size --out "$a/$v.apk" "$a/$v-aligned.apk"
+            rm -f "$a/$v.apk.idsig" "$a/$v-aligned.apk"
+            unzip -lv "$a/$v.apk" > "$RUNNER_TEMP/out/$v-contents.txt"
+          done
+          ls -l "$a" | tee "$RUNNER_TEMP/out/apks.txt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: p5-apks
+          path: |
+            ${{ runner.temp }}/apk/trunk.apk
+            ${{ runner.temp }}/apk/p5.apk
+          compression-level: 0
+      - name: Emulator libraries
+        run: sudo apt-get update && sudo apt-get install -y libpulse0 libegl1
+      - name: Install emulator and system image
+        run: scripts/ci/android/install-sdk.sh "$RUNNER_TEMP/sdk"
+      - name: Boot emulator
+        run: scripts/ci/android/emulator.sh start "$RUNNER_TEMP/out"
+      - name: Measure
+        run: scripts/ci/p5/size.sh "$RUNNER_TEMP/out" trunk=$RUNNER_TEMP/apk/trunk.apk p5=$RUNNER_TEMP/apk/p5.apk
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: p5-size
+          path: ${{ runner.temp }}/out
