@@ -347,7 +347,7 @@ const processCommand = (function () {
     peerConnectionConfig: RTCConfigurationWithEncryption & RTCConfigurationWithSdpSemantics
     iceCandidates: {
       delay: number
-      extrasInterval: number
+      debounce: number
       extrasTimeout: number
     }
   }
@@ -372,52 +372,54 @@ const processCommand = (function () {
       },
       iceCandidates: {
         delay: 750,
-        extrasInterval: 1500,
+        debounce: 100,
         extrasTimeout: 12000,
       },
     }
   }
 
+  // The offer or answer is sent once the first server reflexive or relay candidate is gathered, as host candidates
+  // are gathered at once, and the gathering with STUN and TURN servers may not complete for many seconds.
   function getIceCandidates(conn: RTCPeerConnection, config: CallConfig) {
+    const {delay, debounce, extrasTimeout} = config.iceCandidates
     return new Promise<string>((resolve, _) => {
       let candidates: RTCIceCandidate[] = []
       let resolved = false
-      let extrasInterval: number | undefined
-      let extrasTimeout: number | undefined
-      const delay = setTimeout(() => {
-        if (!resolved) {
-          resolveIceCandidates()
-          extrasInterval = setInterval(() => {
-            sendIceCandidates()
-          }, config.iceCandidates.extrasInterval)
-          extrasTimeout = setTimeout(() => {
-            clearInterval(extrasInterval)
-            sendIceCandidates()
-          }, config.iceCandidates.extrasTimeout)
-        }
-      }, config.iceCandidates.delay)
+      let stopped = false
+      let pending: number | undefined
+      let stopTimeout: number | undefined
+      const delayTimeout = setTimeout(resolveIceCandidates, delay)
 
-      conn.onicecandidate = ({candidate: c}) => c && candidates.push(c)
+      conn.onicecandidate = ({candidate: c}) => {
+        if (!c || stopped) return
+        candidates.push(c)
+        if (pending === undefined && (resolved || / typ (srflx|relay)\b/.test(c.candidate))) {
+          pending = setTimeout(() => {
+            pending = undefined
+            if (resolved) sendIceCandidates()
+            else resolveIceCandidates()
+          }, debounce)
+        }
+      }
       conn.onicegatheringstatechange = () => {
         if (conn.iceGatheringState == "complete") {
-          if (resolved) {
-            if (extrasInterval) clearInterval(extrasInterval)
-            if (extrasTimeout) clearTimeout(extrasTimeout)
-            sendIceCandidates()
-          } else {
-            resolveIceCandidates()
-          }
+          resolveIceCandidates()
+          stop()
         }
       }
 
       function resolveIceCandidates() {
-        if (delay) clearTimeout(delay)
+        if (resolved) return
+        clearTimeout(delayTimeout)
+        clearTimeout(pending)
+        pending = undefined
         resolved = true
         // console.log("resolveIceCandidates", JSON.stringify(candidates))
         console.log("resolveIceCandidates")
         const iceCandidates = serialize(candidates)
         candidates = []
         resolve(iceCandidates)
+        stopTimeout = setTimeout(stop, extrasTimeout)
       }
 
       function sendIceCandidates() {
@@ -427,6 +429,14 @@ const processCommand = (function () {
         const iceCandidates = serialize(candidates)
         candidates = []
         sendMessageToNative({resp: {type: "ice", iceCandidates}})
+      }
+
+      function stop() {
+        if (stopped) return
+        clearTimeout(pending)
+        clearTimeout(stopTimeout)
+        stopped = true
+        sendIceCandidates()
       }
     })
   }
