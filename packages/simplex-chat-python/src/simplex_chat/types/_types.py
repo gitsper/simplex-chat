@@ -758,6 +758,7 @@ class CIMeta(TypedDict):
     itemLive: NotRequired[bool]
     userMention: bool
     priority: NotRequired[int]  # int
+    album: NotRequired["MsgAlbum"]
     hasLink: bool
     deletable: bool
     editable: bool
@@ -2574,6 +2575,11 @@ class MemberDeliveryStatus(TypedDict):
     groupMemberId: int  # int64
     memberDeliveryStatus: "GroupSndStatus"
     sentViaProxy: NotRequired[bool]
+
+class MsgAlbum(TypedDict):
+    albumId: str
+    albumIdx: int  # int
+    albumSize: int  # int
 
 # Connection link sent in a message - only short links are allowed.
 

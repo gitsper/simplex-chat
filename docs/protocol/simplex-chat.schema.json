@@ -123,6 +123,13 @@
           "type": "integer",
           "metadata": {"comment": "-1 silent, 0 normal, 1 high"}
         },
+        "album": {
+          "properties": {
+            "albumId": {"ref": "base64url"},
+            "albumIdx": {"type": "integer", "metadata": {"comment": "0-based position in the album"}},
+            "albumSize": {"type": "integer", "metadata": {"comment": "number of messages in the album, 2 to 10"}}
+          }
+        },
         "quote": {
           "properties": {
             "msgRef": {"ref": "msgRef"},
