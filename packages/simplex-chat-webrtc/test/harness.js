@@ -408,7 +408,7 @@ async function startCall({media = "audio", canReconnect = true, encrypt = false,
   const firstMedia = Promise.all([a.firstMedia(media, 30000), b.firstMedia(media, 30000)])
   peers.mediaDecoded = firstMedia.then((ts) => (timing.media = ts.every((t) => t) ? since(Math.max(...ts)) : undefined))
   try {
-    await a.command({type: "capabilities", media})
+    await a.command({type: "capabilities", media, iceServers: []})
     const offer = await b.command({type: "start", media, aesKey, iceServers: [], canReconnect})
     if (offer.resp.type !== "offer") throw new Error(`B start: ${JSON.stringify(offer.resp)}`)
     timing.offer = since(Date.now())
