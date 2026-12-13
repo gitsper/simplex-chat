@@ -191,7 +191,7 @@
           "properties": {
             "emoji": {
               "type": "string",
-              "metadata": {"comment": "emoji character"}
+              "metadata": {"comment": "one fully-qualified RGI emoji sequence, up to 16 code points; the 8 reactions of earlier versions are single characters (U+2764 without U+FE0F)"}
             }
           }
         }

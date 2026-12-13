@@ -218,6 +218,7 @@ data GroupFeature
   | GFSignMessages
   | GFMsgPriority
   | GFEditing
+  | GFAnyEmojiReactions
   deriving (Show)
 
 data SGroupFeature (f :: GroupFeature) where
@@ -236,6 +237,7 @@ data SGroupFeature (f :: GroupFeature) where
   SGFSignMessages :: SGroupFeature 'GFSignMessages
   SGFMsgPriority :: SGroupFeature 'GFMsgPriority
   SGFEditing :: SGroupFeature 'GFEditing
+  SGFAnyEmojiReactions :: SGroupFeature 'GFAnyEmojiReactions
 
 deriving instance Show (SGroupFeature f)
 
@@ -268,6 +270,7 @@ groupFeatureNameText = \case
   GFSignMessages -> "Sign messages"
   GFMsgPriority -> "Message priority"
   GFEditing -> "Message editing"
+  GFAnyEmojiReactions -> "Any emoji reactions"
 
 groupFeatureNameText' :: SGroupFeature f -> Text
 groupFeatureNameText' = groupFeatureNameText . toGroupFeature
@@ -320,6 +323,7 @@ groupFeatureInChannel = \case
   GFSignMessages -> True
   GFMsgPriority -> True
   GFEditing -> True
+  GFAnyEmojiReactions -> False
 
 -- Regular groups show a subset of group features. Signing is channel-only for now
 -- (keys are not shared between members in regular groups), so it is excluded.
@@ -343,9 +347,10 @@ groupFeatureInRegularGroup = \case
   GFSignMessages -> False
   GFMsgPriority -> True
   GFEditing -> True
+  GFAnyEmojiReactions -> True
 
 groupPrefSel :: SGroupFeature f -> GroupPreferences -> Maybe (GroupFeaturePreference f)
-groupPrefSel f GroupPreferences {timedMessages, directMessages, fullDelete, reactions, voice, files, simplexLinks, reports, history, support, sessions, comments, signMessages, msgPriority, editing} = case f of
+groupPrefSel f GroupPreferences {timedMessages, directMessages, fullDelete, reactions, voice, files, simplexLinks, reports, history, support, sessions, comments, signMessages, msgPriority, editing, anyEmojiReactions} = case f of
   SGFTimedMessages -> timedMessages
   SGFDirectMessages -> directMessages
   SGFFullDelete -> fullDelete
@@ -361,6 +366,7 @@ groupPrefSel f GroupPreferences {timedMessages, directMessages, fullDelete, reac
   SGFSignMessages -> signMessages
   SGFMsgPriority -> msgPriority
   SGFEditing -> editing
+  SGFAnyEmojiReactions -> anyEmojiReactions
 
 toGroupFeature :: SGroupFeature f -> GroupFeature
 toGroupFeature = \case
@@ -379,6 +385,7 @@ toGroupFeature = \case
   SGFSignMessages -> GFSignMessages
   SGFMsgPriority -> GFMsgPriority
   SGFEditing -> GFEditing
+  SGFAnyEmojiReactions -> GFAnyEmojiReactions
 
 class GroupPreferenceI p where
   getGroupPreference :: SGroupFeature f -> p -> GroupFeaturePreference f
@@ -390,7 +397,7 @@ instance GroupPreferenceI (Maybe GroupPreferences) where
   getGroupPreference pt prefs = fromMaybe (getGroupPreference pt defaultGroupPrefs) (groupPrefSel pt =<< prefs)
 
 instance GroupPreferenceI FullGroupPreferences where
-  getGroupPreference f FullGroupPreferences {timedMessages, directMessages, fullDelete, reactions, voice, files, simplexLinks, reports, history, support, sessions, comments, signMessages, msgPriority, editing} = case f of
+  getGroupPreference f FullGroupPreferences {timedMessages, directMessages, fullDelete, reactions, voice, files, simplexLinks, reports, history, support, sessions, comments, signMessages, msgPriority, editing, anyEmojiReactions} = case f of
     SGFTimedMessages -> timedMessages
     SGFDirectMessages -> directMessages
     SGFFullDelete -> fullDelete
@@ -406,6 +413,7 @@ instance GroupPreferenceI FullGroupPreferences where
     SGFSignMessages -> signMessages
     SGFMsgPriority -> msgPriority
     SGFEditing -> editing
+    SGFAnyEmojiReactions -> anyEmojiReactions
   {-# INLINE getGroupPreference #-}
 
 -- collection of optional group preferences
@@ -425,6 +433,7 @@ data GroupPreferences = GroupPreferences
     signMessages :: Maybe SignMessagesGroupPreference,
     msgPriority :: Maybe MsgPriorityGroupPreference,
     editing :: Maybe EditingGroupPreference,
+    anyEmojiReactions :: Maybe AnyEmojiReactionsGroupPreference,
     commands :: Maybe [ChatBotCommand],
     _json :: PrefsJSON
   }
@@ -484,6 +493,7 @@ setGroupPreference_ f pref prefs =
     SGFSignMessages -> prefs {signMessages = pref}
     SGFMsgPriority -> prefs {msgPriority = pref}
     SGFEditing -> prefs {editing = pref}
+    SGFAnyEmojiReactions -> prefs {anyEmojiReactions = pref}
 
 keepHiddenGroupPrefs :: Maybe GroupPreferences -> GroupPreferences -> GroupPreferences
 keepHiddenGroupPrefs prefs_ prefs@GroupPreferences {sessions, comments, editing}
@@ -541,6 +551,7 @@ data FullGroupPreferences = FullGroupPreferences
     signMessages :: SignMessagesGroupPreference,
     msgPriority :: MsgPriorityGroupPreference,
     editing :: EditingGroupPreference,
+    anyEmojiReactions :: AnyEmojiReactionsGroupPreference,
     commands :: ListDef ChatBotCommand
   }
   deriving (Eq, Show)
@@ -616,11 +627,12 @@ defaultGroupPrefs =
       signMessages = SignMessagesGroupPreference {enable = FEOff},
       msgPriority = MsgPriorityGroupPreference {enable = FEOn, role = Just GRAdmin},
       editing = EditingGroupPreference {enable = FEOff, role = Nothing, duration = Nothing},
+      anyEmojiReactions = AnyEmojiReactionsGroupPreference {enable = FEOff},
       commands = ListDef []
     }
 
 emptyGroupPrefs :: GroupPreferences
-emptyGroupPrefs = GroupPreferences Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing (NoJSON Nothing)
+emptyGroupPrefs = GroupPreferences Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing Nothing (NoJSON Nothing)
 
 businessGroupPrefs :: Preferences -> GroupPreferences
 businessGroupPrefs Preferences {timedMessages, fullDelete, reactions, voice, files, sessions, commands} =
@@ -657,6 +669,7 @@ defaultBusinessGroupPrefs =
       signMessages = Just $ SignMessagesGroupPreference FEOff,
       msgPriority = Nothing,
       editing = Nothing,
+      anyEmojiReactions = Nothing,
       commands = Nothing,
       _json = NoJSON Nothing
     }
@@ -784,6 +797,11 @@ data ReportsGroupPreference = ReportsGroupPreference
   {enable :: GroupFeatureEnabled}
   deriving (Eq, Show)
 
+-- Any emoji as reactions, not only the reactions of earlier versions
+data AnyEmojiReactionsGroupPreference = AnyEmojiReactionsGroupPreference
+  {enable :: GroupFeatureEnabled}
+  deriving (Eq, Show)
+
 data SignMessagesGroupPreference = SignMessagesGroupPreference
   {enable :: GroupFeatureEnabled}
   deriving (Eq, Show)
@@ -877,6 +895,9 @@ instance HasField "enable" MsgPriorityGroupPreference GroupFeatureEnabled where
 instance HasField "enable" EditingGroupPreference GroupFeatureEnabled where
   hasField p@EditingGroupPreference {enable} = (\e -> p {enable = e}, enable)
 
+instance HasField "enable" AnyEmojiReactionsGroupPreference GroupFeatureEnabled where
+  hasField p@AnyEmojiReactionsGroupPreference {enable} = (\e -> p {enable = e}, enable)
+
 instance GroupFeatureI 'GFTimedMessages where
   type GroupFeaturePreference 'GFTimedMessages = TimedMessagesGroupPreference
   sGroupFeature = SGFTimedMessages
@@ -967,6 +988,12 @@ instance GroupFeatureI 'GFEditing where
   groupPrefParam EditingGroupPreference {duration} = duration
   groupPrefRole EditingGroupPreference {role} = role
 
+instance GroupFeatureI 'GFAnyEmojiReactions where
+  type GroupFeaturePreference 'GFAnyEmojiReactions = AnyEmojiReactionsGroupPreference
+  sGroupFeature = SGFAnyEmojiReactions
+  groupPrefParam _ = Nothing
+  groupPrefRole _ = Nothing
+
 instance GroupFeatureNoRoleI 'GFTimedMessages
 
 instance GroupFeatureNoRoleI 'GFFullDelete
@@ -982,6 +1009,8 @@ instance GroupFeatureNoRoleI 'GFHistory
 instance GroupFeatureNoRoleI 'GFSupport
 
 instance GroupFeatureNoRoleI 'GFComments
+
+instance GroupFeatureNoRoleI 'GFAnyEmojiReactions
 
 instance HasField "role" DirectMessagesGroupPreference (Maybe GroupMemberRole) where
   hasField p@DirectMessagesGroupPreference {role} = (\r -> p {role = r}, role)
@@ -1189,6 +1218,7 @@ mergeGroupPreferences groupPreferences =
       signMessages = pref SGFSignMessages,
       msgPriority = pref SGFMsgPriority,
       editing = pref SGFEditing,
+      anyEmojiReactions = pref SGFAnyEmojiReactions,
       commands = ListDef $ fromMaybe [] $ groupPreferences >>= commands_
     }
   where
@@ -1213,6 +1243,7 @@ toGroupPreferences groupPreferences@FullGroupPreferences {commands = ListDef cmd
       signMessages = pref SGFSignMessages,
       msgPriority = pref SGFMsgPriority,
       editing = pref SGFEditing,
+      anyEmojiReactions = pref SGFAnyEmojiReactions,
       commands = Just cmds,
       _json = NoJSON Nothing
     }
@@ -1376,6 +1407,12 @@ $(J.deriveToJSON defaultJSON ''EditingGroupPreference)
 instance FromJSON EditingGroupPreference where
   parseJSON v = $(J.mkParseJSON defaultJSON ''EditingGroupPreference) v
   omittedField = Just EditingGroupPreference {enable = FEOff, role = Nothing, duration = Nothing}
+
+$(J.deriveToJSON defaultJSON ''AnyEmojiReactionsGroupPreference)
+
+instance FromJSON AnyEmojiReactionsGroupPreference where
+  parseJSON v = $(J.mkParseJSON defaultJSON ''AnyEmojiReactionsGroupPreference) v
+  omittedField = Just AnyEmojiReactionsGroupPreference {enable = FEOff}
 
 $(J.deriveToJSON defaultJSON ''CommentsGroupPreference)
 
