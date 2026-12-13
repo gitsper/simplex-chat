@@ -348,10 +348,12 @@ class Signaling {
   }
 }
 
-// useWorker encrypts media in a worker with RTCRtpScriptTransform, as the desktop app does;
+// useWorker encrypts media in a worker (true), as the desktop app does, or in the page (false), for both peers or as {A, B};
+// by default, as the Android app does, in a worker when the browser has RTCRtpScriptTransform;
 // fakeVideo is a .y4m or .mjpeg file that the fake camera plays in a loop instead of a test pattern;
-// link sets the network conditions in both directions (Link).
-async function openPeers({useWorker = false, fakeVideo = process.env.FAKE_VIDEO, link} = {}) {
+// link sets the network conditions in both directions (Link);
+// pageInit is a function, with its argument, that runs in both pages before call.js (addInitScript of Playwright).
+async function openPeers({useWorker, fakeVideo = process.env.FAKE_VIDEO, link, pageInit} = {}) {
   const server = await servePage()
   const url = `http://localhost:${server.address().port}/android/call.html`
   const browser = await chromium.launch({
@@ -366,9 +368,11 @@ async function openPeers({useWorker = false, fakeVideo = process.env.FAKE_VIDEO,
   })
   const newPeer = async (name) => {
     const context = await browser.newContext({permissions: ["camera", "microphone"]})
+    if (pageInit) await context.addInitScript(...pageInit)
     const peer = new Peer(name, await context.newPage())
     await peer.open(url)
-    if (useWorker) await peer.page.evaluate(() => (useWorker = true))
+    const worker = typeof useWorker === "object" ? useWorker[name] : useWorker
+    if (worker !== undefined) await peer.page.evaluate((w) => (useWorker = w), worker)
     return peer
   }
   // A sends the call invitation and B accepts it, so B sends the WebRTC offer, as "start" command in the apps
