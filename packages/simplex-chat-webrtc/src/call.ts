@@ -1179,6 +1179,7 @@ const processCommand = (function () {
           console.log("Replaced audio screen track")
         } else if (source == CallMediaSource.ScreenVideo && screenVideoTrack) {
           elem.sender.replaceTrack(screenVideoTrack)
+          prioritizeScreenVideo(elem.sender)
           screenVideoTrack.onended = () => {
             console.log("Ended screen video track")
             toggleScreenShare()
@@ -1206,6 +1207,19 @@ const processCommand = (function () {
     call.localMediaSources.screenVideo = !call.localMediaSources.screenVideo
     localOrPeerMediaSourcesChanged(call)
     changeLayout(call.layout)
+  }
+
+  // Camera and screen share the bandwidth equally by default, so on slow networks text on the screen is blurry
+  async function prioritizeScreenVideo(sender: RTCRtpSender) {
+    const params = sender.getParameters()
+    const encoding = params.encodings?.[0] as (RTCRtpEncodingParameters & {priority?: string}) | undefined
+    if (!encoding || encoding.priority == "high") return
+    encoding.priority = "high"
+    try {
+      await sender.setParameters(params)
+    } catch (e) {
+      console.log("Failed to set screen video priority: " + e)
+    }
   }
 
   async function replaceMedia(call: Call, source: CallMediaSource, enable: boolean, camera: VideoCamera): Promise<boolean> {
