@@ -1,0 +1,50 @@
+# P4 (simplex-core): a minified arm64 debug APK for a trial on a real phone. It has the id chat.simplex.app.debug,
+# named "SimpleX P4 R8", so it installs beside the released app. Lives only on the fork's core/p4-trial branch;
+# runs on push to it. Install steps: simplex-core research/P4-r8.md, "Phone trial".
+name: p4-trial
+on:
+  push:
+    branches: [core/p4-trial]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Core library name (master's, built by android-emu run 49167041929 on core/p3-icons)
+        id: core
+        run: echo "name=android-core-${{ hashFiles('src/**', 'cabal.project', 'simplex-chat.cabal', 'PRIVACY.md', 'flake.nix', 'flake.lock', 'scripts/nix/**', 'scripts/ci/android/build-core.sh') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ steps.core.outputs.name }}
+          path: ~/core
+          run-id: 49167041929
+          github-token: ${{ github.token }}
+      - name: Install core library
+        run: scripts/ci/android/install-core.sh ~/core/android-core-arm64-v8a.tar.gz
+      - uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: 17
+      - name: Build the minified debug APK
+        working-directory: apps/multiplatform
+        run: |
+          printf 'application_id.suffix=.debug\napp.name=SimpleX P4 R8\n' > local.properties
+          sed -i '/^        debug {/a\            isMinifyEnabled = true\n            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")' android/build.gradle.kts
+          sed -n '/buildTypes {/,/^    }/p' android/build.gradle.kts
+          ./gradlew --no-daemon --console=plain -Psimplex.assets.dir=../../assets -Pandroid.injected.build.abi=arm64-v8a :android:assembleFossDebug
+          mkdir -p "$RUNNER_TEMP/apk"
+          find android/build/intermediates/apk/foss/debug -name '*.apk' -exec cp {} "$RUNNER_TEMP/apk/simplex-p4-r8-arm64.apk" \;
+          unzip -lv "$RUNNER_TEMP/apk/simplex-p4-r8-arm64.apk" | grep -E '\.dex|lib/'
+          "$ANDROID_HOME"/build-tools/*/aapt2 dump badging "$RUNNER_TEMP/apk/simplex-p4-r8-arm64.apk" | grep -E "^package|application-label:" || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: p4-trial-apk
+          path: ${{ runner.temp }}/apk/simplex-p4-r8-arm64.apk
+          compression-level: 0
+          retention-days: 90
