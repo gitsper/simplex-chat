@@ -3402,7 +3402,8 @@ groupFeatures g = if useRelays' g then channelGroupFeatures else regularGroupFea
 
 createGroupFeatureChangedItems :: MsgDirectionI d => User -> ChatDirection 'CTGroup d -> (GroupFeature -> GroupPreference -> Maybe Int -> Maybe GroupMemberRole -> CIContent d) -> GroupInfo -> GroupInfo -> CM ()
 createGroupFeatureChangedItems user cd ciContent GroupInfo {fullGroupPreferences = gps} g'@GroupInfo {fullGroupPreferences = gps'} =
-  forM_ (groupFeatures g') $ \(AGF f) -> do
+  -- any emoji reactions are not in the features of new groups, so that their items are only created on changes
+  forM_ (groupFeatures g' <> [AGF SGFAnyEmojiReactions | not (useRelays' g')]) $ \(AGF f) -> do
     let state = groupFeatureState $ getGroupPreference f gps
         pref' = getGroupPreference f gps'
         state'@(_, param', role') = groupFeatureState pref'

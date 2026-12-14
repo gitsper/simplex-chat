@@ -1047,6 +1047,8 @@ processChatCommand cxt nm = \case
           ChatItem {meta = CIMeta {itemSharedMsgId = Just itemSharedMId}} -> do
             unless (groupFeatureAllowed SGFReactions g) $
               throwCmdError $ "feature not allowed " <> T.unpack (chatFeatureNameText CFReactions)
+            when (add && not (groupReactionAllowed g reaction)) $
+              throwCmdError $ "feature not allowed " <> T.unpack (groupFeatureNameText GFAnyEmojiReactions)
             unless (ciReactionAllowed ci) $
               throwCmdError "reaction not allowed - chat item has no content"
             let itemMemberId = memberId' <$> chatItemMember g ci
@@ -7251,6 +7253,7 @@ chatCommandP =
       "/set disappear @" *> (SetContactTimedMessages <$> displayNameP <*> optional (A.space *> timedMessagesEnabledP)),
       "/set disappear " *> (SetUserTimedMessages <$> (("yes" $> True) <|> ("no" $> False))),
       "/set reports #" *> (SetGroupFeature (AGFNR SGFReports) <$> displayNameP <*> _strP),
+      "/set emoji #" *> (SetGroupFeature (AGFNR SGFAnyEmojiReactions) <$> displayNameP <*> _strP),
       "/set signatures #" *> (SetGroupFeature (AGFNR SGFSignMessages) <$> displayNameP <*> _strP),
       "/set support #" *> (SetGroupFeature (AGFNR SGFSupport) <$> displayNameP <*> (A.space *> strP)),
       "/set links #" *> (SetGroupFeatureRole (AGFR SGFSimplexLinks) <$> displayNameP <*> _strP <*> optional memberRole),
@@ -7331,15 +7334,15 @@ chatCommandP =
         notifyP = " notify=" *> onOffP <|> pure True
     sendMsgQuote msgDir = SendMessageQuote <$> displayNameP <* A.space <*> pure msgDir <*> quotedMsg <*> msgTextP
     quotedMsg = safeDecodeUtf8 <$> (A.char '(' *> A.takeTill (== ')') <* A.char ')') <* optional A.space
-    reactionP = MREmoji <$> (mrEmojiChar <$?> (toEmoji <$> A.anyChar))
+    reactionP = MREmoji <$> (mrEmojiChar <$?> (toEmoji . safeDecodeUtf8 <$> A.takeTill (== ' ')))
     toEmoji = \case
-      '1' -> '👍'
-      '+' -> '👍'
-      '-' -> '👎'
-      ')' -> '😀'
-      ',' -> '😢'
-      '*' -> head "❤️"
-      '^' -> '🚀'
+      "1" -> "👍"
+      "+" -> "👍"
+      "-" -> "👎"
+      ")" -> "😀"
+      "," -> "😢"
+      "*" -> "❤"
+      "^" -> "🚀"
       c -> c
     composedMessagesTextP = do
       text <- mcTextP

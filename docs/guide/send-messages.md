@@ -23,6 +23,10 @@ message (right-click on desktop) and choose the action. On iOS and Android, you
 can also swipe a message to the left to reply to it. You can edit a message for
 24 hours after you send it.
 
+On Android and desktop, to react with an emoji that is not in the reaction
+menu, tap "+" in the menu and choose it. "+" is shown in direct chats, and in
+groups whose owners allow any emoji reactions.
+
 To save a message for yourself, forward it to "Private notes".
 
 In a group, type @ and choose a member to mention them.

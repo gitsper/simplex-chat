@@ -26,6 +26,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import chat.simplex.common.model.*
 import chat.simplex.common.model.ChatModel.controller
 import chat.simplex.common.model.ChatModel.currentUser
@@ -65,8 +68,14 @@ data class ChatItemReactionMenuItem (
   val icon: ImageResource = MR.images.ic_account_circle_filled
 )
 
-private val REACTION_SPACING = 5.dp
-private val REACTION_PADDING = 2.dp
+// the space between reactions is inside the chips (REACTION_PADDING), so that they are easier to hit
+private val REACTION_SPACING = 1.dp
+private val REACTION_PADDING = 6.dp
+private val REACTION_FONT_SIZE = 16.sp
+// the row in the message menu is as tall as before (36dp), so the menu covers no more of the message
+private val REACTION_MENU_CELL_WIDTH = 36.dp
+private val REACTION_MENU_CELL_HEIGHT = 36.dp
+private val REACTION_MENU_FONT_SIZE = 18.sp
 
 // Spec: spec/client/chat-view.md#ChatItemView
 @Composable
@@ -125,6 +134,8 @@ fun ChatItemView(
   val alignEnd = sent && layout != ChatLayoutMode.Terminal
   val alignment = if (alignEnd) Alignment.CenterEnd else Alignment.CenterStart
   val showMenu = remember { mutableStateOf(false) }
+  // a tap on the message shows only the reactions, next to the message (the long press shows the whole menu)
+  val showQuickReactions = remember { mutableStateOf(false) }
   val fullDeleteAllowed = remember(cInfo) { cInfo.featureEnabled(ChatFeature.FullDelete) }
   val onLinkLongClick = { _: String -> showMenu.value = true }
   val live = remember { derivedStateOf { composeState.value.liveMessage != null } }.value
@@ -212,8 +223,8 @@ fun ChatItemView(
               )
               .onRightClick { showReactionsMenu() }
           }
-          Row(modifier.padding(REACTION_PADDING), verticalAlignment = Alignment.CenterVertically) {
-            ReactionIcon(r.reaction.text, fontSize = 12.sp)
+          Row(modifier.padding(horizontal = REACTION_PADDING, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            ReactionIcon(r.reaction.text, fontSize = REACTION_FONT_SIZE)
             DefaultDropdownMenu(showMenu = showReactionMenu) {
               reactionMenuItems.value.forEach { m ->
                 ItemAction(
@@ -235,7 +246,7 @@ fun ChatItemView(
               Spacer(Modifier.width(4.dp))
               Text(
                 "${r.totalReacted}",
-                fontSize = 11.5.sp,
+                fontSize = 14.sp,
                 fontWeight = if (r.userReacted) FontWeight.Bold else FontWeight.Normal,
                 color = if (r.userReacted) MaterialTheme.colors.primary else MaterialTheme.colors.secondary,
               )
@@ -335,6 +346,8 @@ fun ChatItemView(
                 onClick = {
                   if (appPlatform.isAndroid && (searchIsNotBlank.value || cItem.meta.itemForwarded?.chatTypeApiIdMsgId != null)) {
                     hoveredItemId.value = if (hoveredItemId.value == cItem.id) null else cItem.id
+                  } else if (info == null && selectedChatItems.value == null && canAddReaction(cInfo, cItem)) {
+                    showQuickReactions.value = true
                   }
                   onClick()
                 }, interactionSource = bubbleInteractionSource, indication = if (layout == ChatLayoutMode.Terminal) null else LocalIndication.current)
@@ -355,7 +368,7 @@ fun ChatItemView(
             }
 
             @Composable
-            fun MsgReactionsMenu() {
+            fun MsgReactionsMenu(close: MutableState<Boolean> = showMenu, inPopup: Boolean = false) {
               val rs = MsgReaction.supported.mapNotNull { r ->
                 if (null == cItem.reactions.find { it.userReacted && it.reaction.text == r.text }) {
                   r
@@ -364,20 +377,41 @@ fun ChatItemView(
                 }
               }
               if (rs.isNotEmpty()) {
-                Row(modifier = Modifier.padding(horizontal = DEFAULT_PADDING).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                Row(modifier = (if (inPopup) Modifier else Modifier.fillMaxWidth()).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                   rs.forEach() { r ->
                     Box(
+                      Modifier
+                        .then(if (inPopup) Modifier else Modifier.weight(1f))
+                        .sizeIn(minWidth = REACTION_MENU_CELL_WIDTH, minHeight = REACTION_MENU_CELL_HEIGHT)
+                        .clickable(
+                          interactionSource = remember { MutableInteractionSource() },
+                          indication = ripple(bounded = false, radius = REACTION_MENU_CELL_HEIGHT / 2)
+                        ) {
+                          setReaction(cInfo, cItem, true, r)
+                          close.value = false
+                        },
+                      contentAlignment = Alignment.Center
+                    ) {
+                      ReactionIcon(r.text, REACTION_MENU_FONT_SIZE)
+                    }
+                  }
+                  if (cInfo is ChatInfo.Direct || (cInfo is ChatInfo.Group && cInfo.groupInfo.groupFeatureEnabled(GroupFeature.AnyEmojiReactions))) {
+                    Box(
                       Modifier.size(36.dp).clip(CircleShape).clickable {
-                        setReaction(cInfo, cItem, true, r)
-                        showMenu.value = false
+                        close.value = false
+                        showReactionEmojiPicker { emoji -> setReaction(cInfo, cItem, true, MsgReaction.Emoji(emoji)) }
                       },
                       contentAlignment = Alignment.Center
                     ) {
-                      ReactionIcon(r.text, 12.sp)
+                      Icon(painterResource(MR.images.ic_add), stringResource(MR.strings.icon_descr_more_reactions), Modifier.size(20.dp), tint = MaterialTheme.colors.secondary)
                     }
                   }
                 }
               }
+            }
+
+            if (showQuickReactions.value) {
+              QuickReactionsPopup(showQuickReactions, alignEnd) { MsgReactionsMenu(close = showQuickReactions, inPopup = true) }
             }
 
             @Composable
@@ -1683,5 +1717,47 @@ fun PreviewChatItemViewDeletedContent() = BubblePreview {
       showTimestamp = true,
       itemSeparation = ItemSeparation(timestamp = true, largeGap = true, null)
     )
+  }
+}
+
+// the reactions a tap on a message offers: the same as the reaction row of its menu
+private fun canAddReaction(cInfo: ChatInfo, cItem: ChatItem): Boolean =
+  cInfo.featureEnabled(ChatFeature.Reactions) && cItem.allowAddReaction && cItem.content.msgContent != null && cItem.id >= 0 && !cItem.isReport &&
+      MsgReaction.supported.any { r -> cItem.reactions.none { it.userReacted && it.reaction.text == r.text } }
+
+@Composable
+private fun QuickReactionsPopup(show: MutableState<Boolean>, alignEnd: Boolean, content: @Composable () -> Unit) {
+  val density = LocalDensity.current
+  val gap = with(density) { QUICK_REACTIONS_GAP.roundToPx() }
+  val bottomInset = WindowInsets.navigationBars.getBottom(density)
+  Popup(
+    popupPositionProvider = remember(alignEnd, gap, bottomInset) { BelowElseAbovePositionProvider(alignEnd, gap, bottomInset) },
+    onDismissRequest = { show.value = false },
+    properties = PopupProperties(focusable = true)
+  ) {
+    Surface(shape = RoundedCornerShape(24.dp), elevation = 4.dp, color = MaterialTheme.colors.surface) {
+      Box(Modifier.padding(vertical = 4.dp)) { content() }
+    }
+  }
+}
+
+private val QUICK_REACTIONS_GAP = 4.dp
+
+// below the message, at its start (received) or end (sent) edge; above it when there is no room below;
+// over the bottom of the window when there is room on neither side (a message taller than the window)
+internal class BelowElseAbovePositionProvider(private val alignEnd: Boolean, private val gap: Int, private val bottomInset: Int) : PopupPositionProvider {
+  override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize): IntOffset {
+    val rightEdge = alignEnd != (layoutDirection == LayoutDirection.Rtl)
+    val start = if (rightEdge) anchorBounds.right - popupContentSize.width else anchorBounds.left
+    val x = start.coerceIn(0, max(0, windowSize.width - popupContentSize.width))
+    val bottom = windowSize.height - bottomInset
+    val below = anchorBounds.bottom + gap
+    val above = anchorBounds.top - gap - popupContentSize.height
+    val y = when {
+      below + popupContentSize.height <= bottom -> below
+      above >= 0 -> above
+      else -> max(0, bottom - popupContentSize.height)
+    }
+    return IntOffset(x, y)
   }
 }

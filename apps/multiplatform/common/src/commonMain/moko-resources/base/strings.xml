@@ -841,6 +841,12 @@
   <string name="do_not_require_message_signatures">Do not require signing messages.</string>
   <string name="message_signatures_are_required">Message signing is required.</string>
   <string name="message_signatures_are_not_required">Message signing is not required.</string>
+  <string name="any_emoji_reactions">Any emoji reactions</string>
+  <string name="allow_any_emoji_reactions">Allow reactions with any emoji.</string>
+  <string name="prohibit_any_emoji_reactions">Allow reactions only with the emoji of the reaction menu.</string>
+  <string name="group_members_can_add_any_emoji_reactions">Members can react with any emoji.</string>
+  <string name="any_emoji_reactions_are_prohibited">Members can react only with the emoji of the reaction menu.</string>
+  <string name="icon_descr_more_reactions">More reactions</string>
   <string name="sign_messages_question">Sign messages?</string>
   <string name="sign_messages_alert_desc">New subscribers will see earlier messages as unsigned.</string>
   <string name="sign_messages_enable">Enable</string>
