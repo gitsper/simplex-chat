@@ -128,6 +128,7 @@ fun ChatItemView(
   val fullDeleteAllowed = remember(cInfo) { cInfo.featureEnabled(ChatFeature.FullDelete) }
   val onLinkLongClick = { _: String -> showMenu.value = true }
   val live = remember { derivedStateOf { composeState.value.liveMessage != null } }.value
+  val album = albumOf(cItem)
 
   Box(
     modifier = (if (fillMaxWidth) Modifier.fillMaxWidth() else Modifier),
@@ -343,7 +344,17 @@ fun ChatItemView(
             @Composable
             fun framedItemView() {
               val voice = cItem.content.msgContent as? MsgContent.MCVoice
-              FramedItemView(chatsCtx, chat, cItem, uriHandler, imageProvider, linkMode = linkMode, showViaProxy = showViaProxy, showMenu, showTimestamp = showTimestamp, tailVisible = itemSeparation.largeGap, receiveFile, onLinkLongClick, scrollToItem, scrollToItemId, scrollToQuotedItemFromItem, endButton = if (layout == ChatLayoutMode.Terminal && !searchIsNotBlank.value && cItem.meta.itemForwarded?.chatTypeApiIdMsgId != null) { { GoToItemButton(false, bubbleHovered) } } else null, voicePlayback = voice?.let { rememberVoicePlayback(cItem.file, it.duration) })
+              @Composable
+              fun framed() {
+                FramedItemView(chatsCtx, chat, cItem, uriHandler, imageProvider, linkMode = linkMode, showViaProxy = showViaProxy, showMenu, showTimestamp = showTimestamp, tailVisible = itemSeparation.largeGap, receiveFile, onLinkLongClick, scrollToItem, scrollToItemId, scrollToQuotedItemFromItem, endButton = if (layout == ChatLayoutMode.Terminal && !searchIsNotBlank.value && cItem.meta.itemForwarded?.chatTypeApiIdMsgId != null) { { GoToItemButton(false, bubbleHovered) } } else null, voicePlayback = voice?.let { rememberVoicePlayback(cItem.file, it.duration) })
+              }
+              if (album != null) {
+                CompositionLocalProvider(LocalAlbum provides album.withTileMenu { tileItem, tileMenu ->
+                  AlbumTileMenu(rhId, cInfo, tileItem, tileMenu, composeState, useLinkPreviews, live, preview, fullDeleteAllowed, deleteMessage, forwardItem, cancelFile)
+                }) { framed() }
+              } else {
+                framed()
+              }
             }
 
             fun deleteMessageQuestionText(): String {
@@ -425,13 +436,15 @@ fun ChatItemView(
                     val cachedRemoteReqs = remember { CIFile.cachedRemoteFileRequests }
                     val copyAndShareAllowed = when {
                       cItem.content.text.isNotEmpty() -> true
+                      album != null -> false
                       cItem.file?.forwardingAllowed() == true -> true
                       else -> false
                     }
 
                     if (copyAndShareAllowed) {
                       ItemAction(stringResource(MR.strings.share_verb), painterResource(MR.images.ic_share), onClick = {
-                        var fileSource = getLoadedFileSource(cItem.file)
+                        // an album's files are shared from each photo's menu
+                        var fileSource = if (album != null) null else getLoadedFileSource(cItem.file)
                         val shareIfExists = {
                           when (val f = fileSource) {
                             null -> clipboard.shareText(cItem.content.text)
@@ -454,7 +467,9 @@ fun ChatItemView(
                         showMenu.value = false
                       })
                     }
-                    if (cItem.file != null && (getLoadedFilePath(cItem.file) != null || (chatModel.connectedToRemote() && cachedRemoteReqs[cItem.file.fileSource] != false && cItem.file.loaded))) {
+                    if (album != null) {
+                      AlbumSaveAndDownloadActions(rhId, album.items, showMenu)
+                    } else if (cItem.file != null && (getLoadedFilePath(cItem.file) != null || (chatModel.connectedToRemote() && cachedRemoteReqs[cItem.file.fileSource] != false && cItem.file.loaded))) {
                       SaveContentItemAction(cItem, saveFileLauncher, showMenu)
                     } else if (cItem.file != null && cItem.file.fileStatus is CIFileStatus.RcvInvitation && fileSizeValid(cItem.file)) {
                       ItemAction(stringResource(MR.strings.download_file), painterResource(MR.images.ic_arrow_downward), onClick = {
@@ -474,7 +489,16 @@ fun ChatItemView(
                         showMenu.value = false
                       })
                     }
-                    if (cItem.meta.itemDeleted == null &&
+                    if (album != null) {
+                      val forwardable = album.items.filter { it.file?.forwardingAllowed() == true }
+                      if (forwardable.isNotEmpty() && !live) {
+                        ItemAction(stringResource(MR.strings.forward_all), painterResource(MR.images.ic_forward), onClick = {
+                          chatModel.chatId.value = null
+                          chatModel.sharedContent.value = SharedContent.Forward(forwardable, cInfo)
+                          showMenu.value = false
+                        })
+                      }
+                    } else if (cItem.meta.itemDeleted == null &&
                       (cItem.file == null || cItem.file.forwardingAllowed()) &&
                       !cItem.isLiveDummy && !live
                     ) {
@@ -487,15 +511,24 @@ fun ChatItemView(
                     if (revealed.value) {
                       HideItemAction(revealed, showMenu, reveal)
                     }
-                    if (cItem.meta.itemDeleted == null && cItem.file != null && cItem.file.cancelAction != null && !cItem.localNote) {
+                    if (album == null && cItem.meta.itemDeleted == null && cItem.file != null && cItem.file.cancelAction != null && !cItem.localNote) {
                       CancelFileItemAction(cItem.file.fileId, showMenu, cancelFile = cancelFile, cancelAction = cItem.file.cancelAction)
                     }
-                    if (!(live && cItem.meta.isLive) && !preview) {
+                    if (album != null && !preview) {
+                      DeleteAlbumAction(cInfo, album.items, showMenu, deleteMessage, deleteMessages)
+                    } else if (!(live && cItem.meta.isLive) && !preview) {
                       DeleteItemAction(chatsCtx, cInfo, cItem, revealed, showMenu, questionText = deleteMessageQuestionText(), deleteMessage, deleteMessages)
                     }
                     if (cItem.chatDir !is CIDirection.GroupSnd) {
                       val groupInfo = cItem.memberToModerate(cInfo)?.first
-                      if (groupInfo != null) {
+                      if (groupInfo != null && album != null) {
+                        ItemAction(stringResource(MR.strings.moderate_verb), painterResource(MR.images.ic_flag), onClick = {
+                          showMenu.value = false
+                          moderateMessagesAlertDialog(album.ids, moderateMessageQuestionText(cInfo.featureEnabled(ChatFeature.FullDelete), album.ids.size), deleteMessages = { ids ->
+                            ids.forEach { deleteMessage(it, CIDeleteMode.cidmBroadcast) }
+                          })
+                        }, color = Color.Red)
+                      } else if (groupInfo != null) {
                         ModerateItemAction(cItem, questionText = moderateMessageQuestionText(cInfo.featureEnabled(ChatFeature.FullDelete), 1), showMenu, deleteMessage)
                       } else if (cItem.meta.itemDeleted == null && cInfo is ChatInfo.Group && cInfo.groupInfo.groupFeatureEnabled(GroupFeature.Reports) && cInfo.groupInfo.membership.memberRole == GroupMemberRole.Member && !live) {
                         ReportItemAction(cItem, composeState, showMenu)
@@ -842,6 +875,10 @@ expect fun ReactionIcon(text: String, fontSize: TextUnit = TextUnit.Unspecified)
 
 @Composable
 expect fun SaveContentItemAction(cItem: ChatItem, saveFileLauncher: FileChooserLauncher, showMenu: MutableState<Boolean>)
+
+/** Saves the loaded photos and videos of an album: to the gallery on Android, to one chosen folder on desktop. */
+@Composable
+expect fun SaveAllAlbumAction(items: List<ChatItem>, showMenu: MutableState<Boolean>)
 
 @Composable
 fun CancelFileItemAction(

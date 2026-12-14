@@ -1946,6 +1946,7 @@ fun BoxScope.ChatItemsList(
     previousItemSeparationLargeGap: Boolean,
     terminalGap: TextUnit,
     revealed: State<Boolean>,
+    album: List<ChatItem>?,
     reveal: (Boolean) -> Unit
   ) {
     val itemScope = rememberCoroutineScope()
@@ -1957,16 +1958,21 @@ fun BoxScope.ChatItemsList(
       // instance per recomposition kills in-flight presses/hover whenever a message is inserted
       LocalViewConfiguration provides remember(viewConfiguration) { viewConfiguration.bigTouchSlop() }
     ) {
-      val provider = {
-        providerForGallery(reversedChatItems.value.asReversed(), cItem.id) { indexInReversed ->
-          itemScope.launch {
-            listState.value.scrollToItem(
-              min(reversedChatItems.value.lastIndex, indexInReversed + 1),
-              -maxHeight.value
-            )
+      val providerFor = { itemId: Long ->
+        {
+          providerForGallery(reversedChatItems.value.asReversed(), itemId) { indexInReversed ->
+            itemScope.launch {
+              listState.value.scrollToItem(
+                min(reversedChatItems.value.lastIndex, indexInReversed + 1),
+                -maxHeight.value
+              )
+            }
           }
         }
       }
+      val provider = providerFor(cItem.id)
+      val albumContext = if (album != null && album.size > 1) AlbumContext(album, providerFor) else null
+      val albumIds = albumContext?.ids
 
       @Composable
       fun ChatItemViewShortHand(cItem: ChatItem, itemSeparation: ItemSeparation, range: State<IntRange?>, fillMaxWidth: Boolean = true, swipeOffset: Float = 0f, highlighted: State<Boolean> = remember { derivedStateOf { highlightedItems.value.contains(cItem.id) } }, bubbleInteractionSource: MutableInteractionSource = remember { MutableInteractionSource() }) {
@@ -1982,7 +1988,7 @@ fun BoxScope.ChatItemsList(
                 highlightedItems.value = setOf()
               }
           }
-          ChatItemView(chatsCtx, remoteHostId, chat, cItem, composeState, provider, useLinkPreviews = useLinkPreviews, linkMode = linkMode, revealed = revealed, highlighted = highlighted, hoveredItemId = hoveredItemId, range = range, searchIsNotBlank = searchValueIsNotBlank, fillMaxWidth = fillMaxWidth, selectedChatItems = selectedChatItems, selectChatItem = { selectUnselectChatItem(true, cItem, revealed, selectedChatItems, reversedChatItems) }, deleteMessage = deleteMessage, deleteMessages = deleteMessages, archiveReports = archiveReports, receiveFile = receiveFile, cancelFile = cancelFile, joinGroup = joinGroup, acceptCall = acceptCall, acceptFeature = acceptFeature, openDirectChat = openDirectChat, forwardItem = forwardItem, updateContactStats = updateContactStats, updateMemberStats = updateMemberStats, syncContactConnection = syncContactConnection, syncMemberConnection = syncMemberConnection, findModelChat = findModelChat, findModelMember = findModelMember, scrollToItem = scrollToItem, scrollToItemId = scrollToItemId, scrollToQuotedItemFromItem = scrollToQuotedItemFromItem, setReaction = setReaction, showItemDetails = showItemDetails, reveal = reveal, showMemberInfo = showMemberInfo, showChatInfo = showChatInfo, showViaProxy = showViaProxy, itemSeparation = itemSeparation, showTimestamp = itemSeparation.timestamp, swipeOffset = swipeOffset, bubbleInteractionSource = bubbleInteractionSource)
+          ChatItemView(chatsCtx, remoteHostId, chat, cItem, composeState, provider, useLinkPreviews = useLinkPreviews, linkMode = linkMode, revealed = revealed, highlighted = highlighted, hoveredItemId = hoveredItemId, range = range, searchIsNotBlank = searchValueIsNotBlank, fillMaxWidth = fillMaxWidth, selectedChatItems = selectedChatItems, selectChatItem = { selectUnselectChatItem(true, cItem, revealed, selectedChatItems, reversedChatItems, albumIds) }, deleteMessage = deleteMessage, deleteMessages = deleteMessages, archiveReports = archiveReports, receiveFile = receiveFile, cancelFile = cancelFile, joinGroup = joinGroup, acceptCall = acceptCall, acceptFeature = acceptFeature, openDirectChat = openDirectChat, forwardItem = forwardItem, updateContactStats = updateContactStats, updateMemberStats = updateMemberStats, syncContactConnection = syncContactConnection, syncMemberConnection = syncMemberConnection, findModelChat = findModelChat, findModelMember = findModelMember, scrollToItem = scrollToItem, scrollToItemId = scrollToItemId, scrollToQuotedItemFromItem = scrollToQuotedItemFromItem, setReaction = setReaction, showItemDetails = showItemDetails, reveal = reveal, showMemberInfo = showMemberInfo, showChatInfo = showChatInfo, showViaProxy = showViaProxy, itemSeparation = itemSeparation, showTimestamp = itemSeparation.timestamp, swipeOffset = swipeOffset, bubbleInteractionSource = bubbleInteractionSource)
         }
       }
 
@@ -2275,7 +2281,7 @@ fun BoxScope.ChatItemsList(
           if (selectionVisible) {
             Box(Modifier.matchParentSize().clickable {
               val checked = selectedChatItems.value?.contains(cItem.id) == true
-              selectUnselectChatItem(select = !checked, cItem, revealed, selectedChatItems, reversedChatItems)
+              selectUnselectChatItem(select = !checked, cItem, revealed, selectedChatItems, reversedChatItems, albumIds)
             })
           }
         }
@@ -2284,7 +2290,9 @@ fun BoxScope.ChatItemsList(
         if (itemSeparation.date != null) {
           DateSeparator(itemSeparation.date)
         }
-        ChatItemView(cItem, range, itemSeparation, previousItemSeparationLargeGap)
+        CompositionLocalProvider(LocalAlbum provides albumContext) {
+          ChatItemView(cItem, range, itemSeparation, previousItemSeparationLargeGap)
+        }
       }
     }
   }
@@ -2487,7 +2495,8 @@ fun BoxScope.ChatItemsList(
           prevItemSeparationLargeGap = false
         }
         CompositionLocalProvider(LocalItemContext provides ItemContext(selectionIndex = index)) {
-          ChatViewListItem(index == 0, rememberUpdatedState(range), showAvatar, item, itemSeparation, prevItemSeparationLargeGap, terminalGap, isRevealed) {
+          val album = if (merged is MergedItem.Album) merged.chatItems else null
+          ChatViewListItem(index == 0, rememberUpdatedState(range), showAvatar, item, itemSeparation, prevItemSeparationLargeGap, terminalGap, isRevealed, album) {
             if (merged is MergedItem.Grouped) merged.reveal(it, revealedItems)
           }
         }
@@ -2496,10 +2505,11 @@ fun BoxScope.ChatItemsList(
           // no using separate item(){} block in order to have total number of items in LazyColumn match number of merged items
           DateSeparator(last.meta.itemTs)
         }
-        if (item.isRcvNew) {
+        if (item.isRcvNew || (merged is MergedItem.Album && merged.hasUnread())) {
           val itemIds = when (merged) {
             is MergedItem.Single -> listOf(merged.item.item.id)
             is MergedItem.Grouped -> merged.items.map { it.item.id }
+            is MergedItem.Album -> merged.items.map { it.item.id }
           }
           MarkItemsReadAfterDelay(keyForItem(item), itemIds, finishedInitialComposition, chatInfo.id, listState, markItemsRead)
         }
@@ -3422,10 +3432,13 @@ private fun selectUnselectChatItem(
   ci: ChatItem,
   revealed: State<Boolean>,
   selectedChatItems: MutableState<Set<Long>?>,
-  reversedChatItems: State<List<ChatItem>>
+  reversedChatItems: State<List<ChatItem>>,
+  albumIds: List<Long>? = null
 ) {
   val itemIds = mutableSetOf<Long>()
-  if (!revealed.value) {
+  if (albumIds != null) {
+    itemIds.addAll(albumIds)
+  } else if (!revealed.value) {
     val currIndex = chatModel.getChatItemIndexOrNull(ci, reversedChatItems.value)
     val ciCategory = ci.mergeCategory
     if (currIndex != null && ciCategory != null) {
