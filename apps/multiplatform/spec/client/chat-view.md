@@ -178,6 +178,10 @@ The emoji of a reaction is 16sp and its count 14sp.
 The space between reactions (14dp) is mostly padding inside each reaction (6dp), so that it is part of its touch target.
 The reaction row of the context menu (`MsgReactionsMenu`) has cells of at least 36dp × 36dp (the height of the row before) with 18sp emoji;
 they share the width of the menu, so that the row needs no scrolling.
+A tap (click) on a message whose reaction row would not be empty shows only that row (`QuickReactionsPopup`), in a
+popup below the message at its start (received) or end (sent) edge, or above the message when there is no room below
+(`BelowElseAbovePositionProvider`), so that the popup does not cover the message. Not while messages are selected, not
+when the tap shows the status alert, and on Android not when it shows the go-to button (search, forwarded messages).
 
 ### Context Menu
 

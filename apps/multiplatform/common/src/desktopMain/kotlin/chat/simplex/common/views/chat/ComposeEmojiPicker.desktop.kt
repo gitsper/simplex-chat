@@ -125,7 +125,7 @@ private object AboveAnchorPositionProvider : PopupPositionProvider {
 }
 
 @Composable
-private fun EmojiPicker(height: Dp, onEmoji: (String) -> Unit) {
+internal fun EmojiPicker(height: Dp, onEmoji: (String) -> Unit) {
   val sections = remember { emojiSections }
   val query = remember { mutableStateOf("") }
   val found = remember { derivedStateOf { if (query.value.isBlank()) null else searchEmoji(sections, query.value) } }
