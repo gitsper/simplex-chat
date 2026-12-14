@@ -376,6 +376,17 @@ fun ChatItemView(
                       ReactionIcon(r.text, 12.sp)
                     }
                   }
+                  if (cInfo is ChatInfo.Direct || (cInfo is ChatInfo.Group && cInfo.groupInfo.groupFeatureEnabled(GroupFeature.AnyEmojiReactions))) {
+                    Box(
+                      Modifier.size(36.dp).clip(CircleShape).clickable {
+                        showMenu.value = false
+                        showReactionEmojiPicker { emoji -> setReaction(cInfo, cItem, true, MsgReaction.Emoji(emoji)) }
+                      },
+                      contentAlignment = Alignment.Center
+                    ) {
+                      Icon(painterResource(MR.images.ic_add), stringResource(MR.strings.icon_descr_more_reactions), Modifier.size(20.dp), tint = MaterialTheme.colors.secondary)
+                    }
+                  }
                 }
               }
             }

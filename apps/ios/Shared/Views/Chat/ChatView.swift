@@ -2424,7 +2424,8 @@ struct ChatView: View {
                     let v = HStack(spacing: 4) {
                         switch r.reaction {
                         case let .emoji(emoji): Text(emoji.rawValue).font(.caption)
-                        case .unknown: EmptyView()
+                        case let .other(emoji): Text(emoji).font(.caption)
+                        case .unknown: Text("?").font(.caption)
                         }
                         if r.totalReacted > 1 {
                             Text("\(r.totalReacted)")
