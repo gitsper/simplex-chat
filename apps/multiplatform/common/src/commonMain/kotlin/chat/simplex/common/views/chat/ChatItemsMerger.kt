@@ -48,7 +48,13 @@ data class MergedItems (
         if (item.isRcvNew) unreadBefore--
 
         val revealed = item.mergeCategory == null || revealedItems.contains(item.id)
-        if (recent is MergedItem.Grouped && recent.mergeCategory == category && !revealedItems.contains(recent.items.first().item.id) && !itemIsSplit) {
+        val albumId = item.albumId
+        if (albumId != null && recent is MergedItem.Album && recent.albumId == albumId && recent.items.size < MAX_ALBUM_SIZE && sameSender(recent.items.last().item, item) && !itemIsSplit) {
+          recent.items.add(ListItem(item, shownPrev, shownNext, unreadBefore))
+          if (item.isRcvNew) {
+            recent.unreadIds.add(item.id)
+          }
+        } else if (recent is MergedItem.Grouped && recent.mergeCategory == category && !revealedItems.contains(recent.items.first().item.id) && !itemIsSplit) {
           val listItem = ListItem(item, shownPrev, shownNext, unreadBefore)
           recent.items.add(listItem)
 
@@ -79,6 +85,14 @@ data class MergedItems (
               mergeCategory = item.mergeCategory,
               startIndexInReversedItems = index,
               unreadIds = if (item.isRcvNew) mutableSetOf(item.id) else mutableSetOf()
+            )
+          } else if (albumId != null) {
+            lastRangeInReversedForMergedItems = null
+            MergedItem.Album(
+              items = arrayListOf(listItem),
+              albumId = albumId,
+              unreadIds = if (item.isRcvNew) mutableSetOf(item.id) else mutableSetOf(),
+              startIndexInReversedItems = index
             )
           } else {
             lastRangeInReversedForMergedItems = null
@@ -120,6 +134,17 @@ data class MergedItems (
 
 fun ChatItem.hiddenInChat(developerTools: Boolean): Boolean =
   content is CIContent.RcvIntegrityError && meta.itemDeleted == null && !developerTools
+
+const val MAX_ALBUM_SIZE = 10
+
+private fun sameSender(a: ChatItem, b: ChatItem): Boolean {
+  val da = a.chatDir
+  val db = b.chatDir
+  return when {
+    da is CIDirection.GroupRcv && db is CIDirection.GroupRcv -> da.groupMember.groupMemberId == db.groupMember.groupMemberId
+    else -> da::class == db::class
+  }
+}
 
 private fun shownNeighbour(items: List<ChatItem>, index: Int, step: Int, developerTools: Boolean): ChatItem? {
   var i = index + step
@@ -175,24 +200,42 @@ sealed class MergedItem {
     }
   }
 
+  /** Images and videos sent together (the same album id from the same sender), shown as one bubble.
+   * [items] are newest first, as in the reversed list; the newest one carries the caption. */
+  data class Album(
+    val items: ArrayList<ListItem>,
+    val albumId: String,
+    val unreadIds: MutableSet<Long>,
+    override val startIndexInReversedItems: Int,
+  ): MergedItem() {
+    override val revealed: Boolean get() = true
+
+    /** The album's items in the order they were sent. */
+    val chatItems: List<ChatItem> get() = items.map { it.item }.sortedWith(compareBy({ it.meta.album?.albumIdx ?: 0 }, { it.id }))
+  }
+
   fun hasUnread(): Boolean = when (this) {
     is Single -> item.item.isRcvNew
     is Grouped -> unreadIds.isNotEmpty()
+    is Album -> unreadIds.isNotEmpty()
   }
 
   fun newest(): ListItem = when (this) {
     is Single -> item
     is Grouped -> items.first()
+    is Album -> items.first()
   }
 
   fun oldest(): ListItem = when (this) {
     is Single -> item
     is Grouped -> items.last()
+    is Album -> items.last()
   }
 
   fun lastIndexInReversed(): Int = when (this) {
     is Single -> startIndexInReversedItems
     is Grouped -> startIndexInReversedItems + items.lastIndex
+    is Album -> startIndexInReversedItems + items.lastIndex
   }
 }
 

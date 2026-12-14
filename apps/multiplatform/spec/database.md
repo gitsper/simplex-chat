@@ -342,6 +342,23 @@ class ArchiveConfig(
 4. Returns `CR.ArchiveExported` with a list of `ArchiveError` (non-fatal issues during export).
 5. UI offers the archive file for sharing/saving.
 
+### Automatic Backup
+
+`AutoBackup.run`
+([AutoBackupView.kt](../common/src/commonMain/kotlin/chat/simplex/common/views/database/AutoBackupView.kt))
+runs the export flow without UI: `apiStopChat` (without persisting `chatStopped` and without stopping the Android
+service), `exportChatArchive` with `disableCompression = true`, `startChat` in `finally`, then `saveAutoBackup`
+copies the archive to the chosen folder and `deleteAutoBackup` deletes the previous backup it saved.
+It runs only while the chat is running, with no call and no remote session,
+and not with the random passphrase or an unencrypted database.
+
+Scheduling: `scheduleAutoBackup`
+([AutoBackup.kt](../common/src/commonMain/kotlin/chat/simplex/common/platform/AutoBackup.kt)).
+Android: `AutoBackupWorker`, a daily periodic work requiring charging and device idle,
+with a Storage Access Framework folder.
+Desktop: an hourly check while the app runs, which backs up when the last attempt was 20 hours ago or more
+and the window is not focused.
+
 ### Import Flow
 
 1. User selects an archive file.

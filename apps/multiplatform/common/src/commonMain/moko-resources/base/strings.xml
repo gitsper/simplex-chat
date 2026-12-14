@@ -496,6 +496,11 @@
   <string name="revoke_file__confirm">Revoke</string>
   <string name="forward_chat_item">Forward</string>
   <string name="download_file">Download</string>
+  <string name="save_all">Save all</string>
+  <string name="download_all">Download all</string>
+  <string name="forward_all">Forward all</string>
+  <string name="delete_all">Delete all</string>
+  <string name="album_items_saved">Saved %1$d of %2$d</string>
   <string name="list_menu">List</string>
 
   <string name="message_forwarded_title">Message forwarded</string>
@@ -630,6 +635,8 @@
   <string name="emoji_category_symbols">Symbols</string>
   <string name="emoji_category_flags">Flags</string>
   <string name="no_emoji_found">No emoji found</string>
+  <string name="emoji_category_recent">Recently used</string>
+  <string name="emoji_skin_tone">Skin tone</string>
   <string name="icon_descr_context">Context icon</string>
   <string name="icon_descr_cancel_image_preview">Cancel image preview</string>
   <string name="icon_descr_cancel_file_preview">Cancel file preview</string>
@@ -841,6 +848,12 @@
   <string name="do_not_require_message_signatures">Do not require signing messages.</string>
   <string name="message_signatures_are_required">Message signing is required.</string>
   <string name="message_signatures_are_not_required">Message signing is not required.</string>
+  <string name="any_emoji_reactions">Any emoji reactions</string>
+  <string name="allow_any_emoji_reactions">Allow reactions with any emoji.</string>
+  <string name="prohibit_any_emoji_reactions">Allow reactions only with the emoji of the reaction menu.</string>
+  <string name="group_members_can_add_any_emoji_reactions">Members can react with any emoji.</string>
+  <string name="any_emoji_reactions_are_prohibited">Members can react only with the emoji of the reaction menu.</string>
+  <string name="icon_descr_more_reactions">More reactions</string>
   <string name="sign_messages_question">Sign messages?</string>
   <string name="sign_messages_alert_desc">New subscribers will see earlier messages as unsigned.</string>
   <string name="sign_messages_enable">Enable</string>
@@ -1679,6 +1692,21 @@
   <string name="stop_chat_confirmation">Stop</string>
   <string name="set_password_to_export">Set passphrase to export</string>
   <string name="set_password_to_export_desc">Database is encrypted using a random passphrase. Please change it before exporting.</string>
+  <string name="auto_backup">Automatic backup</string>
+  <string name="auto_backup_toggle">Back up daily</string>
+  <string name="auto_backup_folder">Folder</string>
+  <string name="auto_backup_folder_not_set">Not set</string>
+  <string name="auto_backup_now">Back up now</string>
+  <string name="auto_backup_in_progress">Backing up…</string>
+  <string name="auto_backup_last">Last backup: %s</string>
+  <string name="auto_backup_no_backups">No backups yet.</string>
+  <string name="auto_backup_last_error">Last attempt failed: %s</string>
+  <string name="auto_backup_set_passphrase">Database is encrypted using a random passphrase. Set your own passphrase to enable automatic backups.</string>
+  <string name="auto_backup_chat_not_restarted">Chat is stopped after backup. Open the app to start it.</string>
+  <string name="auto_backup_files_not_saved">%d files were not saved in the backup.</string>
+  <string name="auto_backup_desc_android">Once a day, while the device is charging and not in use, the chat stops for a short time, the newest database archive is saved to this folder, and the previous automatic backup is deleted. Messages are received after the chat starts again. Choose a folder that is copied off the device, so you can restore your chats if you lose it.</string>
+  <string name="auto_backup_desc_desktop">Once a day, while the app is running in the background, the chat stops for a short time, the newest database archive is saved to this folder, and the previous automatic backup is deleted. Messages are received after the chat starts again. Choose a folder that is copied to another device, so you can restore your chats if you lose this one.</string>
+  <string name="auto_backup_passphrase_desc">The archive is encrypted with your database passphrase, it is as secure as the passphrase. You need the passphrase to restore it with Import database. After restoring, never use the database on the old device again.</string>
   <string name="error_stopping_chat">Error stopping chat</string>
   <string name="error_exporting_chat_database">Error exporting chat database</string>
   <string name="import_database_question">Import chat database?</string>

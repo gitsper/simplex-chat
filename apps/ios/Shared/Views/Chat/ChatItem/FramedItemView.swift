@@ -8,6 +8,7 @@
 // Spec: spec/client/chat-view.md
 
 import SwiftUI
+import AVKit
 import SimpleXChat
 
 private let quoteBarSpacing: CGFloat = 10
@@ -17,6 +18,7 @@ struct FramedItemView: View {
     @EnvironmentObject var m: ChatModel
     @EnvironmentObject var theme: AppTheme
     @Environment(\.chatLayout) private var chatLayout
+    @Environment(\.album) private var album
     @AppStorage(DEFAULT_CHAT_ITEM_ROUNDNESS) private var roundness = defaultChatItemRoundness
     @ObservedObject var chat: Chat
     @ObservedObject var im: ItemsModel
@@ -195,7 +197,13 @@ struct FramedItemView: View {
         } else {
             switch (chatItem.content.msgContent) {
             case let .image(text, _):
-                CIImageView(chatItem: chatItem, scrollToItem: scrollToItem, preview: preview, maxWidth: maxWidth, imgWidth: imgWidth, showFullScreenImage: $showFullscreenGallery)
+                Group {
+                    if let album, album.items.contains(where: { $0.id == chatItem.id }) {
+                        CIAlbumView(album: album, width: maxWidth)
+                    } else {
+                        CIImageView(chatItem: chatItem, scrollToItem: scrollToItem, preview: preview, maxWidth: maxWidth, imgWidth: imgWidth, showFullScreenImage: $showFullscreenGallery)
+                    }
+                }
                     .overlay(DetermineWidth())
                     .if(chatLayout == .terminal) { terminalBlock($0) }
                 if text == "" && !chatItem.meta.isLive {
@@ -211,7 +219,13 @@ struct FramedItemView: View {
                     ciMsgContentView(chatItem)
                 }
             case let .video(text, _, duration):
-                CIVideoView(chatItem: chatItem, preview: preview, duration: duration, maxWidth: maxWidth, videoWidth: videoWidth, showFullscreenPlayer: $showFullscreenGallery)
+                Group {
+                    if let album, album.items.contains(where: { $0.id == chatItem.id }) {
+                        CIAlbumView(album: album, width: maxWidth)
+                    } else {
+                        CIVideoView(chatItem: chatItem, preview: preview, duration: duration, maxWidth: maxWidth, videoWidth: videoWidth, showFullscreenPlayer: $showFullscreenGallery)
+                    }
+                }
                 .overlay(DetermineWidth())
                 .if(chatLayout == .terminal) { terminalBlock($0) }
                 if text == "" && !chatItem.meta.isLive {
@@ -653,5 +667,234 @@ struct FramedItemView_Deleted_Previews: PreviewProvider {
         }
         .environment(\.revealed, false)
         .previewLayout(.fixed(width: 360, height: 200))
+    }
+}
+
+/// Images and videos sent together (one album id), drawn as one grid in the bubble of the album's caption item.
+struct AlbumContext {
+    /// The album's items in the order they were sent; the caption is on the last one.
+    let items: [ChatItem]
+    /// The menu of one photo or video of the album (reply to it, save, forward or delete only it).
+    let tileMenu: (ChatItem) -> AnyView
+}
+
+extension EnvironmentValues {
+    struct AlbumKey: EnvironmentKey {
+        static let defaultValue: AlbumContext? = nil
+    }
+
+    var album: AlbumContext? {
+        get { self[AlbumKey.self] }
+        set { self[AlbumKey.self] = newValue }
+    }
+}
+
+/// How many tiles each row has: rows of 3, with rows of 2 first when the count isn't a multiple of 3.
+func albumRows(_ count: Int) -> [Int] {
+    if count <= 0 { return [] }
+    if count == 1 { return [1] }
+    let rows = (count + 2) / 3
+    let twos = rows * 3 - count
+    return (0..<rows).map { $0 < twos ? 2 : 3 }
+}
+
+private let albumGap: CGFloat = 2
+
+struct CIAlbumView: View {
+    let album: AlbumContext
+    let width: CGFloat
+
+    var body: some View {
+        let rows = albumRows(album.items.count)
+        let starts = rows.indices.map { i in rows[..<i].reduce(0, +) }
+        VStack(spacing: albumGap) {
+            ForEach(rows.indices, id: \.self) { r in
+                let count = rows[r]
+                let size = (width - albumGap * CGFloat(count - 1)) / CGFloat(count)
+                HStack(spacing: albumGap) {
+                    ForEach(album.items[starts[r] ..< starts[r] + count], id: \.id) { item in
+                        AlbumTile(item: item, size: size)
+                            .contextMenu { album.tileMenu(item) }
+                    }
+                }
+            }
+        }
+        .frame(width: width)
+    }
+}
+
+private struct AlbumTile: View {
+    @EnvironmentObject var m: ChatModel
+    let item: ChatItem
+    let size: CGFloat
+    @State private var showFullScreen = false
+    @State private var videoURL: URL? = nil
+    @State private var blurred: Bool = UserDefaults.standard.integer(forKey: DEFAULT_PRIVACY_MEDIA_BLUR_RADIUS) > 0
+
+    private var previewStr: String? {
+        switch item.content.msgContent {
+        case let .image(_, image): return image
+        case let .video(_, image, _): return image
+        default: return nil
+        }
+    }
+
+    private var duration: Int? {
+        if case let .video(_, _, duration) = item.content.msgContent { return duration }
+        return nil
+    }
+
+    var body: some View {
+        let loaded = duration == nil ? getLoadedImage(item.file) : nil
+        ZStack {
+            if let img = loaded ?? imageFromBase64(previewStr) {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipped()
+            } else {
+                Color.secondary.opacity(0.2).frame(width: size, height: size)
+            }
+            if let duration {
+                Image(systemName: "play.fill")
+                    .foregroundColor(.white)
+                    .padding(10)
+                    .background(Circle().fill(Color.black.opacity(0.25)))
+                Text(durationText(duration))
+                    .font(.caption2)
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.black.opacity(0.35)))
+                    .padding(4)
+                    .frame(width: size, height: size, alignment: .bottomLeading)
+            }
+            if let file = item.file, let icon = albumTileStatusIcon(file) {
+                icon
+                    .padding(5)
+                    .frame(width: size, height: size, alignment: .topTrailing)
+            }
+        }
+        .frame(width: size, height: size)
+        .contentShape(Rectangle())
+        .onTapGesture { onTap(loaded) }
+        .modifier(PrivacyBlur(blurred: $blurred))
+        .fullScreenCover(isPresented: $showFullScreen) {
+            if let loaded {
+                FullScreenMediaView(chatItem: item, image: loaded, showView: $showFullScreen)
+            } else if let videoURL {
+                AlbumVideoPlayer(url: videoURL, show: $showFullScreen)
+            }
+        }
+    }
+
+    private func onTap(_ loaded: UIImage?) {
+        guard let file = item.file else { return }
+        switch file.fileStatus {
+        case .rcvInvitation, .rcvAborted:
+            if let prohibited = file.fileProhibited {
+                showProhibitedFileAlert(file, prohibited)
+            } else {
+                Task {
+                    if let user = m.currentUser {
+                        await receiveFile(user: user, fileId: file.fileId)
+                    }
+                }
+            }
+        case .rcvAccepted:
+            if case .video = item.content.msgContent {
+                AlertManager.shared.showAlertMsg(
+                    title: "Waiting for video",
+                    message: "Video will be received when your contact completes uploading it."
+                )
+            } else {
+                AlertManager.shared.showAlertMsg(
+                    title: "Waiting for image",
+                    message: "Image will be received when your contact completes uploading it."
+                )
+            }
+        case let .rcvError(rcvFileError): showFileErrorAlert(rcvFileError, file)
+        case let .rcvWarning(rcvFileError): showFileErrorAlert(rcvFileError, temporary: true)
+        case let .sndError(sndFileError): showFileErrorAlert(sndFileError)
+        case let .sndWarning(sndFileError): showFileErrorAlert(sndFileError, temporary: true)
+        default:
+            if loaded != nil {
+                showFullScreen = true
+            } else if case .video = item.content.msgContent, file.loaded {
+                Task {
+                    var url: URL? = nil
+                    if file.fileSource?.cryptoArgs == nil {
+                        url = getLoadedVideo(file)
+                    } else {
+                        url = await file.fileSource?.decryptedGetOrCreate(&ChatModel.shared.filesToDelete)
+                    }
+                    let loadedURL = url
+                    await MainActor.run {
+                        videoURL = loadedURL
+                        showFullScreen = loadedURL != nil
+                    }
+                }
+            }
+        }
+    }
+}
+
+private func albumTileStatusIcon(_ file: CIFile) -> AnyView? {
+    func icon(_ name: String) -> AnyView {
+        AnyView(
+            Image(systemName: name)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(Color.black.opacity(0.35)))
+        )
+    }
+    func progress() -> AnyView {
+        AnyView(
+            ProgressView()
+                .progressViewStyle(.circular)
+                .tint(.white)
+                .scaleEffect(0.6)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(Color.black.opacity(0.35)))
+        )
+    }
+    return switch file.fileStatus {
+    case .sndStored: file.fileProtocol == .xftp ? progress() : nil
+    case .sndTransfer, .rcvTransfer: progress()
+    case .sndCancelled, .sndError, .rcvCancelled, .rcvError: icon("xmark")
+    case .sndWarning, .rcvWarning: icon("exclamationmark.triangle.fill")
+    case .rcvInvitation: icon(file.expired && fileSizeValid(file) ? "xmark" : "arrow.down")
+    case .rcvAccepted: icon("ellipsis")
+    case .rcvAborted: icon("exclamationmark.arrow.circlepath")
+    case .invalid: icon("questionmark")
+    case .sndComplete, .rcvComplete: nil
+    }
+}
+
+private struct AlbumVideoPlayer: View {
+    let url: URL
+    @Binding var show: Bool
+    @State private var player: AVPlayer? = nil
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Color.black.edgesIgnoringSafeArea(.all)
+            VideoPlayer(player: player)
+            Button { show = false } label: {
+                Image(systemName: "multiply")
+                    .resizable()
+                    .tint(.white)
+                    .frame(width: 15, height: 15)
+                    .padding(.leading, 15)
+                    .padding(.top, 13)
+            }
+        }
+        .onAppear {
+            player = AVPlayer(url: url)
+            player?.play()
+        }
+        .onDisappear { player?.pause() }
     }
 }

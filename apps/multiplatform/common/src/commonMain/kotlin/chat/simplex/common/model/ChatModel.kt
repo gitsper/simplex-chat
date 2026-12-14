@@ -2870,6 +2870,7 @@ data class GroupInfo (
       GroupFeature.History -> p.history.on
       GroupFeature.Support -> p.support.on
       GroupFeature.SignMessages -> p.signMessages.on
+      GroupFeature.AnyEmojiReactions -> p.anyEmojiReactions.on && !useRelays
     }
   }
 
@@ -3794,6 +3795,14 @@ data class ChatItem (
       else -> null
     }
 
+  /** The album this item is shown in: an image or video with its file, not deleted, not live. */
+  val albumId: String?
+    get() {
+      val album = meta.album ?: return null
+      val mc = content.msgContent
+      return if ((mc is MsgContent.MCImage || mc is MsgContent.MCVideo) && file != null && meta.itemDeleted == null && !meta.isLive) album.albumId else null
+    }
+
   val mergeCategory: CIMergeCategory?
     get() = if (meta.itemDeleted != null) {
       if (chatDir.sent) CIMergeCategory.SndItemDeleted else CIMergeCategory.RcvItemDeleted
@@ -4197,6 +4206,14 @@ sealed class CIDirection {
   }
 }
 
+// Images and videos sent together: each is a separate chat item, shown in one bubble.
+@Serializable
+data class MsgAlbum(
+  val albumId: String,
+  val albumIdx: Int,
+  val albumSize: Int
+)
+
 @Serializable
 data class CIMeta (
   val itemId: Long,
@@ -4216,7 +4233,8 @@ data class CIMeta (
   val editable: Boolean,
   val showGroupAsSender: Boolean,
   val msgVerified: MsgVerified? = null,
-  val priority: Int? = null
+  val priority: Int? = null,
+  val album: MsgAlbum? = null
 ) {
   val timestampText: String get() = getTimestampText(itemTs, true)
 
@@ -4780,14 +4798,14 @@ class CIReactionCount(val reaction: MsgReaction, val userReacted: Boolean, val t
 
 @Serializable(with = MsgReactionSerializer::class)
 sealed class MsgReaction {
-  @Serializable(with = MsgReactionSerializer::class) class Emoji(val emoji: MREmojiChar): MsgReaction()
+  // any emoji, in the form the core sends it (one spelling per emoji)
+  @Serializable(with = MsgReactionSerializer::class) class Emoji(val emoji: String): MsgReaction() {
+    constructor(emoji: MREmojiChar): this(emoji.value)
+  }
   @Serializable(with = MsgReactionSerializer::class) class Unknown(val type: String? = null, val json: JsonElement): MsgReaction()
 
   val text: String get() = when (this) {
-    is Emoji -> when (emoji) {
-      MREmojiChar.Heart -> "❤️"
-      else -> emoji.value
-    }
+    is Emoji -> if (emoji == MREmojiChar.Heart.value) "❤️" else emoji
     is Unknown -> "?"
   }
 
@@ -4806,6 +4824,18 @@ sealed class MsgReaction {
   }
 }
 
+// The core validates reaction emoji, but sends the ones it does not accept (e.g., of a newer Unicode version) in the same JSON.
+// This check only keeps text that is not an emoji out of reaction chips.
+fun isReactionEmoji(s: String): Boolean {
+  val cps = s.codePoints().toArray()
+  if (cps.isEmpty() || cps.size > 16) return false
+  val keycap = cps.contains(0x20E3)
+  return cps.all { cp ->
+    if (cp < 0x80) keycap && (cp == '#'.code || cp == '*'.code || cp in '0'.code..'9'.code)
+    else !Character.isLetterOrDigit(cp) && !Character.isWhitespace(cp) && !Character.isISOControl(cp) && Character.getType(cp) != Character.SPACE_SEPARATOR.toInt()
+  }
+}
+
 object MsgReactionSerializer : KSerializer<MsgReaction> {
   override val descriptor: SerialDescriptor = buildSerialDescriptor("MsgReaction", PolymorphicKind.SEALED) {
     element("Emoji", buildClassSerialDescriptor("Emoji") {
@@ -4820,13 +4850,8 @@ object MsgReactionSerializer : KSerializer<MsgReaction> {
     return if (json is JsonObject && "type" in json) {
       when(val t = json["type"]?.jsonPrimitive?.content ?: "") {
         "emoji" -> {
-          val msgReaction = try {
-            val emoji = decoder.json.decodeFromString<MREmojiChar>(json["emoji"].toString())
-            MsgReaction.Emoji(emoji)
-          } catch (e: Throwable) {
-            MsgReaction.Unknown(t, json)
-          }
-          msgReaction
+          val emoji = (json["emoji"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+          if (emoji != null && isReactionEmoji(emoji)) MsgReaction.Emoji(emoji) else MsgReaction.Unknown(t, json)
         }
         else -> MsgReaction.Unknown(t, json)
       }
@@ -4841,7 +4866,7 @@ object MsgReactionSerializer : KSerializer<MsgReaction> {
       is MsgReaction.Emoji ->
         buildJsonObject {
           put("type", "emoji")
-          put("emoji", json.encodeToJsonElement(value.emoji))
+          put("emoji", value.emoji)
         }
       is MsgReaction.Unknown -> value.json
     }
