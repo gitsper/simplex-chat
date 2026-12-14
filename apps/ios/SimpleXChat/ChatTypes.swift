@@ -4095,6 +4095,15 @@ public struct ChatItem: Identifiable, Decodable, Hashable {
         }
     }
 
+    /// The album this item is shown in: an image or video with its file, not deleted, not live.
+    public var albumId: String? {
+        guard let album = meta.album, file != nil, meta.itemDeleted == nil, !meta.isLive else { return nil }
+        switch content.msgContent {
+        case .image, .video: return album.albumId
+        default: return nil
+        }
+    }
+
     public var mergeCategory: CIMergeCategory? {
         if meta.itemDeleted != nil {
             chatDir.sent ? .sndItemDeleted : .rcvItemDeleted
@@ -4538,6 +4547,13 @@ public enum CIDirection: Decodable, Hashable {
     }
 }
 
+// Images and videos sent together: each is a separate chat item, shown in one bubble.
+public struct MsgAlbum: Decodable, Hashable {
+    public var albumId: String
+    public var albumIdx: Int
+    public var albumSize: Int
+}
+
 public struct CIMeta: Decodable, Hashable {
     public var itemId: Int64
     public var itemTs: Date
@@ -4558,6 +4574,7 @@ public struct CIMeta: Decodable, Hashable {
     public var showGroupAsSender: Bool
     public var msgVerified: MsgVerified?
     public var priority: Int?
+    public var album: MsgAlbum?
 
     public var timestampText: Text { Text(formatTimestampMeta(itemTs)) }
     public var recent: Bool { updatedAt + 10 > .now }

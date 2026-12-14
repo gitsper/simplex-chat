@@ -916,6 +916,7 @@ struct ChatView: View {
                 let ci = switch mergedItem {
                 case let .single(item, _, _): item.item
                 case let .grouped(items, _, _, _, _, _, _, _): items.boxedValue.last!.item
+                case let .album(items, _, _, _, _): items.boxedValue[0].item
                 }
                 return Group {
                     if case .chatBanner = ci.content {
@@ -1760,6 +1761,7 @@ struct ChatView: View {
         @State private var showDeleteMessage = false
         @State private var deletingItems: [Int64] = []
         @State private var showDeleteMessages = false
+        @State private var deletingAlbumForAll = false
         @State private var archivingReports: Set<Int64>? = nil
         @State private var showArchivingReports = false
         @State private var showChatItemInfoSheet: Bool = false
@@ -1784,6 +1786,9 @@ struct ChatView: View {
         @AppStorage(DEFAULT_DEVELOPER_TOOLS) private var developerTools = false
 
         var revealed: Bool { revealedItems.contains(chatItem.id) }
+
+        /// The album's items in the order they were sent, when this row shows an album.
+        private var albumItems: [ChatItem]? { merged.albumItems }
 
         private var memberImageSize: CGFloat {
             scaledMemberImageSize(userFont)
@@ -1833,7 +1838,7 @@ struct ChatView: View {
             }
             let showAvatar = chatLayout == .terminal ? terminalItemShowsSender(item, merged.oldest().nextItem) : shouldShowAvatar(item, merged.oldest().nextItem)
             let single = switch merged {
-            case .single: true
+            case .single, .album: true
             default: false
             }
             let itemSeparation = getItemSeparation(item, single || revealed ? listItem.prevItem: nil)
@@ -1866,6 +1871,13 @@ struct ChatView: View {
                 }
                 if let range {
                     let (itemIds, unreadMentions, unreadSilent, unreadHighPriority) = unreadItemIds(range)
+                    if !itemIds.isEmpty {
+                        waitToMarkRead {
+                            await apiMarkChatItemsRead(im, chat.chatInfo, itemIds, mentionsRead: unreadMentions, silentRead: unreadSilent, highPriorityRead: unreadHighPriority)
+                        }
+                    }
+                } else if albumItems != nil {
+                    let (itemIds, unreadMentions, unreadSilent, unreadHighPriority) = unreadItemIds(merged.startIndexInReversedItems ... merged.lastIndexInReversed())
                     if !itemIds.isEmpty {
                         waitToMarkRead {
                             await apiMarkChatItemsRead(im, chat.chatInfo, itemIds, mentionsRead: unreadMentions, silentRead: unreadSilent, highPriorityRead: unreadHighPriority)
@@ -2313,6 +2325,7 @@ struct ChatView: View {
                         )
                         .environment(\.revealed, revealed)
                         .environment(\.showTimestamp, itemSeparation.timestamp)
+                        .environment(\.album, albumItems.map { AlbumContext(items: $0, tileMenu: { AnyView(albumTileMenu($0, live: live)) }) })
                         .if(chatLayout != .terminal) { $0.modifier(ChatItemClipped(ci, tailVisible: itemSeparation.largeGap && (ci.meta.itemDeleted == nil || revealed))) }
                         .contextMenu { menu(ci, range, live: live) }
                         .accessibilityLabel("")
@@ -2380,6 +2393,11 @@ struct ChatView: View {
                     } else {
                         Button("Delete for me", role: .destructive) {
                             deleteMessages(chat, deletingItems, moderate: false)
+                        }
+                    }
+                    if deletingAlbumForAll {
+                        Button(broadcastDeleteButtonText(chat), role: .destructive) {
+                            deleteMessages(chat, deletingItems, .cidmBroadcast, moderate: false)
                         }
                     }
                 }
@@ -2479,12 +2497,14 @@ struct ChatView: View {
                 }
                 let fileSource = getLoadedFileSource(ci.file)
                 let fileExists = if let fs = fileSource, FileManager.default.fileExists(atPath: getAppFilePath(fs.filePath).path) { true } else { false }
-                let copyAndShareAllowed = !ci.content.text.isEmpty || (ci.content.msgContent?.isImage == true && fileExists)
+                let copyAndShareAllowed = !ci.content.text.isEmpty || (albumItems == nil && ci.content.msgContent?.isImage == true && fileExists)
                 if copyAndShareAllowed {
                     shareButton(ci)
                     copyButton(ci)
                 }
-                if let fileSource = fileSource, fileExists {
+                if let albumItems {
+                    albumSaveAndDownloadButtons(albumItems)
+                } else if let fileSource = fileSource, fileExists {
                     if case .image = ci.content.msgContent, let image = getLoadedImage(ci.file) {
                         if image.imageData != nil {
                             saveButton(file: fileSource)
@@ -2500,7 +2520,19 @@ struct ChatView: View {
                 if ci.meta.editable && !mc.isVoice && !live {
                     editButton(chatItem)
                 }
-                if ci.meta.itemDeleted == nil
+                if let albumItems {
+                    let forwardable = albumItems.filter { $0.file?.loaded == true }
+                    if !forwardable.isEmpty && !live {
+                        Button {
+                            forwardedChatItems = forwardable
+                        } label: {
+                            Label(
+                                NSLocalizedString("Forward all", comment: "chat item action"),
+                                systemImage: "arrowshape.turn.up.forward"
+                            )
+                        }
+                    }
+                } else if ci.meta.itemDeleted == nil
                     && (ci.file == nil || (fileSource != nil && fileExists))
                     && !ci.isLiveDummy && !live {
                     forwardButton
@@ -2511,16 +2543,20 @@ struct ChatView: View {
                 if revealed {
                    hideButton()
                 }
-                if ci.meta.itemDeleted == nil && !ci.localNote,
+                if albumItems == nil && ci.meta.itemDeleted == nil && !ci.localNote,
                    let file = ci.file,
                    let cancelAction = file.cancelAction {
                     cancelFileButton(file.fileId, cancelAction)
                 }
-                if !live || !ci.meta.isLive {
+                if let albumItems {
+                    deleteAlbumButton(albumItems)
+                } else if !live || !ci.meta.isLive {
                     deleteButton(ci)
                 }
                 if ci.chatDir != .groupSnd {
-                    if let (groupInfo, _) = ci.memberToModerate(chat.chatInfo) {
+                    if let albumItems, let (groupInfo, _) = ci.memberToModerate(chat.chatInfo) {
+                        moderateAlbumButton(albumItems, groupInfo)
+                    } else if let (groupInfo, _) = ci.memberToModerate(chat.chatInfo) {
                         moderateButton(ci, groupInfo)
                     } else if ci.meta.itemDeleted == nil && chat.groupFeatureEnabled(.reports),
                               case let .group(gInfo, _) = chat.chatInfo,
@@ -2830,6 +2866,116 @@ struct ChatView: View {
             }
         }
 
+        @ViewBuilder private func albumSaveAndDownloadButtons(_ items: [ChatItem]) -> some View {
+            let saveable = items.compactMap { (ci: ChatItem) -> CryptoFile? in ci.file?.loaded == true ? ci.file?.fileSource : nil }
+            if !saveable.isEmpty {
+                Button {
+                    saveCryptoFiles(saveable)
+                } label: {
+                    Label(
+                        NSLocalizedString("Save all", comment: "chat item action"),
+                        systemImage: "square.and.arrow.down"
+                    )
+                }
+            }
+            let downloadable = items.compactMap { (ci: ChatItem) -> CIFile? in
+                if let file = ci.file, case .rcvInvitation = file.fileStatus, fileSizeValid(file) { return file }
+                return nil
+            }
+            if !downloadable.isEmpty {
+                Button {
+                    Task {
+                        if let user = m.currentUser {
+                            for file in downloadable {
+                                await receiveFile(user: user, fileId: file.fileId)
+                            }
+                        }
+                    }
+                } label: {
+                    Label(
+                        NSLocalizedString("Download all", comment: "chat item action"),
+                        systemImage: "arrow.down.doc"
+                    )
+                }
+            }
+        }
+
+        private func deleteAlbumButton(_ items: [ChatItem]) -> Button<some View> {
+            Button(role: .destructive) {
+                deletingAlbumForAll = items.allSatisfy { $0.meta.deletable && !$0.localNote && !$0.isReport }
+                deletingItems = items.map { $0.id }
+                showDeleteMessages = true
+            } label: {
+                Label("Delete all", systemImage: "trash")
+            }
+        }
+
+        private func moderateAlbumButton(_ items: [ChatItem], _ groupInfo: GroupInfo) -> Button<some View> {
+            Button(role: .destructive) {
+                AlertManager.shared.showAlert(Alert(
+                    title: Text("Delete member message?"),
+                    message: Text(
+                        groupInfo.fullGroupPreferences.fullDelete.on
+                        ? "The message will be deleted for all members."
+                        : "The message will be marked as moderated for all members."
+                    ),
+                    primaryButton: .destructive(Text("Delete")) {
+                        deleteMessages(chat, items.map { $0.id }, .cidmBroadcast, moderate: true)
+                    },
+                    secondaryButton: .cancel()
+                ))
+            } label: {
+                Label(
+                    NSLocalizedString("Moderate", comment: "chat item action"),
+                    systemImage: "flag"
+                )
+            }
+        }
+
+        /// The menu of one photo or video of an album: reply to it, save or download it, forward or delete only it.
+        @ViewBuilder private func albumTileMenu(_ ci: ChatItem, live: Bool) -> some View {
+            if ci.meta.itemDeleted == nil && !live && !ci.localNote && chat.chatInfo.sendMsgEnabled {
+                Button {
+                    withAnimation {
+                        if composeState.editing {
+                            composeState = ComposeState(contextItem: .quotedItem(chatItem: ci))
+                        } else {
+                            composeState = composeState.copy(contextItem: .quotedItem(chatItem: ci))
+                        }
+                    }
+                } label: {
+                    Label(NSLocalizedString("Reply", comment: "chat item action"), systemImage: "arrowshape.turn.up.left")
+                }
+            }
+            let fileSource = getLoadedFileSource(ci.file)
+            let fileExists = if let fs = fileSource, FileManager.default.fileExists(atPath: getAppFilePath(fs.filePath).path) { true } else { false }
+            if let fileSource, fileExists {
+                if case .image = ci.content.msgContent, let image = getLoadedImage(ci.file), image.imageData == nil {
+                    saveButton(image: image)
+                } else {
+                    saveButton(file: fileSource)
+                }
+                if !live {
+                    Button {
+                        forwardedChatItems = [ci]
+                    } label: {
+                        Label(NSLocalizedString("Forward", comment: "chat item action"), systemImage: "arrowshape.turn.up.forward")
+                    }
+                }
+            } else if let file = ci.file, case .rcvInvitation = file.fileStatus, fileSizeValid(file) {
+                downloadButton(file: file)
+            }
+            if !ci.localNote, let file = ci.file, let cancelAction = file.cancelAction {
+                cancelFileButton(file.fileId, cancelAction)
+            }
+            Button(role: .destructive) {
+                showDeleteMessage = true
+                deletingItem = ci
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        }
+
         private func itemsRange(_ currIndex: Int?, _ prevHidden: Int?) -> ClosedRange<Int>? {
             if let currIndex = currIndex,
                let prevHidden = prevHidden,
@@ -2950,7 +3096,9 @@ struct ChatView: View {
         private func selectUnselectChatItem(select: Bool, _ ci: ChatItem) {
             selectedChatItems = selectedChatItems ?? []
             var itemIds: [Int64] = []
-            if !revealed,
+            if let albumItems {
+                itemIds = albumItems.map { $0.id }
+            } else if !revealed,
                let currIndex = m.getChatItemIndex(im, ci),
                let ciCategory = ci.mergeCategory {
                 let (prevHidden, _) = m.getPrevShownChatItem(currIndex, ciCategory)
