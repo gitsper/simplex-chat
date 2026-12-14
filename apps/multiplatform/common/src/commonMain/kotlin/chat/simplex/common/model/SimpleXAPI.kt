@@ -159,6 +159,12 @@ class AppPreferences {
   val chatArchiveTime = mkDatePreference(SHARED_PREFS_CHAT_ARCHIVE_TIME, null)
   val chatLastStart = mkDatePreference(SHARED_PREFS_CHAT_LAST_START, null)
   val chatStopped = mkBoolPreference(SHARED_PREFS_CHAT_STOPPED, false)
+  val autoBackupEnabled = mkBoolPreference(SHARED_PREFS_AUTO_BACKUP_ENABLED, false)
+  val autoBackupFolder = mkStrPreference(SHARED_PREFS_AUTO_BACKUP_FOLDER, null)
+  val autoBackupLastFile = mkStrPreference(SHARED_PREFS_AUTO_BACKUP_LAST_FILE, null)
+  val autoBackupLastTime = mkDatePreference(SHARED_PREFS_AUTO_BACKUP_LAST_TIME, null)
+  val autoBackupLastAttempt = mkDatePreference(SHARED_PREFS_AUTO_BACKUP_LAST_ATTEMPT, null)
+  val autoBackupLastError = mkStrPreference(SHARED_PREFS_AUTO_BACKUP_LAST_ERROR, null)
   val developerTools = mkBoolPreference(SHARED_PREFS_DEVELOPER_TOOLS, false)
   val logLevel = mkEnumPreference(SHARED_PREFS_LOG_LEVEL, LogLevel.WARNING) { LogLevel.entries.firstOrNull { it.name == this } }
   val showInternalErrors = mkBoolPreference(SHARED_PREFS_SHOW_INTERNAL_ERRORS, false)
@@ -277,6 +283,7 @@ class AppPreferences {
   val offerRemoteMulticast = mkBoolPreference(SHARED_PREFS_OFFER_REMOTE_MULTICAST, true)
 
   val desktopWindowState = mkStrPreference(SHARED_PREFS_DESKTOP_WINDOW_STATE, null)
+  val emojiSkinTone = mkIntPreference(SHARED_PREFS_EMOJI_SKIN_TONE, 0)
 
   val showDeleteConversationNotice = mkBoolPreference(SHARED_PREFS_SHOW_DELETE_CONVERSATION_NOTICE, true)
   val showDeleteContactNotice = mkBoolPreference(SHARED_PREFS_SHOW_DELETE_CONTACT_NOTICE, true)
@@ -452,6 +459,12 @@ class AppPreferences {
     private const val SHARED_PREFS_MARKDOWN_FILE_TEXT_VIEW = "MarkdownFileTextView"
     private const val SHARED_PREFS_CHAT_ARCHIVE_NAME = "ChatArchiveName"
     private const val SHARED_PREFS_CHAT_ARCHIVE_TIME = "ChatArchiveTime"
+    private const val SHARED_PREFS_AUTO_BACKUP_ENABLED = "AutoBackupEnabled"
+    private const val SHARED_PREFS_AUTO_BACKUP_FOLDER = "AutoBackupFolder"
+    private const val SHARED_PREFS_AUTO_BACKUP_LAST_FILE = "AutoBackupLastFile"
+    private const val SHARED_PREFS_AUTO_BACKUP_LAST_TIME = "AutoBackupLastTime"
+    private const val SHARED_PREFS_AUTO_BACKUP_LAST_ATTEMPT = "AutoBackupLastAttempt"
+    private const val SHARED_PREFS_AUTO_BACKUP_LAST_ERROR = "AutoBackupLastError"
     private const val SHARED_PREFS_APP_LANGUAGE = "AppLanguage"
     private const val SHARED_PREFS_APP_UPDATE_CHANNEL = "AppUpdateChannel"
     private const val SHARED_PREFS_APP_SKIPPED_UPDATE = "AppSkippedUpdate"
@@ -540,6 +553,7 @@ class AppPreferences {
     private const val SHARED_PREFS_CONNECT_REMOTE_VIA_MULTICAST_AUTO = "ConnectRemoteViaMulticastAuto"
     private const val SHARED_PREFS_OFFER_REMOTE_MULTICAST = "OfferRemoteMulticast"
     private const val SHARED_PREFS_DESKTOP_WINDOW_STATE = "DesktopWindowState"
+    private const val SHARED_PREFS_EMOJI_SKIN_TONE = "EmojiSkinTone"
     private const val SHARED_PREFS_DESKTOP_CLOSE_BEHAVIOR = "DesktopCloseBehavior"
     private const val SHARED_PREFS_SHOW_DELETE_CONVERSATION_NOTICE = "showDeleteConversationNotice"
     private const val SHARED_PREFS_SHOW_DELETE_CONTACT_NOTICE = "showDeleteContactNotice"
@@ -6266,7 +6280,8 @@ enum class GroupFeature: Feature {
   @SerialName("reports") Reports,
   @SerialName("history") History,
   @SerialName("support") Support,
-  @SerialName("signMessages") SignMessages;
+  @SerialName("signMessages") SignMessages,
+  @SerialName("anyEmojiReactions") AnyEmojiReactions;
 
   override val hasParam: Boolean get() = when(this) {
     TimedMessages -> true
@@ -6286,6 +6301,7 @@ enum class GroupFeature: Feature {
       History -> false
       Support -> false
       SignMessages -> false
+      AnyEmojiReactions -> false
     }
 
   override val text: String get() = text(isChannel = false)
@@ -6302,6 +6318,7 @@ enum class GroupFeature: Feature {
       History -> generalGetString(MR.strings.recent_history)
       Support -> generalGetString(MR.strings.chat_with_admins)
       SignMessages -> generalGetString(MR.strings.sign_messages)
+      AnyEmojiReactions -> generalGetString(MR.strings.any_emoji_reactions)
     }
 
   val icon: Painter
@@ -6317,6 +6334,7 @@ enum class GroupFeature: Feature {
       History -> painterResource(MR.images.ic_schedule)
       Support -> painterResource(MR.images.ic_help)
       SignMessages -> painterResource(MR.images.ic_verified)
+      AnyEmojiReactions -> painterResource(MR.images.ic_add_reaction)
     }
 
   @Composable
@@ -6332,6 +6350,7 @@ enum class GroupFeature: Feature {
     History -> painterResource(MR.images.ic_schedule_filled)
     Support -> painterResource(MR.images.ic_help_filled)
     SignMessages -> painterResource(MR.images.ic_verified_filled)
+    AnyEmojiReactions -> painterResource(MR.images.ic_add_reaction_filled)
   }
 
   fun enableDescription(enabled: GroupFeatureEnabled, canEdit: Boolean, isChannel: Boolean = false): String =
@@ -6381,6 +6400,10 @@ enum class GroupFeature: Feature {
           GroupFeatureEnabled.ON -> generalGetString(MR.strings.require_message_signatures)
           GroupFeatureEnabled.OFF -> generalGetString(MR.strings.do_not_require_message_signatures)
         }
+        AnyEmojiReactions -> when(enabled) {
+          GroupFeatureEnabled.ON -> generalGetString(MR.strings.allow_any_emoji_reactions)
+          GroupFeatureEnabled.OFF -> generalGetString(MR.strings.prohibit_any_emoji_reactions)
+        }
       }
     } else {
       when(this) {
@@ -6427,6 +6450,10 @@ enum class GroupFeature: Feature {
         SignMessages -> when(enabled) {
           GroupFeatureEnabled.ON -> generalGetString(MR.strings.message_signatures_are_required)
           GroupFeatureEnabled.OFF -> generalGetString(MR.strings.message_signatures_are_not_required)
+        }
+        AnyEmojiReactions -> when(enabled) {
+          GroupFeatureEnabled.ON -> generalGetString(MR.strings.group_members_can_add_any_emoji_reactions)
+          GroupFeatureEnabled.OFF -> generalGetString(MR.strings.any_emoji_reactions_are_prohibited)
         }
       }
     }
@@ -6556,6 +6583,7 @@ data class FullGroupPreferences(
   val support: GroupPreference,
   val signMessages: GroupPreference,
   val msgPriority: RoleGroupPreference = RoleGroupPreference(GroupFeatureEnabled.ON, role = GroupMemberRole.Admin),
+  val anyEmojiReactions: GroupPreference = GroupPreference(GroupFeatureEnabled.OFF),
   val commands: List<ChatBotCommand>,
 ) {
   fun toGroupPreferences(): GroupPreferences =
@@ -6572,6 +6600,7 @@ data class FullGroupPreferences(
       support = support,
       signMessages = signMessages,
       msgPriority = msgPriority,
+      anyEmojiReactions = anyEmojiReactions,
       commands = commands,
     )
 
@@ -6607,6 +6636,7 @@ data class GroupPreferences(
   val support: GroupPreference? = null,
   val signMessages: GroupPreference? = null,
   val msgPriority: RoleGroupPreference? = null,
+  val anyEmojiReactions: GroupPreference? = null,
   val commands: List<ChatBotCommand>? = null
 ) {
   companion object {

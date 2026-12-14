@@ -78,8 +78,13 @@ chatFileTests = do
     it "delete uploaded file" testXFTPDeleteUploadedFile
     it "delete uploaded file in group" testXFTPDeleteUploadedFileGroup
     it "delete agent file after upload error" testXFTPUploadErrorDeletesAgentFile
+    it "upload error in group cancels file for members" testXFTPGroupUploadErrorCancelsFile
     it "delete agent file when contact is deleted during upload" testXFTPContactDeletedDuringUpload
     it "delete agent file when item is marked deleted during upload" testXFTPMarkDeletedDuringUpload
+    it "deleting item during upload cancels file for recipient" testXFTPDeleteItemDuringUpload
+    it "clearing chat during upload cancels file for recipient" testXFTPClearChatDuringUpload
+    it "clearing group during upload cancels file for members" testXFTPClearGroupDuringUpload
+    it "chat item TTL expiry during upload cancels file for recipient" testXFTPExpireItemDuringUpload
     it "delete agent file when file user is missing during upload" testXFTPMissingUserDuringUpload
     it "complete upload before chat is suspended" testXFTPSuspendDuringUpload
     it "record upload: send text" testXFTPRecordSendText
@@ -1220,6 +1225,38 @@ testXFTPUploadErrorDeletesAgentFile ps =
       bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
       alice <## "error uploading file 1 (test.pdf) for bob"
       alice <##. "XFTP "
+      bob <## "alice cancelled sending file 1 (test.pdf)"
+      bob ##> "/fs 1"
+      bob <## "receiving file 1 (test.pdf) cancelled"
+      checkNoAgentSndFiles alice
+
+testXFTPGroupUploadErrorCancelsFile :: HasCallStack => TestParams -> IO ()
+testXFTPGroupUploadErrorCancelsFile ps =
+  withXFTPServer' (xftpServerConfig ps) {newFileBasicAuth = Just "abcd"} $
+    testChat3 aliceProfile bobProfile cathProfile test ps
+  where
+    test alice bob cath = do
+      createGroup3 "team" alice bob cath
+      alice #> "/f #team ./tests/fixtures/test.pdf"
+      alice <## "use /fc 1 to cancel sending"
+      concurrentlyN_
+        [ do
+            bob <# "#team alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+            bob <## "use /fr 1 [<dir>/ | <path>] to receive it",
+          do
+            cath <# "#team alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+            cath <## "use /fr 1 [<dir>/ | <path>] to receive it"
+        ]
+      alice <## "error uploading file 1 (test.pdf) for #team"
+      alice <##. "XFTP "
+      concurrentlyN_
+        [ bob <## "alice cancelled sending file 1 (test.pdf)",
+          cath <## "alice cancelled sending file 1 (test.pdf)"
+        ]
+      bob ##> ("/fr 1 " <> tmpDir bob)
+      bob <## "file cancelled: test.pdf"
+      cath ##> "/fs 1"
+      cath <## "receiving file 1 (test.pdf) cancelled"
       checkNoAgentSndFiles alice
 
 testXFTPContactDeletedDuringUpload :: HasCallStack => TestParams -> IO ()
@@ -1251,6 +1288,72 @@ testXFTPMarkDeletedDuringUpload =
     alice #$> ("/_delete item @2 " <> itemId 1 <> " broadcast", id, "message marked deleted")
     bob <# "alice> [marked deleted] hi, sending a file"
     (withCCAgentTransaction alice $ \db -> DB.query_ db "SELECT count(1) FROM snd_files" :: IO [[Int]]) `shouldEventuallyReturn` [[0]]
+
+testXFTPDeleteItemDuringUpload :: HasCallStack => TestParams -> IO ()
+testXFTPDeleteItemDuringUpload =
+  testChat2 aliceProfile bobProfile $ \alice bob -> do
+    connectUsers alice bob
+    alice #> "/f @bob ./tests/fixtures/test.pdf"
+    alice <## "use /fc 1 to cancel sending"
+    bob <# "alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+    bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
+    alice #$> ("/_delete item @2 " <> itemId 1 <> " internal", id, "message deleted")
+    bob <## "alice cancelled sending file 1 (test.pdf)"
+    bob ##> "/fs 1"
+    bob <## "receiving file 1 (test.pdf) cancelled"
+
+testXFTPClearChatDuringUpload :: HasCallStack => TestParams -> IO ()
+testXFTPClearChatDuringUpload =
+  testChat2 aliceProfile bobProfile $ \alice bob -> do
+    connectUsers alice bob
+    alice #> "/f @bob ./tests/fixtures/test.pdf"
+    alice <## "use /fc 1 to cancel sending"
+    bob <# "alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+    bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
+    alice #$> ("/clear bob", id, "bob: all messages are removed locally ONLY")
+    bob <## "alice cancelled sending file 1 (test.pdf)"
+    bob ##> "/fs 1"
+    bob <## "receiving file 1 (test.pdf) cancelled"
+
+testXFTPClearGroupDuringUpload :: HasCallStack => TestParams -> IO ()
+testXFTPClearGroupDuringUpload =
+  testChat3 aliceProfile bobProfile cathProfile $ \alice bob cath -> do
+    createGroup3 "team" alice bob cath
+    alice #> "/f #team ./tests/fixtures/test.pdf"
+    alice <## "use /fc 1 to cancel sending"
+    concurrentlyN_
+      [ do
+          bob <# "#team alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+          bob <## "use /fr 1 [<dir>/ | <path>] to receive it",
+        do
+          cath <# "#team alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+          cath <## "use /fr 1 [<dir>/ | <path>] to receive it"
+      ]
+    alice #$> ("/clear #team", id, "#team: all messages are removed locally ONLY")
+    concurrentlyN_
+      [ bob <## "alice cancelled sending file 1 (test.pdf)",
+        cath <## "alice cancelled sending file 1 (test.pdf)"
+      ]
+    bob ##> "/fs 1"
+    bob <## "receiving file 1 (test.pdf) cancelled"
+    cath ##> "/fs 1"
+    cath <## "receiving file 1 (test.pdf) cancelled"
+
+testXFTPExpireItemDuringUpload :: HasCallStack => TestParams -> IO ()
+testXFTPExpireItemDuringUpload =
+  testChat2 aliceProfile bobProfile $ \alice bob -> do
+    connectUsers alice bob
+    alice #> "/f @bob ./tests/fixtures/test.pdf"
+    alice <## "use /fc 1 to cancel sending"
+    bob <# "alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+    bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
+    threadDelay 2000000
+    -- the first expiration after the TTL is set is synchronous
+    alice #$> ("/_ttl 1 1", id, "ok")
+    bob <## "alice cancelled sending file 1 (test.pdf)"
+    bob ##> "/fs 1"
+    bob <## "receiving file 1 (test.pdf) cancelled"
+    alice #$> ("/_get chat @2 count=100", chat, [(1, "chat banner")])
 
 testXFTPMissingUserDuringUpload :: HasCallStack => TestParams -> IO ()
 testXFTPMissingUserDuringUpload =
@@ -1321,11 +1424,12 @@ testXFTPRecordUploadComplete ps =
 
 testXFTPRecordUploadError :: HasCallStack => TestParams -> IO ()
 testXFTPRecordUploadError ps =
-  withSndFileEvents ps $ \events alice _ ->
+  withSndFileEvents ps $ \events alice bob ->
     eventsFixture "files/upload-error" events $
       withXFTPServer' (xftpServerConfig ps) {newFileBasicAuth = Just "abcd"} $ do
         alice <## "error uploading file 1 (test.pdf) for bob"
         alice <##. "XFTP "
+        bob <## "alice cancelled sending file 1 (test.pdf)"
 
 testXFTPRecordCancel :: HasCallStack => TestParams -> IO ()
 testXFTPRecordCancel ps =
@@ -1335,8 +1439,9 @@ testXFTPRecordCancel ps =
 
 testXFTPRecordDelete :: HasCallStack => TestParams -> IO ()
 testXFTPRecordDelete ps =
-  withSndFileEvents ps $ \_ alice _ ->
+  withSndFileEvents ps $ \_ alice bob -> do
     apiFixture "files/delete" alice [] FixtureRequests {frMarkdown = [], frUris = [], frCommands = ["/_delete item @2 " <> itemId 1 <> " internal"]}
+    bob <## "alice cancelled sending file 1 (test.pdf)"
 
 withSndFileEvents :: HasCallStack => TestParams -> (TVar [J.Value] -> TestCC -> TestCC -> IO ()) -> IO ()
 withSndFileEvents ps recordings = do

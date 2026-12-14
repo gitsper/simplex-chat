@@ -920,8 +920,8 @@ processChatCommand cxt nm = \case
     CTDirect -> withContactLock "deleteChatItem" chatId $ do
       (ct, items) <- getCommandDirectChatItems user chatId itemIds
       deletions <- case mode of
-        CIDMInternal -> deleteDirectCIs user ct items
-        CIDMInternalMark -> markDirectCIsDeleted user ct items =<< liftIO getCurrentTime
+        CIDMInternal -> deleteDirectCIs user ct items <* sendSndFileCancels user (DirectChat ct) (sndFileInProgressMsgIds items)
+        CIDMInternalMark -> (markDirectCIsDeleted user ct items =<< liftIO getCurrentTime) <* sendSndFileCancels user (DirectChat ct) (sndFileInProgressMsgIds items)
         CIDMHistory -> throwChatError CEInvalidChatItemDelete
         CIDMBroadcast -> do
           assertDeletable (userEditTimeLimit $ DirectChat ct) items
@@ -941,9 +941,9 @@ processChatCommand cxt nm = \case
       deletions <- case mode of
         CIDMInternal
           | publicGroupEditor gInfo (membership gInfo) -> throwChatError CEInvalidChatItemDelete
-          | otherwise -> deleteGroupCIs user gInfo chatScopeInfo items Nothing =<< liftIO getCurrentTime
+          | otherwise -> (deleteGroupCIs user gInfo chatScopeInfo items Nothing =<< liftIO getCurrentTime) <* sendSndFileCancels user (GroupChat gInfo chatScopeInfo) (sndFileInProgressMsgIds items)
         CIDMInternalMark -> do
-          markGroupCIsDeleted user gInfo chatScopeInfo items Nothing =<< liftIO getCurrentTime
+          (markGroupCIsDeleted user gInfo chatScopeInfo items Nothing =<< liftIO getCurrentTime) <* sendSndFileCancels user (GroupChat gInfo chatScopeInfo) (sndFileInProgressMsgIds items)
         CIDMBroadcast -> do
           recipients <- getGroupRecipients cxt user gInfo chatScopeInfo groupKnockingVersion
           assertDeletable (userEditTimeLimit $ GroupChat gInfo chatScopeInfo) items
@@ -1048,6 +1048,8 @@ processChatCommand cxt nm = \case
           ChatItem {meta = CIMeta {itemSharedMsgId = Just itemSharedMId}} -> do
             unless (groupFeatureAllowed SGFReactions g) $
               throwCmdError $ "feature not allowed " <> T.unpack (chatFeatureNameText CFReactions)
+            when (add && not (groupReactionAllowed g reaction)) $
+              throwCmdError $ "feature not allowed " <> T.unpack (groupFeatureNameText GFAnyEmojiReactions)
             unless (ciReactionAllowed ci) $
               throwCmdError "reaction not allowed - chat item has no content"
             let itemMemberId = memberId' <$> chatItemMember g ci
@@ -1496,14 +1498,16 @@ processChatCommand cxt nm = \case
     CTDirect -> do
       ct <- withFastStore $ \db -> getContact db cxt user chatId
       filesInfo <- withFastStore' $ \db -> getContactFileInfo db user ct
-      deleteCIFiles user filesInfo
-      withFastStore' $ \db -> deleteContactCIs db user ct
+      withSndFileCancels user filesInfo $ do
+        deleteCIFiles user filesInfo
+        withFastStore' $ \db -> deleteContactCIs db user ct
       pure $ CRChatCleared user (AChatInfo SCTDirect $ DirectChat ct)
     CTGroup | isNothing scope -> do
       gInfo <- withFastStore $ \db -> getGroupInfo db cxt user chatId
       filesInfo <- withFastStore' $ \db -> getGroupFileInfo db user gInfo
-      deleteCIFiles user filesInfo
-      withFastStore' $ \db -> deleteGroupChatItemsMessages db user gInfo
+      withSndFileCancels user filesInfo $ do
+        deleteCIFiles user filesInfo
+        withFastStore' $ \db -> deleteGroupChatItemsMessages db user gInfo
       membersToDelete <- withFastStore' $ \db -> getGroupMembersForExpiration db cxt user gInfo
       forM_ membersToDelete $ \m -> withFastStore' $ \db -> deleteGroupMember db user m
       pure $ CRChatCleared user (AChatInfo SCTGroup $ GroupChat gInfo Nothing)
@@ -6871,8 +6875,9 @@ expireContactChatItems user cxt globalTTL ctId =
       withExpirationDate globalTTL chatItemTTL $ \expirationDate -> do
         lift waitChatStartedAndActivated
         filesInfo <- withStore' $ \db -> getContactExpiredFileInfo db user ct expirationDate
-        deleteCIFiles user filesInfo
-        withStore' $ \db -> deleteContactExpiredCIs db user ct expirationDate
+        withSndFileCancels user filesInfo $ do
+          deleteCIFiles user filesInfo
+          withStore' $ \db -> deleteContactExpiredCIs db user ct expirationDate
 
 expireGroupChatItems :: User -> StoreCxt -> Int64 -> UTCTime -> GroupId -> CM ()
 expireGroupChatItems user cxt globalTTL createdAtCutoff groupId =
@@ -6882,8 +6887,9 @@ expireGroupChatItems user cxt globalTTL createdAtCutoff groupId =
       withExpirationDate globalTTL chatItemTTL $ \expirationDate -> do
         lift waitChatStartedAndActivated
         filesInfo <- withStore' $ \db -> getGroupExpiredFileInfo db user gInfo expirationDate createdAtCutoff
-        deleteCIFiles user filesInfo
-        withStore' $ \db -> deleteGroupExpiredCIs db user gInfo expirationDate createdAtCutoff
+        withSndFileCancels user filesInfo $ do
+          deleteCIFiles user filesInfo
+          withStore' $ \db -> deleteGroupExpiredCIs db user gInfo expirationDate createdAtCutoff
         membersToDelete <- withStore' $ \db -> getGroupMembersForExpiration db cxt user gInfo
         forM_ membersToDelete $ \m -> withStore' $ \db -> deleteGroupMember db user m
 
@@ -7282,6 +7288,7 @@ chatCommandP =
       "/set disappear @" *> (SetContactTimedMessages <$> displayNameP <*> optional (A.space *> timedMessagesEnabledP)),
       "/set disappear " *> (SetUserTimedMessages <$> (("yes" $> True) <|> ("no" $> False))),
       "/set reports #" *> (SetGroupFeature (AGFNR SGFReports) <$> displayNameP <*> _strP),
+      "/set emoji #" *> (SetGroupFeature (AGFNR SGFAnyEmojiReactions) <$> displayNameP <*> _strP),
       "/set signatures #" *> (SetGroupFeature (AGFNR SGFSignMessages) <$> displayNameP <*> _strP),
       "/set support #" *> (SetGroupFeature (AGFNR SGFSupport) <$> displayNameP <*> (A.space *> strP)),
       "/set links #" *> (SetGroupFeatureRole (AGFR SGFSimplexLinks) <$> displayNameP <*> _strP <*> optional memberRole),
@@ -7362,15 +7369,15 @@ chatCommandP =
         notifyP = " notify=" *> onOffP <|> pure True
     sendMsgQuote msgDir = SendMessageQuote <$> displayNameP <* A.space <*> pure msgDir <*> quotedMsg <*> msgTextP
     quotedMsg = safeDecodeUtf8 <$> (A.char '(' *> A.takeTill (== ')') <* A.char ')') <* optional A.space
-    reactionP = MREmoji <$> (mrEmojiChar <$?> (toEmoji <$> A.anyChar))
+    reactionP = MREmoji <$> (mrEmojiChar <$?> (toEmoji . safeDecodeUtf8 <$> A.takeTill (== ' ')))
     toEmoji = \case
-      '1' -> '👍'
-      '+' -> '👍'
-      '-' -> '👎'
-      ')' -> '😀'
-      ',' -> '😢'
-      '*' -> head "❤️"
-      '^' -> '🚀'
+      "1" -> "👍"
+      "+" -> "👍"
+      "-" -> "👎"
+      ")" -> "😀"
+      "," -> "😢"
+      "*" -> "❤"
+      "^" -> "🚀"
       c -> c
     composedMessagesTextP = do
       text <- mcTextP

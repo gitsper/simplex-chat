@@ -1392,6 +1392,7 @@ public enum GroupFeature: String, Decodable, Feature, Hashable {
     case history
     case support
     case signMessages
+    case anyEmojiReactions
 
     public var id: Self { self }
 
@@ -1415,6 +1416,7 @@ public enum GroupFeature: String, Decodable, Feature, Hashable {
         case .history: false
         case .support: false
         case .signMessages: false
+        case .anyEmojiReactions: false
         }
     }
 
@@ -1435,6 +1437,7 @@ public enum GroupFeature: String, Decodable, Feature, Hashable {
         case .history: return NSLocalizedString("Visible history", comment: "chat feature")
         case .support: return NSLocalizedString("Chat with admins", comment: "chat feature")
         case .signMessages: return NSLocalizedString("Sign messages", comment: "chat feature")
+        case .anyEmojiReactions: return NSLocalizedString("Any emoji reactions", comment: "chat feature")
         }
     }
 
@@ -1451,6 +1454,7 @@ public enum GroupFeature: String, Decodable, Feature, Hashable {
         case .history: return "clock"
         case .support: return "questionmark.circle"
         case .signMessages: return "checkmark.seal"
+        case .anyEmojiReactions: return "face.smiling"
         }
     }
 
@@ -1467,6 +1471,7 @@ public enum GroupFeature: String, Decodable, Feature, Hashable {
         case .history: return "clock.fill"
         case .support: return "questionmark.circle.fill"
         case .signMessages: return "checkmark.seal.fill"
+        case .anyEmojiReactions: return "face.smiling.fill"
         }
     }
 
@@ -1544,6 +1549,11 @@ public enum GroupFeature: String, Decodable, Feature, Hashable {
                 switch enabled {
                 case .on: return "Require signing messages."
                 case .off: return "Do not require signing messages."
+                }
+            case .anyEmojiReactions:
+                switch enabled {
+                case .on: return "Allow reactions with any emoji."
+                case .off: return "Allow reactions only with the emoji of the reaction menu."
                 }
             }
         } else {
@@ -1626,6 +1636,11 @@ public enum GroupFeature: String, Decodable, Feature, Hashable {
                 switch enabled {
                 case .on: return "Message signing is required."
                 case .off: return "Message signing is not required."
+                }
+            case .anyEmojiReactions:
+                switch enabled {
+                case .on: return "Members can react with any emoji."
+                case .off: return "Members can react only with the emoji of the reaction menu."
                 }
             }
         }
@@ -1784,6 +1799,7 @@ public struct FullGroupPreferences: Decodable, Equatable, Hashable {
     public var support: GroupPreference
     public var signMessages: GroupPreference
     public var msgPriority: RoleGroupPreference?
+    public var anyEmojiReactions: GroupPreference?
     public var commands: [ChatBotCommand]
 
     public init(
@@ -1799,6 +1815,7 @@ public struct FullGroupPreferences: Decodable, Equatable, Hashable {
         support: GroupPreference,
         signMessages: GroupPreference,
         msgPriority: RoleGroupPreference? = nil,
+        anyEmojiReactions: GroupPreference? = nil,
         commands: [ChatBotCommand]
     ) {
         self.timedMessages = timedMessages
@@ -1813,6 +1830,7 @@ public struct FullGroupPreferences: Decodable, Equatable, Hashable {
         self.support = support
         self.signMessages = signMessages
         self.msgPriority = msgPriority
+        self.anyEmojiReactions = anyEmojiReactions
         self.commands = commands
     }
 
@@ -1845,6 +1863,7 @@ public struct GroupPreferences: Codable, Hashable {
     public var support: GroupPreference?
     public var signMessages: GroupPreference?
     public var msgPriority: RoleGroupPreference?
+    public var anyEmojiReactions: GroupPreference?
     public var commands: [ChatBotCommand]?
 
     public init(
@@ -1860,6 +1879,7 @@ public struct GroupPreferences: Codable, Hashable {
         support: GroupPreference? = nil,
         signMessages: GroupPreference? = nil,
         msgPriority: RoleGroupPreference? = nil,
+        anyEmojiReactions: GroupPreference? = nil,
         commands: [ChatBotCommand]? = nil
     ) {
         self.timedMessages = timedMessages
@@ -1874,6 +1894,7 @@ public struct GroupPreferences: Codable, Hashable {
         self.support = support
         self.signMessages = signMessages
         self.msgPriority = msgPriority
+        self.anyEmojiReactions = anyEmojiReactions
         self.commands = commands
     }
 
@@ -1906,6 +1927,7 @@ public func toGroupPreferences(_ fullPreferences: FullGroupPreferences) -> Group
         support: fullPreferences.support,
         signMessages: fullPreferences.signMessages,
         msgPriority: fullPreferences.msgPriority,
+        anyEmojiReactions: fullPreferences.anyEmojiReactions,
         commands: fullPreferences.commands
     )
 }
@@ -5205,7 +5227,10 @@ public struct CIReactionCount: Decodable, Hashable {
 
 public enum MsgReaction: Hashable, Identifiable {
     case emoji(emoji: MREmojiChar)
-    case unknown(type: String)
+    // any other emoji, in the form the core sends it
+    case other(emoji: String)
+    // emoji: the value of a reaction of type "emoji" that is not shown, so that different unknown reactions are distinct
+    case unknown(type: String, emoji: String = "")
 
     public var text: String {
         switch self {
@@ -5214,6 +5239,7 @@ public enum MsgReaction: Hashable, Identifiable {
             case .heart: return "❤️"
             default: return emoji.rawValue
             }
+        case let .other(emoji): return emoji
         case .unknown: return "?"
         }
     }
@@ -5228,7 +5254,8 @@ public enum MsgReaction: Hashable, Identifiable {
     public var id: String {
         switch self {
         case let .emoji(emoji): emoji.rawValue
-        case let .unknown(unknown): unknown
+        case let .other(emoji): emoji
+        case let .unknown(type, emoji): "\(type) \(emoji)"
         }
     }
 }
@@ -5244,6 +5271,20 @@ public enum MREmojiChar: String, Codable, CaseIterable, Hashable {
     case check = "✅"
 }
 
+// The core validates reaction emoji, but sends the ones it does not accept (e.g., of a newer Unicode version) in the same JSON.
+// This check only keeps text that is not an emoji out of reaction chips.
+func isReactionEmoji(_ s: String) -> Bool {
+    let scalars = s.unicodeScalars
+    if scalars.isEmpty || scalars.count > 16 { return false }
+    let keycap = scalars.contains { $0.value == 0x20E3 }
+    return scalars.allSatisfy { u in
+        u.isASCII
+        ? keycap && (u == "#" || u == "*" || ("0"..."9").contains(u))
+        : ![.uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter, .decimalNumber,
+             .spaceSeparator, .lineSeparator, .paragraphSeparator, .control].contains(u.properties.generalCategory)
+    }
+}
+
 extension MsgReaction: Decodable {
     public init(from decoder: Decoder) throws {
         do {
@@ -5251,11 +5292,12 @@ extension MsgReaction: Decodable {
             let type = try container.decode(String.self, forKey: CodingKeys.type)
             switch type {
             case "emoji":
-                do {
-                    let emoji = try container.decode(MREmojiChar.self, forKey: CodingKeys.emoji)
+                if let emoji = try? container.decode(MREmojiChar.self, forKey: CodingKeys.emoji) {
                     self = .emoji(emoji: emoji)
-                } catch {
-                    self = .unknown(type: "emoji")
+                } else if let emoji = try? container.decode(String.self, forKey: CodingKeys.emoji), isReactionEmoji(emoji) {
+                    self = .other(emoji: emoji)
+                } else {
+                    self = .unknown(type: "emoji", emoji: (try? container.decode(String.self, forKey: CodingKeys.emoji)) ?? "")
                 }
             default:
                 self = .unknown(type: type)
@@ -5273,9 +5315,13 @@ extension MsgReaction: Encodable {
         case let .emoji(emoji):
             try container.encode("emoji", forKey: .type)
             try container.encode(emoji, forKey: .emoji)
+        case let .other(emoji):
+            try container.encode("emoji", forKey: .type)
+            try container.encode(emoji, forKey: .emoji)
         // TODO use original JSON and type
-        case let .unknown(type):
+        case let .unknown(type, emoji):
             try container.encode(type, forKey: .type)
+            if !emoji.isEmpty { try container.encode(emoji, forKey: .emoji) }
         }
     }
 }

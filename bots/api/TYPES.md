@@ -2655,6 +2655,7 @@ Markup:
 - signMessages: [GroupPreference](#grouppreference)
 - msgPriority: [RoleGroupPreference](#rolegrouppreference)
 - editing: [EditingGroupPreference](#editinggrouppreference)
+- anyEmojiReactions: [GroupPreference](#grouppreference)
 - commands: [[ChatBotCommand](#chatbotcommand)]
 
 
@@ -2750,6 +2751,7 @@ MemberSupport:
 - "signMessages"
 - "msgPriority"
 - "editing"
+- "anyEmojiReactions"
 
 
 ---
@@ -3011,6 +3013,7 @@ contact=<contactId> owner=<memberId>
 - signMessages: [GroupPreference](#grouppreference)?
 - msgPriority: [RoleGroupPreference](#rolegrouppreference)?
 - editing: [EditingGroupPreference](#editinggrouppreference)?
+- anyEmojiReactions: [GroupPreference](#grouppreference)?
 - commands: [[ChatBotCommand](#chatbotcommand)]?
 
 

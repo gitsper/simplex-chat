@@ -2129,6 +2129,7 @@ class FullGroupPreferences(TypedDict):
     signMessages: "GroupPreference"
     msgPriority: "RoleGroupPreference"
     editing: "EditingGroupPreference"
+    anyEmojiReactions: "GroupPreference"
     commands: list["ChatBotCommand"]
 
 class FullPreferences(TypedDict):
@@ -2172,7 +2173,7 @@ class GroupDirectInvitation(TypedDict):
     fromGroupMemberConnId_: NotRequired[int]  # int64
     groupDirectInvStartedConnection: bool
 
-GroupFeature = Literal["timedMessages", "directMessages", "fullDelete", "reactions", "voice", "files", "simplexLinks", "reports", "history", "support", "sessions", "comments", "signMessages", "msgPriority", "editing"]
+GroupFeature = Literal["timedMessages", "directMessages", "fullDelete", "reactions", "voice", "files", "simplexLinks", "reports", "history", "support", "sessions", "comments", "signMessages", "msgPriority", "editing", "anyEmojiReactions"]
 
 GroupFeatureEnabled = Literal["on", "off"]
 
@@ -2331,6 +2332,7 @@ class GroupPreferences(TypedDict):
     signMessages: NotRequired["GroupPreference"]
     msgPriority: NotRequired["RoleGroupPreference"]
     editing: NotRequired["EditingGroupPreference"]
+    anyEmojiReactions: NotRequired["GroupPreference"]
     commands: NotRequired[list["ChatBotCommand"]]
 
 class GroupProfile(TypedDict):

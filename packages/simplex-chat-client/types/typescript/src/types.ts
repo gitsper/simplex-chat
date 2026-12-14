@@ -3004,6 +3004,7 @@ export interface FullGroupPreferences {
   signMessages: GroupPreference
   msgPriority: RoleGroupPreference
   editing: EditingGroupPreference
+  anyEmojiReactions: GroupPreference
   commands: ChatBotCommand[]
 }
 
@@ -3081,6 +3082,7 @@ export enum GroupFeature {
   SignMessages = "signMessages",
   MsgPriority = "msgPriority",
   Editing = "editing",
+  AnyEmojiReactions = "anyEmojiReactions",
 }
 
 export enum GroupFeatureEnabled {
@@ -3305,6 +3307,7 @@ export interface GroupPreferences {
   signMessages?: GroupPreference
   msgPriority?: RoleGroupPreference
   editing?: EditingGroupPreference
+  anyEmojiReactions?: GroupPreference
   commands?: ChatBotCommand[]
 }
 

@@ -35,12 +35,14 @@ import Data.ByteString.Char8 (ByteString)
 import qualified Data.ByteString.Char8 as B
 import Data.ByteString.Internal (c2w, w2c)
 import qualified Data.ByteString.Lazy.Char8 as LB
+import Data.Char (chr)
 import Data.Either (fromRight)
+import Data.FileEmbed (embedFile)
 import Data.Int (Int64)
 import qualified Data.List.NonEmpty as L
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import Data.String
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -608,20 +610,46 @@ instance ToField MsgReaction where
 instance FromField MsgReaction where
   fromField = fromTextField_ decodeJSON
 
-newtype MREmojiChar = MREmojiChar Char
+-- one RGI emoji sequence, in its canonical form (see reactionEmojis)
+newtype MREmojiChar = MREmojiChar Text
   deriving (Eq, Show)
 
 instance ToJSON MREmojiChar where
-  toEncoding (MREmojiChar c) = J.toEncoding c
-  toJSON (MREmojiChar c) = J.toJSON c
+  toEncoding (MREmojiChar e) = J.toEncoding e
+  toJSON (MREmojiChar e) = J.toJSON e
 
 instance FromJSON MREmojiChar where
   parseJSON v = mrEmojiChar <$?> J.parseJSON v
 
-mrEmojiChar :: Char -> Either String MREmojiChar
-mrEmojiChar c
-  | c `elem` ("👍👎😀😂😢❤️🚀✅" :: String) = Right $ MREmojiChar c
+mrEmojiChar :: Text -> Either String MREmojiChar
+mrEmojiChar e
+  | T.compareLength e 16 /= GT, Just e' <- M.lookup (T.filter (/= '\xFE0F') e) reactionEmojis = Right $ MREmojiChar e'
   | otherwise = Left "bad emoji"
+
+-- The reactions of earlier versions, the only ones they accept.
+legacyReactionEmojis :: [Char]
+legacyReactionEmojis = "\x1F44D\x1F44E\x1F600\x1F602\x1F622\x2764\x1F680\x2705"
+
+isLegacyEmoji :: Text -> Bool
+isLegacyEmoji e = case T.unpack e of
+  [c] -> c `elem` legacyReactionEmojis
+  _ -> False
+
+-- Fully-qualified RGI emoji sequences by the sequence without U+FE0F, so that one emoji has one spelling,
+-- as reaction counts group by it. The reactions of earlier versions keep their form (U+2764 without U+FE0F).
+reactionEmojis :: Map Text Text
+reactionEmojis = M.fromList . map withKey . mapMaybe (eitherToMaybe . parseAll emojiP) . filter isEntry $ B.lines emojiData
+  where
+    emojiData = $(embedFile "src/Simplex/Chat/Protocol/reaction-emoji.txt")
+    isEntry l = not (B.null l || "#" `B.isPrefixOf` l)
+    emojiP = T.pack . map chr <$> A.hexadecimal `A.sepBy1` A.char ' '
+    withKey e = let k = T.filter (/= '\xFE0F') e in (k, if isLegacyEmoji k then k else e)
+
+-- Emoji other than the reactions of earlier versions are allowed in groups when owners allow them, and not in channels.
+groupReactionAllowed :: GroupInfo -> MsgReaction -> Bool
+groupReactionAllowed g = \case
+  MREmoji (MREmojiChar e) -> isLegacyEmoji e || (not (useRelays' g) && groupFeatureAllowed SGFAnyEmojiReactions g)
+  MRUnknown {} -> True
 
 data FileChunk = FileChunk {chunkNo :: Integer, chunkBytes :: ByteString} | FileChunkCancel
   deriving (Eq, Show)

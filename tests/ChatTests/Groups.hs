@@ -208,6 +208,7 @@ chatGroupTests = do
 #endif
   describe "group message reactions" $ do
     it "set group message reactions" testSetGroupMessageReactions
+    it "set any emoji as reactions when the group allows it" testGroupAnyEmojiReactions
   describe "group delivery receipts" $ do
     it "should send delivery receipts in group" testSendGroupDeliveryReceipts
     it "should send delivery receipts in group depending on configuration" testConfigureGroupDeliveryReceipts
@@ -2064,6 +2065,7 @@ testGroupDescription = testChat4 aliceProfile bobProfile cathProfile danProfile 
       alice <## "Recent history: on"
       alice <## "Chat with admins: on"
       alice <## "Message priority: on for admins"
+      alice <## "Any emoji reactions: off"
     bobAddedDan :: HasCallStack => TestCC -> IO ()
     bobAddedDan cc = do
       cc <## "#team: bob added dan (Daniel) to the group (connecting...)"
@@ -5184,6 +5186,85 @@ testSetGroupMessageReactions =
       cath ##> "/tail #team 1"
       cath <# "#team alice> hi"
       cath <## "      👍 1"
+
+testGroupAnyEmojiReactions :: HasCallStack => TestParams -> IO ()
+testGroupAnyEmojiReactions =
+  testChat3 aliceProfile bobProfile cathProfile $
+    \alice bob cath -> do
+      createGroup3 "team" alice bob cath
+      threadDelay 1000000
+      alice #> "#team hi"
+      bob <# "#team alice> hi"
+      cath <# "#team alice> hi"
+      itemId' <- lastItemId alice
+      bob ##> "+\x1F64F\x1F3FD #team hi"
+      bob <## "bad chat command: feature not allowed Any emoji reactions"
+      bob ##> "+1 #team hi"
+      bob <## "added \x1F44D"
+      alice <# "#team bob> > alice hi"
+      alice <## "    + \x1F44D"
+      cath <# "#team bob> > alice hi"
+      cath <## "    + \x1F44D"
+      setAnyEmoji alice bob cath "on"
+      alice #$> ("/_get chat #1 count=1", chat, [(1, "Any emoji reactions: on")])
+      (bob ##> "/_get chat #1 count=1" >> chat <$> getTermLine bob) `shouldEventuallyReturn` [(0, "Any emoji reactions: on")]
+      bob ##> "+\x1F64F\x1F3FD #team hi"
+      bob <## "added \x1F64F\x1F3FD"
+      alice <# "#team bob> > alice hi"
+      alice <## "    + \x1F64F\x1F3FD"
+      cath <# "#team bob> > alice hi"
+      cath <## "    + \x1F64F\x1F3FD"
+      cath ##> "+\x1F64F\x1F3FC #team hi"
+      cath <## "added \x1F64F\x1F3FC"
+      alice <# "#team cath> > alice hi"
+      alice <## "    + \x1F64F\x1F3FC"
+      bob <# "#team cath> > alice hi"
+      bob <## "    + \x1F64F\x1F3FC"
+      cath ##> "-\x1F64F\x1F3FC #team hi"
+      cath <## "removed \x1F64F\x1F3FC"
+      alice <# "#team cath> > alice hi"
+      alice <## "    - \x1F64F\x1F3FC"
+      bob <# "#team cath> > alice hi"
+      bob <## "    - \x1F64F\x1F3FC"
+      alice ##> ("/_reaction members 1 #1 " <> itemId' <> " {\"type\": \"emoji\", \"emoji\": \"\x1F64F\x1F3FD\"}")
+      alice <## "1 member(s) reacted"
+      -- when the group no longer allows them, they can be removed but not added
+      setAnyEmoji alice bob cath "off"
+      cath ##> "+\x1F64F #team hi"
+      cath <## "bad chat command: feature not allowed Any emoji reactions"
+      bob ##> "-\x1F64F\x1F3FD #team hi"
+      bob <## "removed \x1F64F\x1F3FD"
+      alice <# "#team bob> > alice hi"
+      alice <## "    - \x1F64F\x1F3FD"
+      cath <# "#team bob> > alice hi"
+      cath <## "    - \x1F64F\x1F3FD"
+      -- the two preference changes are the newest items
+      alice ##> "/tail #team 3"
+      alice <# "#team hi"
+      alice <## "      \x1F44D 1"
+      alice <# "#team Any emoji reactions: on"
+      alice <# "#team Any emoji reactions: off"
+      cath ##> "/tail #team 3"
+      cath <# "#team alice> hi"
+      cath <## "      \x1F44D 1"
+      cath <# "#team alice> Any emoji reactions: on"
+      cath <# "#team alice> Any emoji reactions: off"
+  where
+    setAnyEmoji :: HasCallStack => TestCC -> TestCC -> TestCC -> String -> IO ()
+    setAnyEmoji alice bob cath onOff = do
+      alice ##> ("/set emoji #team " <> onOff)
+      alice <## "updated group preferences:"
+      alice <## ("Any emoji reactions: " <> onOff)
+      concurrentlyN_
+        [ do
+            bob <## "alice updated group #team: (signed)"
+            bob <## "updated group preferences:"
+            bob <## ("Any emoji reactions: " <> onOff),
+          do
+            cath <## "alice updated group #team: (signed)"
+            cath <## "updated group preferences:"
+            cath <## ("Any emoji reactions: " <> onOff)
+        ]
 
 testSendGroupDeliveryReceipts :: HasCallStack => TestParams -> IO ()
 testSendGroupDeliveryReceipts ps =
