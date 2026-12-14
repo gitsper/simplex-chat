@@ -176,7 +176,7 @@ The composable routes based on `cItem.content` and `cItem.meta.itemDeleted`:
 
 The emoji of a reaction is 16sp and its count 14sp.
 The space between reactions (14dp) is mostly padding inside each reaction (6dp), so that it is part of its touch target.
-The reaction row of the context menu (`MsgReactionsMenu`) has cells of at least 40dp × 48dp with 22sp emoji;
+The reaction row of the context menu (`MsgReactionsMenu`) has cells of at least 36dp × 36dp (the height of the row before) with 18sp emoji;
 they share the width of the menu, so that the row needs no scrolling.
 
 ### Context Menu

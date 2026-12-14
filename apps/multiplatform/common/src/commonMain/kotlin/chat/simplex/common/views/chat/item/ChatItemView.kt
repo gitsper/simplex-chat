@@ -69,9 +69,10 @@ data class ChatItemReactionMenuItem (
 private val REACTION_SPACING = 1.dp
 private val REACTION_PADDING = 6.dp
 private val REACTION_FONT_SIZE = 16.sp
-private val REACTION_MENU_CELL_WIDTH = 40.dp
-private val REACTION_MENU_CELL_HEIGHT = 48.dp
-private val REACTION_MENU_FONT_SIZE = 22.sp
+// the row in the message menu is as tall as before (36dp), so the menu covers no more of the message
+private val REACTION_MENU_CELL_WIDTH = 36.dp
+private val REACTION_MENU_CELL_HEIGHT = 36.dp
+private val REACTION_MENU_FONT_SIZE = 18.sp
 
 // Spec: spec/client/chat-view.md#ChatItemView
 @Composable
