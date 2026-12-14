@@ -330,11 +330,14 @@ On send (line ~603, `sendMessageAsync`):
 1. **Forwarding:** Calls `apiForwardChatItems`, then optionally sends a text message quoting the last forwarded item.
 2. **Editing:** Calls `apiUpdateChatItem` with updated `MsgContent`.
 3. **Reporting:** Calls `apiReportMessage` with reason and text.
-4. **New message:** Iterates over `msgs` (one per media item or single for text/file/voice):
+4. **New message:** Builds `msgs` (one per media item or single for text/file/voice):
    - Saves file to app storage (or remote host).
    - For voice: encrypts if `privacyEncryptLocalFiles` is enabled.
-   - Calls `apiSendMessages` or `apiCreateChatItems` (local notes).
-5. On failure of the last message, restores compose state for retry.
+   - Splits `msgs` into batches of up to `MAX_MESSAGES_IN_SEND_BATCH` (10, as the iOS picker), one batch per call
+     of `apiSendMessages` or `apiCreateChatItems` (local notes), in order (`sendBatches`).
+     A live last message is sent in its own batch, as core rejects live messages in a batch.
+   - The text and the quote are on the last message, as on iOS.
+5. On failure of the last batch, restores compose state for retry.
 
 ### Link Preview
 

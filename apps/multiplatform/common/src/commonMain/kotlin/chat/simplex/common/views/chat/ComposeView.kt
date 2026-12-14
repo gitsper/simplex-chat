@@ -56,6 +56,20 @@ import java.nio.file.Files
 import kotlin.math.min
 
 const val MAX_NUMBER_OF_MENTIONS = 3
+// iOS media picker allows this many items, and sends them in one call
+const val MAX_MESSAGES_IN_SEND_BATCH = 10
+
+// Splits the messages of one compose into the batches sent with one apiSendMessages call each.
+// Core sends a live message only on its own, so a live last message is a separate batch.
+fun sendBatches(count: Int, liveLast: Boolean, maxBatch: Int = MAX_MESSAGES_IN_SEND_BATCH): List<IntRange> {
+  val batches = (0 until count).chunked(maxBatch).map { it.first()..it.last() }
+  val last = batches.lastOrNull()
+  return if (liveLast && last != null && last.first < last.last) {
+    batches.dropLast(1) + listOf(last.first until last.last, last.last..last.last)
+  } else {
+    batches
+  }
+}
 
 // Spec: spec/client/compose.md#ComposePreview
 @Serializable
@@ -625,13 +639,13 @@ fun ComposeView(
     }
   }
 
-  suspend fun send(chat: Chat, mc: MsgContent, quoted: Long?, file: CryptoFile? = null, live: Boolean = false, ttl: Int?, mentions: Map<String, Long>, sign: Boolean = false): ChatItem? {
+  suspend fun sendMessages(chat: Chat, composedMessages: List<ComposedMessage>, live: Boolean = false, ttl: Int?, sign: Boolean = false): List<ChatItem>? {
     val cInfo = chat.chatInfo
     val chatItems = if (chat.chatInfo.chatType == ChatType.Local)
       chatModel.controller.apiCreateChatItems(
         rh = chat.remoteHostId,
         noteFolderId = chat.chatInfo.apiId,
-        composedMessages = listOf(ComposedMessage(file, null, mc, mentions))
+        composedMessages = composedMessages.map { ComposedMessage(it.fileSource, null, it.msgContent, it.mentions) }
       )
     else
       chatModel.controller.apiSendMessages(
@@ -643,7 +657,7 @@ fun ComposeView(
         live = live,
         ttl = ttl,
         sign = sign,
-        composedMessages = listOf(ComposedMessage(file, quoted, mc, mentions))
+        composedMessages = composedMessages
       )
     if (!chatItems.isNullOrEmpty()) {
       chatItems.forEach { aChatItem ->
@@ -651,11 +665,14 @@ fun ComposeView(
           chatModel.addSentChatItem(chatsCtx, chat.remoteHostId, aChatItem.chatInfo, aChatItem.chatItem)
         }
       }
-      return chatItems.first().chatItem
+      return chatItems.map { it.chatItem }
     }
-    if (file != null) removeFile(file.filePath)
+    composedMessages.forEach { msg -> msg.fileSource?.let { removeFile(it.filePath) } }
     return null
   }
+
+  suspend fun send(chat: Chat, mc: MsgContent, quoted: Long?, file: CryptoFile? = null, live: Boolean = false, ttl: Int?, mentions: Map<String, Long>, sign: Boolean = false): ChatItem? =
+    sendMessages(chat, listOf(ComposedMessage(file, quoted, mc, mentions)), live = live, ttl = ttl, sign = sign)?.first()
 
   // TODO [short links] connectCheckLinkPreview
   // the state is passed in by a send that must not read the current one - see sendMessageAsync
@@ -926,7 +943,6 @@ fun ComposeView(
           msgs.add(MsgContent.MCChat(text, preview.chatLink, preview.ownerSig))
         }
         is ComposePreview.MediaPreview -> {
-          // TODO batch send: batch media previews
           preview.content.forEachIndexed { index, it ->
             val file = when (it) {
               is UploadContent.SimpleImage ->
@@ -1000,25 +1016,28 @@ fun ComposeView(
         else -> null
       }
       sent = null
-      msgs.forEachIndexed { index, content ->
-        if (index > 0) delay(100)
-        var file = files.getOrNull(index)
-        if (remoteHost != null && file != null) {
-          file = controller.storeRemoteFile(
-            rhId = remoteHost.remoteHostId,
-            storeEncrypted = if (content is MsgContent.MCVideo) false else null,
-            localPath = file.filePath
-          )
+      val liveLast = live && msgs.lastOrNull() !is MsgContent.MCVoice
+      sendBatches(msgs.size, liveLast).forEachIndexed { batchIndex, batch ->
+        if (batchIndex > 0) delay(100)
+        val composedMessages = batch.map { index ->
+          val content = msgs[index]
+          var file = files.getOrNull(index)
+          if (remoteHost != null && file != null) {
+            file = controller.storeRemoteFile(
+              rhId = remoteHost.remoteHostId,
+              storeEncrypted = if (content is MsgContent.MCVideo) false else null,
+              localPath = file.filePath
+            )
+          }
+          // as on iOS, the text and the quote are on the last message, so they are shown together
+          ComposedMessage(file, if (index == msgs.lastIndex) quotedItemId else null, content, cs.memberMentions)
         }
-        val sendResult = send(toChat, content, if (index == 0) quotedItemId else null, file,
-          live = if (content !is MsgContent.MCVoice && index == msgs.lastIndex) live else false,
+        sent = sendMessages(toChat, composedMessages,
+          live = liveLast && batch.last == msgs.lastIndex,
           ttl = ttl,
-          mentions = cs.memberMentions,
           sign = sign
         )
-        sent = if (sendResult != null) listOf(sendResult) else null
-        if (sent == null && index == msgs.lastIndex && cs.liveMessage == null) {
-          constructFailedMessage(cs)
+        if (sent == null && batch.last == msgs.lastIndex && cs.liveMessage == null) {
           // it's the last message in the series so if it fails, restore it in ComposeView for editing
           lastMessageFailedToSend = constructFailedMessage(cs)
         }
