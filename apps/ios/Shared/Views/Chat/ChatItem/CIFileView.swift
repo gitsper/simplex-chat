@@ -285,6 +285,36 @@ func saveCryptoFile(_ fileSource: CryptoFile) {
     }
 }
 
+/// Shares the files of an album in one share sheet, where iOS offers to save them all to Photos.
+func saveCryptoFiles(_ fileSources: [CryptoFile]) {
+    Task {
+        var urls: [URL] = []
+        var tempUrls: [URL] = []
+        for fileSource in fileSources {
+            let url = getAppFilePath(fileSource.filePath)
+            if let cfArgs = fileSource.cryptoArgs {
+                let tempUrl = getTempFilesDirectory().appendingPathComponent(fileSource.filePath)
+                do {
+                    try decryptCryptoFile(fromPath: url.path, cryptoArgs: cfArgs, toPath: tempUrl.path)
+                    urls.append(tempUrl)
+                    tempUrls.append(tempUrl)
+                } catch {
+                    logger.error("saveCryptoFiles: error decrypting file: \(error.localizedDescription)")
+                }
+            } else {
+                urls.append(url)
+            }
+        }
+        let items = urls
+        let toRemove = tempUrls
+        await MainActor.run {
+            showShareSheet(items: items) {
+                toRemove.forEach { removeFile($0) }
+            }
+        }
+    }
+}
+
 func showFileErrorAlert(_ err: FileError, _ file: CIFile? = nil, temporary: Bool = false) {
     if let file, file.expired, let fileExpires = file.fileExpires, err == .auth || err == .noFile {
         showAlert(

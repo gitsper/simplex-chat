@@ -54,6 +54,7 @@ import Data.Time (NominalDiffTime, addUTCTime, defaultTimeLocale, formatTime)
 import Data.Word (Word32)
 import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime, nominalDay)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
+import Data.Traversable (mapAccumL)
 import Data.Type.Equality
 import qualified Data.UUID as UUID
 import qualified Data.UUID.V4 as V4
@@ -69,9 +70,10 @@ import Simplex.Chat.Badges.StorePlan (storePlan)
 import Simplex.Chat.Names (SimplexDomainProof (..), SimplexDomainClaim (..), claimDomain, mkDomainClaim)
 import Simplex.Chat.Call
 import Simplex.Chat.Controller
+import Simplex.Chat.Devices
+import Simplex.Chat.Devices.Store (getConnHeld)
 import Simplex.Chat.Delivery (DeliveryJobScope (..), DeliveryJobSpec (..), DeliveryWorkerScope (..))
 import Simplex.Chat.Files
-import Simplex.Chat.Image (cropToSquare, decodeResizable, resizeImageDataUri)
 import Simplex.Chat.Markdown
 import Simplex.Chat.Messages
 import Simplex.Chat.Messages.Batch (BatchMode, encodeBatchElement)
@@ -83,7 +85,6 @@ import Simplex.Chat.PaymentService (AppleTransactionFacts (..), ServicePayment (
 import Simplex.Chat.PaymentService.Types (PaymentProvider (..), StoreTransactionRef (..))
 import Simplex.Chat.ProfileGenerator (generateRandomProfile)
 import Simplex.Chat.Protocol
-import Simplex.Chat.Remote
 import Simplex.Chat.Remote.Types
 import Simplex.Chat.Library.Internal
 import Simplex.Chat.Stats
@@ -135,7 +136,6 @@ import qualified Simplex.Messaging.TMap as TM
 import Simplex.Messaging.Transport.Client (defaultSocksProxyWithAuth)
 import Simplex.Messaging.Util
 import Simplex.Messaging.Version
-import Simplex.RemoteControl.Invitation (RCInvitation (..), RCSignedInvitation (..))
 import Simplex.RemoteControl.Types (RCCtrlAddress (..))
 import System.Exit (ExitCode, exitSuccess)
 import System.FilePath (takeExtension, takeFileName, (</>))
@@ -160,6 +160,13 @@ import Simplex.Chat.Archive
 import Simplex.Messaging.Agent.Client (SubInfo (..), agentClientStore, cancelWorker, getAgentQueuesInfo, getAgentWorkersDetails, getAgentWorkersSummary, temporaryOrHostError)
 import Simplex.Messaging.Agent.Store.Common (withConnection)
 import Simplex.Messaging.Agent.Store.SQLite.DB (SlowQueryStats (..))
+#endif
+#if !defined(noImage)
+import Simplex.Chat.Image (cropToSquare, decodeResizable, resizeImageDataUri)
+#endif
+#if !defined(noRemote)
+import Simplex.Chat.Remote
+import Simplex.RemoteControl.Invitation (RCInvitation (..), RCSignedInvitation (..))
 #endif
 
 _defaultNtfServers :: [NtfServer]
@@ -219,9 +226,13 @@ loadImageData path = case map toLower (takeExtension path) of
           if B.null bs
             then pure $ Left $ "image file is empty: " <> path
             else first (\e -> "image file cannot be resized: " <> path <> " (" <> e <> ")") <$> (runExceptT (resize bs) `catchOwn'` (pure . Left . show))
+#if defined(noImage)
+    resize _ = throwError "image processing is not in this build"
+#else
     resize bs = do
       (img, profile) <- ExceptT $ decodeResizable bs
       ImageData . safeDecodeUtf8 . LB.toStrict <$> ExceptT (resizeImageDataUri (fromIntegral maxProfileImageSize) (cropToSquare img) profile)
+#endif
 
 readProfileImageFile :: FilePath -> CM ImageData
 readProfileImageFile path = liftIO (loadImageData path) >>= either throwCmdError pure
@@ -230,12 +241,16 @@ fixedImagePreview :: ImageData
 fixedImagePreview = ImageData "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAAXNSR0IArs4c6QAAAKVJREFUeF7t1kENACEUQ0FQhnVQ9lfGO+xggITQdvbMzArPey+8fa3tAfwAEdABZQspQStgBssEcgAIkSAJkiAJljtEgiRIgmUCSZAESZAESZAEyx0iQRIkwTKBJEiCv5fgvTd1wDmn7QAP4AeIgA4oW0gJWgEzWCZwbQ7gAA7ggLKFOIADOKBMIAeAEAmSIAmSYLlDJEiCJFgmkARJkARJ8N8S/ADTZUewBvnTOQAAAABJRU5ErkJggg=="
 
 imagePreview :: CryptoFile -> IO ImageData
+#if defined(noImage)
+imagePreview _ = pure fixedImagePreview
+#else
 imagePreview f = either (const fixedImagePreview) (ImageData . safeDecodeUtf8 . LB.toStrict) <$> (runExceptT preview `catchOwn'` (pure . Left . show))
   where
     preview = do
       s <- withExceptT show $ CF.readFile f
       (img, profile) <- ExceptT $ decodeResizable $ LB.toStrict s
       ExceptT $ resizeImageDataUri maxImagePreviewSize img profile
+#endif
 
 imageFilePrefix :: String
 imageFilePrefix = "IMG_"
@@ -249,6 +264,9 @@ videoFilePrefix = "video_"
 -- enableSndFiles has no effect when mainApp is True
 startChatController :: Bool -> Bool -> Bool -> CM' (Async ())
 startChatController mainApp enableSndFiles serviceRequests = do
+  -- the messages that waited for a conversation from another device of the user are sent with the command of the user
+  liftIO $ setDeviceCommand $ \cmd -> chatStoreCxt >>= \cxt -> processChatCommand_ cxt NRMBackground cmd
+  atomically $ writeTVar deviceItemHook $ Just mirrorGroupEventItem
   asks smpAgent >>= liftIO . resumeAgentClient
   chatWriteVar' processServiceRequests serviceRequests
   unless mainApp $ chatWriteVar' subscriptionMode SMOnlyCreate
@@ -278,6 +296,7 @@ startChatController mainApp enableSndFiles serviceRequests = do
         then do
           startXFTP xftpStartWorkers
           void $ forkIO $ startFilesToReceive users
+          void $ forkIO $ void $ runExceptT $ forM_ users helloDevices
           startDeliveryWorkers
           startRelayRequestWorker_
           startCleanupManager
@@ -453,7 +472,10 @@ execChatCommand src s retryNum =
 execChatCommand' :: ChatCommand -> Int -> CM' (Either ChatError ChatResponse)
 execChatCommand' cmd retryNum = handleCommandError $ do
   cxt <- chatStoreCxt
-  processChatCommand cxt (NRMInteractive' retryNum) cmd
+  r <- processChatCommand cxt (NRMInteractive' retryNum) cmd
+  -- the other devices of the user get the changes that the user made in a group
+  syncDeviceGroupResponse r `catchAllErrors` \_ -> pure ()
+  pure r
 
 execRemoteCommand :: RemoteHostId -> ChatCommand -> ByteString -> Int -> CM' (Either ChatError ChatResponse)
 execRemoteCommand rhId cmd s retryNum = handleCommandError $ getRemoteHostClient rhId >>= \rh -> processRemoteCommand rhId rh cmd s retryNum
@@ -470,8 +492,18 @@ parseChatCommand :: ByteString -> Either String ChatCommand
 parseChatCommand = A.parseOnly chatCommandP . B.dropWhileEnd isSpace
 
 -- | Chat API commands interpreted in context of a local zone
+-- What the user does with a conversation is done on the other devices of the profile too: the command that does it
+-- can be inside a command with the name of the conversation. A command that came from another device is processed
+-- with processChatCommand_: it is not sent back.
 processChatCommand :: StoreCxt -> NetworkRequestMode -> ChatCommand -> CM ChatResponse
-processChatCommand cxt nm = \case
+processChatCommand cxt nm cmd = do
+  action_ <- prepareDeviceAction cmd
+  r <- processChatCommand_ cxt nm cmd
+  forM_ action_ $ \action -> sendDeviceAction action r `catchAllErrors` \_ -> pure ()
+  pure r
+
+processChatCommand_ :: StoreCxt -> NetworkRequestMode -> ChatCommand -> CM ChatResponse
+processChatCommand_ cxt nm = \case
   ShowActiveUser -> withUser' $ pure . CRActiveUser
   CreateActiveUser NewUser {profile, pastTimestamp, userChatRelay, clientService} -> do
     forM_ profile $ \p@Profile {displayName, image} -> do
@@ -535,6 +567,7 @@ processChatCommand cxt nm = \case
     validateUserPassword_ user_ user' viewPwd_
     user'' <- withFastStore' (`setActiveUser` user')
     chatWriteVar currentUser $ Just user''
+    applyDeviceActionsAsync user''
     pure $ CRActiveUser user''
   SetActiveUser uName viewPwd_ -> do
     tryAllErrors (withFastStore (`getUserIdByName` uName)) >>= \case
@@ -611,6 +644,8 @@ processChatCommand cxt nm = \case
     user' <- privateGetUser userId'
     validateUserPassword user user' viewPwd_
     checkDeleteChatUser user'
+    -- a profile that other devices of the user have: its conversations go to another device first
+    leaveUserDevices user'
     withChatLock "deleteUser" $ deleteChatUser user' delSMPQueues
   DeleteUser uName delSMPQueues viewPwd_ -> withUserName uName $ \userId -> APIDeleteUser userId delSMPQueues viewPwd_
   StartChat {mainApp, enableSndFiles, serviceRequests} -> withUser' $ \_ ->
@@ -619,6 +654,9 @@ processChatCommand cxt nm = \case
       _ -> checkStoreNotChanged . lift $ startChatController mainApp enableSndFiles serviceRequests $> CRChatStarted
   CheckChatRunning -> maybe CRChatStopped (const CRChatRunning) <$> chatReadVar agentAsync
   APIStopChat -> do
+    -- the conversations go to the main devices of their profiles; the grants need a moment to be sent
+    given <- giveAllChatsToMain `catchAllErrors` \_ -> pure 0
+    when (given > 0) $ liftIO $ threadDelay 2000000
     ask >>= liftIO . stopChatController
     pure CRChatStopped
   APIActivateChat restoreChat -> withUser $ \_ -> do
@@ -635,6 +673,8 @@ processChatCommand cxt nm = \case
       mapM_ startStoreReceiptWork users
     ok_
   APISuspendChat t -> do
+    -- the conversations go to the main devices of their profiles: the agent delivers the grants while it suspends
+    void giveAllChatsToMain `catchAllErrors` \_ -> pure ()
     chatWriteVar chatActivated False
     lift $ setAllExpireCIFlags False
     stopRemoteCtrl
@@ -775,21 +815,52 @@ processChatCommand cxt nm = \case
   APISendMessages sendRef live itemTTL sign cms -> withUser $ \user -> mapM_ assertAllowedContent' cms >> case sendRef of
     SRDirect chatId -> do
       mapM_ assertNoMentions cms
-      withContactLock "sendMessage" chatId $
-        sendContactContentMessages user chatId live itemTTL (L.map composedMessageReq cms)
+      -- when another device of the user has the conversation, this device asks for it and waits (outside the lock)
+      -- Another device can take the conversation after this device got it and before the message is with the agent
+      -- (two devices send at the same time): the agent refuses the message then, and this device takes the
+      -- conversation again. After three times the message waits as when the other device did not give the conversation.
+      mode <- pendingSendMode user chatId
+      let queue = queueContactSends cxt user chatId $ if live || isJust itemTTL then Nothing else Just (L.toList cms)
+          sendHeld :: Int -> CM ChatResponse
+          sendHeld n = do
+            held <- takeContactForSend cxt user chatId
+            if held
+              then
+                withContactLock "sendMessage" chatId (sendContactContentMessages user chatId live itemTTL (L.map composedMessageReq cms))
+                  `catchError` \e -> case e of
+                    ChatErrorAgent {agentError = CONN NOT_HELD _}
+                      | n > 0 -> contactNotHeld cxt user chatId >> sendHeld (n - 1)
+                      | otherwise -> queue'
+                    _ -> throwError e
+              else queue'
+          -- a waiting message that is sent now stays where it is in the order when it cannot be sent
+          queue' = if mode == PSFlush then throwCmdError "another device of yours has this conversation" else queue
+      -- the messages of the contact that wait are sent first: this message waits after them
+      if mode == PSWait && not (live || isJust itemTTL)
+        then queue <* sendPendingWhenHeld cxt user chatId
+        else sendHeld (3 :: Int)
     SRGroup chatId gsScope asGroup -> do
       case gsScope of
         Just (GCSMemberSupport _) -> when asGroup $ throwCmdError "cannot send as group in support scope"
         Nothing -> pure ()
-      withGroupLock "sendMessage" chatId $ do
-        (gInfo, cmrs) <- withFastStore $ \db -> do
-          gik@(GIK g _) <- getGroupInfoKeys db cxt user chatId
-          (gik,) <$> mapM (composedMessageReqMentions db user g) cms
-        sendGroupContentMessages user gInfo gsScope asGroup live itemTTL sign cmrs
-  APICreateChatTag (ChatTagData emoji text) -> withUser $ \user -> withFastStore' $ \db -> do
+      -- as for a contact: when another device of the user has connections of the group and does not give them in
+      -- time, the messages wait (in the order the user sent them) until this device has all of them
+      mode <- pendingGroupSendMode user chatId
+      let canWait = isNothing gsScope && not live && isNothing itemTTL
+          queue = queueGroupSends cxt user chatId asGroup sign $ if canWait then Just (L.toList cms) else Nothing
+          queue' = if mode == PSFlush then throwCmdError "another device of yours has this group" else queue
+          sendHeld = withGroupLock "sendMessage" chatId $ do
+            (gInfo, cmrs) <- withFastStore $ \db -> do
+              gik@(GIK g _) <- getGroupInfoKeys db cxt user chatId
+              (gik,) <$> mapM (composedMessageReqMentions db user g) cms
+            sendGroupContentMessages user gInfo gsScope asGroup live itemTTL sign cmrs
+      if mode == PSWait && canWait
+        then queue <* sendPendingGroupWhenHeld cxt user chatId
+        else ifM (takeGroupForSend user chatId) sendHeld queue'
+  APICreateChatTag (ChatTagData emoji text) -> withUser $ \user -> tagsChanged user $ withFastStore' $ \db -> do
     _ <- createChatTag db user emoji text
     CRChatTags user <$> getUserChatTags db user
-  APISetChatTags (ChatRef cType chatId scope) tagIds -> withUser $ \user -> case cType of
+  APISetChatTags (ChatRef cType chatId scope) tagIds -> withUser $ \user -> tagsChanged user $ case cType of
     CTDirect -> withFastStore $ \db -> do
       Contact {contactId} <- getContact db cxt user chatId
       liftIO $ updateDirectChatTags db contactId (maybe [] L.toList tagIds)
@@ -799,13 +870,13 @@ processChatCommand cxt nm = \case
       liftIO $ updateGroupChatTags db groupId (maybe [] L.toList tagIds)
       CRTagsUpdated user <$> liftIO (getUserChatTags db user) <*> liftIO (getGroupChatTags db groupId)
     _ -> throwCmdError "not supported"
-  APIDeleteChatTag tagId -> withUser $ \user -> do
+  APIDeleteChatTag tagId -> withUser $ \user -> tagsChanged user $ do
     withFastStore' $ \db -> deleteChatTag db user tagId
     ok user
-  APIUpdateChatTag tagId (ChatTagData emoji text) -> withUser $ \user -> do
+  APIUpdateChatTag tagId (ChatTagData emoji text) -> withUser $ \user -> tagsChanged user $ do
     withFastStore' $ \db -> updateChatTag db user tagId emoji text
     ok user
-  APIReorderChatTags tagIds -> withUser $ \user -> do
+  APIReorderChatTags tagIds -> withUser $ \user -> tagsChanged user $ do
     withFastStore' $ \db -> reorderChatTags db user $ L.toList tagIds
     ok user
   APICreateChatItems folderId cms -> withUser $ \user -> do
@@ -822,7 +893,7 @@ processChatCommand cxt nm = \case
     reportedItemId <- withFastStore $ \db -> getGroupChatItemIdByText db user gId contactName_ reportedMessage
     processChatCommand cxt nm $ APIReportMessage gId reportedItemId reportReason ""
   APIUpdateChatItem (ChatRef cType chatId scope) itemId live asNew (UpdatedMessage mc mentions priority_) -> withUser $ \user -> assertAllowedContent mc >> case cType of
-    CTDirect -> withContactLock "updateChatItem" chatId $ do
+    CTDirect -> heldContact cxt user chatId . withContactLock "updateChatItem" chatId $ do
       unless (null mentions) $ throwCmdError "mentions are not supported in this chat"
       ct@Contact {contactId} <- withFastStore $ \db -> getContact db cxt user chatId
       assertDirectAllowed user MDSnd ct XMsgUpdate_
@@ -844,11 +915,12 @@ processChatCommand cxt nm = \case
                     let edited = changed && itemLive /= Just True
                     updateDirectChatItem' db user contactId ci {meta = (meta :: CIMeta 'CTDirect 'MDSnd) {priority = priority'}} (CISndMsgContent mc) edited live Nothing $ Just msgId
                   startUpdatedTimedItemThread user (ChatRef CTDirect contactId Nothing) ci ci'
+                  when changed $ mirrorItemUpdate user ct True itemSharedMId mc
                   pure $ CRChatItemUpdated user (AChatItem SCTDirect SMDSnd (DirectChat ct) ci')
                 else pure $ CRChatItemNotChanged user (AChatItem SCTDirect SMDSnd (DirectChat ct) ci)
             _ -> throwChatError CEInvalidChatItemUpdate
         CChatItem SMDRcv _ -> throwChatError CEInvalidChatItemUpdate
-    CTGroup -> withGroupLock "updateChatItem" chatId $ do
+    CTGroup -> (takeGroupNow user chatId >>) . withGroupLock "updateChatItem" chatId $ do
       g@(GIK gInfo@GroupInfo {groupId, membership} _) <- withFastStore $ \db -> getGroupInfoKeys db cxt user chatId
       when (isNothing scope) $ assertUserGroupRole gInfo GRAuthor
       let (_, ParsedMarkdown ft_ _) = msgContentTexts mc
@@ -897,6 +969,7 @@ processChatCommand cxt nm = \case
                             _ -> throwChatError CEInvalidChatItemUpdate
                         Nothing -> pure ci'
                       startUpdatedTimedItemThread user (ChatRef CTGroup groupId scope) ci ci''
+                      when (changed && isNothing scope && not showGroupAsSender) $ mirrorGroupItemUpdate user gInfo (memberId' membership) itemSharedMId mc
                       pure $ CRChatItemUpdated user (AChatItem SCTGroup SMDSnd cInfo ci'')
                     else pure $ CRChatItemNotChanged user (AChatItem SCTGroup SMDSnd (GroupChat gInfo chatScopeInfo) ci)
                 _ -> throwChatError CEInvalidChatItemUpdate
@@ -916,11 +989,11 @@ processChatCommand cxt nm = \case
     CTContactRequest -> throwCmdError "not supported"
     CTContactConnection -> throwCmdError "not supported"
   APIDeleteChatItem (ChatRef cType chatId scope) itemIds mode -> withUser $ \user -> case cType of
-    CTDirect -> withContactLock "deleteChatItem" chatId $ do
+    CTDirect -> (takeForBroadcast >>) . withContactLock "deleteChatItem" chatId $ do
       (ct, items) <- getCommandDirectChatItems user chatId itemIds
       deletions <- case mode of
-        CIDMInternal -> deleteDirectCIs user ct items
-        CIDMInternalMark -> markDirectCIsDeleted user ct items =<< liftIO getCurrentTime
+        CIDMInternal -> deleteDirectCIs user ct items <* sendSndFileCancels user (DirectChat ct) (sndFileInProgressMsgIds items)
+        CIDMInternalMark -> (markDirectCIsDeleted user ct items =<< liftIO getCurrentTime) <* sendSndFileCancels user (DirectChat ct) (sndFileInProgressMsgIds items)
         CIDMHistory -> throwChatError CEInvalidChatItemDelete
         CIDMBroadcast -> do
           assertDeletable (userEditTimeLimit $ DirectChat ct) items
@@ -929,27 +1002,37 @@ processChatCommand cxt nm = \case
               events = map (\msgId -> XMsgDel msgId Nothing Nothing False) msgIds
           forM_ (L.nonEmpty events) $ \events' ->
             sendDirectContactMessages user ct events'
-          if featureAllowed SCFFullDelete forUser ct
+          let full = featureAllowed SCFFullDelete forUser ct
+          mirrorItemsDelete user ct True msgIds full
+          if full
             then deleteDirectCIs user ct items
             else markDirectCIsDeleted user ct items =<< liftIO getCurrentTime
       pure $ CRChatItemsDeleted user deletions True False
-    CTGroup -> withGroupLock "deleteChatItem" chatId $ do
+      where
+        takeForBroadcast = case mode of
+          CIDMBroadcast -> takeContactNow cxt user chatId
+          _ -> pure ()
+    CTGroup -> ((case mode of CIDMInternal -> pure (); _ -> takeGroupNow user chatId) >>) . withGroupLock "deleteChatItem" chatId $ do
       (g@(GIK gInfo _), items) <- getCommandGroupChatItems user chatId itemIds
       -- TODO [knocking] check scope for all items?
       chatScopeInfo <- mapM (getChatScopeInfo cxt user) scope
       deletions <- case mode of
         CIDMInternal
           | publicGroupEditor gInfo (membership gInfo) -> throwChatError CEInvalidChatItemDelete
-          | otherwise -> deleteGroupCIs user gInfo chatScopeInfo items Nothing =<< liftIO getCurrentTime
+          | otherwise -> (deleteGroupCIs user gInfo chatScopeInfo items Nothing =<< liftIO getCurrentTime) <* sendSndFileCancels user (GroupChat gInfo chatScopeInfo) (sndFileInProgressMsgIds items)
         CIDMInternalMark -> do
-          markGroupCIsDeleted user gInfo chatScopeInfo items Nothing =<< liftIO getCurrentTime
+          (markGroupCIsDeleted user gInfo chatScopeInfo items Nothing =<< liftIO getCurrentTime) <* sendSndFileCancels user (GroupChat gInfo chatScopeInfo) (sndFileInProgressMsgIds items)
         CIDMBroadcast -> do
           recipients <- getGroupRecipients cxt user gInfo chatScopeInfo groupKnockingVersion
           assertDeletable (userEditTimeLimit $ GroupChat gInfo chatScopeInfo) items
           assertUserGroupRole gInfo GRObserver -- can still delete messages sent earlier
           let signedEvents = L.nonEmpty $ mapMaybe (delEventSigned g chatScopeInfo False) items
           mapM_ (sendGroupSignedMessages user g Nothing False recipients) signedEvents
-          delGroupChatItems user gInfo chatScopeInfo items False
+          deletions <- delGroupChatItems user gInfo chatScopeInfo items False
+          -- the other devices of the user delete the messages as this device did
+          let userMemberId = memberId' (membership gInfo)
+          when (isNothing scope) $ forM_ (itemsMsgIds items) $ \msgId -> mirrorGroupItemDeleted user gInfo userMemberId msgId userMemberId
+          pure deletions
         CIDMHistory -> do
           unless (publicGroupEditor gInfo (membership gInfo)) $ throwChatError CEInvalidChatItemDelete
           recipients <- getGroupRecipients cxt user gInfo chatScopeInfo groupKnockingVersion
@@ -1017,7 +1100,7 @@ processChatCommand cxt nm = \case
         _ -> False
   APIChatItemReaction (ChatRef cType chatId scope) itemId add reaction -> withUser $ \user -> case cType of
     CTDirect ->
-      withContactLock "chatItemReaction" chatId $
+      heldContact cxt user chatId . withContactLock "chatItemReaction" chatId $
         withFastStore (\db -> (,) <$> getContact db cxt user chatId <*> getDirectChatItem db user chatId itemId) >>= \case
           (ct, CChatItem md ci@ChatItem {meta = CIMeta {itemSharedMsgId = Just itemSharedMId}}) -> do
             unless (featureAllowed SCFReactions forUser ct) $
@@ -1033,10 +1116,11 @@ processChatCommand cxt nm = \case
               liftIO $ getDirectCIReactions db ct itemSharedMId
             let ci' = CChatItem md ci {reactions}
                 r = ACIReaction SCTDirect SMDSnd (DirectChat ct) $ CIReaction CIDirectSnd ci' createdAt reaction
+            mirrorReaction user ct True itemSharedMId reaction add
             pure $ CRChatItemReaction user add r
           _ -> throwCmdError "reaction not possible - no shared item ID"
     CTGroup ->
-      withGroupLock "chatItemReaction" chatId $ do
+      (takeGroupNow user chatId >>) . withGroupLock "chatItemReaction" chatId $ do
         -- TODO [knocking] check chat item scope?
         (gik@(GIK g@GroupInfo {membership} _), CChatItem md ci) <- withFastStore $ \db -> do
           gik@(GIK g _) <- getGroupInfoKeys db cxt user chatId
@@ -1047,6 +1131,8 @@ processChatCommand cxt nm = \case
           ChatItem {meta = CIMeta {itemSharedMsgId = Just itemSharedMId}} -> do
             unless (groupFeatureAllowed SGFReactions g) $
               throwCmdError $ "feature not allowed " <> T.unpack (chatFeatureNameText CFReactions)
+            when (add && not (groupReactionAllowed g reaction)) $
+              throwCmdError $ "feature not allowed " <> T.unpack (groupFeatureNameText GFAnyEmojiReactions)
             unless (ciReactionAllowed ci) $
               throwCmdError "reaction not allowed - chat item has no content"
             let itemMemberId = memberId' <$> chatItemMember g ci
@@ -1057,6 +1143,7 @@ processChatCommand cxt nm = \case
             reactions <- withFastStore' $ \db -> do
               setGroupReaction db g membership itemMemberId itemSharedMId True reaction add msgId createdAt
               liftIO $ getGroupCIReactions db g itemMemberId itemSharedMId
+            when (isNothing scope) $ mirrorGroupReaction user g (memberId' membership) itemMemberId itemSharedMId reaction add
             let ci' = CChatItem md ci {reactions}
                 r = ACIReaction SCTGroup SMDSnd (GroupChat g chatScopeInfo) $ CIReaction CIGroupSnd ci' createdAt reaction
             pure $ CRChatItemReaction user add r
@@ -1313,6 +1400,7 @@ processChatCommand cxt nm = \case
         updateDirectChatItemsRead db user chatId
         setDirectChatItemsDeleteAt db user chatId timedItems ts
       forM_ timedItems $ \(itemId, deleteAt) -> startProximateTimedItemThread user (chatRef, itemId) deleteAt
+      withFastStore (\db -> getContact db cxt user chatId) >>= mirrorContactRead user
       ok user
     CTGroup -> do
       (user, gInfo) <- withFastStore $ \db -> do
@@ -1327,6 +1415,7 @@ processChatCommand cxt nm = \case
             updateGroupChatItemsRead db user gInfo
             setGroupChatItemsDeleteAt db user chatId timedItems ts
           forM_ timedItems $ \(itemId, deleteAt) -> startProximateTimedItemThread user (chatRef, itemId) deleteAt
+          mirrorGroupRead user gInfo
           ok user
         Just scope -> do
           scopeInfo <- getChatScopeInfo cxt user scope
@@ -1353,6 +1442,7 @@ processChatCommand cxt nm = \case
         timedItems <- updateDirectChatItemsReadList db user chatId itemIds
         setDirectChatItemsDeleteAt db user chatId timedItems =<< getCurrentTime
       forM_ timedItems $ \(itemId, deleteAt) -> startProximateTimedItemThread user (chatRef, itemId) deleteAt
+      mirrorContactRead user ct
       pure $ CRItemsReadForChat user (AChatInfo SCTDirect $ DirectChat ct)
     CTGroup -> do
       (user, gInfo) <- withFastStore $ \db -> do
@@ -1365,6 +1455,7 @@ processChatCommand cxt nm = \case
         timedItems' <- liftIO $ setGroupChatItemsDeleteAt db user chatId timedItems =<< getCurrentTime
         pure (timedItems', gInfo')
       forM_ timedItems $ \(itemId, deleteAt) -> startProximateTimedItemThread user (chatRef, itemId) deleteAt
+      when (isNothing scope) $ mirrorGroupRead user gInfo'
       pure $ CRItemsReadForChat user (AChatInfo SCTGroup $ GroupChat gInfo' Nothing)
     CTLocal -> throwCmdError "not supported"
     CTContactRequest -> throwCmdError "not supported"
@@ -1495,14 +1586,16 @@ processChatCommand cxt nm = \case
     CTDirect -> do
       ct <- withFastStore $ \db -> getContact db cxt user chatId
       filesInfo <- withFastStore' $ \db -> getContactFileInfo db user ct
-      deleteCIFiles user filesInfo
-      withFastStore' $ \db -> deleteContactCIs db user ct
+      withSndFileCancels user filesInfo $ do
+        deleteCIFiles user filesInfo
+        withFastStore' $ \db -> deleteContactCIs db user ct
       pure $ CRChatCleared user (AChatInfo SCTDirect $ DirectChat ct)
     CTGroup | isNothing scope -> do
       gInfo <- withFastStore $ \db -> getGroupInfo db cxt user chatId
       filesInfo <- withFastStore' $ \db -> getGroupFileInfo db user gInfo
-      deleteCIFiles user filesInfo
-      withFastStore' $ \db -> deleteGroupChatItemsMessages db user gInfo
+      withSndFileCancels user filesInfo $ do
+        deleteCIFiles user filesInfo
+        withFastStore' $ \db -> deleteGroupChatItemsMessages db user gInfo
       membersToDelete <- withFastStore' $ \db -> getGroupMembersForExpiration db cxt user gInfo
       forM_ membersToDelete $ \m -> withFastStore' $ \db -> deleteGroupMember db user m
       pure $ CRChatCleared user (AChatInfo SCTGroup $ GroupChat gInfo Nothing)
@@ -1585,7 +1678,8 @@ processChatCommand cxt nm = \case
     if featureAllowed SCFCalls forUser ct
       then do
         calls <- asks currentCalls
-        withContactLock "sendCallInvitation" contactId $ do
+        -- a call starts on the device that the user calls from: it takes the conversation first
+        heldContact cxt user contactId . withContactLock "sendCallInvitation" contactId $ do
           g <- asks random
           callId <- atomically $ CallId <$> C.randomBytes 16 g
           callUUID <- UUID.toText <$> liftIO V4.nextRandom
@@ -1598,6 +1692,8 @@ processChatCommand cxt nm = \case
           let call' = Call {contactId, callId, callUUID, chatItemId = chatItemId' ci, callState, callTs = chatItemTs' ci}
           call_ <- atomically $ TM.lookupInsert contactId call' calls
           forM_ call_ $ \call -> updateCallItemStatus user ct call WCSDisconnected Nothing
+          -- this device keeps the conversation while it has the call
+          keepCallConnection ct True
           toView $ CEvtNewChatItems user [AChatItem SCTDirect SMDSnd (DirectChat ct) ci]
           ok user
       else throwCmdError $ "feature not allowed " <> T.unpack (chatFeatureNameText CFCalls)
@@ -1606,7 +1702,7 @@ processChatCommand cxt nm = \case
     processChatCommand cxt nm $ APISendCallInvitation contactId callType
   APIRejectCall contactId ->
     -- party accepting call
-    withCurrentCall contactId $ \user ct Call {chatItemId, callState} -> case callState of
+    withCurrentCall' False contactId $ \user ct Call {chatItemId, callState} -> case callState of
       CallInvitationReceived {} -> do
         let aciContent = ACIContent SMDRcv $ CIRcvCall CISCallRejected 0
         withFastStore' $ \db -> setDirectChatItemRead db user contactId chatItemId
@@ -1673,7 +1769,7 @@ processChatCommand cxt nm = \case
         contact <- getContact db cxt user contactId
         pure RcvCallInvitation {user, contact, callType = peerCallType, sharedKey, callUUID, callTs}
   APICallStatus contactId receivedStatus ->
-    withCurrentCall contactId $ \user ct call ->
+    withCurrentCall' False contactId $ \user ct call ->
       updateCallItemStatus user ct call receivedStatus Nothing $> Just call
   APIUpdateProfile userId profile -> withUserProfileLock "updateProfile" $ withUserId userId (`updateProfile` profile)
   APISetUserDomain userId strDomain_ -> withUserProfileLock "setUserDomain" $ withUserId userId $ \user@User {profile = p@LocalProfile {contactLink, contactDomain}} -> do
@@ -1992,8 +2088,10 @@ processChatCommand cxt nm = \case
         ct <- getContact db cxt user chatId
         liftIO $ updateContactSettings db user chatId chatSettings
         pure ct
+      -- the agent has the connection only on the device that has the conversation
       forM_ (contactConnId ct) $ \connId ->
-        withAgent $ \a -> toggleConnectionNtfs a connId (chatHasNtfs chatSettings)
+        whenM (withFastStore' (`getConnHeld` AgentConnId connId)) $
+          withAgent $ \a -> toggleConnectionNtfs a connId (chatHasNtfs chatSettings)
       ok user
     CTGroup | isNothing scope -> do
       ms <- withFastStore $ \db -> do
@@ -2023,7 +2121,8 @@ processChatCommand cxt nm = \case
       Nothing -> pure Nothing
       Just Connection {customUserProfileId} ->
         forM customUserProfileId $ \profileId -> withFastStore (\db -> getProfileById db userId profileId)
-    connectionStats <- mapM (withAgent . flip getConnectionServers) (contactConnId ct)
+    -- the agent has the connection only on the device that has the conversation: another device shows no servers
+    connectionStats <- heldConnStats (contactConnId ct)
     pure $ CRContactInfo user ct connectionStats (fmap fromLocalProfile incognitoProfile)
   APIContactQueueInfo contactId -> withUser $ \user -> do
     ct@Contact {activeConn} <- withFastStore $ \db -> getContact db cxt user contactId
@@ -2048,7 +2147,8 @@ processChatCommand cxt nm = \case
       _ -> throwCmdError "group link data not available"
   APIGroupMemberInfo gId gMemberId -> withUser $ \user -> do
     (g, m) <- withFastStore $ \db -> (,) <$> getGroupInfo db cxt user gId <*> getGroupMember db cxt user gId gMemberId
-    connectionStats <- mapM (withAgent . flip getConnectionServers) (memberConnId m)
+    -- the agent has the connection only on the device that has the conversation: another device shows no servers
+    connectionStats <- heldConnStats (memberConnId m)
     pure $ CRGroupMemberInfo user g m connectionStats
   APIGroupMemberQueueInfo gId gMemberId -> withUser $ \user -> do
     GroupMember {activeConn} <- withFastStore $ \db -> getGroupMember db cxt user gId gMemberId
@@ -2778,7 +2878,7 @@ processChatCommand cxt nm = \case
       combineResults _ _ (Left e) = Left e
       createCI :: DB.Connection -> User -> Bool -> UTCTime -> (Contact, SndMessage) -> IO ()
       createCI db user hasLink createdAt (ct, sndMsg) =
-        void $ createNewSndChatItem db user (CDDirectSnd ct) False sndMsg (CISndMsgContent mc) Nothing Nothing Nothing False MPNormal hasLink (roundDownToSecond createdAt) createdAt
+        void $ createNewSndChatItem db user (CDDirectSnd ct) False sndMsg (CISndMsgContent mc) Nothing Nothing Nothing False MPNormal Nothing hasLink (roundDownToSecond createdAt) createdAt
   SendMessageQuote cName (AMsgDirection msgDir) quotedMsg msg -> withUser $ \user@User {userId} -> do
     contactId <- withFastStore $ \db -> getContactIdByName db user cName
     quotedItemId <- withFastStore $ \db -> getDirectChatItemIdByText db userId contactId msgDir quotedMsg
@@ -3171,7 +3271,7 @@ processChatCommand cxt nm = \case
             sndItemData GroupMember {groupMemberId, memberProfile} msg =
               let content = CISndGroupEvent $ SGEMemberRole groupMemberId (fromLocalProfile memberProfile) newRole
                   ts = ciContentTexts content
-               in NewSndChatItemData msg content ts M.empty Nothing Nothing Nothing MPNormal
+               in NewSndChatItemData msg content ts M.empty Nothing Nothing Nothing MPNormal Nothing
             updMember db m = do
               updateGroupMemberRole db user m newRole
               pure (m :: GroupMember) {memberRole = newRole}
@@ -3226,7 +3326,7 @@ processChatCommand cxt nm = \case
           sndItemData GroupMember {groupMemberId, memberProfile} msg =
             let content = CISndGroupEvent $ SGEMemberBlocked groupMemberId (fromLocalProfile memberProfile) blockFlag
                 ts = ciContentTexts content
-             in NewSndChatItemData msg content ts M.empty Nothing Nothing Nothing MPNormal
+             in NewSndChatItemData msg content ts M.empty Nothing Nothing Nothing MPNormal Nothing
   APIRemoveMembers {groupId, groupMemberIds, withMessages, notice} -> withUser $ \user ->
     withGroupLock "removeMembers" groupId $ do
       -- TODO [relays] possible optimization is to read only required members + relays
@@ -3329,7 +3429,7 @@ processChatCommand cxt nm = \case
               | otherwise =
                   let content = CISndGroupEvent $ SGEMemberDeleted groupMemberId (fromLocalProfile memberProfile)
                       ts = ciContentTexts content
-                   in Just $ NewSndChatItemData msg content ts M.empty Nothing Nothing Nothing MPNormal
+                   in Just $ NewSndChatItemData msg content ts M.empty Nothing Nothing Nothing MPNormal Nothing
             delMember db m = do
               -- We're in a function used in batch member deletion, and since we're passing same gInfo for each member,
               -- voided result (updated group info) may have incorrect state of membersRequireAttention.
@@ -3794,11 +3894,65 @@ processChatCommand cxt nm = \case
         pref_ = tmeToPref currentTTL <$> timedMessagesEnabled_
         prefs' = setPreference' SCFTimedMessages pref_ $ Just userPreferences
     updateContactPrefs user ct prefs'
+  APIAddDevice userId -> withUserId userId $ addDevice nm
+  AddDevice -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIAddDevice userId
+  -- The device gets its own profile here: the device that made the invitation sends the profile of the user to it.
+  -- TODO a failure after the profile is created leaves the profile
+  APIConnectDevice userId cReq -> withUserId userId $ \_ -> do
+    checkDevicesSupported
+    p <- liftIO $ generateRandomProfile Nothing
+    processChatCommand cxt nm (CreateActiveUser NewUser {profile = Just p, pastTimestamp = False, userChatRelay = BoolDef False, clientService = BoolDef False}) >>= \case
+      CRActiveUser deviceUser -> do
+        void $ processChatCommand cxt nm $ APISetActiveUser userId Nothing
+        void $ setProfileDeviceMode deviceUser True
+        connectDevice nm deviceUser cReq
+      r -> pure r
+  ConnectDevice cReq -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIConnectDevice userId cReq
+  APIVerifyDevice userId deviceId code -> withUserId userId $ \_ -> verifyDevice deviceId code
+  VerifyDevice deviceId code -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIVerifyDevice userId deviceId code
+  APIListDevices userId -> withUserId userId listDevices
+  APIRemoveDevice userId deviceId -> withUserId userId $ \user -> checkUserDevice user deviceId >> removeDevice deviceId
+  RemoveDevice deviceId -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIRemoveDevice userId deviceId
+  APIForgetDevice userId deviceId -> withUserId userId $ \user -> checkUserDevice user deviceId >> forgetDevice deviceId
+  ForgetDevice deviceId -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIForgetDevice userId deviceId
+  APIDeviceLink userId deviceId -> withUserId userId $ \user -> checkUserDevice user deviceId >> deviceLink user deviceId DLInfo
+  APISwitchDeviceLink userId deviceId -> withUserId userId $ \user -> checkUserDevice user deviceId >> deviceLink user deviceId DLSwitch
+  APIAbortSwitchDeviceLink userId deviceId -> withUserId userId $ \user -> checkUserDevice user deviceId >> deviceLink user deviceId DLAbort
+  APISetDeviceMode userId enable -> withUserId userId $ \user -> setProfileDeviceMode user enable
+  SetDeviceMode enable -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetDeviceMode userId enable
+  APISetDeviceTakeWait n -> setDeviceTakeWait n >> ok_
+  APISetDeviceWindow n -> setDeviceWindow n >> ok_
+  APITakeContact contactId -> withUser $ \user -> do
+    ct <- withFastStore $ \db -> getContact db cxt user contactId
+    requestContactConnection user ct >> ok_
+  TakeContact cName -> withContactName cName APITakeContact
+  ListDevices -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIListDevices userId
+  APIDeviceChats userId -> withUserId userId deviceChats
+  APISetMainDevice userId deviceId -> withUserId userId $ \user -> setProfileMainDevice user deviceId
+  SetMainDevice deviceId -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetMainDevice userId deviceId
+  APIGiveDeviceChats userId -> withUserId userId $ \user -> CRDeviceChatsGiven user <$> giveChatsToMain user
+  GiveDeviceChats -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIGiveDeviceChats userId
   SetGroupTimedMessages gName ttl_ -> do
     let pref = uncurry TimedMessagesGroupPreference $ maybe (FEOff, Just 86400) (\ttl -> (FEOn, Just ttl)) ttl_
     updateGroupProfileByName gName $ \p ->
       p {groupPreferences = Just . setGroupPreference' SGFTimedMessages pref $ groupPreferences p}
   SetLocalDeviceName name -> chatWriteVar localDeviceName name >> ok_
+#if defined(noRemote)
+  ListRemoteHosts -> noRemoteControl
+  SwitchRemoteHost _ -> noRemoteControl
+  StartRemoteHost {} -> noRemoteControl
+  StopRemoteHost _ -> noRemoteControl
+  DeleteRemoteHost _ -> noRemoteControl
+  StoreRemoteFile {} -> noRemoteControl
+  GetRemoteFile {} -> noRemoteControl
+  ConnectRemoteCtrl _ -> noRemoteControl
+  FindKnownRemoteCtrl -> noRemoteControl
+  ConfirmRemoteCtrl _ -> noRemoteControl
+  VerifyRemoteCtrlSession _ -> noRemoteControl
+  StopRemoteCtrl -> noRemoteControl
+  ListRemoteCtrls -> noRemoteControl
+  DeleteRemoteCtrl _ -> noRemoteControl
+#else
   ListRemoteHosts -> CRRemoteHostList <$> listRemoteHosts
   SwitchRemoteHost rh_ -> CRCurrentRemoteHost <$> switchRemoteHost rh_
   StartRemoteHost rh_ ca_ bp_ -> do
@@ -3819,6 +3973,7 @@ processChatCommand cxt nm = \case
   StopRemoteCtrl -> withUser_ $ stopRemoteCtrl >> ok_
   ListRemoteCtrls -> withUser_ $ CRRemoteCtrlList <$> listRemoteCtrls
   DeleteRemoteCtrl rc -> withUser_ $ deleteRemoteCtrl rc >> ok_
+#endif
   APIUploadStandaloneFile userId file@CryptoFile {filePath} -> withUserId userId $ \user -> do
     fsFilePath <- lift $ toFSFilePath filePath
     fileSize <- liftIO $ CF.getFileContentsSize file {filePath = fsFilePath}
@@ -4281,6 +4436,8 @@ processChatCommand cxt nm = \case
       | otherwise = do
           assertDirectAllowed user MDSnd ct XInfo_
           ct' <- withStore' $ \db -> updateContactUserPreferences db user ct contactUserPrefs'
+          -- the other devices of the user get what the user set for the contact
+          syncDeviceContact user ct' `catchAllErrors` eToView
           incognitoProfile <- forM customUserProfileId $ \profileId -> withStore $ \db -> getProfileById db userId profileId
           let mergedProfile = userProfileDirect user (fromLocalProfile <$> incognitoProfile) (Just ct) False
               mergedProfile' = userProfileDirect user (fromLocalProfile <$> incognitoProfile) (Just ct') False
@@ -4400,12 +4557,18 @@ processChatCommand cxt nm = \case
           throwCmdError $ T.unpack (groupFeatureNameText feature) <> " is not available in " <> (if channel then "channels" else "groups")
       runUpdateGroupProfile user gInfo (update p) False
     withCurrentCall :: ContactId -> (User -> Contact -> Call -> CM (Maybe Call)) -> CM ChatResponse
-    withCurrentCall ctId action = do
+    withCurrentCall = withCurrentCall' True
+    -- sends: the command sends to the contact (a call is rejected, and its status is recorded, on this device only)
+    withCurrentCall' :: Bool -> ContactId -> (User -> Contact -> Call -> CM (Maybe Call)) -> CM ChatResponse
+    withCurrentCall' sends ctId action = do
       (user, ct) <- withStore $ \db -> do
         user <- getUserByContactId db ctId
         (user,) <$> getContact db cxt user ctId
       calls <- asks currentCalls
-      withContactLock "currentCall" ctId $
+      -- the signalling of the call is sent by the device that has the call: it takes the conversation when another
+      -- device of the user got it in the meantime (only when this device has a call with the contact)
+      hasCall <- isJust <$> atomically (TM.lookup ctId calls)
+      (if hasCall && sends then heldContact cxt user ctId else id) . withContactLock "currentCall" ctId $
         atomically (TM.lookup ctId calls) >>= \case
           Nothing -> throwChatError CENoCurrentCall
           Just call@Call {contactId}
@@ -4418,6 +4581,7 @@ processChatCommand cxt nm = \case
                   _ -> do
                     withStore' $ \db -> deleteCalls db user ctId
                     atomically $ TM.delete ctId calls
+                callChanged user ct True call call_
                 ok user
             | otherwise -> throwChatError $ CECallContact contactId
     withServerProtocol :: ProtocolTypeI p => SProtocolType p -> (UserProtocol p => CM a) -> CM a
@@ -4592,6 +4756,8 @@ processChatCommand cxt nm = \case
         `catchAllErrors` \case
           e@(ChatErrorAgent NO_USER _ _) -> eToView e
           e -> throwError e
+      -- the device records of the profile (before its connections are deleted with it)
+      forgetUserDevices user `catchAllErrors` eToView
       withFastStore' (`deleteUserRecord` user)
       when (activeUser user) $ chatWriteVar currentUser Nothing
       ok_
@@ -4609,6 +4775,12 @@ processChatCommand cxt nm = \case
             pure (gId, chatSettings)
         _ -> throwCmdError "not supported"
       processChatCommand cxt nm $ APISetChatSettings (ChatRef cType chatId Nothing) $ updateSettings chatSettings
+    -- the other devices of the user get the lists of chats when the user changes them
+    tagsChanged :: User -> CM ChatResponse -> CM ChatResponse
+    tagsChanged user a = a >>= \r -> syncDeviceTags user $> r
+    heldConnStats :: Maybe ConnId -> CM (Maybe ConnectionStats)
+    heldConnStats connId_ = fmap join . forM connId_ $ \connId ->
+      ifM (withFastStore' (`getConnHeld` AgentConnId connId)) (Just <$> withAgent (`getConnectionServers` connId)) (pure Nothing)
     connectPlan :: User -> AConnectTarget -> PlanResolveMode -> Maybe LinkOwnerSig -> Maybe (Either ChatError NameRecord) -> CM (ACreatedConnLink, Maybe SimplexNameInfo, Maybe SimplexNameInfo, ConnectionPlan)
     connectPlan user (ACTarget SCMInvitation (CTInv cLink)) _ sig_ _ = case cLink of
       CLFull cReq -> invitationReqAndPlan cReq Nothing Nothing Nothing
@@ -5076,12 +5248,14 @@ processChatCommand cxt nm = \case
         processComposedMessages ct = do
           (fInvs_, ciFiles_) <- L.unzip <$> setupSndFileTransfers
           timed_ <- sndContactCITimed live ct itemTTL
-          (msgContainers, quotedItems_) <- L.unzip <$> prepareMsgs (L.zip cmrs' fInvs_) timed_
+          cmrsAlbums <- L.zip cmrs' <$> batchAlbums cmrs
+          (msgContainers, quotedItems_) <- L.unzip <$> prepareMsgs (L.zip cmrsAlbums fInvs_) timed_
           msgs_ <- sendDirectContactMessages user ct $ L.map XMsgNew msgContainers
-          let itemsData = prepareSndItemsData (L.toList cmrs') (L.toList ciFiles_) (L.toList quotedItems_) msgs_
+          let itemsData = prepareSndItemsData (L.toList cmrsAlbums) (L.toList ciFiles_) (L.toList quotedItems_) msgs_
           when (length itemsData /= length cmrs) $ logError "sendContactContentMessages: cmrs and itemsData length mismatch"
           r@(_, cis) <- partitionEithers <$> saveSndChatItems user (CDDirectSnd ct) False itemsData timed_ live
           processSendErrs r
+          mirrorSndItems user ct cis
           forM_ (timed_ >>= timedDeleteAt') $ \deleteAt ->
             forM_ cis $ \ci ->
               startProximateTimedItemThread user (ChatRef CTDirect contactId Nothing, chatItemId' ci) deleteAt
@@ -5098,9 +5272,9 @@ processChatCommand cxt nm = \case
                   (fInv, ciFile) <- xftpSndFileTransfer user file fileSize 1 (CGContact ct) binding_
                   pure (Just fInv, Just ciFile)
                 Nothing -> pure (Nothing, Nothing)
-            prepareMsgs :: NonEmpty (ComposedMessageReq, Maybe FileInvitation) -> Maybe CITimed -> CM (NonEmpty (MsgContainer, Maybe (CIQuote 'CTDirect)))
+            prepareMsgs :: NonEmpty ((ComposedMessageReq, Maybe MsgAlbum), Maybe FileInvitation) -> Maybe CITimed -> CM (NonEmpty (MsgContainer, Maybe (CIQuote 'CTDirect)))
             prepareMsgs cmsFileInvs timed_ = withFastStore $ \db ->
-              forM cmsFileInvs $ \((ComposedMessage {quotedItemId, msgContent = mc, priority}, itemForwarded, _, _), fInv_) -> do
+              forM cmsFileInvs $ \(((ComposedMessage {quotedItemId, msgContent = mc, priority}, itemForwarded, _, _), album), fInv_) -> do
                 (mc', quotedItem_) <- case (quotedItemId, itemForwarded) of
                   (Nothing, Nothing) -> pure (mcSimple mc, Nothing)
                   (Nothing, Just ciff) -> do
@@ -5115,7 +5289,7 @@ processChatCommand cxt nm = \case
                         quotedItem = mkCIQuote qd (Just qiId) itemSharedMsgId itemTs qmc
                     pure (mcQuote QuotedMsg {msgRef, content = qmc} mc, Just quotedItem)
                   (Just _, Just _) -> throwError SEInvalidQuote
-                pure (mc' {file = fInv_, ttl = ttl' <$> timed_, live = justTrue live, priority}, quotedItem_)
+                pure (mc' {file = fInv_, ttl = ttl' <$> timed_, live = justTrue live, priority, album}, quotedItem_)
               where
                 quoteData :: ChatItem c d -> ExceptT StoreError IO (MsgContent, CIQDirection 'CTDirect, Bool)
                 quoteData ChatItem {meta = CIMeta {itemDeleted = Just _}} = throwError SEInvalidQuote
@@ -5159,16 +5333,20 @@ processChatCommand cxt nm = \case
         processComposedMessages ::  CM ChatResponse
         processComposedMessages = do
           -- TODO [relays] single description for all recipients
-          (fInvs_, ciFiles_) <- L.unzip <$> setupSndFileTransfers (length recipients)
+          -- the upload has a description for each recipient and for each other device of the user
+          deviceDescrs <- deviceFileDescrCount user
+          (fInvs_, ciFiles_) <- L.unzip <$> setupSndFileTransfers (length recipients + deviceDescrs)
           timed_ <- sndGroupCITimed live gInfo itemTTL
-          (chatMsgEvents, quotedItems_) <- L.unzip <$> prepareMsgs (L.zip cmrs' fInvs_) timed_
+          cmrsAlbums <- L.zip cmrs' <$> batchAlbums cmrs
+          (chatMsgEvents, quotedItems_) <- L.unzip <$> prepareMsgs (L.zip cmrsAlbums fInvs_) timed_
           (msgs_, gsr) <- sendGroupMessages user g Nothing showGroupAsSender recipients signMsgs chatMsgEvents
-          let itemsData = prepareSndItemsData (L.toList cmrs') (L.toList ciFiles_) (L.toList quotedItems_) (L.toList msgs_)
+          let itemsData = prepareSndItemsData (L.toList cmrsAlbums) (L.toList ciFiles_) (L.toList quotedItems_) (L.toList msgs_)
           cis_ <- saveSndChatItems user (CDGroupSnd gInfo chatScopeInfo) showGroupAsSender itemsData timed_ live
           when (length cis_ /= length cmrs) $ logError "sendGroupContentMessages: cmrs and cis_ length mismatch"
           createMemberSndStatuses cis_ msgs_ gsr
           let r@(_, cis) = partitionEithers cis_
           processSendErrs r
+          when (isNothing chatScopeInfo && not live && not showGroupAsSender) $ mirrorGroupSndItems user gInfo cis
           forM_ (timed_ >>= timedDeleteAt') $ \deleteAt ->
             forM_ cis $ \ci ->
               startProximateTimedItemThread user (ChatRef CTGroup groupId scope, chatItemId' ci) deleteAt
@@ -5190,12 +5368,12 @@ processChatCommand cxt nm = \case
                       else pure fInv
                   pure (Just fInv', Just ciFile)
                 Nothing -> pure (Nothing, Nothing)
-            prepareMsgs :: NonEmpty (ComposedMessageReq, Maybe FileInvitation) -> Maybe CITimed -> CM (NonEmpty (ChatMsgEvent 'Json, Maybe (CIQuote 'CTGroup)))
+            prepareMsgs :: NonEmpty ((ComposedMessageReq, Maybe MsgAlbum), Maybe FileInvitation) -> Maybe CITimed -> CM (NonEmpty (ChatMsgEvent 'Json, Maybe (CIQuote 'CTGroup)))
             prepareMsgs cmsFileInvs timed_ = withFastStore $ \db ->
-              forM cmsFileInvs $ \((ComposedMessage {quotedItemId, msgContent = mc, priority}, itemForwarded, _, ciMentions), fInv_) ->
+              forM cmsFileInvs $ \(((ComposedMessage {quotedItemId, msgContent = mc, priority}, itemForwarded, _, ciMentions), album), fInv_) ->
                 let msgScope = toMsgScope gInfo <$> chatScopeInfo
                     mentions = M.map (\CIMention {memberId} -> MsgMention {memberId}) ciMentions
-                 in prepareGroupMsg db user gInfo msgScope showGroupAsSender mc mentions quotedItemId itemForwarded fInv_ timed_ live priority
+                 in prepareGroupMsg db user gInfo msgScope showGroupAsSender mc mentions quotedItemId itemForwarded fInv_ timed_ live priority album
             createMemberSndStatuses ::
               [Either ChatError (ChatItem 'CTGroup 'MDSnd)] ->
               NonEmpty (Either ChatError SndMessage) ->
@@ -5257,14 +5435,14 @@ processChatCommand cxt nm = \case
             saveMemberFD _ = pure ()
       pure (fInv, ciFile)
     prepareSndItemsData ::
-      [ComposedMessageReq] ->
+      [(ComposedMessageReq, Maybe MsgAlbum)] ->
       [Maybe (CIFile 'MDSnd)] ->
       [Maybe (CIQuote c)] ->
       [Either ChatError SndMessage] ->
       [Either ChatError (NewSndChatItemData c)]
     prepareSndItemsData =
-      zipWith4 $ \(ComposedMessage {msgContent, priority}, itemForwarded, ts, mm) f q -> \case
-        Right msg -> Right $ NewSndChatItemData msg (CISndMsgContent msgContent) ts mm f q itemForwarded priority
+      zipWith4 $ \((ComposedMessage {msgContent, priority}, itemForwarded, ts, mm), album) f q -> \case
+        Right msg -> Right $ NewSndChatItemData msg (CISndMsgContent msgContent) ts mm f q itemForwarded priority album
         Left e -> Left e -- step over original error
     processSendErrs :: ([ChatError], [ChatItem c d]) -> CM ()
     processSendErrs = \case
@@ -5318,6 +5496,7 @@ processChatCommand cxt nm = \case
       ciFiles_ <- createLocalFiles nf createdAt
       let itemsData = prepareLocalItemsData cmrs ciFiles_
       cis <- createLocalChatItems user (CDLocalSnd nf) itemsData createdAt
+      mirrorNotes user cis `catchAllErrors` eToView
       pure $ CRNewChatItems user (map (AChatItem SCTLocal SMDSnd (LocalChat nf)) cis)
       where
         assertNoQuotes :: CM ()
@@ -5475,8 +5654,37 @@ type ComposedMessageReq = (ComposedMessage, Maybe CIForwardedFrom, (Text, Parsed
 composedMessage :: Maybe CryptoFile -> MsgContent -> ComposedMessage
 composedMessage f mc = ComposedMessage {fileSource = f, quotedItemId = Nothing, msgContent = mc, mentions = M.empty, priority = MPNormal}
 
+-- a message that can wait for the conversation that another device of the user has: text only
 composedMessageReq :: ComposedMessage -> ComposedMessageReq
 composedMessageReq cm@ComposedMessage {msgContent = mc} = (cm, Nothing, msgContentTexts mc, M.empty)
+
+-- media messages with files sent in one batch are marked as albums of at most maxAlbumSize messages;
+-- forwarded media get a new album, so the forwarded messages are not linked to the source chat
+batchAlbums :: NonEmpty ComposedMessageReq -> CM (NonEmpty (Maybe MsgAlbum))
+batchAlbums cmrs = do
+  albums <- concat <$> mapM newAlbum (albumSizes $ length $ L.filter albumMedia cmrs)
+  pure $ snd $ mapAccumL markAlbum albums cmrs
+  where
+    albumMedia :: ComposedMessageReq -> Bool
+    albumMedia (ComposedMessage {fileSource, msgContent}, _, _, _) =
+      isJust fileSource && case msgContent of
+        MCImage {} -> True
+        MCVideo {} -> True
+        _ -> False
+    albumSizes :: Int -> [Int]
+    albumSizes mediaCount
+      | mediaCount <= 0 = []
+      | otherwise = min mediaCount maxAlbumSize : albumSizes (mediaCount - maxAlbumSize)
+    newAlbum :: Int -> CM [Maybe MsgAlbum]
+    newAlbum albumSize
+      | albumSize < 2 = pure [Nothing]
+      | otherwise = do
+          albumId <- B64UrlByteString <$> drgRandomBytes 12
+          pure [Just MsgAlbum {albumId, albumIdx, albumSize} | albumIdx <- [0 .. albumSize - 1]]
+    markAlbum :: [Maybe MsgAlbum] -> ComposedMessageReq -> ([Maybe MsgAlbum], Maybe MsgAlbum)
+    markAlbum albums' cmr
+      | albumMedia cmr, album : albums'' <- albums' = (albums'', album)
+      | otherwise = (albums', Nothing)
 
 limitSndPriority :: Bool -> ComposedMessageReq -> ComposedMessageReq
 limitSndPriority highAllowed (cm@ComposedMessage {priority}, ciff, ts, mm) = ((cm :: ComposedMessage) {priority = allowedPriority highAllowed priority}, ciff, ts, mm)
@@ -6840,8 +7048,9 @@ expireContactChatItems user cxt globalTTL ctId =
       withExpirationDate globalTTL chatItemTTL $ \expirationDate -> do
         lift waitChatStartedAndActivated
         filesInfo <- withStore' $ \db -> getContactExpiredFileInfo db user ct expirationDate
-        deleteCIFiles user filesInfo
-        withStore' $ \db -> deleteContactExpiredCIs db user ct expirationDate
+        withSndFileCancels user filesInfo $ do
+          deleteCIFiles user filesInfo
+          withStore' $ \db -> deleteContactExpiredCIs db user ct expirationDate
 
 expireGroupChatItems :: User -> StoreCxt -> Int64 -> UTCTime -> GroupId -> CM ()
 expireGroupChatItems user cxt globalTTL createdAtCutoff groupId =
@@ -6851,8 +7060,9 @@ expireGroupChatItems user cxt globalTTL createdAtCutoff groupId =
       withExpirationDate globalTTL chatItemTTL $ \expirationDate -> do
         lift waitChatStartedAndActivated
         filesInfo <- withStore' $ \db -> getGroupExpiredFileInfo db user gInfo expirationDate createdAtCutoff
-        deleteCIFiles user filesInfo
-        withStore' $ \db -> deleteGroupExpiredCIs db user gInfo expirationDate createdAtCutoff
+        withSndFileCancels user filesInfo $ do
+          deleteCIFiles user filesInfo
+          withStore' $ \db -> deleteGroupExpiredCIs db user gInfo expirationDate createdAtCutoff
         membersToDelete <- withStore' $ \db -> getGroupMembersForExpiration db cxt user gInfo
         forM_ membersToDelete $ \m -> withStore' $ \db -> deleteGroupMember db user m
 
@@ -7251,6 +7461,7 @@ chatCommandP =
       "/set disappear @" *> (SetContactTimedMessages <$> displayNameP <*> optional (A.space *> timedMessagesEnabledP)),
       "/set disappear " *> (SetUserTimedMessages <$> (("yes" $> True) <|> ("no" $> False))),
       "/set reports #" *> (SetGroupFeature (AGFNR SGFReports) <$> displayNameP <*> _strP),
+      "/set emoji #" *> (SetGroupFeature (AGFNR SGFAnyEmojiReactions) <$> displayNameP <*> _strP),
       "/set signatures #" *> (SetGroupFeature (AGFNR SGFSignMessages) <$> displayNameP <*> _strP),
       "/set support #" *> (SetGroupFeature (AGFNR SGFSupport) <$> displayNameP <*> (A.space *> strP)),
       "/set links #" *> (SetGroupFeatureRole (AGFR SGFSimplexLinks) <$> displayNameP <*> _strP <*> optional memberRole),
@@ -7258,6 +7469,32 @@ chatCommandP =
       "/set layout #" *> (SetGroupChatLayout <$> displayNameP <* A.space <*> chatLayoutP_),
       ("/incognito" <* optional (A.space *> onOffP)) $> ChatHelp HSIncognito,
       "/set device name " *> (SetLocalDeviceName <$> textP),
+      "/_device add " *> (APIAddDevice <$> A.decimal),
+      "/_device connect " *> (APIConnectDevice <$> A.decimal <* A.space <*> strP),
+      "/_device verify " *> (APIVerifyDevice <$> A.decimal <* A.space <*> A.decimal <*> optional (A.space *> textP)),
+      "/_devices " *> (APIListDevices <$> A.decimal),
+      "/_device chats " *> (APIDeviceChats <$> A.decimal),
+      "/_device main " *> (APISetMainDevice <$> A.decimal <* A.space <*> A.decimal),
+      "/device main " *> (SetMainDevice <$> A.decimal),
+      "/_device give " *> (APIGiveDeviceChats <$> A.decimal),
+      "/device give" $> GiveDeviceChats,
+      "/_device remove " *> (APIRemoveDevice <$> A.decimal <* A.space <*> A.decimal),
+      "/device remove " *> (RemoveDevice <$> A.decimal),
+      "/_device forget " *> (APIForgetDevice <$> A.decimal <* A.space <*> A.decimal),
+      "/_device link " *> (APIDeviceLink <$> A.decimal <* A.space <*> A.decimal),
+      "/_device switch " *> (APISwitchDeviceLink <$> A.decimal <* A.space <*> A.decimal),
+      "/_device abort switch " *> (APIAbortSwitchDeviceLink <$> A.decimal <* A.space <*> A.decimal),
+      "/device forget " *> (ForgetDevice <$> A.decimal),
+      "/device add" $> AddDevice,
+      "/device connect " *> (ConnectDevice <$> strP),
+      "/_device take @" *> (APITakeContact <$> A.decimal),
+      "/_device wait " *> (APISetDeviceTakeWait <$> A.decimal),
+      "/_device window " *> (APISetDeviceWindow <$> A.decimal),
+      "/_device mode " *> (APISetDeviceMode <$> A.decimal <* A.space <*> onOffP),
+      "/device mode " *> (SetDeviceMode <$> onOffP),
+      "/device take " *> char_ '@' *> (TakeContact <$> displayNameP),
+      "/device verify " *> (VerifyDevice <$> A.decimal <*> optional (A.space *> textP)),
+      "/devices" $> ListDevices,
       "/list remote hosts" $> ListRemoteHosts,
       "/switch remote host " *> (SwitchRemoteHost <$> ("local" $> Nothing <|> (Just <$> A.decimal))),
       "/start remote host " *> (StartRemoteHost <$> ("new" $> Nothing <|> (Just <$> ((,) <$> A.decimal <*> (" multicast=" *> onOffP <|> pure False)))) <*> optional (A.space *> rcCtrlAddressP) <*> optional (" port=" *> A.decimal)),
@@ -7331,15 +7568,15 @@ chatCommandP =
         notifyP = " notify=" *> onOffP <|> pure True
     sendMsgQuote msgDir = SendMessageQuote <$> displayNameP <* A.space <*> pure msgDir <*> quotedMsg <*> msgTextP
     quotedMsg = safeDecodeUtf8 <$> (A.char '(' *> A.takeTill (== ')') <* A.char ')') <* optional A.space
-    reactionP = MREmoji <$> (mrEmojiChar <$?> (toEmoji <$> A.anyChar))
+    reactionP = MREmoji <$> (mrEmojiChar <$?> (toEmoji . safeDecodeUtf8 <$> A.takeTill (== ' ')))
     toEmoji = \case
-      '1' -> '👍'
-      '+' -> '👍'
-      '-' -> '👎'
-      ')' -> '😀'
-      ',' -> '😢'
-      '*' -> head "❤️"
-      '^' -> '🚀'
+      "1" -> "👍"
+      "+" -> "👍"
+      "-" -> "👎"
+      ")" -> "😀"
+      "," -> "😢"
+      "*" -> "❤"
+      "^" -> "🚀"
       c -> c
     composedMessagesTextP = do
       text <- mcTextP
@@ -7589,3 +7826,24 @@ mkValidName = noLdnSuffix . dropWhileEnd isSpace . take 50 . reverse . fst3 . fo
         validFirstNameChar = isLetter c || cat == DecimalNumber || cat == OtherSymbol
         validFirstChar = validFirstNameChar || cat == CurrencySymbol || cat == MathSymbol
         prohibited = ".,;/\\#@'\"`~" :: String
+
+#if defined(noRemote)
+-- Remote control is not in this build (-f-remote): remote sessions are never started.
+noRemoteControl :: CM a
+noRemoteControl = throwCmdError "remote control is not in this build"
+
+getRemoteHostClient :: RemoteHostId -> CM RemoteHostClient
+getRemoteHostClient rhId = throwError $ ChatErrorRemoteHost (RHId rhId) RHEMissing
+
+processRemoteCommand :: RemoteHostId -> RemoteHostClient -> ChatCommand -> ByteString -> Int -> CM ChatResponse
+processRemoteCommand _ _ _ _ _ = noRemoteControl
+
+cancelRemoteHost :: Bool -> RemoteHostSession -> IO ()
+cancelRemoteHost _ _ = pure ()
+
+stopRemoteCtrl :: CM ()
+stopRemoteCtrl = pure ()
+
+cancelRemoteCtrl :: Bool -> RemoteCtrlSession -> IO ()
+cancelRemoteCtrl _ _ = pure ()
+#endif

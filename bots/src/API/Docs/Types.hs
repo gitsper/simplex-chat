@@ -342,6 +342,7 @@ chatTypesDocsData =
     (sti @LocalProfile, STRecord, "", [], "", ""),
     (sti @MarkdownBlock, STUnion, "", ["UnknownBlock"], "", ""),
     (sti @MemberCriteria, STEnum1, "MC", [], "", ""),
+    (sti @MsgAlbum, STRecord, "", [], "", ""),
     (sti @MsgChatLink, STUnion, "MCL", [], "", "Connection link sent in a message - only short links are allowed."),
     (sti @MsgContent, STUnion, "MC", [], "", ""),
     (sti @MsgDecryptError, STEnum, "MDE", [], "", ""),
@@ -614,6 +615,7 @@ deriving instance Generic BadgeInfo
 deriving instance Generic LocalProfile
 deriving instance Generic MarkdownBlock
 deriving instance Generic MemberCriteria
+deriving instance Generic MsgAlbum
 deriving instance Generic MsgChatLink
 deriving instance Generic MsgContent
 deriving instance Generic MsgDecryptError

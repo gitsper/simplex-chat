@@ -253,6 +253,17 @@ fun UserPicker(
           }),
           disabled = stopped
         )
+        // experimental, for the active profile; shown with the developer tools
+        if (remember { appPrefs.developerTools.state }.value) {
+          UserPickerOptionRow(
+            painterResource(MR.images.ic_smartphone_300),
+            "Devices of this profile (experimental)",
+            click = if (stopped) null else ({
+              showCustomModal { _, close -> ModalView(close) { DevicesView() } }()
+            }),
+            disabled = stopped
+          )
+        }
       }
       if (appPlatform.isDesktop) {
         if (!chatModel.desktopNoUserNoRemote) Divider(Modifier.padding(DEFAULT_PADDING))

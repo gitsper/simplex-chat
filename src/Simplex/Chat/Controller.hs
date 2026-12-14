@@ -61,6 +61,7 @@ import Simplex.Chat.Messages.CIContent
 import Simplex.Chat.Operators
 import Simplex.Chat.Protocol
 import Simplex.Chat.Remote.AppVersion
+import Simplex.Chat.Devices.Types
 import Simplex.Chat.Remote.Types
 import Simplex.Chat.Stats (PresentedServersSummary)
 import Simplex.Chat.Store (AddressSettings, ChatLockEntity, GroupLinkInfo, StoreError (..), UserContactLink, UserMsgReceiptSettings)
@@ -692,6 +693,32 @@ data ChatCommand
   | SetContactTimedMessages ContactName (Maybe TimedMessagesEnabled)
   | SetGroupTimedMessages GroupName (Maybe Int)
   | SetLocalDeviceName Text
+  | APIAddDevice {userId :: UserId}
+  | AddDevice
+  | APIConnectDevice {userId :: UserId, connReqInvitation :: ConnReqInvitation}
+  | ConnectDevice ConnReqInvitation
+  | APIVerifyDevice {userId :: UserId, deviceId :: Int64, connectionCode :: Maybe Text}
+  | VerifyDevice Int64 (Maybe Text)
+  | APIListDevices {userId :: UserId}
+  | APIDeviceChats {userId :: UserId}
+  | APISetMainDevice {userId :: UserId, deviceId :: Int64}
+  | SetMainDevice Int64
+  | APIGiveDeviceChats {userId :: UserId}
+  | GiveDeviceChats
+  | APIRemoveDevice {userId :: UserId, deviceId :: Int64}
+  | RemoveDevice Int64
+  | APIForgetDevice {userId :: UserId, deviceId :: Int64}
+  | APIDeviceLink {userId :: UserId, deviceId :: Int64}
+  | APISwitchDeviceLink {userId :: UserId, deviceId :: Int64}
+  | APIAbortSwitchDeviceLink {userId :: UserId, deviceId :: Int64}
+  | ForgetDevice Int64
+  | APISetDeviceTakeWait Int
+  | APISetDeviceWindow Int
+  | APITakeContact {contactId :: ContactId}
+  | APISetDeviceMode {userId :: UserId, enable :: Bool}
+  | SetDeviceMode Bool
+  | TakeContact ContactName
+  | ListDevices
   | ListRemoteHosts
   | StartRemoteHost (Maybe (RemoteHostId, Bool)) (Maybe RCCtrlAddress) (Maybe Word16) -- Start new or known remote host with optional multicast for known host
   | SwitchRemoteHost (Maybe RemoteHostId) -- Switch current remote host
@@ -769,6 +796,32 @@ allowRemoteCommand = \case
   APISetNetworkConfig _ -> False
   APIGetNetworkConfig -> False
   SetLocalDeviceName _ -> False
+  APIAddDevice {} -> False
+  AddDevice -> False
+  APIConnectDevice {} -> False
+  ConnectDevice _ -> False
+  APIVerifyDevice {} -> False
+  VerifyDevice {} -> False
+  APIListDevices {} -> False
+  APIDeviceChats {} -> False
+  APISetMainDevice {} -> False
+  SetMainDevice _ -> False
+  APIGiveDeviceChats {} -> False
+  GiveDeviceChats -> False
+  APIRemoveDevice {} -> False
+  RemoveDevice _ -> False
+  APIForgetDevice {} -> False
+  APIDeviceLink {} -> False
+  APISwitchDeviceLink {} -> False
+  APIAbortSwitchDeviceLink {} -> False
+  ForgetDevice _ -> False
+  APITakeContact {} -> False
+  APISetDeviceTakeWait _ -> False
+  APISetDeviceWindow _ -> False
+  APISetDeviceMode {} -> False
+  SetDeviceMode _ -> False
+  TakeContact _ -> False
+  ListDevices -> False
   ListRemoteHosts -> False
   StartRemoteHost {} -> False
   SwitchRemoteHost {} -> False
@@ -904,6 +957,17 @@ data ChatResponse
   | CRUserPrivacy {user :: User, updatedUser :: User}
   | CRVersionInfo {versionInfo :: CoreVersionInfo, chatMigrations :: [UpMigration], agentMigrations :: [UpMigration]}
   | CRInvitation {user :: User, connLinkInvitation :: CreatedLinkInvitation, connection :: PendingContactConnection}
+  | CRDeviceInvitation {user :: User, device :: Device, connReqInvitation :: ConnReqInvitation}
+  | CRDeviceConnecting {user :: User, device :: Device}
+  | CRDeviceVerified {user :: User, device :: Device, verified :: Bool, expectedCode :: Text}
+  | CRDevices {user :: User, devices :: [Device], enabled :: Bool, mainDeviceId :: Maybe Int64, chatCount :: Int, chatsElsewhere :: Int}
+  | CRDeviceChats {user :: User, activeDevices :: Int, mainDeviceId :: Maybe Int64, elsewhere :: [Text], waiting :: [Text], holders :: Map Text Text}
+  | CRDeviceMain {user :: User, mainDeviceId :: Maybe Int64}
+  | CRDeviceChatsGiven {user :: User, given :: Int}
+  | CRDeviceRemoved {user :: User, device :: Device}
+  | -- | the connection to another device of the user: its routers, and the change of the receiving address
+    CRDeviceLink {user :: User, device :: Device, connectionStats :: ConnectionStats}
+  | CRDeviceMode {user :: User, enabled :: Bool}
   | CRConnectionIncognitoUpdated {user :: User, toConnection :: PendingContactConnection, customUserProfile :: Maybe Profile}
   | CRConnectionUserChanged {user :: User, fromConnection :: PendingContactConnection, toConnection :: PendingContactConnection, newUser :: User}
   | CRConnectionPlan {user :: User, connLink :: ACreatedConnLink, planSimplexName :: Maybe SimplexNameInfo, otherSimplexName :: Maybe SimplexNameInfo, connectionPlan :: ConnectionPlan}
@@ -1044,6 +1108,25 @@ data ChatEvent
   | CEvtContactConnected {user :: User, contact :: Contact, userCustomProfile :: Maybe Profile}
   | CEvtContactSndReady {user :: User, contact :: Contact}
   | CEvtContactAnotherClient {user :: User, contact :: Contact}
+  | CEvtDeviceConnected {user :: User, device :: Device, connectionCode :: Text}
+  | CEvtDeviceActive {user :: User, device :: Device}
+  | CEvtDeviceMain {user :: User, mainDeviceId :: Maybe Int64}
+  | -- | another device of the user removed this device from the profile
+    CEvtDeviceRemoved {user :: User, device :: Device}
+  | CEvtDeviceSwitch {user :: User, device :: Device, switchProgress :: SwitchProgress}
+  | CEvtContactLease {user :: User, contact :: Contact, held :: Bool}
+  | CEvtGroupLease {user :: User, groupInfo :: GroupInfo, held :: Bool}
+  | -- | a contact that another device of the user gave: it is shown, and there is nothing to notify about
+    CEvtDeviceContact {user :: User, contact :: Contact}
+  | -- | the user read the messages on another device: they are read on this device, unread are left in the conversation
+    CEvtDeviceItemsRead {user :: User, chatInfo :: AChatInfo, itemIds :: [ChatItemId], unread :: Int}
+  | -- | the user changed the lists of chats on another device: the lists of this device were replaced
+    CEvtDeviceTags {user :: User, userTags :: [ChatTag]}
+  | -- | the user changed, cleared or deleted conversations of the profile on another device: the apps read the chats again
+    CEvtDeviceChatsChanged {user :: User}
+  | -- | another device said which conversations it has: the apps read where the conversations are again
+    CEvtDeviceHolds {user :: User}
+  | CEvtDeviceProfileCopied {user :: User, device :: Device, contactCount :: Int, sent :: Bool}
   | CEvtConnectionsDiff {userIds :: DatabaseDiff AgentUserId, connIds :: DatabaseDiff AgentConnId}
   | CEvtSubscriptionEnd {user :: User, connectionEntity :: ConnectionEntity}
   | CEvtSubscriptionStatus {server :: SMPServer, subscriptionStatus :: SubscriptionStatus, connections :: [AgentConnId]}

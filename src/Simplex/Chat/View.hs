@@ -52,6 +52,7 @@ import Simplex.Chat.Messages.CIContent
 import Simplex.Chat.Operators
 import Simplex.Chat.Protocol
 import Simplex.Chat.Remote.AppVersion (AppVersion (..), pattern AppVersionRange)
+import Simplex.Chat.Devices.Types
 import Simplex.Chat.Remote.Types
 import Simplex.Chat.Store (AddressSettings (..), AutoAccept (..), StoreError (..), UserContactLink (..))
 import Simplex.Chat.Styled
@@ -294,6 +295,23 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
         (\RemoteHostInfo {remoteHostId = rhId, hostDeviceName} -> "Using remote host " <> sShow rhId <> " (" <> plain hostDeviceName <> ")")
         rhi_
     ]
+  CRDeviceInvitation u _ cReq ->
+    ttyUser u ["open this invitation link on your other device:", "", plain $ strEncode cReq, "", "it can be used once: " <> highlight' "/device connect <invitation_link_above>"]
+  CRDeviceConnecting u d -> ttyUser u [viewDeviceName d <> ": connecting to the device"]
+  CRDeviceVerified u d verified code
+    | verified -> ttyUser u [viewDeviceName d <> ": confirmed on this device" <> deviceConfirmHint d]
+    | otherwise -> ttyUser u [viewDeviceName d <> ": not confirmed, the code on this device:", plain code]
+  CRDeviceMode u enabled -> ttyUser u ["other devices are " <> (if enabled then "allowed" else "not allowed") <> " for this profile"]
+  -- the main device and the numbers of conversations are for the apps (the lines of the terminal did not change)
+  CRDevices u ds _ _ _ _ -> ttyUser u $ if null ds then ["no other devices"] else map viewDevice ds
+  CRDeviceChats u _ _ elsewhere waiting holders -> ttyUser u [plain $ "on other devices: " <> T.unpack (T.unwords [c <> maybe "" (\d -> " (" <> d <> ")") (M.lookup c holders) | c <- elsewhere]), plain $ "messages wait: " <> T.unpack (T.unwords waiting)]
+  CRDeviceMain u mainId -> ttyUser u [viewMainDevice mainId]
+  CRDeviceChatsGiven u n -> ttyUser u [plain $ show n <> " connection(s) given to the main device"]
+  CRDeviceRemoved u d@Device {deviceStatus} -> ttyUser u [viewDeviceName d <> case deviceStatus of
+    DSRemoving -> ": it is removed when it is online, the conversations that it has stay with it until then"
+    DSForgotten -> ": forgotten, its conversations come to this device in about a minute"
+    _ -> ": removed, its conversations are on this device"]
+  CRDeviceLink u d stats -> ttyUser u $ (viewDeviceName d <> ": connection between the devices") : viewConnectionStats stats
   CRRemoteHostList hs -> viewRemoteHosts hs
   CRRemoteHostStarted {remoteHost_, invitation, localAddrs = RCCtrlAddress {address} :| addrs, ctrlPort} ->
     [plain $ maybe ("new remote host" <> started) (\RemoteHostInfo {remoteHostId = rhId} -> "remote host " <> show rhId <> started) remoteHost_]
@@ -515,6 +533,23 @@ chatEventToView hu ChatConfig {logLevel, showReactions, showReceipts, testView} 
   CEvtContactConnected u ct userCustomProfile -> ttyUser u $ viewContactConnected ct userCustomProfile testView
   CEvtContactSndReady u ct -> ttyUser u [ttyFullContact ct <> ": you can send messages to contact"]
   CEvtContactAnotherClient u c -> ttyUser u [ttyContact' c <> ": contact is connected to another client"]
+  CEvtDeviceConnected u d@Device {deviceId = dId} code ->
+    ttyUser u [viewDeviceName d <> ": connected, compare this code with the code on the other device:", plain code, "if they are the same, confirm on both devices: " <> highlight' ("/device verify " <> show dId <> " <code>")]
+  CEvtDeviceActive u d -> ttyUser u [viewDeviceName d <> ": confirmed on both devices"]
+  CEvtDeviceMain u mainId -> ttyUser u [viewMainDevice mainId]
+  CEvtDeviceSwitch u d (SwitchProgress qd phase _) -> ttyUser u [viewDeviceName d <> ": " <> (case qd of QDRcv -> "this device "; QDSnd -> "the other device ") <> viewSwitchPhase phase | phase == SPStarted || phase == SPCompleted]
+  CEvtDeviceRemoved u d -> ttyUser u [viewDeviceName d <> ": the other device removed this device from the profile. The conversations are on the other device: this device cannot send or receive in this profile"]
+  CEvtContactLease u ct held ->
+    ttyUser u [ttyContact' ct <> (if held then ": this device has the conversation now" else ": another device of yours has the conversation now")]
+  CEvtDeviceContact u ct -> ttyUser u $ viewContactConnected ct Nothing testView
+  CEvtDeviceItemsRead {} -> []
+  CEvtDeviceChatsChanged u -> ttyUser u ["the chats changed on another device"]
+  CEvtDeviceHolds _ -> []
+  CEvtDeviceTags u tags -> ttyUser u [plain $ "the lists of chats changed on another device: " <> T.unpack (T.intercalate ", " [t | ChatTag {chatTagText = t} <- tags])]
+  CEvtGroupLease u g held ->
+    ttyUser u [ttyGroup' g <> (if held then ": this device has the group now" else ": another device of yours has the group now")]
+  CEvtDeviceProfileCopied u d n sent ->
+    ttyUser u [viewDeviceName d <> ": the profile and " <> sShow n <> " contact(s) " <> (if sent then "sent to the device" else "received from the device")]
   CEvtConnectionsDiff userDiff connDiff -> viewConnDiffSync userDiff connDiff
   CEvtSubscriptionEnd u acEntity ->
     let Connection {connId} = entityConnection acEntity
@@ -991,11 +1026,11 @@ viewItemReaction showReactions chat CIReaction {chatDir, chatItem = CChatItem md
     view from msg
       | showReactions = viewReceivedReaction from msg reactionText ts tz sentAt
       | otherwise = []
-    reactionText = plain $ (if added then "+ " else "- ") <> [emoji]
+    reactionText = plain $ (if added then "+ " else "- ") <> emoji
     emoji = case reaction of
       MREmoji (MREmojiChar c) -> c
-      _ -> '?'
-    sentText = plain $ (if added then "added " else "removed ") <> [emoji]
+      _ -> "?"
+    sentText = plain $ (if added then "added " else "removed ") <> emoji
 
 viewItemReactions :: ChatItem c d -> [StyledString]
 viewItemReactions ChatItem {reactions} = ["      " <> viewReactions reactions | not (null reactions)]
@@ -1003,7 +1038,7 @@ viewItemReactions ChatItem {reactions} = ["      " <> viewReactions reactions | 
     viewReactions = mconcat . intersperse " " . map viewReaction
     viewReaction CIReactionCount {reaction = MRUnknown {}} = "?"
     viewReaction CIReactionCount {reaction = MREmoji (MREmojiChar emoji), userReacted, totalReacted} =
-      plain [emoji, ' '] <> (if userReacted then styled Italic else plain) (show totalReacted)
+      plain (emoji <> " ") <> (if userReacted then styled Italic else plain) (show totalReacted)
 
 viewTestInfo :: Bool -> ChatItem c d -> [StyledString]
 viewTestInfo testView ChatItem {content} = maybe [] (viewMsgTestInfo testView) $ ciMsgContent content
@@ -1069,6 +1104,29 @@ viewInvalidConnReq =
     "Please ask your contact to check " <> highlight' "/version" <> " and update if needed.",
     plain updateStr
   ]
+
+viewDeviceName :: Device -> StyledString
+viewDeviceName Device {deviceId, deviceName} = plain $ "device " <> tshow deviceId <> (if T.null deviceName then "" else " (" <> deviceName <> ")")
+
+deviceConfirmHint :: Device -> StyledString
+deviceConfirmHint Device {deviceStatus} = if deviceStatus == DSActive then "" else ", confirm it on the other device too"
+
+viewMainDevice :: Maybe Int64 -> StyledString
+viewMainDevice = \case
+  Nothing -> "this device is the main device of the profile"
+  Just dId
+    | dId > 0 -> plain $ "device " <> show dId <> " is the main device of the profile"
+    | otherwise -> "another device is the main device of the profile"
+
+viewDevice :: Device -> StyledString
+viewDevice d@Device {deviceStatus, localVerified, peerVerified} = viewDeviceName d <> ": " <> plain (textEncode deviceStatus <> verified)
+  where
+    verified :: Text
+    verified
+      | deviceStatus /= DSConnected = ""
+      | localVerified = ", confirmed on this device"
+      | peerVerified = ", confirmed on the other device"
+      | otherwise = ", not confirmed"
 
 viewConnReqInvitation :: Bool -> CreatedLinkInvitation -> [StyledString]
 viewConnReqInvitation showFullLinks (CCLink cReq shortLink) =
@@ -2143,7 +2201,7 @@ viewGroupUpdated
         | null prefs = []
         | otherwise = bold' "updated group preferences:" : prefs
         where
-          prefs = mapMaybe viewPref ((if useRelays' g' then channelGroupFeatures else regularGroupFeatures) <> [AGF SGFMsgPriority])
+          prefs = mapMaybe viewPref ((if useRelays' g' then channelGroupFeatures else regularGroupFeatures) <> [AGF SGFMsgPriority] <> [AGF SGFAnyEmojiReactions | not (useRelays' g')])
           viewPref (AGF f)
             | pref gps == pref gps' = Nothing
             | otherwise = Just . plain $ groupPreferenceText (pref gps')
@@ -2175,7 +2233,7 @@ viewGroupProfile g@GroupInfo {groupProfile = GroupProfile {shortDescr, descripti
     <> maybe [] (const ["has profile image"]) image
     <> maybe [] ((bold' "welcome message:" :) . map plain . T.lines) description
     <> viewChatLayout chatLayout
-    <> (bold' "group preferences:" : map viewPref ((if useRelays' g then channelGroupFeatures else regularGroupFeatures) <> [AGF SGFMsgPriority]))
+    <> (bold' "group preferences:" : map viewPref ((if useRelays' g then channelGroupFeatures else regularGroupFeatures) <> [AGF SGFMsgPriority] <> [AGF SGFAnyEmojiReactions | not (useRelays' g)]))
   where
     viewPref (AGF f) = plain $ groupPreferenceText (pref gps)
       where

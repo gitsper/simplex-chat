@@ -1,4 +1,3 @@
-{-# LANGUAGE ApplicativeDo #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NamedFieldPuns #-}
 
@@ -6,7 +5,6 @@ module Simplex.Chat.Options.Postgres where
 
 import qualified Data.ByteString.Char8 as B
 import Foreign.C.String
-import Options.Applicative
 import Numeric.Natural (Natural)
 import Simplex.Messaging.Agent.Store.Interface (DBOpts (..))
 
@@ -16,44 +14,6 @@ data ChatDbOpts = ChatDbOpts
     dbPoolSize :: Natural,
     dbCreateSchema :: Bool
   }
-
-chatDbOptsP :: FilePath -> String -> Parser ChatDbOpts
-chatDbOptsP _appDir defaultDbName = do
-  dbConnstr <-
-    strOption
-      ( long "database"
-          <> short 'd'
-          <> metavar "DB_CONN"
-          <> help "Database connection string"
-          <> value ("postgresql://simplex@/" <> defaultDbName)
-          <> showDefault
-      )
-  dbSchemaPrefix <-
-    strOption
-      ( long "schema-prefix"
-          <> metavar "DB_SCHEMA_PREFIX"
-          <> help "Database schema prefix"
-          <> value "simplex_v1"
-          <> showDefault
-      )
-  dbPoolSize <-
-    option
-      auto
-      ( long "pool-size"
-          <> metavar "DB_POOL_SIZE"
-          <> help "Database connection pool size"
-          <> value 1
-          <> showDefault
-      )
-  dbCreateSchema <-
-    switch
-      ( long "create-schema"
-          <> help "Create database schema when it does not exist"
-      )
-  pure ChatDbOpts {dbConnstr, dbSchemaPrefix, dbPoolSize, dbCreateSchema}
-
-migrationBackupPathP :: Parser (Maybe FilePath)
-migrationBackupPathP = pure Nothing
 
 dbString :: ChatDbOpts -> String
 dbString ChatDbOpts {dbConnstr} = dbConnstr

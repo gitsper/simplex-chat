@@ -108,10 +108,30 @@ object NtfManager {
       else -> base64ToBitmap(image)
     }
 
-    displayNotificationViaLib(user.userId, chatId, title, content, prepareIconPath(largeIcon), actions.map { it.first.name to it.second }) {
+    displayNotificationViaLib(user.userId, chatId, title, content, prepareIconPath(largeIcon), allowedActions(actions).map { it.first.name to it.second }) {
       ntfManager.openChatAction(user.userId, chatId)
     }
   }
+
+  // Accept on a contact request is offered only when contactRequestActions() allows it (not under SimpleX Lock), and checked again when clicked,
+  // as SimpleX Lock may have been turned on after the notification was shown. The notification keeps the contact request's icon.
+  internal fun allowedActions(actions: List<Pair<NotificationAction, () -> Unit>>): List<Pair<NotificationAction, () -> Unit>> =
+    actions.mapNotNull { (action, onAction) ->
+      when {
+        action != NotificationAction.ACCEPT_CONTACT_REQUEST -> action to onAction
+        action !in ntfManager.contactRequestActions() -> null
+        else -> {
+          val acceptIfAllowed: () -> Unit = {
+            if (action in ntfManager.contactRequestActions()) {
+              onAction()
+            } else {
+              Log.d(TAG, "Contact request not accepted from notification: SimpleX Lock is on")
+            }
+          }
+          action to acceptIfAllowed
+        }
+      }
+    }
 
   private fun displayNotificationViaLib(
     userId: Long,

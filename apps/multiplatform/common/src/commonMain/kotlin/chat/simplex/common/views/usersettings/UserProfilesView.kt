@@ -345,6 +345,8 @@ private fun removeUser(m: ChatModel, user: User, users: List<User>, delSMPQueues
 
 private suspend fun doRemoveUser(m: ChatModel, user: User, users: List<User>, delSMPQueues: Boolean, viewPwd: String?) {
   try {
+    // experimental (simplex-protocol E9): the chats of a profile that other devices have go to another device first
+    if (user.activeUser && DeviceState.activeDevices.value > 0) showToast("Handing the chats of this profile over to your other device…")
     when {
       user.activeUser -> {
         removeWallpaperFilesFromAllChats(user)
@@ -371,7 +373,9 @@ private suspend fun doRemoveUser(m: ChatModel, user: User, users: List<User>, de
     m.removeUser(user)
     ntfManager.cancelNotificationsForUser(user.userId)
   } catch (e: Exception) {
-    AlertManager.shared.showAlertMsg(generalGetString(MR.strings.error_deleting_user), e.stackTraceToString())
+    val notDeleted = DeviceState.profileNotDeletedText(e.message ?: "")
+    if (notDeleted != null) AlertManager.shared.showAlertMsg("The profile was not deleted", notDeleted)
+    else AlertManager.shared.showAlertMsg(generalGetString(MR.strings.error_deleting_user), e.stackTraceToString())
   }
 }
 

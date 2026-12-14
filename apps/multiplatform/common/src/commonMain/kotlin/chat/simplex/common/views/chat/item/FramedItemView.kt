@@ -61,6 +61,7 @@ fun FramedItemView(
   val thumbnailInset = if (layout == ChatLayoutMode.Terminal) Modifier.padding(end = CHAT_ITEM_TEXT_PADDING) else Modifier
   val thumbnailClip = if (layout == ChatLayoutMode.Terminal) Modifier.clipChatItem(ci, revealed = true) else Modifier
   val quoteBaseStyle = MaterialTheme.typography.body1
+  val album = albumOf(ci)
 
   fun membership(): GroupMember? {
     return if (chatInfo is ChatInfo.Group) chatInfo.groupInfo.membership else null
@@ -418,7 +419,11 @@ fun FramedItemView(
                 is MsgContent.MCImage -> {
                   val provider = imageProvider ?: return@PriorityLayout
                   Box(Modifier.layoutId(CHAT_IMAGE_LAYOUT_ID).then(mediaModifier)) {
-                    CIImageView(image = mc.image, file = ci.file, provider, showMenu, false, receiveFile)
+                    if (album != null) {
+                      CIAlbumView(album, receiveFile)
+                    } else {
+                      CIImageView(image = mc.image, file = ci.file, provider, showMenu, false, receiveFile)
+                    }
                   }
                   if (mc.text == "" && !ci.meta.isLive) {
                     if (layout != ChatLayoutMode.Terminal) metaColor = Color.White
@@ -429,7 +434,11 @@ fun FramedItemView(
                 is MsgContent.MCVideo -> {
                   val provider = imageProvider ?: return@PriorityLayout
                   Box(Modifier.layoutId(CHAT_IMAGE_LAYOUT_ID).then(mediaModifier)) {
-                    CIVideoView(image = mc.image, mc.duration, file = ci.file, provider, showMenu, smallView = false, receiveFile = receiveFile)
+                    if (album != null) {
+                      CIAlbumView(album, receiveFile)
+                    } else {
+                      CIVideoView(image = mc.image, mc.duration, file = ci.file, provider, showMenu, smallView = false, receiveFile = receiveFile)
+                    }
                   }
                   if (mc.text == "" && !ci.meta.isLive) {
                     if (layout != ChatLayoutMode.Terminal) metaColor = Color.White
