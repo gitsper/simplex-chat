@@ -3,6 +3,8 @@ module ChatTests where
 import ChatTests.ChatList
 import ChatTests.ChatRelays
 import ChatTests.DBUtils
+import ChatTests.Devices
+import ChatTests.DeviceStress
 import ChatTests.Direct
 import ChatTests.Files
 import ChatTests.Forward
@@ -14,6 +16,8 @@ import Test.Hspec hiding (it)
 chatTests :: SpecWith TestParams
 chatTests = do
   describe "direct tests" chatDirectTests
+  describe "device tests" chatDeviceTests
+  describe "device stress tests" chatDeviceStressTests
   describe "forward tests" chatForwardTests
   describe "group tests" chatGroupTests
   describe "chat relay tests" chatRelayTests

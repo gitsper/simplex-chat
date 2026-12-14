@@ -4,14 +4,19 @@ import chat.simplex.common.AppLock
 import chat.simplex.common.model.*
 import chat.simplex.common.views.call.RcvCallInvitation
 import chat.simplex.common.views.chatlist.acceptContactRequest
+import chat.simplex.common.views.chatlist.markChatRead
 import chat.simplex.common.views.chatlist.openChat
 import chat.simplex.common.views.helpers.*
 import chat.simplex.common.views.onboarding.OnboardingStage
 import chat.simplex.res.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 enum class NotificationAction {
-  ACCEPT_CONTACT_REQUEST
+  ACCEPT_CONTACT_REQUEST,
+  REPLY,
+  MARK_READ
 }
 
 // Spec: spec/services/notifications.md#ntfManager
@@ -45,7 +50,68 @@ abstract class NtfManager {
               chatModel.chatId.value != cInfo.id ||
               chatModel.remoteHostId() != rhId)
     ) {
-      displayNotification(user = user, chatId = cInfo.id, displayName = cInfo.displayName, msgText = hideSecrets(cItem, cInfo.isChannel))
+      displayMessageNotification(user, cInfo.id, cInfo.displayName, hideSecrets(cItem, cInfo.isChannel), chatActions(rhId, user.userId, cInfo))
+    }
+  }
+
+  // No actions under SimpleX Lock; no reply when the notification hides the message.
+  // Actions are only offered for the main scope of chats of the active user, so the core API and the model of that user can be used.
+  fun chatActions(rhId: Long?, userId: Long, cInfo: ChatInfo): List<NotificationAction> {
+    if (
+      rhId != null ||
+      userId != chatModel.currentUser.value?.userId ||
+      chatModel.controller.appPrefs.performLA.get() ||
+      (cInfo !is ChatInfo.Direct && cInfo !is ChatInfo.Group) ||
+      cInfo.groupChatScope() != null
+    ) return emptyList()
+    val canReply = chatModel.controller.appPrefs.notificationPreviewMode.get() == NotificationPreviewMode.MESSAGE.name &&
+        cInfo.sndReady && cInfo.userCantSendReason() == null
+    return if (canReply) listOf(NotificationAction.REPLY, NotificationAction.MARK_READ) else listOf(NotificationAction.MARK_READ)
+  }
+
+  // No Accept on a contact request notification under SimpleX Lock, as it would accept the request without authentication (Android and desktop).
+  fun contactRequestActions(): List<NotificationAction> =
+    if (chatModel.controller.appPrefs.performLA.get()) emptyList() else listOf(NotificationAction.ACCEPT_CONTACT_REQUEST)
+
+  // After a reply the chat is marked read and its notification removed, as by markReadAction; onResult updates the notification when the reply was not sent
+  fun replyAction(userId: Long, chatId: ChatId, text: String, onResult: (sent: Boolean, chatActions: List<NotificationAction>) -> Unit) {
+    withLongRunningApi {
+      awaitChatStartedIfNeeded(chatModel)
+      val cInfo = if (chatModel.chatRunning.value == true) chatModel.getChat(chatId)?.chatInfo else null
+      val actions = if (cInfo != null) chatActions(null, userId, cInfo) else emptyList()
+      var sent = false
+      if (cInfo != null && NotificationAction.REPLY in actions && text.isNotBlank()) {
+        val chatItems = chatModel.controller.apiSendMessages(
+          rh = null,
+          type = cInfo.chatType,
+          id = cInfo.apiId,
+          scope = null,
+          sendAsGroup = cInfo.sendAsGroup,
+          composedMessages = listOf(ComposedMessage(null, null, MsgContent.MCText(text), emptyMap()))
+        )
+        chatItems?.forEach { aChatItem ->
+          withContext(Dispatchers.Main) {
+            chatModel.addSentChatItem(chatModel.chatsContext, null, aChatItem.chatInfo, aChatItem.chatItem)
+          }
+        }
+        sent = !chatItems.isNullOrEmpty()
+        if (sent) {
+          chatModel.getChat(chatId)?.let { markChatRead(it) }
+          cancelNotificationsForChat(chatId)
+        }
+      }
+      onResult(sent, actions)
+    }
+  }
+
+  fun markReadAction(userId: Long, chatId: ChatId) {
+    withLongRunningApi {
+      awaitChatStartedIfNeeded(chatModel)
+      val chat = if (chatModel.chatRunning.value == true) chatModel.getChat(chatId) else null
+      if (chat != null && NotificationAction.MARK_READ in chatActions(null, userId, chat.chatInfo)) {
+        markChatRead(chat)
+        cancelNotificationsForChat(chatId)
+      }
     }
   }
 
@@ -112,6 +178,9 @@ abstract class NtfManager {
   abstract fun cancelNotificationsForChat(chatId: String)
   abstract fun cancelNotificationsForUser(userId: Long)
   abstract fun displayNotification(user: UserLike, chatId: String, displayName: String, msgText: String, image: String? = null, actions: List<Pair<NotificationAction, () -> Unit>> = emptyList())
+  // Android only: message notifications with reply and mark read actions
+  open fun displayMessageNotification(user: UserLike, chatId: String, displayName: String, msgText: String, chatActions: List<NotificationAction>) =
+    displayNotification(user = user, chatId = chatId, displayName = displayName, msgText = msgText)
   abstract fun cancelCallNotification()
   abstract fun cancelAllNotifications()
   abstract fun showMessage(title: String, text: String)

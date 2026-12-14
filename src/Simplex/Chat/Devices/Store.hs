@@ -1,0 +1,670 @@
+{-# LANGUAGE CPP #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE NamedFieldPuns #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TupleSections #-}
+
+-- | The table of the other devices of the user.
+--
+-- It lives in the chat database but has its own list of migrations, recorded in its own table: the main list is
+-- compared with the database by position, so a migration added to it here would fail on a database where a later
+-- upstream migration was applied first, and the other way round. The table has no foreign keys to the main schema.
+-- There is no such table in a PostgreSQL chat database yet: there the devices are not supported.
+module Simplex.Chat.Devices.Store
+  ( devicesSupported,
+#if !defined(dbPostgres)
+    deviceMigrations,
+    migrateDeviceSchema,
+#endif
+    createDevice,
+    setDeviceIntroduced,
+    getOwnDeviceUid,
+    setDeviceUid,
+    getDeviceUid,
+    getDeviceByUid,
+    getDeviceIntroduced,
+    createDeviceContact,
+    getActiveUserDevices,
+    getDeviceMode,
+    setDeviceMode,
+    getConnHeld,
+    createPendingSend,
+    keepPendingChange,
+    takePendingChanges,
+    addDeviceReaction,
+    setDeviceGroupReaction,
+    createDeviceAction,
+    getMainDevice,
+    setMainDevice,
+    getUserConnsHeld,
+    getChatsElsewhere,
+    getChatsWaiting,
+    countUserChats,
+    getPendingSendContactIds,
+    getDeviceActions,
+    deleteDeviceAction,
+    getItemSharedMsgIds,
+    getActionTime,
+    setActionTime,
+    getNoteRefs,
+    getNoteIds,
+    getChatItemIdsUpTo,
+    chatHasItemsAfter,
+    getItemIdsBySharedMsgIds,
+    getContactIdByConn,
+    setContactConnVerified,
+    setUserMembershipDeleted,
+    removeDeviceReaction,
+    getPendingSends,
+    deletePendingSend,
+    getReadTime,
+    getUserConnsNotHeld,
+    deleteDevice,
+    getUnreadItemIds,
+    createDeviceFile,
+    getDeviceFile,
+    getDeviceFileItem,
+    deleteDeviceFile,
+    itemHasFile,
+    setFileItem,
+    acceptDeviceFile,
+    setDeviceSndFile,
+    setConnHeld,
+    groupHeldElsewhere,
+    setItemQuote,
+    setItemTimed,
+    noteExists,
+    getGroupConnsNotHeld,
+    getDevice,
+    getDevices,
+    deleteUserDevices,
+    getDeviceUser,
+    getUserDevice,
+    updateDeviceStatus,
+    setDeviceName,
+    setDeviceLocalVerified,
+    setDevicePeerVerified,
+  )
+where
+
+import Control.Monad.Except (ExceptT (..), runExceptT)
+import Control.Monad.IO.Class (liftIO)
+import Data.List (sortOn)
+import Data.Int (Int64)
+import Data.Text (Text)
+import Data.Time.Clock (UTCTime, addUTCTime, getCurrentTime)
+import Simplex.Chat.Devices.Types
+import Simplex.Chat.Store.Profiles (getUser)
+import Control.Monad (forM, forM_, join, when)
+import Simplex.Chat.Store.Direct (createDirectContact, getContact, updateContactUserPreferences)
+import Simplex.Chat.Store.Shared (StoreError (..), createConnection_, createIncognitoProfile_, insertedRowId)
+import Simplex.Chat.Protocol (MsgReaction)
+import Simplex.Chat.Types (MemberId, AgentConnId (..), ConnStatus (..), ConnType (..), Connection (..), Contact (..), SharedMsgId, StoreCxt, User (..))
+import Simplex.Messaging.Protocol (SubscriptionMode (..))
+import Simplex.Messaging.Agent.Protocol (UserId)
+import Simplex.Messaging.Agent.Store.AgentStore (firstRow, maybeFirstRow)
+import Simplex.Messaging.Agent.Store.DB (BoolInt (..))
+import qualified Simplex.Messaging.Agent.Store.DB as DB
+#if defined(dbPostgres)
+import Database.PostgreSQL.Simple (Only (..), Query)
+#else
+import Control.Exception (onException)
+import Data.Functor (($>))
+import qualified Data.Text as T
+import Database.SQLite.Simple (Only (..), Query)
+import Simplex.Messaging.Agent.Store.Shared (Migration (..), MigrationConfig (..), MigrationError)
+import Simplex.Messaging.Agent.Store.SQLite (closeDBStore, migrateDBSchema)
+import Simplex.Messaging.Agent.Store.SQLite.Common (DBOpts (..), DBStore)
+#endif
+
+devicesSupported :: Bool
+#if defined(dbPostgres)
+devicesSupported = False
+#else
+devicesSupported = True
+
+-- | The list of device migrations in ascending order by name, as the migrations of the chat are: the database
+-- gives the migrations it has in the order of their names, and a different order is an error that stops the app
+-- (three migrations of one day were not in this order: the app stopped at its second start, 2026-12-16).
+-- A new migration gets a name that is after all the names here.
+deviceMigrations :: [Migration]
+deviceMigrations = sortOn (\Migration {name} -> name) deviceMigrations_
+
+deviceMigrations_ :: [Migration]
+deviceMigrations_ =
+  [ Migration {name = "d20261215_devices", up = d20261215_devices, down = Just down_d20261215_devices},
+    Migration {name = "d20261216_device_pending_sends", up = d20261216_device_pending_sends, down = Just "DROP TABLE device_pending_sends;"},
+    Migration {name = "d20261217_device_files", up = d20261217_device_files, down = Just "DROP TABLE device_files;"},
+    -- the whole message that waits (with its file and the message it answers), as the command to send it has it
+    -- what the user did on another device with a conversation of a profile that is not active here: it is done
+    -- when the profile becomes active
+    Migration {name = "d20261217_device_actions", up = "CREATE TABLE device_actions(device_action_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE, action TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now')));\nCREATE INDEX idx_device_actions_user_id ON device_actions(user_id);", down = Just "DROP INDEX idx_device_actions_user_id;\nDROP TABLE device_actions;"},
+    -- the main device of the profile: NULL is this device, a device_id is a device of this profile, -1 is a
+    -- device that this device is not connected to. The name is after all the names above (see deviceMigrations).
+    Migration {name = "d20261218_device_main", up = "ALTER TABLE device_profiles ADD COLUMN main_device_id INTEGER;", down = Just "ALTER TABLE device_profiles DROP COLUMN main_device_id;"},
+    -- When the user last did an action of a kind with a conversation (or with the profile, the key is empty),
+    -- on any device: of two actions of one kind the later one stays, on all devices. For "clear" it is the time
+    -- up to which the messages of the conversation are removed.
+    Migration {name = "d20261219_device_action_times", up = "CREATE TABLE device_action_times(user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE, chat_key TEXT NOT NULL, kind TEXT NOT NULL, action_ts TEXT NOT NULL, PRIMARY KEY (user_id, chat_key, kind));", down = Just "DROP TABLE device_action_times;"},
+    -- The device was made known by another device of the profile (see DeviceIntro): no code, no copy of the profile.
+    Migration {name = "d20261220_device_introduced", up = "ALTER TABLE devices ADD COLUMN introduced INTEGER NOT NULL DEFAULT 0;", down = Just "ALTER TABLE devices DROP COLUMN introduced;"},
+    -- device_uid: see DeviceInfo. In device_profiles it is the uid of this device in the profile.
+    Migration {name = "d20261221_device_uid", up = "ALTER TABLE devices ADD COLUMN device_uid TEXT; ALTER TABLE device_profiles ADD COLUMN device_uid TEXT;", down = Just "ALTER TABLE devices DROP COLUMN device_uid; ALTER TABLE device_profiles DROP COLUMN device_uid;"},
+    -- Changes of messages (reactions, edits, deletions, receipts) that came from a device before the message
+    -- itself: the message and its change can come from two devices, in any order. See keepPendingChange.
+    Migration {name = "d20261222_device_pending_changes", up = "CREATE TABLE device_pending_changes(pending_change_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE, shared_msg_id BLOB NOT NULL, change TEXT NOT NULL, created_at TEXT NOT NULL);\nCREATE INDEX idx_device_pending_changes_msg ON device_pending_changes(user_id, shared_msg_id);", down = Just "DROP INDEX idx_device_pending_changes_msg;\nDROP TABLE device_pending_changes;"},
+    Migration {name = "d20261217_device_pending_composed", up = "ALTER TABLE device_pending_sends ADD COLUMN composed_msg TEXT;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN composed_msg;"}
+  ]
+
+-- The files that another device of the user gave for the messages of a conversation: file_id is the file
+-- that this device downloads for the item. The row is removed when the download ends.
+d20261217_device_files :: Text
+d20261217_device_files =
+  T.unlines
+    [ "CREATE TABLE device_files(",
+      "  chat_item_id INTEGER PRIMARY KEY,",
+      "  user_id INTEGER NOT NULL,",
+      "  file_id INTEGER NOT NULL,",
+      "  created_at TEXT NOT NULL DEFAULT(datetime('now'))",
+      ");",
+      "CREATE INDEX idx_device_files_file ON device_files(user_id, file_id);"
+    ]
+
+-- The messages that the user sent while another device had the conversation and did not give it.
+-- chat_item_id is the item that shows the message until it is sent.
+d20261216_device_pending_sends :: Text
+d20261216_device_pending_sends =
+  T.unlines
+    [ "CREATE TABLE device_pending_sends(",
+      "  pending_id INTEGER PRIMARY KEY AUTOINCREMENT,",
+      "  user_id INTEGER NOT NULL,",
+      "  contact_id INTEGER NOT NULL,",
+      "  chat_item_id INTEGER NOT NULL,",
+      "  msg_text TEXT NOT NULL,",
+      "  created_at TEXT NOT NULL DEFAULT(datetime('now'))",
+      ");",
+      "CREATE INDEX idx_device_pending_sends_contact ON device_pending_sends(user_id, contact_id);"
+    ]
+
+d20261215_devices :: Text
+d20261215_devices =
+  T.unlines
+    [ "CREATE TABLE devices(",
+      "  device_id INTEGER PRIMARY KEY AUTOINCREMENT,",
+      "  user_id INTEGER NOT NULL,",
+      "  agent_conn_id BLOB NOT NULL UNIQUE,",
+      "  device_name TEXT NOT NULL DEFAULT '',",
+      "  device_status TEXT NOT NULL,",
+      "  local_verified INTEGER NOT NULL DEFAULT 0,",
+      "  peer_verified INTEGER NOT NULL DEFAULT 0,",
+      "  initiator INTEGER NOT NULL DEFAULT 0,",
+      "  created_at TEXT NOT NULL,",
+      "  updated_at TEXT NOT NULL",
+      ") STRICT;",
+      "CREATE INDEX idx_devices_user_id ON devices(user_id);",
+      -- the profiles of the user that can have other devices
+      "CREATE TABLE device_profiles(",
+      "  user_id INTEGER PRIMARY KEY,",
+      "  enabled INTEGER NOT NULL",
+      ") STRICT;",
+      -- the connections that another device of the user has; a connection without a row is on this device
+      "CREATE TABLE device_leases(",
+      "  agent_conn_id BLOB PRIMARY KEY,",
+      "  held INTEGER NOT NULL",
+      ") STRICT;"
+    ]
+
+down_d20261215_devices :: Text
+down_d20261215_devices =
+  T.unlines
+    [ "DROP TABLE device_leases;",
+      "DROP TABLE device_profiles;",
+      "DROP INDEX idx_devices_user_id;",
+      "DROP TABLE devices;"
+    ]
+
+-- | Runs the device migrations on a store that has the main schema. Closes the store on error.
+-- No backup and no vacuum here: both belong to the main list.
+migrateDeviceSchema :: DBOpts -> MigrationConfig -> DBStore -> IO (Either MigrationError DBStore)
+migrateDeviceSchema opts MigrationConfig {confirm} st = do
+  r <- migrateDBSchema st opts {vacuum = False} (Just "device_migrations") deviceMigrations (MigrationConfig confirm Nothing) `onException` closeDBStore st
+  case r of
+    Right () -> pure $ Right st
+    Left e -> closeDBStore st $> Left e
+#endif
+
+type DeviceRow = (Int64, AgentConnId, Text, DeviceStatus, BoolInt, BoolInt, BoolInt, UTCTime)
+
+toDevice :: DeviceRow -> Device
+toDevice (dId, acId, dName, status, BI lv, BI pv, BI ini, ts) =
+  Device {deviceId = dId, agentConnId = acId, deviceName = dName, deviceStatus = status, localVerified = lv, peerVerified = pv, initiator = ini, createdAt = ts}
+
+deviceQuery :: Query
+deviceQuery = "SELECT device_id, agent_conn_id, device_name, device_status, local_verified, peer_verified, initiator, created_at FROM devices"
+
+createDevice :: DB.Connection -> User -> AgentConnId -> DeviceStatus -> IO Device
+createDevice db User {userId} acId status = do
+  ts <- getCurrentTime
+  DB.execute
+    db
+    "INSERT INTO devices (user_id, agent_conn_id, device_status, initiator, created_at, updated_at) VALUES (?,?,?,?,?,?)"
+    (userId, acId, status, BI ini, ts, ts)
+  dId <- insertedRowId db
+  pure $ toDevice (dId, acId, "", status, BI False, BI False, BI ini, ts)
+  where
+    -- the device that makes the invitation has the profile
+    ini = status == DSInvited
+
+getDevice :: DB.Connection -> User -> Int64 -> ExceptT StoreError IO Device
+getDevice db User {userId} dId =
+  ExceptT . firstRow toDevice (SEInternalError $ "device " <> show dId <> " not found") $
+    DB.query db (deviceQuery <> " WHERE user_id = ? AND device_id = ?") (userId, dId)
+
+-- | The devices of this profile. The devices are per profile: a profile does not show or use the devices
+-- of another profile of the app.
+getDevices :: DB.Connection -> User -> IO [Device]
+getDevices db User {userId} = map toDevice <$> DB.query db (deviceQuery <> " WHERE user_id = ? ORDER BY device_id") (Only userId)
+
+-- | Removes the device records of a profile that is deleted (the tables have no foreign keys to users).
+deleteUserDevices :: DB.Connection -> User -> IO ()
+deleteUserDevices db User {userId} = do
+  DB.execute db "DELETE FROM device_leases WHERE agent_conn_id IN (SELECT agent_conn_id FROM connections WHERE user_id = ?)" (Only userId)
+  DB.execute db "DELETE FROM device_pending_sends WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_profiles WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM devices WHERE user_id = ?" (Only userId)
+
+-- | The device and the profile that it belongs to.
+getDeviceUser :: DB.Connection -> Int64 -> ExceptT StoreError IO (User, Device)
+getDeviceUser db dId = do
+  uId <- ExceptT . firstRow fromOnly (SEInternalError $ "device " <> show dId <> " not found") $
+    DB.query db "SELECT user_id FROM devices WHERE device_id = ?" (Only dId)
+  user <- getUser db uId
+  (user,) <$> getDevice db user dId
+
+-- | The device and its user for the connection of the agent, when it is a connection to a device.
+getUserDevice :: DB.Connection -> AgentConnId -> IO (Maybe (User, Device))
+#if defined(dbPostgres)
+getUserDevice _ _ = pure Nothing
+#else
+getUserDevice db acId =
+  maybeFirstRow id (DB.query db "SELECT user_id, device_id, device_name, device_status, local_verified, peer_verified, initiator, created_at FROM devices WHERE agent_conn_id = ?" (Only acId)) >>= \case
+    Just row -> userDevice row
+    Nothing -> pure Nothing
+  where
+    userDevice :: (UserId, Int64, Text, DeviceStatus, BoolInt, BoolInt, BoolInt, UTCTime) -> IO (Maybe (User, Device))
+    userDevice (uId, dId, dName, status, lv, pv, ini, ts) =
+      either (const Nothing) (Just . (,toDevice (dId, acId, dName, status, lv, pv, ini, ts))) <$> runExceptT (getUser db uId)
+#endif
+
+-- | Creates the contact that another device of the user sent, unless there is one for this connection.
+-- The connection is ready for the chat; the agent gets it from the device that holds it.
+createDeviceContact :: DB.Connection -> StoreCxt -> User -> DeviceContact -> ExceptT StoreError IO (Maybe Contact)
+createDeviceContact db cxt user@User {userId} DeviceContact {contactConnId = AgentConnId acId, contactProfile, contactAlias, chatVersion, peerVRange, contactPQSupport, contactUserPrefs, contactShown, contactChatDeleted, contactIncognito} = do
+  existing <- liftIO $ DB.query db "SELECT contact_id FROM connections WHERE agent_conn_id = ?" (Only (AgentConnId acId)) :: ExceptT StoreError IO [Only (Maybe Int64)]
+  case existing of
+    -- the contact that this device has gets what the user set for it on the other device
+    Only (Just ctId) : _ -> do
+      ct <- getContact db cxt user ctId
+      forM_ contactUserPrefs $ \prefs -> liftIO $ updateContactUserPreferences db user ct prefs
+      pure Nothing
+    _ : _ -> pure Nothing
+    [] -> do
+      ts <- liftIO getCurrentTime
+      incognitoId <- liftIO $ forM contactIncognito $ createIncognitoProfile_ db userId ts
+      conn <- liftIO $ createConnection_ db userId ConnContact Nothing acId ConnReady chatVersion peerVRange Nothing Nothing incognitoId 0 ts SMSubscribe contactPQSupport
+      liftIO $ setConnHeld db (AgentConnId acId) False
+      ct@Contact {contactId} <- createDirectContact db cxt user (conn :: Connection) {localAlias = contactAlias} Nothing contactProfile
+      forM_ contactUserPrefs $ liftIO . updateContactUserPreferences db user ct
+      liftIO $ forM_ contactShown $ \shown -> DB.execute db "UPDATE contacts SET contact_used = ? WHERE contact_id = ?" (BI shown, contactId)
+      liftIO $ forM_ contactChatDeleted $ \del -> DB.execute db "UPDATE contacts SET chat_deleted = ? WHERE contact_id = ?" (BI del, contactId)
+      Just <$> getContact db cxt user contactId
+
+-- | The devices of the profile that the user confirmed.
+getActiveUserDevices :: DB.Connection -> User -> IO [Device]
+#if defined(dbPostgres)
+getActiveUserDevices _ _ = pure []
+#else
+getActiveUserDevices db User {userId} =
+  map toDevice <$> DB.query db (deviceQuery <> " WHERE user_id = ? AND device_status = ? ORDER BY device_id") (userId, DSActive)
+#endif
+
+-- | The profile can have other devices: the user turned it on for this profile.
+getDeviceMode :: DB.Connection -> User -> IO Bool
+#if defined(dbPostgres)
+getDeviceMode _ _ = pure False
+#else
+getDeviceMode db User {userId} =
+  maybe False (\(Only (BI enabled)) -> enabled) <$> maybeFirstRow id (DB.query db "SELECT enabled FROM device_profiles WHERE user_id = ?" (Only userId))
+#endif
+
+setDeviceMode :: DB.Connection -> User -> Bool -> IO ()
+setDeviceMode db User {userId} enabled =
+  DB.execute db "INSERT INTO device_profiles (user_id, enabled) VALUES (?,?) ON CONFLICT (user_id) DO UPDATE SET enabled = EXCLUDED.enabled" (userId, BI enabled)
+
+-- | This device has the connection (as the chat knows it from the events of the agent).
+getConnHeld :: DB.Connection -> AgentConnId -> IO Bool
+#if defined(dbPostgres)
+getConnHeld _ _ = pure True
+#else
+getConnHeld db acId =
+  maybe True (\(Only (BI held)) -> held) <$> maybeFirstRow id (DB.query db "SELECT held FROM device_leases WHERE agent_conn_id = ?" (Only acId))
+#endif
+
+-- | The group has a member connection that this device does not have.
+groupHeldElsewhere :: DB.Connection -> Int64 -> IO Bool
+#if defined(dbPostgres)
+groupHeldElsewhere _ _ = pure False
+#else
+groupHeldElsewhere db groupId =
+  fromOnly . head
+    <$> DB.query
+      db
+      "SELECT EXISTS (SELECT 1 FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN group_members m ON m.group_member_id = c.group_member_id WHERE m.group_id = ? AND l.held = 0)"
+      (Only groupId)
+#endif
+
+-- | The private notes of the profile have a note with this text and time.
+noteExists :: DB.Connection -> User -> Text -> UTCTime -> IO Bool
+noteExists db User {userId} text ts =
+  fromOnly . head <$> DB.query db "SELECT EXISTS (SELECT 1 FROM chat_items WHERE user_id = ? AND note_folder_id IS NOT NULL AND item_text = ? AND item_ts = ?)" (userId, text, ts)
+
+-- | Makes the item a disappearing message (for an item that another device of the user gave).
+setItemTimed :: DB.Connection -> Int64 -> Int -> Maybe UTCTime -> IO ()
+setItemTimed db itemId ttl deleteAt =
+  DB.execute db "UPDATE chat_items SET timed_ttl = ?, timed_delete_at = ? WHERE chat_item_id = ?" (ttl, deleteAt, itemId)
+
+-- | Records the message that the item answers (for an item that another device of the user gave).
+setItemQuote :: DB.Connection -> Int64 -> DeviceQuote -> IO ()
+setItemQuote db itemId DeviceQuote {quoteMsgId, quoteSentAt, quoteContent, quoteSent, quoteMemberId} =
+  DB.execute
+    db
+    "UPDATE chat_items SET quoted_shared_msg_id = ?, quoted_sent_at = ?, quoted_content = ?, quoted_sent = ?, quoted_member_id = ? WHERE chat_item_id = ?"
+    (quoteMsgId, quoteSentAt, quoteContent, BI quoteSent, quoteMemberId, itemId)
+
+-- | The member connections of the group that this device does not have.
+getGroupConnsNotHeld :: DB.Connection -> Int64 -> IO [AgentConnId]
+#if defined(dbPostgres)
+getGroupConnsNotHeld _ _ = pure []
+#else
+getGroupConnsNotHeld db groupId =
+  map fromOnly
+    <$> DB.query
+      db
+      "SELECT l.agent_conn_id FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN group_members m ON m.group_member_id = c.group_member_id WHERE m.group_id = ? AND l.held = 0"
+      (Only groupId)
+#endif
+
+setConnHeld :: DB.Connection -> AgentConnId -> Bool -> IO ()
+setConnHeld db acId held =
+  DB.execute db "INSERT INTO device_leases (agent_conn_id, held) VALUES (?,?) ON CONFLICT (agent_conn_id) DO UPDATE SET held = EXCLUDED.held" (acId, BI held)
+
+-- | A reaction that another device of the user gives: there is no message of this device that made it.
+addDeviceReaction :: DB.Connection -> Int64 -> SharedMsgId -> Bool -> MsgReaction -> UTCTime -> IO ()
+addDeviceReaction db contactId sharedMsgId sent reaction ts = do
+  DB.execute db "DELETE FROM chat_item_reactions WHERE contact_id = ? AND shared_msg_id = ? AND reaction_sent = ? AND reaction = ?" (contactId, sharedMsgId, BI sent, reaction)
+  DB.execute db "INSERT INTO chat_item_reactions (contact_id, shared_msg_id, reaction_sent, reaction, reaction_ts) VALUES (?,?,?,?,?)" (contactId, sharedMsgId, BI sent, reaction, ts)
+
+-- | The reaction of the user (sent) or of a member to a message of a group, without the message that made it.
+setDeviceGroupReaction :: DB.Connection -> Int64 -> Int64 -> Maybe MemberId -> SharedMsgId -> Bool -> MsgReaction -> Bool -> UTCTime -> IO ()
+setDeviceGroupReaction db groupId groupMemberId itemMemberId sharedMsgId sent reaction add ts = do
+  DB.execute db "DELETE FROM chat_item_reactions WHERE group_id = ? AND group_member_id = ? AND shared_msg_id = ? AND item_member_id IS NOT DISTINCT FROM ? AND reaction_sent = ? AND reaction = ?" (groupId, groupMemberId, sharedMsgId, itemMemberId, BI sent, reaction)
+  when add $
+    DB.execute db "INSERT INTO chat_item_reactions (group_id, group_member_id, item_member_id, shared_msg_id, reaction_sent, reaction, reaction_ts) VALUES (?,?,?,?,?,?,?)" (groupId, groupMemberId, itemMemberId, sharedMsgId, BI sent, reaction, ts)
+
+removeDeviceReaction :: DB.Connection -> Int64 -> SharedMsgId -> Bool -> MsgReaction -> IO ()
+removeDeviceReaction db contactId sharedMsgId sent reaction =
+  DB.execute db "DELETE FROM chat_item_reactions WHERE contact_id = ? AND shared_msg_id = ? AND reaction_sent = ? AND reaction = ?" (contactId, sharedMsgId, BI sent, reaction)
+
+-- | Keeps a change of a message that this device does not have yet. Changes that waited for a week are removed:
+-- their messages were deleted here, or never came.
+keepPendingChange :: DB.Connection -> User -> SharedMsgId -> Text -> UTCTime -> IO ()
+keepPendingChange db User {userId} sharedMsgId change ts = do
+  DB.execute db "DELETE FROM device_pending_changes WHERE user_id = ? AND created_at < ?" (userId, addUTCTime (-604800) ts)
+  DB.execute db "INSERT INTO device_pending_changes (user_id, shared_msg_id, change, created_at) VALUES (?,?,?,?)" (userId, sharedMsgId, change, ts)
+
+-- | The changes that waited for this message, in the order they came; they do not wait any more.
+takePendingChanges :: DB.Connection -> User -> SharedMsgId -> IO [Text]
+takePendingChanges db User {userId} sharedMsgId = do
+  cs <- map fromOnly <$> DB.query db "SELECT change FROM device_pending_changes WHERE user_id = ? AND shared_msg_id = ? ORDER BY pending_change_id" (userId, sharedMsgId)
+  DB.execute db "DELETE FROM device_pending_changes WHERE user_id = ? AND shared_msg_id = ?" (userId, sharedMsgId)
+  pure cs
+
+createPendingSend :: DB.Connection -> User -> Int64 -> Int64 -> Text -> Text -> IO ()
+createPendingSend db User {userId} contactId itemId msgText composedMsg =
+  DB.execute db "INSERT INTO device_pending_sends (user_id, contact_id, chat_item_id, msg_text, composed_msg) VALUES (?,?,?,?,?)" (userId, contactId, itemId, msgText, composedMsg)
+
+-- | (pending id, chat item id, text, the whole message), in the order of sending.
+-- A message that waited since a version that kept only the text has no whole message.
+getPendingSends :: DB.Connection -> User -> Int64 -> IO [(Int64, Int64, Text, Maybe Text)]
+getPendingSends db User {userId} contactId =
+  DB.query db "SELECT pending_id, chat_item_id, msg_text, composed_msg FROM device_pending_sends WHERE user_id = ? AND contact_id = ? ORDER BY pending_id" (userId, contactId)
+
+-- | The connections of the profile that another device of the user has.
+-- | The contacts of the profile with messages that wait for their conversations.
+getPendingSendContactIds :: DB.Connection -> User -> IO [Int64]
+getPendingSendContactIds db User {userId} = map fromOnly <$> DB.query db "SELECT DISTINCT contact_id FROM device_pending_sends WHERE user_id = ?" (Only userId)
+
+createDeviceAction :: DB.Connection -> User -> Text -> IO ()
+createDeviceAction db User {userId} action = DB.execute db "INSERT INTO device_actions (user_id, action) VALUES (?,?)" (userId, action)
+
+getDeviceActions :: DB.Connection -> User -> IO [(Int64, Text)]
+getDeviceActions db User {userId} = DB.query db "SELECT device_action_id, action FROM device_actions WHERE user_id = ? ORDER BY device_action_id" (Only userId)
+
+deleteDeviceAction :: DB.Connection -> Int64 -> IO ()
+deleteDeviceAction db actionId = DB.execute db "DELETE FROM device_actions WHERE device_action_id = ?" (Only actionId)
+
+getActionTime :: DB.Connection -> User -> Text -> Text -> IO (Maybe UTCTime)
+getActionTime db User {userId} chatKey kind =
+  maybeFirstRow fromOnly $ DB.query db "SELECT action_ts FROM device_action_times WHERE user_id = ? AND chat_key = ? AND kind = ?" (userId, chatKey, kind)
+
+-- | Records the time unless a later one is recorded.
+setActionTime :: DB.Connection -> User -> Text -> Text -> UTCTime -> IO ()
+setActionTime db user@User {userId} chatKey kind ts =
+  getActionTime db user chatKey kind >>= \case
+    Just ts' | ts' >= ts -> pure ()
+    _ -> DB.execute db "INSERT INTO device_action_times (user_id, chat_key, kind, action_ts) VALUES (?,?,?,?) ON CONFLICT (user_id, chat_key, kind) DO UPDATE SET action_ts = EXCLUDED.action_ts" (userId, chatKey, kind, ts)
+
+-- | The time and the text of private notes: the devices know a note by them.
+getNoteRefs :: DB.Connection -> User -> [Int64] -> IO [(UTCTime, Text)]
+getNoteRefs db User {userId} itemIds =
+  concat <$> mapM (\itemId -> DB.query db "SELECT item_ts, item_text FROM chat_items WHERE user_id = ? AND chat_item_id = ? AND note_folder_id IS NOT NULL" (userId, itemId)) itemIds
+
+getNoteIds :: DB.Connection -> User -> [(UTCTime, Text)] -> IO [Int64]
+getNoteIds db User {userId} refs =
+  fmap concat . forM refs $ \(ts, text) -> map fromOnly <$> DB.query db "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND note_folder_id IS NOT NULL AND item_ts = ? AND item_text = ?" (userId, ts, text)
+
+-- | The items of the conversation of the contact (Left) or of the group (Right) up to the time.
+getChatItemIdsUpTo :: DB.Connection -> User -> Either Int64 Int64 -> UTCTime -> IO [Int64]
+getChatItemIdsUpTo db User {userId} chat ts =
+  map fromOnly <$> case chat of
+    Left contactId -> DB.query db "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_ts <= ?" (userId, contactId, ts)
+    Right groupId -> DB.query db "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND group_id = ? AND item_ts <= ?" (userId, groupId, ts)
+
+chatHasItemsAfter :: DB.Connection -> User -> Either Int64 Int64 -> UTCTime -> IO Bool
+chatHasItemsAfter db User {userId} chat ts =
+  fromOnly . head <$> case chat of
+    Left contactId -> DB.query db "SELECT EXISTS (SELECT 1 FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_ts > ?)" (userId, contactId, ts)
+    Right groupId -> DB.query db "SELECT EXISTS (SELECT 1 FROM chat_items WHERE user_id = ? AND group_id = ? AND item_ts > ?)" (userId, groupId, ts)
+
+-- | The ids that the messages have on all devices (a record of the conversation that is not a message has none).
+getItemSharedMsgIds :: DB.Connection -> User -> [Int64] -> IO [SharedMsgId]
+getItemSharedMsgIds db User {userId} itemIds =
+  concat <$> mapM (\itemId -> map fromOnly <$> DB.query db "SELECT shared_msg_id FROM chat_items WHERE user_id = ? AND chat_item_id = ? AND shared_msg_id IS NOT NULL" (userId, itemId)) itemIds
+
+-- | The messages of the conversation of the contact (Left) or of the group (Right) with these ids.
+getItemIdsBySharedMsgIds :: DB.Connection -> User -> Either Int64 Int64 -> [SharedMsgId] -> IO [Int64]
+getItemIdsBySharedMsgIds db User {userId} chat msgIds =
+  fmap concat . forM msgIds $ \msgId -> map fromOnly <$> case chat of
+    Left contactId -> DB.query db "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id = ?" (userId, contactId, msgId)
+    Right groupId -> DB.query db "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND group_id = ? AND shared_msg_id = ?" (userId, groupId, msgId)
+
+getContactIdByConn :: DB.Connection -> User -> AgentConnId -> IO (Maybe Int64)
+getContactIdByConn db User {userId} acId =
+  maybeFirstRow fromOnly $ DB.query db "SELECT contact_id FROM connections WHERE user_id = ? AND agent_conn_id = ? AND contact_id IS NOT NULL" (userId, acId)
+
+-- | The security code that the user verified on another device, or its removal.
+setContactConnVerified :: DB.Connection -> User -> AgentConnId -> Maybe Text -> IO ()
+setContactConnVerified db User {userId} acId code = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE connections SET security_code = ?, security_code_verified_at = ?, updated_at = ? WHERE user_id = ? AND agent_conn_id = ?" (code, code $> ts, ts, userId, acId)
+
+-- | Before the group is deleted on this device because the user deleted it on another device:
+-- this device does not tell the members.
+setUserMembershipDeleted :: DB.Connection -> User -> Int64 -> IO ()
+setUserMembershipDeleted db User {userId} groupId =
+  DB.execute db "UPDATE group_members SET member_status = 'deleted' WHERE user_id = ? AND group_id = ? AND member_category = 'user'" (userId, groupId)
+
+-- The connection of a member that left or was removed is not counted: the device that had it deleted it.
+getUserConnsNotHeld :: DB.Connection -> User -> IO [AgentConnId]
+getUserConnsNotHeld db User {userId} =
+  map fromOnly <$> DB.query db "SELECT l.agent_conn_id FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id LEFT JOIN group_members m ON m.group_member_id = c.group_member_id WHERE c.user_id = ? AND l.held = 0 AND c.conn_status != 'deleted' AND (m.group_member_id IS NULL OR m.member_status NOT IN ('left', 'removed', 'deleted', 'rejected'))" (Only userId)
+
+-- Without its main device the profile has this device as the main device.
+deleteDevice :: DB.Connection -> Device -> IO ()
+deleteDevice db Device {deviceId} = do
+  DB.execute db "UPDATE device_profiles SET main_device_id = NULL WHERE main_device_id = ?" (Only deviceId)
+  DB.execute db "DELETE FROM devices WHERE device_id = ?" (Only deviceId)
+
+-- | The main device of the profile: Nothing is this device.
+getMainDevice :: DB.Connection -> User -> IO (Maybe Int64)
+getMainDevice db User {userId} =
+  (>>= fromOnly) <$> maybeFirstRow id (DB.query db "SELECT main_device_id FROM device_profiles WHERE user_id = ?" (Only userId))
+
+setMainDevice :: DB.Connection -> User -> Maybe Int64 -> IO ()
+setMainDevice db User {userId} mainId =
+  DB.execute db "INSERT INTO device_profiles (user_id, enabled, main_device_id) VALUES (?,0,?) ON CONFLICT (user_id) DO UPDATE SET main_device_id = EXCLUDED.main_device_id" (userId, mainId)
+
+-- | The connections of the conversations of the profile that this device has.
+getUserConnsHeld :: DB.Connection -> User -> IO [AgentConnId]
+getUserConnsHeld db User {userId} =
+  map fromOnly
+    <$> DB.query
+      db
+      "SELECT c.agent_conn_id FROM connections c LEFT JOIN device_leases l ON l.agent_conn_id = c.agent_conn_id LEFT JOIN group_members m ON m.group_member_id = c.group_member_id WHERE c.user_id = ? AND (c.contact_id IS NOT NULL OR c.group_member_id IS NOT NULL) AND c.conn_status IN ('ready', 'snd-ready') AND (l.held IS NULL OR l.held = 1) AND (m.group_member_id IS NULL OR m.member_status NOT IN ('left', 'removed', 'deleted', 'rejected'))"
+      (Only userId)
+
+-- | The contacts and the groups of the profile that another device has (a group: any of its member connections).
+getChatsElsewhere :: DB.Connection -> User -> IO ([Int64], [Int64])
+getChatsElsewhere db User {userId} = do
+  cts <- DB.query db "SELECT DISTINCT c.contact_id FROM connections c JOIN device_leases l ON l.agent_conn_id = c.agent_conn_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE c.user_id = ? AND l.held = 0 AND c.conn_status != 'deleted' AND ct.deleted = 0" (Only userId)
+  gs <- DB.query db "SELECT DISTINCT m.group_id FROM connections c JOIN device_leases l ON l.agent_conn_id = c.agent_conn_id JOIN group_members m ON m.group_member_id = c.group_member_id WHERE c.user_id = ? AND l.held = 0 AND c.conn_status != 'deleted' AND m.member_status NOT IN ('left', 'removed', 'deleted', 'rejected')" (Only userId)
+  pure (map fromOnly cts, map fromOnly gs)
+
+-- | The contacts of the profile with messages that wait for the conversation.
+getChatsWaiting :: DB.Connection -> User -> IO [Int64]
+getChatsWaiting db User {userId} = map fromOnly <$> DB.query db "SELECT DISTINCT contact_id FROM device_pending_sends WHERE user_id = ?" (Only userId)
+
+-- | The number of the conversations of the profile: contacts with a connection, and groups.
+countUserChats :: DB.Connection -> User -> IO Int
+countUserChats db User {userId} = do
+  [Only cts] <- DB.query db "SELECT COUNT(DISTINCT c.contact_id) FROM connections c JOIN contacts ct ON ct.contact_id = c.contact_id WHERE c.user_id = ? AND c.conn_status IN ('ready', 'snd-ready') AND ct.deleted = 0 AND ct.contact_id != (SELECT contact_id FROM users WHERE user_id = ?)" (userId, userId)
+  [Only gs] <- DB.query db "SELECT COUNT(*) FROM groups WHERE user_id = ?" (Only userId)
+  pure $ cts + gs
+
+-- | The time of the newest received message of the conversation that the user read.
+getReadTime :: DB.Connection -> User -> Either Int64 Int64 -> IO (Maybe UTCTime)
+getReadTime db User {userId} chat = fmap join . maybeFirstRow fromOnly $ case chat of
+  Left contactId -> DB.query db "SELECT MAX(item_ts) FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_sent = 0 AND item_status = 'rcv_read'" (userId, contactId)
+  Right groupId -> DB.query db "SELECT MAX(item_ts) FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_sent = 0 AND item_status = 'rcv_read'" (userId, groupId)
+
+-- | The unread messages of the conversation up to the time, and the number of the unread messages after it.
+getUnreadItemIds :: DB.Connection -> User -> Either Int64 Int64 -> UTCTime -> IO ([Int64], Int)
+getUnreadItemIds db User {userId} chat ts = do
+  rows <- case chat of
+    Left contactId -> DB.query db "SELECT chat_item_id, item_ts FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_status = 'rcv_new'" (userId, contactId)
+    Right groupId -> DB.query db "SELECT chat_item_id, item_ts FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_status = 'rcv_new'" (userId, groupId)
+  let itemIds = [itemId | (itemId, itemTs) <- rows, (itemTs :: UTCTime) <= ts]
+  pure (itemIds, length rows - length itemIds)
+
+createDeviceFile :: DB.Connection -> User -> Int64 -> Int64 -> IO ()
+createDeviceFile db User {userId} itemId fileId =
+  DB.execute db "INSERT INTO device_files (chat_item_id, user_id, file_id) VALUES (?,?,?)" (itemId, userId, fileId)
+
+-- | The file that this device downloads for the item.
+getDeviceFile :: DB.Connection -> User -> Int64 -> IO (Maybe Int64)
+getDeviceFile db User {userId} itemId =
+  maybeFirstRow fromOnly $ DB.query db "SELECT file_id FROM device_files WHERE user_id = ? AND chat_item_id = ?" (userId, itemId)
+
+-- | The item that the file is downloaded for.
+getDeviceFileItem :: DB.Connection -> User -> Int64 -> IO (Maybe Int64)
+getDeviceFileItem db User {userId} fileId =
+  maybeFirstRow fromOnly $ DB.query db "SELECT chat_item_id FROM device_files WHERE user_id = ? AND file_id = ?" (userId, fileId)
+
+deleteDeviceFile :: DB.Connection -> User -> Int64 -> IO ()
+deleteDeviceFile db User {userId} fileId = DB.execute db "DELETE FROM device_files WHERE user_id = ? AND file_id = ?" (userId, fileId)
+
+itemHasFile :: DB.Connection -> User -> Int64 -> IO Bool
+itemHasFile db User {userId} itemId =
+  not . null <$> (DB.query db "SELECT 1 FROM files WHERE user_id = ? AND chat_item_id = ? LIMIT 1" (userId, itemId) :: IO [Only Int64])
+
+-- | Makes the file the file of the item.
+setFileItem :: DB.Connection -> User -> Int64 -> Int64 -> IO ()
+setFileItem db User {userId} fileId itemId =
+  DB.execute db "UPDATE files SET chat_item_id = ? WHERE user_id = ? AND file_id = ?" (itemId, userId, fileId)
+
+-- | The download of a file that has no item yet (a file that the user sent from another device) is accepted.
+acceptDeviceFile :: DB.Connection -> User -> Int64 -> FilePath -> IO ()
+acceptDeviceFile db User {userId} fileId filePath = do
+  currentTs <- getCurrentTime
+  DB.execute db "UPDATE files SET file_path = ?, ci_file_status = 'rcv_accepted', updated_at = ? WHERE user_id = ? AND file_id = ?" (filePath, currentTs, userId, fileId)
+  DB.execute db "UPDATE rcv_files SET user_approved_relays = 1, file_status = 'accepted', updated_at = ? WHERE file_id = ?" (currentTs, fileId)
+
+-- | The downloaded file becomes the file of the message that the user sent from another device.
+setDeviceSndFile :: DB.Connection -> User -> Int64 -> Int64 -> IO ()
+setDeviceSndFile db User {userId} fileId itemId = do
+  currentTs <- getCurrentTime
+  DB.execute db "UPDATE files SET chat_item_id = ?, ci_file_status = 'snd_complete', updated_at = ? WHERE user_id = ? AND file_id = ?" (itemId, currentTs, userId, fileId)
+
+deletePendingSend :: DB.Connection -> Int64 -> IO ()
+deletePendingSend db pendingId = DB.execute db "DELETE FROM device_pending_sends WHERE pending_id = ?" (Only pendingId)
+
+updateDeviceStatus :: DB.Connection -> Device -> DeviceStatus -> IO Device
+updateDeviceStatus db d@Device {deviceId} status = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE devices SET device_status = ?, updated_at = ? WHERE device_id = ?" (status, ts, deviceId)
+  pure (d :: Device) {deviceStatus = status}
+
+setDeviceName :: DB.Connection -> Device -> Text -> IO Device
+setDeviceName db d@Device {deviceId} dName = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE devices SET device_name = ?, updated_at = ? WHERE device_id = ?" (dName, ts, deviceId)
+  pure (d :: Device) {deviceName = dName}
+
+setDeviceLocalVerified :: DB.Connection -> Device -> Bool -> IO Device
+setDeviceLocalVerified db d@Device {deviceId} verified = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE devices SET local_verified = ?, updated_at = ? WHERE device_id = ?" (BI verified, ts, deviceId)
+  pure (d :: Device) {localVerified = verified}
+
+-- | The uid of this device in the profile: the new one is kept unless the profile has one.
+getOwnDeviceUid :: DB.Connection -> User -> Text -> IO Text
+getOwnDeviceUid db User {userId} newUid = do
+  DB.execute db "INSERT INTO device_profiles (user_id, enabled, device_uid) VALUES (?,0,?) ON CONFLICT (user_id) DO UPDATE SET device_uid = COALESCE(device_profiles.device_uid, EXCLUDED.device_uid)" (userId, newUid)
+  maybe newUid fromOnly <$> maybeFirstRow id (DB.query db "SELECT device_uid FROM device_profiles WHERE user_id = ? AND device_uid IS NOT NULL" (Only userId))
+
+setDeviceUid :: DB.Connection -> Int64 -> Text -> IO ()
+setDeviceUid db dId deviceUid = DB.execute db "UPDATE devices SET device_uid = ? WHERE device_id = ?" (deviceUid, dId)
+
+getDeviceUid :: DB.Connection -> Int64 -> IO (Maybe Text)
+getDeviceUid db dId = (>>= fromOnly) <$> maybeFirstRow id (DB.query db "SELECT device_uid FROM devices WHERE device_id = ?" (Only dId))
+
+getDeviceByUid :: DB.Connection -> User -> Text -> IO (Maybe Device)
+getDeviceByUid db User {userId} deviceUid =
+  maybeFirstRow toDevice $ DB.query db (deviceQuery <> " WHERE user_id = ? AND device_uid = ?") (userId, deviceUid)
+
+-- | The device that another device of the profile made known: it is confirmed by that.
+setDeviceIntroduced :: DB.Connection -> Device -> IO ()
+setDeviceIntroduced db Device {deviceId} = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE devices SET introduced = 1, local_verified = 1, peer_verified = 1, updated_at = ? WHERE device_id = ?" (ts, deviceId)
+
+getDeviceIntroduced :: DB.Connection -> Int64 -> IO Bool
+getDeviceIntroduced db dId =
+  maybe False (\(BI b) -> b) <$> maybeFirstRow fromOnly (DB.query db "SELECT introduced FROM devices WHERE device_id = ?" (Only dId))
+
+setDevicePeerVerified :: DB.Connection -> Device -> Bool -> IO Device
+setDevicePeerVerified db d@Device {deviceId} verified = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE devices SET peer_verified = ?, updated_at = ? WHERE device_id = ?" (BI verified, ts, deviceId)
+  pure (d :: Device) {peerVerified = verified}

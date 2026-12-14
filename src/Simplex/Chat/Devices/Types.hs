@@ -1,0 +1,513 @@
+{-# LANGUAGE CPP #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TemplateHaskell #-}
+
+-- | The other devices of the user (floating endpoints).
+--
+-- A device is another installation of the app that the user paired with this one. The two are connected
+-- with an SMP agent connection per user profile; the agents use it for the leases of the connections
+-- of the profile, and the chat uses it for its own messages between the devices.
+module Simplex.Chat.Devices.Types where
+
+import Data.Aeson (FromJSON (..), ToJSON (..), (.:), (.:?), (.=))
+import qualified Data.Aeson.Types as JT
+import qualified Data.Aeson as J
+import qualified Data.Aeson.Encoding as JE
+import qualified Data.Aeson.TH as JQ
+import Data.ByteString.Char8 (ByteString)
+import qualified Data.ByteString.Base64 as B64
+import Data.Int (Int64)
+import Data.Map.Strict (Map)
+import Data.Text (Text)
+import Data.Text.Encoding (decodeLatin1, encodeUtf8)
+import Data.Time.Clock (UTCTime)
+import Simplex.Chat.Call (CallId, CallInvitation)
+import Simplex.Chat.Protocol (MsgContent, MsgReaction)
+import Simplex.FileTransfer.Description (FileDigest)
+import Simplex.Chat.Types (FileDescr, MemberId, AgentConnId, LocalAlias, Profile, SharedMsgId, VersionChat, VersionRangeChat)
+import Simplex.Chat.Types.Preferences (Preferences)
+import Simplex.Messaging.Crypto.Ratchet (PQSupport)
+import Simplex.Messaging.Agent.Store.DB (fromTextField_)
+import Simplex.Messaging.Encoding.String
+import Simplex.Messaging.Parsers (defaultJSON)
+#if defined(dbPostgres)
+import Database.PostgreSQL.Simple.FromField (FromField (..))
+import Database.PostgreSQL.Simple.ToField (ToField (..))
+#else
+import Database.SQLite.Simple.FromField (FromField (..))
+import Database.SQLite.Simple.ToField (ToField (..))
+#endif
+
+data DeviceStatus
+  = -- | this device made the invitation, the other device did not use it yet
+    DSInvited
+  | -- | this device used the invitation of the other device
+    DSJoined
+  | -- | the devices are connected, the user did not compare the codes on both
+    DSConnected
+  | -- | the user compared the codes on both devices: the device takes part in the leases
+    DSActive
+  deriving (Eq, Show)
+
+instance TextEncoding DeviceStatus where
+  textDecode = \case
+    "invited" -> Just DSInvited
+    "joined" -> Just DSJoined
+    "connected" -> Just DSConnected
+    "active" -> Just DSActive
+    _ -> Nothing
+  textEncode = \case
+    DSInvited -> "invited"
+    DSJoined -> "joined"
+    DSConnected -> "connected"
+    DSActive -> "active"
+
+instance FromField DeviceStatus where fromField = fromTextField_ textDecode
+
+instance ToField DeviceStatus where toField = toField . textEncode
+
+instance FromJSON DeviceStatus where
+  parseJSON = textParseJSON "DeviceStatus"
+
+instance ToJSON DeviceStatus where
+  toJSON = J.String . textEncode
+  toEncoding = JE.text . textEncode
+
+data Device = Device
+  { deviceId :: Int64,
+    agentConnId :: AgentConnId,
+    deviceName :: Text,
+    deviceStatus :: DeviceStatus,
+    -- | the user confirmed on this device that the codes are the same
+    localVerified :: Bool,
+    -- | the other device says that the user confirmed it there
+    peerVerified :: Bool,
+    -- | this device made the invitation: it has the profile and sends its copy to the other device
+    initiator :: Bool,
+    createdAt :: UTCTime
+  }
+  deriving (Eq, Show)
+
+-- | What a device says about itself when the devices connect. It is sent inside the connection, not in the link.
+-- uid: the random name of the device in this profile, the same for all devices of the profile (a device has
+-- its own number for each other device): to say to a device which other device is the main one or was removed.
+data DeviceInfo = DeviceInfo {name :: Text, uid :: Maybe Text}
+  deriving (Eq, Show)
+
+-- | A message of the chat to another device of the user.
+data DeviceChatMsg
+  = -- | the user confirmed the code on the sending device
+    DCMVerified
+  | -- | the profile of the user, the first message of the copy
+    DCMProfile Profile
+  | -- | a contact of the profile
+    DCMContact DeviceContact
+  | -- | the end of the copy, with the number of the contacts that were sent
+    DCMCopyEnd Int
+  | -- | a message that the sending device sent to a contact or received from it
+    DCMItem DeviceItem
+  | -- | a change of a message: an edit, a deletion or a reaction
+    DCMChange DeviceItemChange
+  | -- | a group of the profile: its records without the members
+    DCMGroup DeviceGroup
+  | -- | a member of a group that was given before
+    DCMGroupMember DeviceGroupMember
+  | -- | a message of a group, sent by the user or received from a member
+    DCMGroupItem DeviceGroupItem
+  | -- | a private note of the profile
+    DCMNote DeviceNote
+  | -- | the file of a message that was given before: a part of the description to download it with
+    DCMFile DeviceFile
+  | -- | the user read the messages of a conversation
+    DCMRead DeviceRead
+  | -- | all the lists of chats of the profile, in their order: they replace the lists of the receiving device
+    DCMTags [DeviceTag]
+  | -- | the sending device removed the receiving device from the profile
+    DCMRemoved
+  | -- | a change of a message of a group: an edit, a deletion, a reaction or a receipt
+    DCMGroupChange DeviceGroupChange
+  | -- | what the user did with a conversation or with the profile on another device
+    DCMAction DeviceAction
+  | -- | the record of an event of a group (a member left, a role changed, the group was changed)
+    DCMGroupEvent DeviceGroupEvent
+  | -- | the main device of the profile changed: "you" (the device that gets the message), "me" (the device that
+    -- sends it) or "other" (a third device)
+    DCMMain Text
+  | -- | a device of the profile makes two other devices of the profile known to each other (see DeviceIntro)
+    DCMIntro DeviceIntro
+  | -- | a call of a contact: it rings on all devices of the user (see DeviceCall)
+    DCMCall DeviceCall
+  | DCMUnknown Text
+  deriving (Eq, Show)
+
+-- | A contact as one device gives it to another. The connection of the agent is not in it:
+-- the device asks for the connection when it needs it, and the device that holds it gives it.
+data DeviceContact = DeviceContact
+  { contactConnId :: AgentConnId,
+    contactProfile :: Profile,
+    contactAlias :: LocalAlias,
+    chatVersion :: VersionChat,
+    peerVRange :: VersionRangeChat,
+    contactPQSupport :: PQSupport,
+    -- | what the user set for this contact (disappearing messages and the other preferences)
+    contactUserPrefs :: Maybe Preferences,
+    -- | the contact is in the list of chats (a contact that was not used is not), and its conversation was deleted:
+    -- the other device shows the contact in the same places
+    contactShown :: Maybe Bool,
+    contactChatDeleted :: Maybe Bool,
+    -- | the profile that the contact sees, when the user connected incognito
+    contactIncognito :: Maybe Profile
+  }
+  deriving (Eq, Show)
+
+-- | A message of a conversation as the device that has the conversation gives it to the other devices.
+-- | A private note (its text; files are not given).
+data DeviceNote = DeviceNote
+  { noteContent :: MsgContent,
+    noteTime :: UTCTime
+  }
+  deriving (Eq, Show)
+
+-- | The message that a message answers, as the item of the conversation keeps it.
+data DeviceQuote = DeviceQuote
+  { quoteMsgId :: Maybe SharedMsgId,
+    quoteSentAt :: UTCTime,
+    quoteContent :: MsgContent,
+    -- | the user sent the message that is answered
+    quoteSent :: Bool,
+    -- | in a group: the member that sent it
+    quoteMemberId :: Maybe MemberId
+  }
+  deriving (Eq, Show)
+
+data DeviceItem = DeviceItem
+  { itemConnId :: AgentConnId,
+    -- | the user sent it (True) or the contact did (False)
+    itemSent :: Bool,
+    itemMsgId :: Maybe SharedMsgId,
+    itemContent :: MsgContent,
+    itemTime :: UTCTime,
+    itemQuote :: Maybe DeviceQuote,
+    -- | a disappearing message: the seconds, and when it is deleted (for a received message, when it was read)
+    itemTtl :: Maybe Int,
+    itemDeleteAt :: Maybe UTCTime
+  }
+  deriving (Eq, Show)
+
+-- | A value of a column of a database row.
+data RowVal = RVNull | RVInt Int64 | RVReal Double | RVText Text | RVBlob ByteString
+  deriving (Eq, Show)
+
+instance ToJSON RowVal where
+  toJSON = \case
+    RVNull -> JT.Null
+    RVInt n -> toJSON n
+    RVReal d -> J.object ["r" .= d]
+    RVText t -> JT.String t
+    RVBlob b -> J.object ["b" .= decodeLatin1 (B64.encode b)]
+
+instance FromJSON RowVal where
+  parseJSON = \case
+    JT.Null -> pure RVNull
+    JT.String t -> pure $ RVText t
+    v@(JT.Number _) -> RVInt <$> parseJSON v
+    JT.Object o -> do
+      b_ <- o .:? "b"
+      case b_ of
+        Just b -> either fail (pure . RVBlob) $ B64.decode $ encodeUtf8 b
+        Nothing -> RVReal <$> o .: "r"
+    _ -> fail "bad row value"
+
+-- | A database row as the names of its columns and their values. The device that gets it keeps the columns
+-- that its own table has, and replaces the local ids.
+type Row = Map Text RowVal
+
+-- | A group as one device gives it to another: the rows of the group, of its profile and of the user's membership.
+-- The key is the member id of the user in the group: the group has no other id that the devices share.
+data DeviceGroup = DeviceGroup
+  { groupKey :: Text,
+    groupRow :: Row,
+    groupProfileRow :: Row,
+    membershipRow :: Row,
+    -- | the profile that the members see, when the user is in the group incognito
+    membershipProfileRow :: Maybe Row
+  }
+  deriving (Eq, Show)
+
+-- | A member of a group with its profile and its connection (the record of the chat; the connection of the agent
+-- is not in it, as for a contact).
+data DeviceGroupMember = DeviceGroupMember
+  { memberGroupKey :: Text,
+    memberRow :: Row,
+    memberProfileRow :: Row,
+    memberConnRow :: Maybe Row,
+    -- | the agent connection id of the contact of the member, when the member is a contact of the user
+    memberContactConn :: Maybe RowVal
+  }
+  deriving (Eq, Show)
+
+-- | A message of a group (not of a conversation with one member or with the admins).
+data DeviceGroupItem = DeviceGroupItem
+  { itemGroupKey :: Text,
+    -- | the member that sent it; without it the user sent it
+    itemMemberId :: Maybe MemberId,
+    groupItemMsgId :: Maybe SharedMsgId,
+    groupItemContent :: MsgContent,
+    groupItemTime :: UTCTime,
+    groupItemQuote :: Maybe DeviceQuote,
+    groupItemTtl :: Maybe Int,
+    groupItemDeleteAt :: Maybe UTCTime
+  }
+  deriving (Eq, Show)
+
+-- | The file of a message of a conversation with a contact (the connection) or of a group (the id of the group
+-- that the devices share, and the member that sent the message, if the user did not). The devices of the user download it from the
+-- file servers with a description: the one that the contact sent (a received file), or one more description
+-- of the upload (a file that the user sent). A long description comes in parts.
+data DeviceFile = DeviceFile
+  { fileConnId :: Maybe AgentConnId,
+    fileGroup :: Maybe Text,
+    fileMemberId :: Maybe MemberId,
+    fileMsgId :: SharedMsgId,
+    -- | the user sent the file (True) or the contact did (False)
+    fileSent :: Bool,
+    fileName :: String,
+    fileSize :: Integer,
+    fileDigest :: Maybe FileDigest,
+    fileDescr :: FileDescr
+  }
+  deriving (Eq, Show)
+
+-- | The device that the user added a new device on (the introducer) connects the new device to each other device
+-- of the profile, so that every two devices of the profile have a connection:
+-- "ask" (introducer to an old device): make an invitation for the new device, introId is its id on the introducer;
+-- "link" (the old device to the introducer): the invitation; "join" (introducer to the new device): use it.
+-- Other steps, with the uid of a device (see DeviceInfo) in introLink: "uid" - the uid of the sending device (for
+-- the devices that were connected before the uids); "removed" - the user removed the device with this uid on the
+-- sending device; "left" - the sending device was removed from the profile.
+-- The devices do not show a code for this connection: each of them is confirmed with the introducer, and the
+-- invitation goes via the two confirmed connections.
+data DeviceIntro = DeviceIntro
+  { introStep :: Text,
+    introId :: Int64,
+    introLink :: Maybe Text
+  }
+  deriving (Eq, Show)
+
+-- | A call of a contact, for the other devices of the user. The device that has the conversation receives the
+-- invitation and gives it to the other devices ("inv"): the call rings on all of them, each with its own key for
+-- the call. The device where the user answers takes the conversation, sends the offer and says "taken"; the
+-- device where the user rejects says "rejected"; the device that learns that the call ended says "end" (with the
+-- duration of a call that was made). The other devices stop ringing and show the same in the conversation.
+data DeviceCall = DeviceCall
+  { dcStep :: Text,
+    dcConnId :: AgentConnId,
+    dcCallId :: CallId,
+    dcInvitation :: Maybe CallInvitation,
+    -- | the id of the message with the invitation: the item of the call on every device
+    dcMsgId :: Maybe SharedMsgId,
+    dcTime :: UTCTime,
+    dcDuration :: Maybe Int
+  }
+  deriving (Eq, Show)
+
+-- | The user read the received messages of the conversation up to the time, on the sending device.
+-- The conversation is with a contact (the connection) or a group (the id of the group that the devices share).
+data DeviceRead = DeviceRead
+  { readConnId :: Maybe AgentConnId,
+    readGroup :: Maybe Text,
+    readTime :: UTCTime
+  }
+  deriving (Eq, Show)
+
+-- | A change of a message of a group, made by the user on the sending device or by a member.
+-- The members are named by their ids in the group, the user too. One of the content (an edit), the deletion,
+-- the reaction and the receipt is present.
+data DeviceGroupChange = DeviceGroupChange
+  { gcGroup :: Text,
+    gcMsgId :: SharedMsgId,
+    -- | the member that sent the message; without it the message was sent as the group
+    gcItemMemberId :: Maybe MemberId,
+    -- | the member that made the change
+    gcByMemberId :: MemberId,
+    gcContent :: Maybe MsgContent,
+    -- | the message is deleted: fully (True) or marked as deleted (False)
+    gcDelete :: Maybe Bool,
+    -- | a deletion by a moderator, not by the member that sent the message
+    gcModerated :: Bool,
+    gcReaction :: Maybe MsgReaction,
+    gcReactionAdd :: Bool,
+    gcTime :: UTCTime,
+    -- | the members received the message that the user sent: the receipts are correct (True) or not
+    gcRcvd :: Maybe Bool,
+    -- | all members received it
+    gcRcvdAll :: Bool
+  }
+  deriving (Eq, Show)
+
+-- | The record of an event of a group as the device that has the group shows it: the content of the item,
+-- of the member that made it (or of the user, without the member).
+data DeviceGroupEvent = DeviceGroupEvent
+  { geGroup :: Text,
+    geMemberId :: Maybe MemberId,
+    geContent :: J.Value,
+    geTime :: UTCTime
+  }
+  deriving (Eq, Show)
+
+-- | What the user did on a device with a conversation (of a contact or of a group), or with the profile when
+-- neither is named: the other devices do the same. The kinds: clear, delete (the mode), settings (notifications,
+-- receipts, favorite), themes, ttl (the time to keep the messages), alias, unread, verify (the security code or
+-- null), deleteItems (the ids of the messages, deleted on this device only), itemTTL (of the profile).
+-- A kind that the device does not know is ignored.
+data DeviceAction = DeviceAction
+  { actConnId :: Maybe AgentConnId,
+    actGroup :: Maybe Text,
+    actKind :: Text,
+    actParams :: J.Value,
+    -- | when the user did it (the clock of the device where they did): of two actions of one kind with a
+    -- conversation the later one stays on all devices. A device with an earlier version sends none.
+    actTime :: Maybe UTCTime
+  }
+  deriving (Eq, Show)
+
+-- | A list of chats that the user made, with the conversations in it: the connections of the contacts and
+-- the ids of the groups that the devices share.
+data DeviceTag = DeviceTag
+  { tagText :: Text,
+    tagEmoji :: Maybe Text,
+    tagConns :: [AgentConnId],
+    tagGroups :: [Text]
+  }
+  deriving (Eq, Show)
+
+-- | A change of a message of a conversation, made by the user on the sending device or by the contact.
+-- Exactly one of the content (an edit), the deletion and the reaction is present.
+data DeviceItemChange = DeviceItemChange
+  { changeConnId :: AgentConnId,
+    changeMsgId :: SharedMsgId,
+    -- | the user made the change (True) or the contact did (False)
+    changeSent :: Bool,
+    changeContent :: Maybe MsgContent,
+    -- | the message is deleted: fully (True) or marked as deleted (False)
+    changeDelete :: Maybe Bool,
+    changeReaction :: Maybe MsgReaction,
+    changeReactionAdd :: Bool,
+    changeTime :: UTCTime,
+    -- | the contact received the message that the user sent: the receipt is correct (True) or not
+    changeRcvd :: Maybe Bool
+  }
+  deriving (Eq, Show)
+
+$(JQ.deriveJSON defaultJSON ''DeviceContact)
+
+$(JQ.deriveJSON defaultJSON ''DeviceQuote)
+
+$(JQ.deriveJSON defaultJSON ''DeviceNote)
+
+$(JQ.deriveJSON defaultJSON ''DeviceItem)
+
+$(JQ.deriveJSON defaultJSON ''DeviceItemChange)
+
+$(JQ.deriveJSON defaultJSON ''DeviceFile)
+
+$(JQ.deriveJSON defaultJSON ''DeviceRead)
+
+$(JQ.deriveJSON defaultJSON ''DeviceIntro)
+
+$(JQ.deriveJSON defaultJSON ''DeviceCall)
+
+$(JQ.deriveJSON defaultJSON ''DeviceTag)
+
+$(JQ.deriveJSON defaultJSON ''DeviceAction)
+
+$(JQ.deriveJSON defaultJSON ''DeviceGroupEvent)
+
+$(JQ.deriveJSON defaultJSON ''DeviceGroupChange)
+
+$(JQ.deriveJSON defaultJSON ''DeviceGroup)
+
+$(JQ.deriveJSON defaultJSON ''DeviceGroupItem)
+
+$(JQ.deriveJSON defaultJSON ''DeviceGroupMember)
+
+instance ToJSON DeviceChatMsg where
+  toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m)
+  toEncoding m = J.pairs $ ("event" .= deviceChatMsgTag m) <> maybe mempty ("params" .=) (deviceChatMsgParams m)
+
+instance FromJSON DeviceChatMsg where
+  parseJSON = J.withObject "DeviceChatMsg" $ \o ->
+    (o .: "event") >>= \case
+      "verified" -> pure DCMVerified
+      "removed" -> pure DCMRemoved
+      "profile" -> DCMProfile <$> o .: "params"
+      "contact" -> DCMContact <$> o .: "params"
+      "copyEnd" -> DCMCopyEnd <$> o .: "params"
+      "item" -> DCMItem <$> o .: "params"
+      "change" -> DCMChange <$> o .: "params"
+      "group" -> DCMGroup <$> o .: "params"
+      "groupMember" -> DCMGroupMember <$> o .: "params"
+      "groupItem" -> DCMGroupItem <$> o .: "params"
+      "note" -> DCMNote <$> o .: "params"
+      "file" -> DCMFile <$> o .: "params"
+      "read" -> DCMRead <$> o .: "params"
+      "tags" -> DCMTags <$> o .: "params"
+      "groupChange" -> DCMGroupChange <$> o .: "params"
+      "action" -> DCMAction <$> o .: "params"
+      "groupEvent" -> DCMGroupEvent <$> o .: "params"
+      "main" -> DCMMain <$> o .: "params"
+      "intro" -> DCMIntro <$> o .: "params"
+      "call" -> DCMCall <$> o .: "params"
+      tag -> pure $ DCMUnknown tag
+
+deviceChatMsgTag :: DeviceChatMsg -> Text
+deviceChatMsgTag = \case
+  DCMVerified -> "verified"
+  DCMRemoved -> "removed"
+  DCMProfile _ -> "profile"
+  DCMContact _ -> "contact"
+  DCMCopyEnd _ -> "copyEnd"
+  DCMItem _ -> "item"
+  DCMChange _ -> "change"
+  DCMGroup _ -> "group"
+  DCMGroupMember _ -> "groupMember"
+  DCMGroupItem _ -> "groupItem"
+  DCMNote _ -> "note"
+  DCMFile _ -> "file"
+  DCMRead _ -> "read"
+  DCMTags _ -> "tags"
+  DCMGroupChange _ -> "groupChange"
+  DCMAction _ -> "action"
+  DCMGroupEvent _ -> "groupEvent"
+  DCMMain _ -> "main"
+  DCMIntro _ -> "intro"
+  DCMCall _ -> "call"
+  DCMUnknown tag -> tag
+
+deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
+deviceChatMsgParams = \case
+  DCMIntro i -> Just $ toJSON i
+  DCMCall c -> Just $ toJSON c
+  DCMProfile p -> Just $ toJSON p
+  DCMContact c -> Just $ toJSON c
+  DCMCopyEnd n -> Just $ toJSON n
+  DCMItem i -> Just $ toJSON i
+  DCMChange c -> Just $ toJSON c
+  DCMGroup g -> Just $ toJSON g
+  DCMGroupMember m -> Just $ toJSON m
+  DCMGroupItem i -> Just $ toJSON i
+  DCMNote n -> Just $ toJSON n
+  DCMFile f -> Just $ toJSON f
+  DCMRead r -> Just $ toJSON r
+  DCMTags ts -> Just $ toJSON ts
+  DCMGroupChange c -> Just $ toJSON c
+  DCMAction a -> Just $ toJSON a
+  DCMGroupEvent e -> Just $ toJSON e
+  DCMMain m -> Just $ toJSON m
+  _ -> Nothing
+
+$(JQ.deriveJSON defaultJSON ''Device)
+
+$(JQ.deriveJSON defaultJSON ''DeviceInfo)

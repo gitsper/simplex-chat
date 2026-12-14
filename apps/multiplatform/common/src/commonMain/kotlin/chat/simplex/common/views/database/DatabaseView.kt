@@ -23,6 +23,7 @@ import chat.simplex.common.model.*
 import chat.simplex.common.model.ChatController.appPrefs
 import chat.simplex.common.model.ChatModel.controller
 import chat.simplex.common.ui.theme.*
+import chat.simplex.common.views.chat.clearRecentEmojis
 import chat.simplex.common.views.helpers.*
 import chat.simplex.common.views.usersettings.*
 import chat.simplex.common.platform.*
@@ -261,6 +262,12 @@ fun DatabaseManagementView() {
           },
           textColor = MaterialTheme.colors.primary,
           iconColor = MaterialTheme.colors.primary,
+          disabled = operationsDisabled
+        )
+        SettingsActionItem(
+          painterResource(MR.images.ic_backup),
+          stringResource(MR.strings.auto_backup),
+          click = { ModalManager.start.showModal(cardScreen = true) { AutoBackupView() } },
           disabled = operationsDisabled
         )
         SettingsActionItem(
@@ -577,6 +584,7 @@ fun deleteChatDatabaseFilesAndState() {
   wallpapersDir.mkdirs()
   DatabaseUtils.ksDatabasePassword.remove()
   appPrefs.newDatabaseInitialized.set(false)
+  clearRecentEmojis()
   chatModel.desktopOnboardingRandomPassword.value = false
   controller.appPrefs.storeDBPassphrase.set(true)
   controller.setChatCtrl(null)
@@ -634,13 +642,14 @@ private suspend fun exportArchive(
 suspend fun exportChatArchive(
   m: ChatModel,
   storagePath: File?,
-  chatArchiveFile: MutableState<String?>
+  chatArchiveFile: MutableState<String?>,
+  disableCompression: Boolean? = null
 ): Pair<String, List<ArchiveError>> {
   val archiveTime = Clock.System.now()
   val ts = SimpleDateFormat("yyyy-MM-dd'T'HHmmss", Locale.US).format(Date.from(archiveTime.toJavaInstant()))
   val archiveName = "simplex-chat.$ts.zip"
   val archivePath = "${(storagePath ?: databaseExportDir).absolutePath}${File.separator}$archiveName"
-  val config = ArchiveConfig(archivePath, parentTempDirectory = databaseExportDir.toString())
+  val config = ArchiveConfig(archivePath, disableCompression = disableCompression, parentTempDirectory = databaseExportDir.toString())
   // Settings should be saved before changing a passphrase, otherwise the database needs to be migrated first
   if (!m.chatDbChanged.value) {
     controller.apiSaveAppSettings(AppSettings.current.prepareForExport())

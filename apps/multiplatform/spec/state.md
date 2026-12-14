@@ -472,6 +472,7 @@ val appPrefs: AppPreferences by lazy { AppPreferences() }
 | `oneHandUI` | `Boolean` | `true` | One-hand mode |
 | `chatBottomBar` | `Boolean` | `true` | Bottom bar in chat |
 | `chatLayout` | `ChatLayoutMode` | `Classic` | App chat layout (`activeChatLayout`) |
+| `emojiSkinTone` | `Int` | 0 | Skin tone of the desktop emoji picker (`SkinTone` ordinal, 0 = default yellow) |
 
 #### Remote Access (lines 238-243)
 

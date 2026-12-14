@@ -1,0 +1,894 @@
+{-# LANGUAGE NamedFieldPuns #-}
+{-# LANGUAGE CPP #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+
+-- | Tests of the profile of one user on several devices under load (simplex-protocol E9): many devices, many
+-- messages, the conversations moving between the devices while the messages are sent.
+-- They check the databases of the clients, not the lines of the terminals: the lines of several devices come in any order.
+module ChatTests.DeviceStress where
+
+import ChatClient
+import ChatTests.DBUtils
+import ChatTests.Direct (serialize, testCallType, testWebRTCCallOffer, testWebRTCSession)
+import ChatTests.Utils
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (concurrently, mapConcurrently_)
+import Control.Exception (bracket, onException)
+import Control.Monad
+import Control.Monad.Except (runExceptT)
+import qualified Data.ByteString.Base64 as B64
+import qualified Data.ByteString.Char8 as B
+import qualified Data.ByteString.Lazy as LB
+import Data.IORef
+import Data.Maybe (catMaybes)
+import qualified Simplex.Messaging.Crypto as C
+import Simplex.Messaging.Crypto.File (CryptoFile (..), CryptoFileArgs (..))
+import qualified Simplex.Messaging.Crypto.File as CF
+import System.Directory (createDirectoryIfMissing)
+import System.FilePath ((</>))
+import Data.List (isInfixOf, isPrefixOf)
+import qualified Data.Text as T
+import Database.SQLite.Simple (Only (..), Query)
+import qualified Simplex.Messaging.Agent.Store.DB as DB
+import Simplex.Chat.Options (ChatOpts (..))
+import Simplex.Chat.Types (Profile)
+import System.Timeout (timeout)
+import Test.Hspec hiding (it)
+import qualified Test.Hspec as Hspec
+
+chatDeviceStressTests :: SpecWith TestParams
+#if defined(dbPostgres)
+chatDeviceStressTests = pure ()
+#else
+chatDeviceStressTests = do
+  describe "several devices" $ do
+    it "should connect three devices of a profile to each other" $ testDeviceMesh 3
+    it "should connect five devices of a profile to each other" $ testDeviceMesh 5
+    longIt 600 "should change the receiving address of the connections between the devices: 3 devices" testDeviceLinkSwitch
+  describe "actions" $ do
+    longIt 600 "should do what the user does on any device on all devices: 3 devices" $ testDeviceSync 3
+    longIt 900 "should do what the user does on any device on all devices: 6 devices" $ testDeviceSync 6
+    longIt 600 "should make a change that comes before its message: 3 devices" testDeviceChangeOrder
+  describe "removal" $ do
+    longIt 600 "should remove a device on all devices and go on: 3 devices" $ testDeviceRemoval 3
+    longIt 900 "should remove a device on all devices and go on: 5 devices" $ testDeviceRemoval 5
+  describe "calls" $ do
+    longIt 600 "should make a call from a device that does not have the conversation: 3 devices" $ testDeviceCalls 3
+    longIt 600 "should ring on all devices and answer on any of them: 3 devices" $ testDeviceIncomingCalls 3
+  describe "groups, files, restarts" $ do
+    longIt 1800 "should keep all messages of a group, once and in order: 3 devices, 2 members, about 540 messages" $ testDeviceGroupTraffic 3 18 10
+    longIt 3600 "should keep all messages of a group, once and in order: 5 devices, 2 members, about 1350 messages" $ testDeviceGroupTraffic 5 45 10
+    longIt 1800 "should send and receive files while the conversation moves: 3 devices, 24 files" $ testDeviceFileTraffic 3 6
+    longIt 1800 "should give a device that was offline all that it missed: 600 messages" $ testDeviceOffline 30 10
+    longIt 3600 "should lose nothing when a device restarts while the conversation moves: 3 devices, 18 restarts" $ testDeviceRestarts 18
+  describe "traffic" $ do
+    longIt 600 "should keep all messages, once and in order: 3 devices, about 170 messages" $ testDeviceTraffic 3 15 5
+    longIt 3600 "should keep all messages, once and in order: 5 devices, short rounds, about 500 messages" $ testDeviceTraffic 5 60 3
+    longIt 3600 "should keep all messages, once and in order: 5 devices, about 2300 messages" $ testDeviceTraffic 5 100 10
+    longIt 10800 "should keep all messages, once and in order: 9 devices, about 5200 messages" $ testDeviceTraffic 9 150 15
+
+-- a test with its own time limit, in seconds
+longIt :: HasCallStack => Int -> String -> (TestParams -> Expectation) -> SpecWith TestParams
+longIt secs name test = Hspec.it name $ \ps -> timeout (secs * 1000000) (test ps) >>= maybe (error $ "test timed out after " <> show secs <> " seconds") pure
+
+-- the profiles that the devices start with: the first one is the profile that all devices get
+deviceProfiles :: Int -> [Profile]
+deviceProfiles n = aliceProfile : [mkProfile (T.pack $ "dev" <> show i) (T.pack $ "Device " <> show i) Nothing | i <- [2 .. n]]
+
+-- | n devices with the profile of alice, and cath, a contact of alice.
+-- The clients do not mark the messages as read when they show them (the terminal does it by default, on every
+-- device at once, which no user does): a test reads the messages where it says so.
+withDevices :: HasCallStack => Int -> (HasCallStack => [TestCC] -> TestCC -> IO ()) -> TestParams -> IO ()
+withDevices n test = testChatN testCfg testOpts {markRead = False} (deviceProfiles n <> [cathProfile]) $ \ccs -> do
+  let ds = take n ccs
+      cath = ccs !! n
+  connectUsers (head ds) cath
+  pairDevices ds
+  test ds cath
+  threadDelay 1000000
+  mapConcurrently_ drain ccs
+
+-- the first device allows other devices and adds the other devices to its profile, one after another
+pairDevices :: HasCallStack => [TestCC] -> IO ()
+pairDevices ds = do
+  let d1 = head ds
+  d1 `send` "/device mode on"
+  forM_ (zip [1 :: Int ..] (tail ds)) $ \(i, d) -> do
+    d1 `send` "/device add"
+    link <- linkOf d1
+    d `send` ("/device connect " <> link)
+    (code1, code2) <- concurrently (codeOf d1) (codeOf d)
+    code1 `shouldBe` code2
+    d1 `send` ("/device verify " <> show i <> " " <> code1)
+    d `send` ("/device verify 1 " <> code2)
+    lineWith d "contact(s) received from the device"
+    d `send` "/user alice"
+
+-- | The devices of a test that stops and starts them: the client of a device (by its number, from 1) is the one
+-- that runs now.
+data Devs = Devs {dev :: Int -> IO TestCC, stopDev :: Int -> IO (), startDev :: Int -> IO (), devs :: IO [TestCC]}
+
+-- | As withDevices, with other clients than cath (`others`, after the devices), what the first device does with
+-- them before it gets other devices (`setup`: contacts, groups), and devices that can be stopped and started.
+withDevicesX :: HasCallStack => Int -> (ChatOpts -> ChatOpts) -> [Profile] -> (HasCallStack => TestCC -> [TestCC] -> IO ()) -> (HasCallStack => Devs -> [TestCC] -> IO ()) -> TestParams -> IO ()
+withDevicesX n setOpts others setup test ps =
+  bracket
+    (mapM (\(p, i) -> createTestChat ps testCfg opts (show i) False p) (zip (deviceProfiles n <> others) [1 :: Int ..]) >>= newIORef . map Just)
+    (\ref -> readIORef ref >>= mapConcurrently_ (mapM_ (stopTestChat ps)))
+    $ \ref -> do
+      ccs <- catMaybes <$> readIORef ref
+      let ds = take n ccs
+          os = drop n ccs
+          dev i = readIORef ref >>= maybe (error $ "device " <> show i <> " is stopped") pure . (!! (i - 1))
+          setAt i v = modifyIORef ref $ \l -> take (i - 1) l <> [v] <> drop i l
+          stopDev i = dev i >>= stopTestChat ps >> setAt i Nothing
+          startDev i = startTestChat ps testCfg opts (show i) >>= setAt i . Just
+          devs = take n . catMaybes <$> readIORef ref
+      setup (head ds) os
+      pairDevices ds
+      test Devs {dev, stopDev, startDev, devs} os
+      threadDelay 1000000
+      readIORef ref >>= mapConcurrently_ drain . catMaybes
+  where
+    opts = setOpts testOpts {markRead = False}
+
+withCath :: HasCallStack => TestCC -> [TestCC] -> IO ()
+withCath d1 os = connectUsers d1 (head os)
+
+noErrors :: HasCallStack => [TestCC] -> IO ()
+noErrors ccs = forM_ (zip [1 :: Int ..] ccs) $ \(i, cc) -> do
+  errs <- filter (\l -> "error" `isInfixOf` l) <$> allLines cc
+  unless (null errs) $ expectationFailure $ "client " <> show i <> " showed errors: " <> show (take 10 errs) <> " (" <> show (length errs) <> ")"
+
+-- the state of the lease in the agents of the devices, for a test that failed
+leaseDiag :: [TestCC] -> IO ()
+leaseDiag ds = forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
+  h <- held d
+  waiting <- query_' d "SELECT COUNT(1) FROM device_pending_sends"
+  leases <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT holds, epoch_n FROM conn_leases") :: IO [(Int, Int)]
+  logs <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT log_ts, log_event, epoch_n FROM lease_log ORDER BY lease_log_id DESC LIMIT 8") :: IO [(String, String, Int)]
+  dels <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT conn_id IN (SELECT conn_id FROM device_conns), COUNT(1) FROM snd_message_deliveries WHERE failed = 0 GROUP BY 1") :: IO [(Int, Int)]
+  cmds <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT conn_id IN (SELECT conn_id FROM device_conns), CAST(command_tag AS TEXT), COUNT(1) FROM commands WHERE failed = 0 GROUP BY 1, 2") :: IO [(Int, String, Int)]
+  grants <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT COUNT(1) FROM lease_grants") :: IO [Only Int]
+  ls <- filter (\l -> "error" `isInfixOf` l) <$> allLines d
+  putStrLn $ "DIAG device " <> show i <> ": held " <> show h <> ", pending sends " <> show waiting <> ", leases (holds, epoch) " <> show leases <> ", deliveries waiting (to a device, count) " <> show dels <> ", commands waiting " <> show cmds <> ", grants waiting " <> show grants <> ", log " <> show logs <> ", error lines " <> show (take 8 ls)
+
+-- | A group with two other members under load: in a round one device (another one in each round) sends `k`
+-- messages to the group while both members send `k` messages each, so the connections of the group move between the
+-- devices while its members write. At the end each member has every message of the devices once, the messages of one
+-- device in order, and each device has every message of every device and of both members once, in order.
+testDeviceGroupTraffic :: HasCallStack => Int -> Int -> Int -> TestParams -> IO ()
+testDeviceGroupTraffic n rounds k = withDevicesX n id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {devs} os -> do
+  ds <- devs
+  let cath = head os
+      dan = os !! 1
+  forM_ ds $ \d -> do
+    activeDevices d `shouldEventuallyReturn` [Only (n - 1)]
+    query_' d "SELECT COUNT(1) FROM groups g JOIN users u ON u.user_id = g.user_id WHERE u.local_display_name = 'alice'" `shouldEventuallyReturn` [Only 1]
+    query_' d "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')" `shouldEventuallyReturn` [Only 2]
+  threadDelay 2000000
+  let sender r = (r * 7 + r `div` 3) `mod` n
+      texts i = concat [["g" <> show (i + 1) <> "-" <> show r <> "-" <> show m | m <- [1 .. k]] | r <- [1 .. rounds], sender r == i]
+      memberTexts c = [c : '-' : show m | m <- [1 .. rounds * k]]
+  forM_ [1 .. rounds] $ \r -> do
+    let i = sender r
+        b = (r - 1) * k
+    mapConcurrently_ id
+      [ forM_ [1 .. k] $ \m -> (ds !! i) `send` ("#team g" <> show (i + 1) <> "-" <> show r <> "-" <> show m),
+        forM_ [b + 1 .. b + k] $ \m -> cath `send` ("#team c-" <> show m),
+        forM_ [b + 1 .. b + k] $ \m -> dan `send` ("#team n-" <> show m)
+      ]
+    (forM_ [cath, dan] $ \c -> waitFor 180 (countLike c "g_-%" False) (r * k)) `onException` do
+      putStrLn $ "DIAG round " <> show r <> ", sender " <> show (i + 1)
+      forM_ (zip [1 :: Int ..] ds) $ \(j, d) -> do
+        notHeld <- query_' d "SELECT COUNT(1) FROM device_leases WHERE held = 0"
+        ls <- filter (\l -> any (`isInfixOf` l) ["error", "HELD", "another device of yours has this group"]) <$> allLines d
+        putStrLn $ "DIAG device " <> show j <> ": connections not held " <> show notHeld <> ", error lines " <> show (take 8 ls)
+      forM_ [("cath", cath), ("dan", dan)] $ \(name, c) -> do
+        got <- withCCTransaction c (`DB.query_` "SELECT item_text FROM chat_items WHERE item_text LIKE 'g_-%' AND item_sent = 0 ORDER BY chat_item_id DESC LIMIT 12") :: IO [Only String]
+        putStrLn $ "DIAG " <> name <> ": the last messages of the devices " <> show (map fromOnly got)
+  let total = rounds * k
+  putStrLn $ "group traffic: " <> show n <> " devices, " <> show total <> " messages of the devices, " <> show (2 * total) <> " of the members"
+  forM_ ds $ \d -> do
+    waitFor 180 (countLike d "g_-%" True) total
+    waitFor 180 (countLike d "c-%" False) total
+    waitFor 180 (countLike d "n-%" False) total
+  waitFor 180 (countLike cath "n-%" False) total
+  waitFor 180 (countLike dan "c-%" False) total
+  threadDelay 2000000
+  let inOrder who expected got = unless (got == expected) $ expectationFailure $ who <> ": " <> describeDiff expected got
+  forM_ [("cath", cath), ("dan", dan)] $ \(name, c) -> do
+    got <- textsLike c "g_-%" False
+    length got `shouldBe` total
+    forM_ [0 .. n - 1] $ \i -> inOrder (name <> ", the messages of device " <> show (i + 1)) (texts i) (filter (("g" <> show (i + 1) <> "-") `isPrefixOf`) got)
+  forM_ (zip [1 :: Int ..] ds) $ \(j, d) -> do
+    got <- textsLike d "g_-%" True
+    length got `shouldBe` total
+    forM_ [0 .. n - 1] $ \i -> inOrder ("device " <> show j <> ", the messages of device " <> show (i + 1)) (texts i) (filter (("g" <> show (i + 1) <> "-") `isPrefixOf`) got)
+    textsLike d "c-%" False >>= inOrder ("device " <> show j <> ", the messages of cath") (memberTexts 'c')
+    textsLike d "n-%" False >>= inOrder ("device " <> show j <> ", the messages of dan") (memberTexts 'n')
+  noErrors (ds <> os)
+
+-- | Files while the conversation moves: in a round each device sends an image to the contact, then the contact sends
+-- one. At the end every device has every file, sent and received, with the content that was sent, and so has the contact.
+testDeviceFileTraffic :: HasCallStack => Int -> Int -> TestParams -> IO ()
+testDeviceFileTraffic n rounds ps = withXFTPServer ps $ flip (withDevicesX n (\o -> o {autoAcceptFileSize = 1000000}) [cathProfile] withCath) ps $ \Devs {devs} os -> do
+  ds <- devs
+  let cath = head os
+      folder i = "./tests/tmp/dev" <> show (i :: Int) <> "_files"
+      ctId cc name = do
+        [Only i] <- withCCTransaction cc (\db -> DB.query db "SELECT contact_id FROM contacts WHERE local_display_name = ?" (Only (name :: String))) :: IO [Only Int]
+        pure (show i)
+      files cc isSent status = do
+        [Only c] <- withCCTransaction cc (\db -> DB.query db "SELECT COUNT(1) FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.contact_id IS NOT NULL AND i.item_sent = ? AND f.ci_file_status = ?" (if isSent then 1 else 0 :: Int, status :: String)) :: IO [Only Int]
+        pure c
+      contents i cc = do
+        rows <- withCCTransaction cc (\db -> DB.query_ db "SELECT f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.contact_id IS NOT NULL") :: IO [(Maybe FilePath, Maybe C.SbKey, Maybe C.CbNonce)]
+        forM rows $ \(path_, key, nonce) -> case path_ of
+          Nothing -> pure Nothing
+          Just path -> do
+            r <- runExceptT $ CF.readFile $ CryptoFile (folder i </> path) (CFArgs <$> key <*> nonce)
+            either (\e -> error $ show e) (pure . Just . LB.toStrict) r
+  forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only (n - 1)]
+  forM_ (zip [1 ..] (ds <> [cath])) $ \(i, cc) -> do
+    createDirectoryIfMissing True (folder i)
+    cc `send` ("/_files_folder " <> folder i)
+    -- a client with a folder for its files sends the files of this folder
+    B.readFile "./tests/fixtures/test.jpg" >>= B.writeFile (folder i </> "test.jpg")
+  src <- B.readFile "./tests/fixtures/test.jpg"
+  let preview = B.unpack $ B64.encode $ B.take 9900 src
+      image = "json [{\"filePath\": \"test.jpg\", \"msgContent\": {\"text\":\"\",\"type\":\"image\",\"image\":\"data:image/jpg;base64," <> preview <> "\"}}]"
+      failed = do
+        leaseDiag ds
+        forM_ (zip [1 :: Int ..] (ds <> [cath])) $ \(i, cc) -> do
+          rows <- withCCTransaction cc (\db -> DB.query_ db "SELECT i.item_sent, f.ci_file_status, f.file_size, f.file_path FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id") :: IO [(Int, String, Int, Maybe String)]
+          ls <- allLines cc
+          putStrLn $ "DIAG client " <> show i <> " files (sent, status, size, path): " <> show rows <> ", last lines " <> show (map (take 160) $ reverse $ take 8 $ reverse ls)
+  ca <- ctId cath "alice"
+  forM_ [1 .. rounds] $ \r -> do
+    forM_ (zip [1 ..] ds) $ \(i, d) -> do
+      c <- ctId d "cath"
+      d `send` ("/_send @" <> c <> " " <> image)
+      waitFor 120 (files cath False "rcv_complete") ((r - 1) * n + i) `onException` (putStrLn ("DIAG round " <> show r <> ", file of device " <> show i) >> failed)
+    cath `send` ("/_send @" <> ca <> " " <> image)
+    forM_ ds $ \d -> waitFor 120 (files d False "rcv_complete") r `onException` (putStrLn ("DIAG round " <> show r <> ", file of the contact") >> failed)
+  forM_ (zip [1 ..] ds) $ \(i, d) -> do
+    waitFor 180 (files d True "snd_complete") (rounds * n) `onException` failed
+    cs <- contents i d
+    length cs `shouldBe` rounds * (n + 1)
+    unless (all (== Just src) cs) $ expectationFailure $ "device " <> show i <> ": " <> show (length $ filter (/= Just src) cs) <> " files with another content"
+  cs <- contents (n + 1) cath
+  length (filter (== Just src) cs) `shouldBe` rounds * (n + 1)
+  (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
+
+-- | A device is stopped while the other two devices and the contact exchange `rounds * k * 2` messages (the
+-- conversation moves between the two devices) and the user reacts to a message. When it starts again it gets all
+-- of them, once and in order, with the reaction, and it can take the conversation and send.
+testDeviceOffline :: HasCallStack => Int -> Int -> TestParams -> IO ()
+testDeviceOffline rounds k = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} os -> do
+  let cath = head os
+  devs >>= mapM_ (\d -> activeDevices d `shouldEventuallyReturn` [Only 2])
+  d1 <- dev 1
+  d2 <- dev 2
+  threadDelay 1000000
+  stopDev 3
+  let name r = if odd r then "d1" else "d2"
+      texts nm = concat [[nm <> "-" <> show r <> "-" <> show m | m <- [1 .. k]] | r <- [1 .. rounds], name r == nm]
+      cathTexts = ["c-" <> show m | m <- [1 .. rounds * k]]
+  forM_ [1 .. rounds] $ \r -> do
+    let d = if odd r then d1 else d2
+        b = (r - 1) * k
+    mapConcurrently_ id
+      [ forM_ [1 .. k] $ \m -> d `send` ("@cath " <> name r <> "-" <> show r <> "-" <> show m),
+        forM_ [b + 1 .. b + k] $ \m -> cath `send` ("@alice c-" <> show m)
+      ]
+    waitFor 120 (countLike cath "d_-%" False) (r * k) `onException` (putStrLn ("DIAG round " <> show r) >> leaseDiag [d1, d2])
+  let total = rounds * k
+  forM_ [d1, d2] $ \d -> waitFor 120 (countLike d "c-%" False) total >> waitFor 120 (countLike d "d_-%" True) total
+  -- a reaction of the user while the third device is offline
+  [Only c2] <- query_' d2 "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
+  [Only i2] <- query_' d2 "SELECT chat_item_id FROM chat_items WHERE item_text = 'c-1'"
+  d2 `send` ("/_reaction @" <> show c2 <> " " <> show i2 <> " on {\"type\":\"emoji\",\"emoji\":\"🚀\"}")
+  query_' cath "SELECT COUNT(1) FROM chat_item_reactions" `shouldEventuallyReturn` [Only 1]
+  -- the third device is back
+  startDev 3
+  d3 <- dev 3
+  (waitFor 300 (countLike d3 "d_-%" True) total >> waitFor 300 (countLike d3 "c-%" False) total) `onException` leaseDiag [d1, d2, d3]
+  threadDelay 2000000
+  let inOrder who expected got = unless (got == expected) $ expectationFailure $ who <> ": " <> describeDiff expected got
+  forM_ [(1 :: Int, d1), (2, d2), (3, d3)] $ \(i, d) -> do
+    forM_ ["d1", "d2"] $ \nm -> textsLike d (nm <> "-%") True >>= inOrder ("device " <> show i <> ", the messages of " <> nm) (texts nm)
+    textsLike d "c-%" False >>= inOrder ("device " <> show i <> ", the messages of the contact") cathTexts
+    labelled i (query_' d "SELECT COUNT(1) FROM chat_item_reactions WHERE reaction_sent = 1") [Only 1]
+  forM_ ["d1", "d2"] $ \nm -> textsLike cath (nm <> "-%") False >>= inOrder ("the contact, the messages of " <> nm) (texts nm)
+  -- and it takes the conversation
+  d3 `send` "@cath back again"
+  rcvd cath "back again" `shouldEventuallyReturn` [Only 1]
+  forM_ [d1, d2, d3] $ \d -> sent d "back again" `shouldEventuallyReturn` [Only 1]
+  (sum . map fromOnly . concat <$> mapM held [d1, d2, d3]) `shouldEventuallyReturn` 1
+  noErrors [d1, d2, cath]
+
+-- | In a round one device sends a message (it does not have the conversation: the sender of the round before has it),
+-- the contact sends one, and a moment later (another moment in each round, from at once to a second) one of the two
+-- devices of the hand-over is stopped and started again: the device that asked, or the device that had the conversation.
+-- A message that the device did not accept before it stopped is sent again by the test (the user would see that it is
+-- not there). At the end the contact and every device have every message once, in order, and one device has the conversation.
+testDeviceRestarts :: HasCallStack => Int -> TestParams -> IO ()
+testDeviceRestarts rounds = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} os -> do
+  let cath = head os
+  devs >>= mapM_ (\d -> activeDevices d `shouldEventuallyReturn` [Only 2])
+  threadDelay 1000000
+  forM_ [1 .. rounds] $ \r -> do
+    let s = (r `mod` 3) + 1
+        prev = ((r - 1) `mod` 3) + 1
+        victim = if even r then s else prev
+        pause = [0, 30000, 100000, 300000, 1000000, 3000000] !! (r `mod` 6)
+        t = "r-" <> show r
+    d <- dev s
+    cath `send` ("@alice c-" <> show r)
+    d `send` ("@cath " <> t)
+    threadDelay pause
+    stopDev victim
+    threadDelay 500000
+    startDev victim
+    d' <- dev s
+    threadDelay 500000
+    -- only a device that was stopped can have lost the command: a device that waits for the conversation has
+    -- no item for the message yet, and sends it when it gets the conversation
+    n' <- countLike d' t True
+    when (victim == s && n' == 0) $ putStrLn ("round " <> show r <> ": the message was not accepted before the stop, sent again") >> d' `send` ("@cath " <> t)
+    (waitFor 240 (countLike cath "r-%" False) r >> (devs >>= mapM_ (\x -> waitFor 240 (countLike x "c-%" False) r))) `onException` do
+      putStrLn $ "DIAG round " <> show r <> ": sender " <> show s <> ", restarted " <> show victim <> " after " <> show pause
+      atCath <- textsLike cath "r-%" False
+      putStrLn $ "DIAG the contact has " <> show atCath
+      devs >>= mapM_ (\x -> ((,) <$> textsLike x "r-%" True <*> textsLike x "c-%" False) >>= \ts -> putStrLn ("DIAG device has (sent, received) " <> show ts))
+      devs >>= leaseDiag
+  ds <- devs
+  let expected = ["r-" <> show r | r <- [1 .. rounds]]
+      cathTexts = ["c-" <> show r | r <- [1 .. rounds]]
+      inOrder who ex got = unless (got == ex) $ expectationFailure $ who <> ": " <> describeDiff ex got
+  forM_ ds $ \d -> waitFor 240 (countLike d "r-%" True) rounds `onException` leaseDiag ds
+  threadDelay 2000000
+  textsLike cath "r-%" False >>= inOrder "the contact" expected
+  forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
+    textsLike d "r-%" True >>= inOrder ("device " <> show i <> ", sent") expected
+    textsLike d "c-%" False >>= inOrder ("device " <> show i <> ", received") cathTexts
+    query_' d "SELECT COUNT(1) FROM device_pending_sends" `shouldEventuallyReturn` [Only 0]
+  (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
+
+testDeviceMesh :: HasCallStack => Int -> TestParams -> IO ()
+testDeviceMesh n = withDevices n $ \ds cath -> do
+  -- each device has all the other devices of the profile
+  forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only (n - 1)]
+  -- a message of the contact is on all devices
+  cath `send` "@alice hello all"
+  forM_ ds $ \d -> rcvd d "hello all" `shouldEventuallyReturn` [Only 1]
+  -- a message that any device sends is received by the contact and is on all devices
+  forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
+    let t = "from device " <> show i
+    d `send` ("@cath " <> t)
+    rcvd cath t `shouldEventuallyReturn` [Only 1]
+    forM_ ds $ \d' -> sent d' t `shouldEventuallyReturn` [Only 1]
+    -- and one device has the conversation
+    (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
+
+-- | The connection between two devices shows its routers, and its receiving address is changed while messages
+-- are sent and received and the conversation moves between the devices; then on the other devices too.
+testDeviceLinkSwitch :: HasCallStack => TestParams -> IO ()
+testDeviceLinkSwitch = withDevices 3 $ \ds cath -> do
+  forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only 2]
+  let d1 = head ds
+      d2 = ds !! 1
+      d3 = ds !! 2
+      traffic k = forM_ [1 :: Int .. 8] $ \i -> do
+        cath `send` ("@alice s" <> k <> "-" <> show i)
+        d2 `send` ("@cath t" <> k <> "-" <> show i)
+        d3 `send` ("@cath v" <> k <> "-" <> show i)
+      complete k = forM_ [1 :: Int .. 8] $ \i -> do
+        forM_ ds $ \d -> do
+          labelled 1 (rcvd d ("s" <> k <> "-" <> show i)) [Only 1]
+          labelled 2 (sent d ("t" <> k <> "-" <> show i)) [Only 1]
+          labelled 3 (sent d ("v" <> k <> "-" <> show i)) [Only 1]
+        labelled 4 (rcvd cath ("t" <> k <> "-" <> show i)) [Only 1]
+        labelled 5 (rcvd cath ("v" <> k <> "-" <> show i)) [Only 1]
+  threadDelay 1000000
+  mapM_ drain ds
+  d1 `send` "/_device link 1 1"
+  lineWith d1 "receiving messages via"
+  -- the first device changes where it receives from the second device
+  d1 `send` "/_device switch 1 1"
+  traffic "a"
+  lineWith d1 "this device changed address"
+  lineWith d2 "the other device changed address"
+  complete "a"
+  -- the second and the third device change where they receive from the first one, and from each other
+  d2 `send` "/_device switch 2 1"
+  d2 `send` "/_device switch 2 2"
+  d3 `send` "/_device switch 2 1"
+  d3 `send` "/_device switch 2 2"
+  traffic "b"
+  complete "b"
+  forM_ [d2, d3] $ \d -> lineWith d "this device changed address" >> lineWith d "this device changed address"
+  traffic "c"
+  complete "c"
+  (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
+
+-- | What the user does with the conversation on any device is on all devices: read, alias, notifications, time to keep,
+-- reactions, an edit and a deletion of a message that another device sent, the conversation cleared.
+-- When all devices set the alias (or the notifications) at the same moment, all devices end with the same one.
+testDeviceSync :: HasCallStack => Int -> TestParams -> IO ()
+testDeviceSync n = withDevices n $ \ds cath -> do
+  forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only (n - 1)]
+  let ctId d = do
+        [Only i] <- query_' d "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
+        pure (show i)
+      itemOf d t = do
+        [Only i] <- withCCTransaction d (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only (t :: String))) :: IO [Only Int]
+        pure (show i)
+      everywhere :: (HasCallStack, Eq a, Show a) => (TestCC -> IO a) -> a -> IO ()
+      everywhere get v = forM_ ds $ \d -> get d `shouldEventuallyReturn` v
+      same :: (HasCallStack, Eq a, Show a) => String -> (TestCC -> IO a) -> IO a
+      same what get = do
+        let settle left = do
+              vs <- mapM get ds
+              if all (== head vs) vs
+                then pure (head vs)
+                else if left <= (0 :: Int) then expectationFailure (what <> " differs between the devices: " <> show vs) >> pure (head vs) else threadDelay 500000 >> settle (left - 1)
+        settle 60
+      alias d = withCCTransaction d (\db -> DB.query_ db "SELECT p.local_alias FROM contacts c JOIN contact_profiles p ON p.contact_profile_id = c.contact_profile_id WHERE c.local_display_name = 'cath'") :: IO [Only String]
+      ntfs d = withCCTransaction d (\db -> DB.query_ db "SELECT enable_ntfs FROM contacts WHERE local_display_name = 'cath'") :: IO [Only (Maybe Int)]
+      ttl d = withCCTransaction d (\db -> DB.query_ db "SELECT chat_item_ttl FROM contacts WHERE local_display_name = 'cath'") :: IO [Only (Maybe Int)]
+      unread d = query_' d "SELECT COUNT(1) FROM chat_items WHERE item_status = 'rcv_new' AND item_text LIKE 'u-%'"
+      visible t d = withCCTransaction d (\db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text = ? AND item_deleted = 0" (Only (t :: String))) :: IO [Only Int]
+      dLast = last ds
+  -- read
+  forM_ [1 :: Int .. 5] $ \m -> cath `send` ("@alice u-" <> show m)
+  everywhere unread [Only 5]
+  c <- ctId dLast
+  dLast `send` ("/_read chat @" <> c)
+  everywhere unread [Only 0]
+  -- the alias, set on each device in turn
+  forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
+    c' <- ctId d
+    d `send` ("/_set alias @" <> c' <> " a" <> show i)
+    everywhere alias [Only ("a" <> show i)]
+  -- and on all devices at the same moment: one of them stays, the same on all devices
+  mapConcurrently_ (\(i, d) -> ctId d >>= \c' -> d `send` ("/_set alias @" <> c' <> " c" <> show i)) (zip [1 :: Int ..] ds)
+  threadDelay 3000000
+  [Only a] <- same "the alias" alias
+  a `shouldSatisfy` (`elem` ["c" <> show i | i <- [1 .. n]])
+  -- notifications: in turn, then at the same moment
+  head ds `send` "/mute @cath"
+  everywhere ntfs [Only (Just 0)]
+  mapConcurrently_ (\(i, d) -> d `send` (if even i then "/mute @cath" else "/unmute @cath")) (zip [1 :: Int ..] ds)
+  threadDelay 3000000
+  void $ same "the notifications" ntfs
+  -- the time to keep the messages
+  dLast `send` "/ttl @cath day"
+  everywhere ttl [Only (Just 86400)]
+  -- the reactions of the user, made on three devices, to a message of the contact
+  forM_ (zip ["👍", "🚀", "✅"] ds) $ \(e, d) -> do
+    c' <- ctId d
+    i <- itemOf d "u-1"
+    d `send` ("/_reaction @" <> c' <> " " <> i <> " on {\"type\":\"emoji\",\"emoji\":\"" <> e <> "\"}")
+    threadDelay 500000
+  let reactions isSent d = withCCTransaction d (\db -> DB.query db "SELECT COUNT(1) FROM chat_item_reactions WHERE reaction_sent = ?" (Only (if isSent then 1 else 0 :: Int))) :: IO [Only Int]
+      nr = min 3 n
+  (reactions False cath `shouldEventuallyReturn` [Only nr] >> everywhere (reactions True) [Only nr]) `onException` do
+    forM_ (zip [1 :: Int ..] (ds <> [cath])) $ \(i, cc) -> do
+      rows <- withCCTransaction cc (\db -> DB.query_ db "SELECT reaction, reaction_sent FROM chat_item_reactions") :: IO [(String, Int)]
+      h <- if i <= n then held cc else pure []
+      ls <- filter (\l -> not ("subscribed" `isInfixOf` l)) <$> allLines cc
+      putStrLn $ "DIAG client " <> show i <> ": reactions " <> show rows <> ", held " <> show h <> ", lines " <> show (reverse $ take 14 $ reverse ls)
+      when (i <= n) $ do
+        leases <- withCCAgentTransaction cc (\db -> DB.query_ db "SELECT holds, epoch_n FROM conn_leases") :: IO [(Int, Int)]
+        logs <- withCCAgentTransaction cc (\db -> DB.query_ db "SELECT log_ts, log_event, epoch_n FROM lease_log ORDER BY lease_log_id DESC LIMIT 8") :: IO [(String, String, Int)]
+        dels <- withCCAgentTransaction cc (\db -> DB.query_ db "SELECT conn_id IN (SELECT conn_id FROM device_conns), COUNT(1) FROM snd_message_deliveries WHERE failed = 0 GROUP BY 1") :: IO [(Int, Int)]
+        cmds <- withCCAgentTransaction cc (\db -> DB.query_ db "SELECT conn_id IN (SELECT conn_id FROM device_conns), CAST(command_tag AS TEXT), COUNT(1) FROM commands WHERE failed = 0 GROUP BY 1, 2") :: IO [(Int, String, Int)]
+        putStrLn $ "DIAG device " <> show i <> " agent: leases " <> show leases <> ", deliveries waiting (to a device, count) " <> show dels <> ", commands waiting " <> show cmds <> ", log " <> show logs
+  -- a message that the first device sent is edited on the second device and deleted for the contact on the last
+  head ds `send` "@cath to edit"
+  everywhere (visible "to edit") [Only 1]
+  visible "to edit" cath `shouldEventuallyReturn` [Only 1]
+  let d2 = ds !! 1
+  c2 <- ctId d2
+  i2 <- itemOf d2 "to edit"
+  d2 `send` ("/_update item @" <> c2 <> " " <> i2 <> " text edited")
+  visible "edited" cath `shouldEventuallyReturn` [Only 1]
+  everywhere (visible "edited") [Only 1]
+  everywhere (visible "to edit") [Only 0]
+  cL <- ctId dLast
+  iL <- itemOf dLast "edited"
+  dLast `send` ("/_delete item @" <> cL <> " " <> iL <> " broadcast")
+  visible "edited" cath `shouldEventuallyReturn` [Only 0]
+  everywhere (visible "edited") [Only 0]
+  -- the conversation cleared on one device
+  head ds `send` "/clear cath"
+  everywhere (\d -> query_' d "SELECT COUNT(1) FROM chat_items WHERE contact_id IS NOT NULL AND item_text LIKE 'u-%'") [Only 0]
+  -- one device has the conversation, and no client showed an error
+  (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
+  forM_ (zip [1 :: Int ..] (ds <> [cath])) $ \(i, cc) -> do
+    errs <- filter (\l -> "error" `isInfixOf` l) <$> allLines cc
+    unless (null errs) $ expectationFailure $ "client " <> show i <> " showed errors: " <> show (take 10 errs) <> " (" <> show (length errs) <> ")"
+
+-- | A message and its change (a reaction, an edit) come to a device from two devices: the message from the device
+-- that received or sent it, the change from the device where the user made it. They can come in any order.
+-- The third device is suspended while the other two do both, one way and the other way: whichever device it
+-- hears first when it is active again, one of the changes is there before its message.
+testDeviceChangeOrder :: HasCallStack => TestParams -> IO ()
+testDeviceChangeOrder = withDevices 3 $ \ds cath -> do
+  forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only 2]
+  let d1 = head ds
+      d2 = ds !! 1
+      d3 = ds !! 2
+      ctId d = do
+        [Only i] <- query_' d "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
+        pure (show i)
+      itemOf d t = do
+        [Only i] <- withCCTransaction d (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only (t :: String))) :: IO [Only Int]
+        pure (show i)
+      has t d = withCCTransaction d (\db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text = ? AND item_deleted = 0" (Only (t :: String))) :: IO [Only Int]
+      reactions isSent d = withCCTransaction d (\db -> DB.query db "SELECT COUNT(1) FROM chat_item_reactions WHERE reaction_sent = ?" (Only (if isSent then 1 else 0 :: Int))) :: IO [Only Int]
+      react d t e = do
+        c <- ctId d
+        i <- itemOf d t
+        d `send` ("/_reaction @" <> c <> " " <> i <> " on {\"type\":\"emoji\",\"emoji\":\"" <> e <> "\"}")
+  d3 `send` "/_app suspend 5000000"
+  threadDelay 2000000
+  -- the first device receives the message, the second one reacts to it (and has the conversation after that)
+  cath `send` "@alice o-1"
+  has "o-1" d2 `shouldEventuallyReturn` [Only 1]
+  react d2 "o-1" "🚀"
+  reactions False cath `shouldEventuallyReturn` [Only 1]
+  reactions True d1 `shouldEventuallyReturn` [Only 1]
+  -- the second device receives the message, the first one reacts to it
+  cath `send` "@alice o-2"
+  has "o-2" d1 `shouldEventuallyReturn` [Only 1]
+  react d1 "o-2" "👍"
+  reactions False cath `shouldEventuallyReturn` [Only 2]
+  reactions True d2 `shouldEventuallyReturn` [Only 2]
+  -- the first device sends a message, the second one edits it; and the other way
+  d1 `send` "@cath o-3"
+  has "o-3" d2 `shouldEventuallyReturn` [Only 1]
+  c2 <- ctId d2
+  i2 <- itemOf d2 "o-3"
+  d2 `send` ("/_update item @" <> c2 <> " " <> i2 <> " text o-3 edited")
+  has "o-3 edited" cath `shouldEventuallyReturn` [Only 1]
+  d2 `send` "@cath o-4"
+  has "o-4" d1 `shouldEventuallyReturn` [Only 1]
+  c1 <- ctId d1
+  i1 <- itemOf d1 "o-4"
+  d1 `send` ("/_update item @" <> c1 <> " " <> i1 <> " text o-4 edited")
+  has "o-4 edited" cath `shouldEventuallyReturn` [Only 1]
+  threadDelay 2000000
+  -- the third device is active again: it has the messages with their changes
+  d3 `send` "/_app activate"
+  forM_ ["o-1", "o-2", "o-3 edited", "o-4 edited"] $ \t -> labelled 1 (has t d3) [Only 1]
+  labelled 2 (reactions True d3) [Only 2]
+  forM_ ["o-3", "o-4"] $ \t -> labelled 3 (has t d3) [Only 0]
+  (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
+
+-- | The main device chosen on one device is known on all devices; a device removed on one device is removed on all
+-- (and loses all its devices), the removed main device is replaced, the messages go on between the devices that stay;
+-- a device where the profile is deleted leaves the others, and they keep the conversation.
+testDeviceRemoval :: HasCallStack => Int -> TestParams -> IO ()
+testDeviceRemoval n = withDevices n $ \ds cath -> do
+  forM_ ds $ \d -> labelled 1 (activeDevices d) [Only (n - 1)]
+  let d1 = head ds
+      d2 = ds !! 1
+      dLast = last ds
+      ownUid d = withCCTransaction d (\db -> DB.query_ db "SELECT p.device_uid FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'") :: IO [Only (Maybe String)]
+      -- the uid of the main device, as this device knows it
+      mainUid d = withCCTransaction d (\db -> DB.query_ db "SELECT COALESCE((SELECT dv.device_uid FROM devices dv WHERE dv.device_id = p.main_device_id), p.device_uid) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'") :: IO [Only (Maybe String)]
+      flow tag active gone = do
+        cath `send` ("@alice in " <> tag)
+        forM_ active $ \d -> labelled 2 (rcvd d ("in " <> tag)) [Only 1]
+        forM_ (zip [1 :: Int ..] active) $ \(i, d) -> do
+          let t = "out " <> tag <> " " <> show i
+          d `send` ("@cath " <> t)
+          labelled 3 (rcvd cath t) [Only 1] `onException` do
+            putStrLn $ "DIAG removal: " <> t <> " did not reach the contact, devices in use " <> show (length active)
+            leaseDiag ds
+            forM_ (zip [1 :: Int ..] ds) $ \(j, d') -> allLines d' >>= \ls -> putStrLn ("DIAG device " <> show j <> " lines: " <> show (drop (length ls - 14) ls))
+          forM_ active $ \d' -> labelled 4 (sent d' t) [Only 1]
+        threadDelay 1000000
+        forM_ gone $ \d -> do
+          rcvd d ("in " <> tag) `shouldReturn` [Only 0]
+          sent d ("out " <> tag <> " 1") `shouldReturn` [Only 0]
+  flow "all" ds []
+  -- the first device makes the second device the main device: every device knows which device it is
+  d1 `send` "/device main 1"
+  uid2 <- ownUid d2
+  forM_ ds $ \d -> labelled 5 (mainUid d) uid2
+  -- the first device removes the second device, the main device
+  d1 `send` "/device remove 1"
+  let rest = head ds : drop 2 ds
+  forM_ rest $ \d -> labelled 6 (activeDevices d) [Only (n - 2)]
+  labelled 7 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 0]
+  uid1 <- ownUid d1
+  forM_ rest $ \d -> labelled 8 (mainUid d) uid1
+  flow "without 2" rest [d2]
+  -- the last device deletes the profile: the devices that stay do not have it, and keep the conversation
+  when (n > 3) $ do
+    dLast `send` ("/user dev" <> show n)
+    threadDelay 500000
+    dLast `send` "/_delete user 2 del_smp=on"
+    let rest' = init rest
+    forM_ rest' $ \d -> labelled 9 (activeDevices d) [Only (n - 3)]
+    flow "without the last" rest' []
+  forM_ (zip [1 :: Int ..] (ds <> [cath])) $ \(i, cc) -> do
+    errs <- filter (\l -> "error" `isInfixOf` l) <$> allLines cc
+    unless (null errs) $ expectationFailure $ "client " <> show i <> " showed errors: " <> show (take 10 errs) <> " (" <> show (length errs) <> ")"
+
+-- | A call that the user starts on a device that does not have the conversation, whichever device is the main
+-- device: the device takes the conversation, the contact gets the invitation, its offer comes to the calling device,
+-- the call is negotiated and ended from that device. Then the same from another device.
+-- (A call of the contact rings only on the device that has the conversation: not made yet for the other devices.)
+testDeviceCalls :: HasCallStack => Int -> TestParams -> IO ()
+testDeviceCalls n = withDevices n $ \ds cath -> do
+  forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only (n - 1)]
+  let ctId cc name = do
+        [Only i] <- withCCTransaction cc (\db -> DB.query db "SELECT contact_id FROM contacts WHERE local_display_name = ?" (Only (name :: String))) :: IO [Only Int]
+        pure (show i)
+      callItems cc t = withCCTransaction cc (\db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text = ?" (Only (t :: String))) :: IO [Only Int]
+      callFrom k d = do
+        c <- ctId d "cath"
+        ca <- ctId cath "alice"
+        d `send` ("/_call invite @" <> c <> " " <> serialize testCallType)
+        callItems cath "incoming call: calling..." `shouldEventuallyReturn` [Only 1]
+        held d `shouldEventuallyReturn` [Only 1]
+        cath `send` ("/_call offer @" <> ca <> " " <> serialize testWebRTCCallOffer)
+        callItems d "outgoing call: accepted" `shouldEventuallyReturn` [Only 1]
+        d `send` ("/_call answer @" <> c <> " " <> serialize testWebRTCSession)
+        callItems cath "incoming call: connecting..." `shouldEventuallyReturn` [Only 1]
+        d `send` ("/_call end @" <> c)
+        callItems cath "incoming call: connecting..." `shouldEventuallyReturn` [Only 0]
+        callItems d "outgoing call: accepted" `shouldEventuallyReturn` [Only 0]
+        -- a message after the call, from the first device
+        head ds `send` ("@cath after call " <> show (k :: Int))
+        rcvd cath ("after call " <> show k) `shouldEventuallyReturn` [Only 1]
+        threadDelay 1000000
+  -- the first device is the main device and has the conversation: the second device calls
+  callFrom 1 (ds !! 1)
+  -- the last device is made the main device; the second device calls again, then the first
+  last ds `send` "/device main 0"
+  threadDelay 2000000
+  callFrom 2 (ds !! 1)
+  callFrom 3 (head ds)
+
+-- | A call of the contact rings on all devices of the user. The user answers on a device that does not have the
+-- conversation: it takes the conversation and keeps it until the call ends (a message sent on another device
+-- during the call waits), the other devices stop ringing and show the call as accepted, then as ended.
+-- A call rejected on one device stops ringing on all; a call that the contact ends before an answer is missed on all.
+testDeviceIncomingCalls :: HasCallStack => Int -> TestParams -> IO ()
+testDeviceIncomingCalls n = withDevices n $ \ds cath -> do
+  forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only (n - 1)]
+  let ctId cc name = do
+        [Only i] <- withCCTransaction cc (\db -> DB.query db "SELECT contact_id FROM contacts WHERE local_display_name = ?" (Only (name :: String))) :: IO [Only Int]
+        pure (show i)
+      callItems t cc = withCCTransaction cc (\db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text LIKE ?" (Only (t :: String))) :: IO [Only Int]
+      d1 = head ds
+      d2 = ds !! 1
+      d3 = ds !! 2
+      others d = [d' | (i, d') <- zip [0 :: Int ..] ds, i /= d]
+  ca <- ctId cath "alice"
+  -- the first device has the conversation; the call rings on all devices
+  cath `send` ("/_call invite @" <> ca <> " " <> serialize testCallType)
+  forM_ ds $ \d -> labelled 1 (callItems "incoming call: calling..." d) [Only 1]
+  -- the user answers on the second device
+  c2 <- ctId d2 "cath"
+  d2 `send` ("/_call offer @" <> c2 <> " " <> serialize testWebRTCCallOffer)
+  labelled 2 (callItems "outgoing call: accepted" cath) [Only 1]
+  labelled 3 (held d2) [Only 1]
+  forM_ (others 1) $ \d -> do
+    labelled 4 (callItems "incoming call: calling..." d) [Only 0]
+    labelled 5 (callItems "incoming call: accepted" d) [Only 1]
+  cath `send` ("/_call answer @" <> ca <> " " <> serialize testWebRTCSession)
+  labelled 6 (callItems "incoming call: connecting..." d2) [Only 1]
+  -- a message sent on the first device during the call does not take the conversation from the call
+  d1 `send` "@cath during the call"
+  threadDelay 4000000
+  held d2 `shouldReturn` [Only 1]
+  rcvd cath "during the call" `shouldReturn` [Only 0]
+  -- the contact ends the call: it ends on the second device, the other devices show it as ended, the message is sent
+  cath `send` ("/_call end @" <> ca)
+  labelled 7 (callItems "incoming call: connecting..." d2) [Only 0]
+  forM_ ds $ \d -> labelled 8 (callItems "incoming call: ended%" d) [Only 1]
+  rcvd cath "during the call" `shouldEventuallyReturn` [Only 1]
+  forM_ ds $ \d -> sent d "during the call" `shouldEventuallyReturn` [Only 1]
+  threadDelay 1000000
+  -- the second call is rejected on the third device (it does not have the conversation, and does not take it)
+  cath `send` ("/_call invite @" <> ca <> " " <> serialize testCallType)
+  forM_ ds $ \d -> labelled 9 (callItems "incoming call: calling..." d) [Only 1]
+  c3 <- ctId d3 "cath"
+  h3 <- held d3
+  d3 `send` ("/_call reject @" <> c3)
+  forM_ ds $ \d -> do
+    labelled 10 (callItems "incoming call: calling..." d) [Only 0]
+    labelled 11 (callItems "incoming call: rejected" d) [Only 1]
+  held d3 `shouldReturn` h3
+  cath `send` ("/_call end @" <> ca)
+  threadDelay 1000000
+  -- the third call ends before the user answers: missed on all devices
+  cath `send` ("/_call invite @" <> ca <> " " <> serialize testCallType)
+  forM_ ds $ \d -> labelled 12 (callItems "incoming call: calling..." d) [Only 1]
+  cath `send` ("/_call end @" <> ca)
+  forM_ ds $ \d -> do
+    labelled 13 (callItems "incoming call: calling..." d) [Only 0]
+    labelled 14 (callItems "incoming call: missed" d) [Only 1]
+  -- the conversation works after the calls, from every device
+  forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
+    d `send` ("@cath after calls " <> show i)
+    rcvd cath ("after calls " <> show i) `shouldEventuallyReturn` [Only 1]
+  (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
+
+-- | The devices send to the contact in turns and at the same time, the contact sends all the time, so the
+-- conversation moves between the devices while messages are sent and received. `rounds` rounds; in a round one
+-- device (or two at the same time, in every third round) sends `k` messages and the contact sends `k` messages:
+-- 4 * rounds * k messages or a bit more in total, counting both directions and both senders of the double rounds.
+-- At the end:
+-- - the contact has every message of the devices once, the messages of one device in the order it sent them;
+-- - every device has every message of every device once, the messages of one device in order,
+--   and every message of the contact once, in the order the contact sent them;
+-- - one device has the conversation, and no message waits to be sent.
+testDeviceTraffic :: HasCallStack => Int -> Int -> Int -> TestParams -> IO ()
+testDeviceTraffic n rounds k = withDevices n $ \ds cath -> do
+  forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only (n - 1)]
+  let pick x = (x * 1103515245 + 12345) `mod` 2147483648 :: Int
+      -- the round, the seed, the next number of each device, the next number of the contact
+      go :: Int -> Int -> [Int] -> Int -> IO ([Int], Int)
+      go r x nexts c
+        | r > rounds = pure (nexts, c)
+        | otherwise = do
+            let x1 = pick x
+                x2 = pick x1
+                a = (x1 `div` 65536) `mod` n
+                b = (x2 `div` 65536) `mod` n
+                senders = if r `mod` 3 == 0 && a /= b then [a, b] else [a]
+                sendFrom i = forM_ [nexts !! i .. nexts !! i + k - 1] $ \m -> (ds !! i) `send` ("@cath d" <> show (i + 1) <> "-" <> show m)
+                sendCath = forM_ [c .. c + k - 1] $ \m -> cath `send` ("@alice c-" <> show m)
+            mapConcurrently_ id (sendCath : map sendFrom senders)
+            let nexts' = [if i `elem` senders then m + k else m | (i, m) <- zip [0 ..] nexts]
+            -- the round ends when the contact has the messages of the round, so that the next device takes
+            -- the conversation from a device that still sends or receives only in the rounds with two senders
+            waitFor 120 (countLike cath "d_-%" False) (sum nexts' - n) `onException` do
+              atCath <- textsLike cath "d_-%" False
+              let expected = concat [["d" <> show i <> "-" <> show m | m <- [1 .. next - 1]] | (i, next) <- zip [1 :: Int ..] nexts']
+                  missing = filter (`notElem` atCath) expected
+              putStrLn $ "DIAG round " <> show r <> ", senders " <> show (map (+ 1) senders) <> ", missing at the contact: " <> show missing
+              forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
+                h <- held d
+                waiting <- withCCTransaction d (\db -> DB.query_ db "SELECT COUNT(1) FROM device_pending_sends") :: IO [Only Int]
+                rows <- forM missing $ \t -> withCCTransaction d (\db -> DB.query db "SELECT item_text, item_sent, item_status, shared_msg_id IS NOT NULL FROM chat_items WHERE item_text = ?" (Only t)) :: IO [(String, Int, String, Bool)]
+                putStrLn $ "DIAG device " <> show i <> ": held " <> show h <> ", pending sends " <> show waiting <> ", items " <> show (concat rows)
+              forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
+                leases <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT holds, epoch_n FROM conn_leases") :: IO [(Int, Int)]
+                logs <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT log_ts, log_event, epoch_n FROM lease_log ORDER BY lease_log_id DESC LIMIT 5") :: IO [(String, String, Int)]
+                dels <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT conn_id IN (SELECT conn_id FROM device_conns), COUNT(1) FROM snd_message_deliveries WHERE failed = 0 GROUP BY 1") :: IO [(Int, Int)]
+                cmds <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT conn_id IN (SELECT conn_id FROM device_conns), CAST(command_tag AS TEXT), COUNT(1) FROM commands WHERE failed = 0 GROUP BY 1, 2") :: IO [(Int, String, Int)]
+                grants <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT COUNT(1) FROM lease_grants") :: IO [Only Int]
+                grantRows <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT substr(hex(to_conn_id), 1, 8), epoch_n FROM lease_grants") :: IO [(String, Int)]
+                delRows <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT substr(hex(conn_id), 1, 8), failed, COUNT(1), MIN(snd_message_delivery_id) FROM snd_message_deliveries GROUP BY 1, 2") :: IO [(String, Int, Int, Int)]
+                partRows <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT substr(hex(from_conn_id), 1, 8), epoch_n, COUNT(1) FROM lease_grant_parts GROUP BY 1, 2") :: IO [(String, Int, Int)]
+                devRows <- withCCTransaction d (\db -> DB.query_ db "SELECT device_id, substr(hex(agent_conn_id), 1, 8), device_status FROM devices") :: IO [(Int, String, String)]
+                putStrLn $ "DIAG device " <> show i <> " detail: grants (to, epoch) " <> show grantRows <> ", deliveries (conn, failed, count, first) " <> show delRows <> ", grant parts (from, epoch, count) " <> show partRows <> ", devices " <> show devRows
+                putStrLn $ "DIAG device " <> show i <> " agent: leases (holds, epoch) " <> show leases <> ", deliveries waiting (to a device, count) " <> show dels <> ", commands waiting " <> show cmds <> ", grants waiting " <> show grants <> ", log " <> show logs
+              forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
+                ls <- filter (\l -> "error" `isInfixOf` l) <$> allLines d
+                putStrLn $ "DIAG device " <> show i <> " error lines: " <> show ls
+            go (r + 1) x2 nexts' (c + k)
+  (nexts, c) <- go 1 (n * 7919 + rounds) (replicate n 1) 1
+  let sentTexts = [["d" <> show i <> "-" <> show m | m <- [1 .. next - 1]] | (i, next) <- zip [1 :: Int ..] nexts]
+      cathTexts = ["c-" <> show m | m <- [1 .. c - 1]]
+      total = length (concat sentTexts)
+  putStrLn $ "traffic: " <> show n <> " devices, " <> show total <> " messages to the contact, " <> show (length cathTexts) <> " from the contact"
+  waitFor 180 (countLike cath "d_-%" False) total
+  forM_ ds $ \d -> do
+    waitFor 180 (countLike d "d_-%" True) total
+    waitFor 180 (countLike d "c-%" False) (length cathTexts)
+  threadDelay 2000000
+  -- the contact
+  atCath <- textsLike cath "d_-%" False
+  checkAll "the contact" sentTexts atCath
+  -- the devices
+  forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
+    mine <- textsLike d "d_-%" True
+    checkAll ("device " <> show i <> ", sent") sentTexts mine
+    theirs <- textsLike d "c-%" False
+    unless (theirs == cathTexts) $ expectationFailure $ "device " <> show i <> ", received: " <> describeDiff cathTexts theirs
+    query_' d "SELECT COUNT(1) FROM device_pending_sends" `shouldReturn` [Only 0]
+  (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
+  -- and no client showed an error
+  forM_ (zip [1 :: Int ..] (ds <> [cath])) $ \(i, cc) -> do
+    errs <- filter (\l -> "error" `isInfixOf` l) <$> allLines cc
+    unless (null errs) $ expectationFailure $ "client " <> show i <> " showed errors: " <> show (take 10 errs) <> " (" <> show (length errs) <> ")"
+  where
+    checkAll :: HasCallStack => String -> [[String]] -> [String] -> IO ()
+    checkAll who expected got = do
+      unless (length got == length (concat expected)) $ expectationFailure $ who <> ": " <> show (length (concat expected)) <> " messages expected, " <> show (length got) <> " found; " <> describeDiff (concat expected) got
+      forM_ (zip [1 :: Int ..] expected) $ \(i, ts) -> do
+        let got' = filter (("d" <> show i <> "-") `isPrefixOf`) got
+        unless (got' == ts) $ expectationFailure $ who <> ", the messages of device " <> show i <> ": " <> describeDiff ts got'
+
+allLines :: TestCC -> IO [String]
+allLines cc = go []
+  where
+    go acc = timeout 1000000 (getTermLine cc) >>= maybe (pure $ reverse acc) (\l -> go (l : acc))
+
+-- the last lines of the terminal that are not the lines of messages
+lastLines :: TestCC -> IO [String]
+lastLines cc = reverse . take 12 . reverse . filter (\l -> not ("@cath d" `isInfixOf` l) && not ("cath> c-" `isInfixOf` l)) <$> go []
+  where
+    go acc = timeout 300000 (getTermLine cc) >>= maybe (pure $ reverse acc) (\l -> go (l : acc))
+
+-- what is missing, what is there twice and where the order differs first
+describeDiff :: [String] -> [String] -> String
+describeDiff expected got =
+  let missing = filter (`notElem` got) expected
+      extra = filter (`notElem` expected) got
+      twice = [t | (t, i) <- zip got [0 :: Int ..], t `elem` take i got]
+      firstDiff = take 1 [(e, g) | (e, g) <- zip expected got, e /= g]
+   in "missing " <> show (take 10 missing) <> " (" <> show (length missing) <> "), not expected " <> show (take 10 extra) <> ", twice " <> show (take 10 twice) <> " (" <> show (length twice) <> "), first difference of the order (expected, found) " <> show firstDiff
+
+countLike :: TestCC -> String -> Bool -> IO Int
+countLike cc pat isSent = do
+  [Only c] <- withCCTransaction cc $ \db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text LIKE ? AND item_sent = ?" (pat, if isSent then 1 else 0 :: Int)
+  pure c
+
+-- in the order that the conversation shows them
+textsLike :: TestCC -> String -> Bool -> IO [String]
+textsLike cc pat isSent =
+  map fromOnly <$> withCCTransaction cc (\db -> DB.query db "SELECT item_text FROM chat_items WHERE item_text LIKE ? AND item_sent = ? ORDER BY item_ts, chat_item_id" (pat, if isSent then 1 else 0 :: Int))
+
+-- as shouldEventuallyReturn, saying which check of the test it is
+labelled :: (HasCallStack, Eq a, Show a) => Int -> IO a -> a -> IO ()
+labelled k action expected = go (200 :: Int)
+  where
+    go left = do
+      r <- action
+      if r == expected
+        then pure ()
+        else if left == 0 then expectationFailure ("check " <> show k <> ": expected " <> show expected <> ", got " <> show r) else threadDelay 100000 >> go (left - 1)
+
+-- waits until the number is reached; fails with the number that was reached after the seconds without a change
+waitFor :: HasCallStack => Int -> IO Int -> Int -> IO ()
+waitFor secs get expected = go secs (-1)
+  where
+    go left prev = do
+      c <- get
+      if c >= expected
+        then pure ()
+        else
+          if left <= 0
+            then expectationFailure $ show expected <> " expected, " <> show c <> " after " <> show secs <> " seconds without a change"
+            else threadDelay 1000000 >> go (if c == prev then left - 1 else secs) c
+
+activeDevices :: TestCC -> IO [Only Int]
+activeDevices cc = query_' cc "SELECT COUNT(1) FROM devices d JOIN users u ON u.user_id = d.user_id WHERE u.local_display_name = 'alice' AND d.device_status = 'active'"
+
+rcvd, sent :: TestCC -> String -> IO [Only Int]
+rcvd cc text = withCCTransaction cc $ \db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text = ? AND item_sent = 0" (Only text)
+sent cc text = withCCTransaction cc $ \db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text = ? AND item_sent = 1" (Only text)
+
+-- 1 when this device has the conversation with cath
+held :: TestCC -> IO [Only Int]
+held cc = query_' cc "SELECT COALESCE((SELECT l.held FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath'), 1)"
+
+query_' :: TestCC -> Query -> IO [Only Int]
+query_' cc q = withCCTransaction cc (`DB.query_` q)
+
+drain :: TestCC -> IO ()
+drain cc = timeout 2000000 (getTermLine cc) >>= mapM_ (\_ -> drain cc)
+
+lineWith :: HasCallStack => TestCC -> String -> IO ()
+lineWith cc s = getTermLine cc >>= \l -> unless (s `isInfixOf` l) $ lineWith cc s
+
+linkOf :: HasCallStack => TestCC -> IO String
+linkOf d = getTermLine d >>= \l -> if "simplex:" `isInfixOf` l || "https://" `isInfixOf` l then pure l else linkOf d
+
+codeOf :: HasCallStack => TestCC -> IO String
+codeOf d = do
+  line <- getTermLine d
+  if "compare this code with the code on the other device:" `isInfixOf` line then getTermLine d else codeOf d
+#endif

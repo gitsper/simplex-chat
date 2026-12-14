@@ -519,7 +519,10 @@ CREATE TABLE test_chat_schema.chat_items (
     fwd_from_public_group_id bytea,
     fwd_from_member_id bytea,
     fwd_from_shared_msg_id bytea,
-    item_priority smallint DEFAULT 0 NOT NULL
+    item_priority smallint DEFAULT 0 NOT NULL,
+    album_id bytea,
+    album_idx bigint,
+    album_size bigint
 );
 
 

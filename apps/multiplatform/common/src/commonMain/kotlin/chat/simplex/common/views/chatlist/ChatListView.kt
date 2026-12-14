@@ -242,6 +242,15 @@ private fun ToolbarSegment(
 fun ChatListView(chatModel: ChatModel, userPickerState: MutableStateFlow<AnimatedViewState>, setPerformLA: (Boolean) -> Unit, stopped: Boolean) {
   val oneHandUI = remember { appPrefs.oneHandUI.state }
 
+  // experimental (simplex-protocol E9): where the chats of the profile are; read again after the events of the
+  // devices, and from time to time for the messages that wait
+  LaunchedEffect(chatModel.currentUser.value?.userId, stopped) {
+    while (true) {
+      DeviceState.refresh()
+      delay(if (DeviceState.activeDevices.value > 0) 15000 else 120000)
+    }
+  }
+
   LaunchedEffect(Unit) {
     if (noticesShown) return@LaunchedEffect
     val showWhatsNew = shouldShowWhatsNew(chatModel)

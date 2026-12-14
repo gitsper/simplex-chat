@@ -36,7 +36,7 @@ import qualified Data.IntSet as IS
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe, maybeToList)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeLatin1)
@@ -71,6 +71,8 @@ import Simplex.Chat.Store.Profiles
 import Simplex.Chat.Store.RelayRequests
 import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
+import Simplex.Chat.Devices (deviceRcvItemTs, deviceGroupItemExists, mirrorCallInvitation, callChanged, deviceItemExists, syncDeviceGroupEvent, mirrorGroupItemUpdate, mirrorGroupItemDeleted, mirrorGroupReaction, mirrorGroupReceipts, deviceFileReceived, mirrorGroupSndFile, mirrorRcvFile, mirrorRcvFileDescr, mirrorSndFile, mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact)
+import Simplex.Chat.Devices.Store (getUserDevice)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
 import Simplex.Chat.Types.Preferences
@@ -81,7 +83,7 @@ import Simplex.FileTransfer.Protocol (FileParty (..), FilePartyI, GrantedStorage
 import qualified Simplex.FileTransfer.Transport as XFTP
 import Simplex.FileTransfer.Types (FileErrorType (..), RcvFileId, SndFileId)
 import Simplex.Messaging.Agent
-import Simplex.Messaging.Agent.Client (getAgentWorker, temporaryOrHostError, waitForUserNetwork, waitForWork, waitWhileSuspended, withWorkItems, withWork_)
+import Simplex.Messaging.Agent.Client (getAgentWorker, temporaryOrHostError, waitForUserNetwork, waitForWork, waitWhileSuspended, whileHasWork, withWorkItems, withWork_)
 import Simplex.Messaging.Agent.Env.SQLite (Worker (..))
 import Simplex.Messaging.Agent.Protocol
 import qualified Simplex.Messaging.Agent.Protocol as AP (AgentErrorType (..))
@@ -143,7 +145,14 @@ processAgentMessage _ "" (ERR e) =
   eToView $ chatErrorAgent e
 processAgentMessage _ connId (SSENT _ _) =
   toView $ CEvtServiceReplySent (AgentConnId connId)
-processAgentMessage corrId connId msg = do
+processAgentMessage corrId connId msg =
+  -- a connection to another device of the user is not a connection of a chat entity
+  withStore' (`getUserDevice` AgentConnId connId) >>= \case
+    Just (user, device) -> processDeviceMessage user device msg `catchAllErrors` eToView
+    Nothing -> processAgentEntityMessage corrId connId msg
+
+processAgentEntityMessage :: ACorrId -> ConnId -> AEvent 'AEConn -> CM ()
+processAgentEntityMessage corrId connId msg = do
   lockEntity <- critical connId (withStore (`getChatLockEntity` AgentConnId connId))
   withEntityLock "processAgentMessage" lockEntity $ do
     cxt <- chatStoreCxt
@@ -267,11 +276,11 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
             Nothing -> do
               withStore' $ \db -> createExtraSndFTDescrs db user fileId (map fileDescrText rfds)
               case rfds of
-                [] -> sendFileError (FileErrOther "no receiver descriptions") "no receiver descriptions" cxt ft
+                [] -> void $ sendFileError (FileErrOther "no receiver descriptions") "no receiver descriptions" cxt ft
                 rfd : _ -> case [fd | fd@(FD.ValidFileDescription FD.FileDescription {chunks = [_]}) <- rfds] of
                   [] -> case xftpRedirectFor of
                     Nothing -> xftpSndFileRedirect user fileId rfd >>= toView . CEvtSndFileRedirectStartXFTP user ft
-                    Just _ -> sendFileError (FileErrOther "chaining redirects") "Prohibit chaining redirects" cxt ft
+                    Just _ -> void $ sendFileError (FileErrOther "chaining redirects") "Prohibit chaining redirects" cxt ft
                   rfds' -> do
                     -- we have 1 chunk - use it as URI whether it is redirect or not
                     ft' <- maybe (pure ft) (\fId -> withStore $ \db -> getFileTransferMeta db user fId) xftpRedirectFor
@@ -290,8 +299,10 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
                       descrBadge <- pure binding_ $>>= \chatBinding ->
                         let FD.ValidFileDescription fd = sndDescr
                          in sndBadgeProof user PHFileDescr {chatBinding, fileSize = fromInteger fileSize, descrHash = FD.sharedDescriptionHash fd, fileExpires}
+                      -- the other devices of the user get a description each
+                      extraDescrs <- mirrorSndFile user ct sharedMsgId ft (map fileDescrText extraRFDs)
                       withStore' $ \db -> do
-                        createExtraSndFTDescrs db user fileId (map fileDescrText extraRFDs)
+                        createExtraSndFTDescrs db user fileId extraDescrs
                         forM_ descrBadge $ createFileBadgeProof db fileId BPKDescription
                       sendFileDescriptions (ConnectionId connId) ((conn, sft, fileDescrText rfd) :| []) sharedMsgId fileExpires descrBadge >>= \case
                         Just rs -> case L.last rs of
@@ -300,7 +311,7 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
                           Right (deliveryIds, _) -> eToView $ ChatError $ CEInternalError $ "SFDONE, sendFileDescriptions: expected 1 delivery id, got " <> show (length deliveryIds)
                           Left e -> eToView e
                         Nothing -> eToView $ ChatError $ CEInternalError "SFDONE, sendFileDescriptions: expected at least 1 result"
-                    (_, _, SMDSnd, GroupChat g@GroupInfo {groupId} _scope) -> do
+                    (_, _, SMDSnd, GroupChat g@GroupInfo {groupId} fileScope_) -> do
                       -- TODO [relays] single description for all recipients
                       ms <- getRecipients
                       let rfdsMemberFTs = zipWith (\rfd (conn, sft) -> (conn, sft, fileDescrText rfd)) rfds (memberFTs ms)
@@ -311,8 +322,10 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
                       descrBadge <- pure binding_ $>>= \chatBinding ->
                         let FD.ValidFileDescription fd = sndDescr
                          in sndBadgeProof user PHFileDescr {chatBinding, fileSize = fromInteger fileSize, descrHash = FD.sharedDescriptionHash fd, fileExpires}
+                      -- the other devices of the user get a description each
+                      extraDescrs <- if isNothing fileScope_ && not showGroupAsSender then mirrorGroupSndFile user g sharedMsgId ft (map fileDescrText extraRFDs) else pure (map fileDescrText extraRFDs)
                       withStore' $ \db -> do
-                        createExtraSndFTDescrs db user fileId (map fileDescrText extraRFDs)
+                        createExtraSndFTDescrs db user fileId extraDescrs
                         forM_ descrBadge $ createFileBadgeProof db fileId BPKDescription
                       forM_ (L.nonEmpty rfdsMemberFTs) $ \rfdsMemberFTs' ->
                         sendFileDescriptions (GroupId groupId) rfdsMemberFTs' sharedMsgId fileExpires descrBadge
@@ -338,8 +351,10 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
             liftIO $ updateCIFileStatus db user fileId (CIFSSndWarning $ agentFileError e)
             lookupChatItemByFileId db cxt user fileId
           toView $ CEvtSndFileWarning user ci ft err
-        SFERR e ->
-          sendFileError (agentFileError e) (tshow e) cxt ft
+        SFERR e -> do
+          ci_ <- sendFileError (agentFileError e) (tshow e) cxt ft
+          forM_ ci_ $ \(AChatItem _ _ cInfo ChatItem {meta = CIMeta {itemSharedMsgId}}) ->
+            sendSndFileCancels user cInfo (maybeToList itemSharedMsgId)
       where
         fileDescrText :: FilePartyI p => ValidFileDescription p -> T.Text
         fileDescrText = safeDecodeUtf8 . strEncode
@@ -364,13 +379,13 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
             toMsgReq :: (Connection, (ConnOrGroupId, Maybe MsgSigning, ChatMsgEvent 'Json)) -> SndMessage -> ChatMsgReq
             toMsgReq (conn, _) SndMessage {msgId, msgBody} =
               (conn, MsgFlags {notification = hasNotification XMsgFileDescr_}, (vrValue msgBody, [msgId]))
-        sendFileError :: FileError -> Text -> StoreCxt -> FileTransferMeta -> CM ()
+        sendFileError :: FileError -> Text -> StoreCxt -> FileTransferMeta -> CM (Maybe AChatItem)
         sendFileError ferr err cxt ft = do
           logError $ "Sent file error: " <> err
           ci <- withStore $ \db -> do
             liftIO $ updateFileCancelled db user fileId (CIFSSndError ferr)
             lookupChatItemByFileId db cxt user fileId
-          toView $ CEvtSndFileError user ci ft err
+          ci <$ toView (CEvtSndFileError user ci ft err)
 
 agentFileError :: AgentErrorType -> FileError
 agentFileError = \case
@@ -434,7 +449,10 @@ processAgentMsgRcvFile _corrId aFileId msg = do
                       updateCIFileStatus db user fileId CIFSRcvComplete
                     lookupChatItemByFileId db cxt user fileId
                   agentXFTPDeleteRcvFile aFileId fileId
-                  toView $ maybe (CEvtRcvStandaloneFileComplete user fsTargetPath ft) (CEvtRcvFileComplete user) ci_
+                  case ci_ of
+                    Just ci -> toView $ CEvtRcvFileComplete user ci
+                    -- a file that the user sent from another device becomes the file of its message
+                    Nothing -> unlessM (deviceFileReceived user fileId) $ toView $ CEvtRcvStandaloneFileComplete user fsTargetPath ft
         RFWARN e -> do
           ci <- withStore $ \db -> do
             liftIO $ updateCIFileStatus db user fileId (CIFSRcvWarning $ agentFileError e)
@@ -460,7 +478,10 @@ processAgentMessageConn :: StoreCxt -> User -> ConnectionEntity -> Maybe GroupIn
 processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId agentMessage =
   case agentMessage of
     END -> case entity of
-      RcvDirectMsgConnection _ (Just ct) -> toView $ CEvtContactAnotherClient user ct
+      RcvDirectMsgConnection _ (Just ct) -> contactSubscriptionEnded user ct
+      -- the connection of a member that this device gave to another device of the user
+      RcvGroupMsgConnection Connection {agentConnId = acId} _ _ ->
+        whenM (connStillHeld user acId) $ toView $ CEvtSubscriptionEnd user entity
       _ -> toView $ CEvtSubscriptionEnd user entity
     MSGNTF msgId msgTs_ -> toView $ CEvtNtfMessage user entity $ ntfMsgAckInfo msgId msgTs_
     _ -> case entity of
@@ -695,6 +716,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
                 Just UserContactRequest {pqSupport} | CR.pqSupportToEnc pqSupport == pqEnc -> pure ()
                 _ -> createE2EItem
           toView $ CEvtContactConnected user ct' (fmap fromLocalProfile incognitoProfile)
+          syncDeviceContact user ct'
           when (contactConnInitiated conn') $ do
             probeMatchingMembers ct' (contactConnIncognito ct')
             withStore' $ \db -> resetContactConnInitiated db user conn'
@@ -741,6 +763,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
             ratchetSyncEventItem ct' = do
               toView $ CEvtContactRatchetSync user ct' (RatchetSyncProgress rss cStats)
               createInternalChatItem user (CDDirectRcv ct') (CIRcvConnEvent $ RCERatchetSync rss) Nothing
+        -- this device got the connection from another device of the user, or gave it
+        LEASE held -> contactLeaseChanged user ct held
         OK ->
           -- [async agent commands] continuation on receiving OK
           when (corrId /= "") $ withCompletedCommand conn agentMsg $ \_cmdData -> pure ()
@@ -895,6 +919,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
           _ -> messageError "INFO from member must have x.grp.mem.info, x.info or x.ok"
         pure ()
       CON _pqEnc -> unless rejected $ do
+        -- the other devices of the user get the group and this member (after this event is processed)
+        syncDeviceGroupMember user gInfo m
         -- TODO [knocking] send pending messages after accepting?
         -- possible improvement: check for each pending message, requires keeping track of connection state
         unless (connDisabled conn) $ sendPendingGroupMessages user gInfo m conn
@@ -1022,6 +1048,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
             memberStatus m `elem` ([GSMemRejected, GSMemLeft, GSMemRemoved, GSMemGroupDeleted] :: [GroupMemberStatus])
               || memberStatus membership == GSMemRejected
               || not (relayServesGroup gInfo)
+      -- this device got the connection of the member from another device of the user, or gave it
+      LEASE held -> memberLeaseChanged user gInfo conn held
       MSG msgMeta _msgFlags msgBody -> do
         tags <- newTVarIO []
         withAckMessage "group msg" agentConnId msgMeta True (Just tags) $ \eInfo -> do
@@ -1089,6 +1117,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
                       messageError "member is not allowed to send as group" $> Nothing
                   | otherwise = a
             -- ! see isForwardedGroupMsg: processing functions should return DeliveryJobScope for same events
+            -- the other devices of the user get the change of the group a moment after this device made it
+            syncDeviceGroupEvent user gInfo' (Just m'') event
             deliveryTaskContext_ <- case event of
               XMsgNew mc ->
                 checkSendAsGroup asGroup $
@@ -1099,11 +1129,19 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
               XMsgFileDescr sharedMsgId fileDescr fileExpires fileBadge -> groupMessageFileDescription gInfo' (Just m'') sharedMsgId fileDescr fileExpires fileBadge msg
               XMsgUpdate sharedMsgId mContent mentions ttl live msgScope asGroup_ priority_ asNew_ ->
                 checkSendAsGroup asGroup_ $
-                  memberCanSend (Just m'') msgScope $
-                    groupMessageUpdate gInfo' (Just m'') sharedMsgId mContent mentions msgScope msg brokerTs ttl live asGroup_ priority_ asNew_
-              XMsgDel sharedMsgId memberId_ scope_ onlyHistory ->
-                groupMessageDelete gInfo' (Just m'') sharedMsgId memberId_ scope_ onlyHistory msg brokerTs
-              XMsgReact sharedMsgId memberId scope_ reaction add -> groupMsgReaction gInfo' m'' sharedMsgId memberId scope_ reaction add msg brokerTs
+                  memberCanSend (Just m'') msgScope $ do
+                    r <- groupMessageUpdate gInfo' (Just m'') sharedMsgId mContent mentions msgScope msg brokerTs ttl live asGroup_ priority_ asNew_
+                    -- the other devices of the user get the changes of the messages of the group
+                    when (isJust r && isNothing msgScope && asGroup_ /= Just True) $ mirrorGroupItemUpdate user gInfo' (memberId' m'') sharedMsgId mContent
+                    pure r
+              XMsgDel sharedMsgId memberId_ scope_ onlyHistory -> do
+                r <- groupMessageDelete gInfo' (Just m'') sharedMsgId memberId_ scope_ onlyHistory msg brokerTs
+                when (isNothing scope_ && not onlyHistory) $ mirrorGroupItemDeleted user gInfo' (fromMaybe (memberId' m'') memberId_) sharedMsgId (memberId' m'')
+                pure r
+              XMsgReact sharedMsgId memberId scope_ reaction add -> do
+                r <- groupMsgReaction gInfo' m'' sharedMsgId memberId scope_ reaction add msg brokerTs
+                when (isJust r && isNothing scope_) $ mirrorGroupReaction user gInfo' (memberId' m'') memberId sharedMsgId reaction add
+                pure r
               XFileCancel sharedMsgId -> xFileCancelGroup gInfo' (Just m'') sharedMsgId
               XFileAcptInv sharedMsgId fileConnReq_ fName -> Nothing <$ xFileAcptInvGroup gInfo' m'' sharedMsgId fileConnReq_ fName
               XInfo p mKey -> fmap ctx <$> xInfoMember gInfo' m'' p mKey msg brokerTs
@@ -1978,7 +2016,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
     messageError = toView . CEvtMessageError user "error"
 
     newContentMessage :: Contact -> MsgContainer -> RcvMessage -> MsgMeta -> CM ()
-    newContentMessage ct mc msg@RcvMessage {sharedMsgId_} msgMeta = do
+    newContentMessage ct mc msg@RcvMessage {sharedMsgId_} msgMeta = unlessM (deviceItemExists user ct sharedMsgId_) $ do
       let MsgContainer {content = c, file = fInv_} = mc
       content <- case c of
         MCChat {text, chatLink, ownerSig = Just LinkOwnerSig {chatBinding = B64UrlByteString binding}} -> do
@@ -2004,11 +2042,14 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
               live = fromMaybe False live_
           file_ <- processFileInvitation fInv_ content (rcvDirectFileProhibited ct) $ \db -> createRcvFileTransfer db userId ct
           newChatItem (CIRcvMsgContent content, msgContentTexts content) (snd <$> file_) timed_ live
+          forM_ file_ $ \(ft, _) -> mirrorRcvFile user ct sharedMsgId_ ft `catchAllErrors` eToView
           autoAcceptFile file_
       where
         brokerTs = metaBrokerTs msgMeta
         newChatItem content ciFile_ timed_ live = do
-          (ci, cInfo) <- saveRcvChatItem' user (CDDirectRcv ct) msg sharedMsgId_ brokerTs content ciFile_ timed_ live M.empty
+          itemTs <- deviceRcvItemTs user msgMeta
+          (ci, cInfo) <- saveRcvChatItem' user (CDDirectRcv ct) msg sharedMsgId_ itemTs content ciFile_ timed_ live M.empty
+          mirrorRcvItem user ct ci
           reactions <- maybe (pure []) (\sharedMsgId -> withStore' $ \db -> getDirectCIReactions db ct sharedMsgId) sharedMsgId_
           toView $ CEvtNewChatItems user [AChatItem SCTDirect SMDRcv cInfo ci {reactions}]
 
@@ -2062,7 +2103,9 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
           -- to prevent race condition with accept
           ft' <- getRcvFileTransfer db user fileId
           pure (rfd, ft')
-        when fileDescrComplete $ toView $ CEvtRcvFileDescrReady user aci ft' rfd
+        when fileDescrComplete $ do
+          toView $ CEvtRcvFileDescrReady user aci ft' rfd
+          mirrorRcvFileDescr user aci ft' rfd `catchAllErrors` eToView
         maxSize <- asks $ noBadge . fileSizeLimits . config
         let descrBadgeRequired = fileDescrComplete && fileSize > maxSize && isNothing fileProhibited
         prohibited_ <- case fileBadge of
@@ -2166,6 +2209,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
                             edited = changed && itemLive /= Just True
                         (ciR,) <$> updateDirectChatItem' db user contactId ciR {meta = (meta :: CIMeta 'CTDirect 'MDRcv) {priority = priority'}} content edited live Nothing (Just msgId)
                       toView $ CEvtChatItemUpdated user (AChatItemUpdate SCTDirect SMDRcv (DirectChat ct) ci' ciR)
+                      when changed $ mirrorItemUpdate user ct False sharedMsgId mc
                       startUpdatedTimedItemThread user (ChatRef CTDirect contactId Nothing) ci ci'
                     else toView $ CEvtChatItemNotChanged user (AChatItem SCTDirect SMDRcv (DirectChat ct) ci)
             _ -> messageError "x.msg.update: contact attempted invalid message update"
@@ -2180,11 +2224,13 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
           case msgDir of
             SMDRcv
               | rcvItemDeletable (contactMsgEditTimeLimit ct sharedMsgId) ci brokerTs -> do
+                  let full = featureAllowed SCFFullDelete forContact ct
                   deletions <-
-                    if featureAllowed SCFFullDelete forContact ct
+                    if full
                       then deleteDirectCIs user ct [cci]
                       else markDirectCIsDeleted user ct [cci] brokerTs
                   toView $ CEvtChatItemsDeleted user deletions False False
+                  mirrorItemsDelete user ct False [sharedMsgId] full
               | otherwise -> messageError "x.msg.del: contact attempted invalid message delete"
             SMDSnd -> messageError "x.msg.del: contact attempted invalid message delete"
 
@@ -2207,8 +2253,10 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
       when (featureAllowed SCFReactions forContact ct) $ do
         rs <- withStore' $ \db -> getDirectReactions db ct sharedMsgId False
         when (reactionAllowed add reaction rs) $ do
-          updateChatItemReaction `catchCINotFound` \_ ->
+          updateChatItemReaction `catchCINotFound` \_ -> do
             withStore' $ \db -> setDirectReaction db ct sharedMsgId False reaction add msgId brokerTs
+            -- another device of the user can have the message
+            mirrorReaction user ct False sharedMsgId reaction add
       where
         updateChatItemReaction = do
           cEvt_ <- withStore $ \db -> do
@@ -2222,10 +2270,11 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
                 pure $ Just $ CEvtChatItemReaction user add r
               else pure Nothing
           mapM_ toView cEvt_
+          forM_ cEvt_ $ \_ -> mirrorReaction user ct False sharedMsgId reaction add
 
     groupMsgReaction :: GroupInfo -> GroupMember -> SharedMsgId -> Maybe MemberId -> Maybe MsgScope -> MsgReaction -> Bool -> RcvMessage -> UTCTime -> CM (Maybe DeliveryTaskContext)
     groupMsgReaction g m sharedMsgId itemMemberId scope_ reaction add RcvMessage {msgId} brokerTs
-      | groupFeatureAllowed SGFReactions g = do
+      | groupFeatureAllowed SGFReactions g && (not add || groupReactionAllowed g reaction) = do
           rs <- withStore' $ \db -> getGroupReactions db g m itemMemberId sharedMsgId False
           if reactionAllowed add reaction rs
             then
@@ -2280,7 +2329,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
     isChannelDir _ = False
 
     newGroupContentMessage :: GroupInfo -> Maybe GroupMember -> MsgContainer -> RcvMessage -> UTCTime -> Bool -> CM (Maybe DeliveryTaskContext)
-    newGroupContentMessage gInfo m_ mc msg@RcvMessage {sharedMsgId_} brokerTs forwarded = case m_ of
+    newGroupContentMessage gInfo m_ mc msg@RcvMessage {sharedMsgId_} brokerTs forwarded = ifM (deviceGroupItemExists user gInfo m_ sharedMsgId_) (pure Nothing) $ case m_ of
       Nothing -> do
         createContentItem gInfo Nothing Nothing
         -- no delivery task - message already forwarded by relay
@@ -2366,6 +2415,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
           let mentions' = if maybe False memberBlocked m' then M.empty else mentions
           (ci, cInfo) <- saveRcvCI gInfo' m' scopeInfo ciContent ciFile_ timed live mentions'
           ci' <- maybe (pure ci) (\m -> blockedMemberCI gInfo' m ci) m'
+          when (isNothing scopeInfo && not live && not sentAsGroup) $
+            forM_ m' $ \m -> unless (memberBlocked m) $ mirrorGroupRcvItem user gInfo' m ci
           let memberId_ = memberId' <$> m'
           reactions <- maybe (pure []) (\sharedMsgId -> withStore' $ \db -> getGroupCIReactions db gInfo' memberId_ sharedMsgId) sharedMsgId_
           groupMsgToView cInfo ci' {reactions}
@@ -2886,6 +2937,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
               createProfileUpdatedItem c' p''
               lift $ createRcvFeatureItems user c c'
             toView $ CEvtContactUpdated user c c'
+            -- the other devices of the user get the profile of the contact with its preferences
+            syncDeviceContact user c' `catchAllErrors` eToView
             pure c'
         | otherwise ->
             pure c
@@ -3163,6 +3216,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
           forM_ call_ $ \call -> updateCallItemStatus user ct call WCSDisconnected Nothing
           toView $ CEvtCallInvitation RcvCallInvitation {user, contact = ct, callType, sharedKey, callUUID, callTs = chatItemTs' ci}
           toView $ CEvtNewChatItems user [AChatItem SCTDirect SMDRcv cInfo ci]
+          -- the call rings on the other devices of the user too
+          mirrorCallInvitation user ct callId CallInvitation {callType, callDhPubKey, callVRange = peerCallVRange} sharedMsgId_ (chatItemTs' ci)
         saveCallItem status = saveRcvChatItemNoParse user (CDDirectRcv ct) msg brokerTs (CIRcvCall status 0)
         featureRejected f = do
           let content = ciContentNoParse $ CIRcvChatFeatureRejected f
@@ -3251,6 +3306,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
                 updateDirectChatItemView user ct chatItemId aciContent False False timed_ $ Just msgId
                 forM_ (timed_ >>= timedDeleteAt') $
                   startProximateTimedItemThread user (ChatRef CTDirect ctId' Nothing, chatItemId)
+              callChanged user ct False call call_
 
     msgCallStateError :: Text -> Call -> CM ()
     msgCallStateError eventName Call {callState} =
@@ -4149,7 +4205,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
         processForwardedMsg :: VerifiedMsg 'Json -> Maybe GroupMember -> CM ()
         processForwardedMsg verifiedMsg author_ = do
           rcvMsg_ <- saveGroupFwdRcvMsg user gInfo m author_ verifiedMsg brokerTs
-          forM_ rcvMsg_ $ \rcvMsg@RcvMessage {sharedMsgId_, chatMsgEvent = ACME _ event} -> case event of
+          forM_ rcvMsg_ $ \rcvMsg@RcvMessage {sharedMsgId_, chatMsgEvent = ACME _ event} -> syncDeviceGroupEvent user gInfo author_ event >> case event of
             XMsgNew mc ->
               void $ memberCanSend author_ scope $ newGroupContentMessage gInfo author_ mc rcvMsg msgTs True
               where
@@ -4215,7 +4271,9 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
         acis <- withStore $ \db -> do
           liftIO $ updateSndMsgDeliveryStatus db connId agentMsgId $ MDSSndRcvd msgRcptStatus
           updateGroupItemsStatus db gInfo' m' conn agentMsgId (GSSRcvd msgRcptStatus) Nothing
-        unless (null acis) $ toView $ CEvtChatItemsStatusesUpdated user acis
+        unless (null acis) $ do
+          toView $ CEvtChatItemsStatusesUpdated user acis
+          mirrorGroupReceipts user gInfo' acis
 
     -- Searches chat items for many agent message IDs and updates their status
     updateDirectItemsStatusMsgs :: Contact -> Connection -> [AgentMsgId] -> CIStatus 'MDSnd -> CM ()
@@ -4229,6 +4287,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
     updateDirectItemStatus :: Contact -> Connection -> AgentMsgId -> CIStatus 'MDSnd -> CM ()
     updateDirectItemStatus ct conn msgId newStatus = do
       cis <- withStore $ \db -> updateDirectItemsStatus' db ct conn msgId newStatus
+      -- the other devices of the user get the receipt
+      mirrorReceipts user ct cis `catchAllErrors` eToView
       let acis = map ctItem cis
       unless (null acis) $ toView $ CEvtChatItemsStatusesUpdated user acis
       where
@@ -4320,7 +4380,7 @@ groupDeleted :: GroupId -> CM Bool
 groupDeleted groupId = isLeft <$> withStore' (\db -> runExceptT $ getUserByGroupId db groupId)
 
 runDeliveryTaskWorker :: AgentClient -> DeliveryWorkerKey -> Worker -> CM ()
-runDeliveryTaskWorker a deliveryKey Worker {doWork} = do
+runDeliveryTaskWorker a deliveryKey w@Worker {doWork} = do
   delay <- asks $ deliveryWorkerDelay . config
   cxt <- chatStoreCxt
   -- TODO [relays] in future may be required to read groupInfo and user on each iteration for up to date state
@@ -4328,9 +4388,8 @@ runDeliveryTaskWorker a deliveryKey Worker {doWork} = do
   gInfo <- withStore $ \db -> do
     user <- getUserByGroupId db groupId
     getGroupInfo db cxt user groupId
-  forever $ do
+  whileHasWork w $ do
     unless (delay == 0) $ liftIO $ threadDelay' delay
-    lift $ waitForWork doWork
     runDeliveryTaskOperation cxt gInfo
   where
     (groupId, workerScope) = deliveryKey
@@ -4414,16 +4473,15 @@ encodeMemberNew vr gInfo member = case encodeChatMessage maxBatchElementSize cha
         }
 
 runDeliveryJobWorker :: AgentClient -> DeliveryWorkerKey -> Worker -> CM ()
-runDeliveryJobWorker a deliveryKey Worker {doWork} = do
+runDeliveryJobWorker a deliveryKey w@Worker {doWork} = do
   delay <- asks $ deliveryWorkerDelay . config
   cxt <- chatStoreCxt
   (user, gInfo) <- withStore $ \db -> do
     user <- getUserByGroupId db groupId
     gInfo <- getGroupInfo db cxt user groupId
     pure (user, gInfo)
-  forever $ do
+  whileHasWork w $ do
     unless (delay == 0) $ liftIO $ threadDelay' delay
-    lift $ waitForWork doWork
     runDeliveryJobOperation cxt user gInfo
   where
     (groupId, workerScope) = deliveryKey
