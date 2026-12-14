@@ -110,7 +110,8 @@ jobs:
         id: core
         env:
           GH_TOKEN: ${{ github.token }}
-        run: scripts/ci/desktop-linux/earlier-run.sh "${{ steps.names.outputs.core }}"
+        # P4 test: master's core library from android-emu run 49167041929 on core/p3-icons
+        run: echo "run-id=49167041929" >> "$GITHUB_OUTPUT"
 
       - name: Find core library for armv7a
         id: core32
@@ -348,7 +349,11 @@ jobs:
         if: ${{ !cancelled() && steps.core.outcome == 'success' }}
         working-directory: apps/multiplatform
         run: |
-          ./gradlew --no-daemon --console=plain -Psimplex.assets.dir=../../assets -Pandroid.injected.build.abi=arm64-v8a :android:assembleFossDebug
+          # P4 test: the debug build minified with the release rules
+          sed -i '/^        debug {/a\            isMinifyEnabled = true\n            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")' android/build.gradle.kts
+          sed -n '/buildTypes {/,/^    }/p' android/build.gradle.kts
+          ./gradlew --no-daemon --console=plain -Psimplex.assets.dir=../../assets -Pandroid.injected.build.abi=arm64-v8a :android:assembleFossDebug || { cat android/build/outputs/mapping/fossDebug/missing_rules.txt || true; exit 1; }
+          unzip -lv "android/build/intermediates/apk/foss/debug/$APK" | grep -E '\.dex'
           mkdir -p "$RUNNER_TEMP/apk"
           cp "android/build/intermediates/apk/foss/debug/$APK" "$RUNNER_TEMP/apk"
           ls -la "$RUNNER_TEMP/apk"

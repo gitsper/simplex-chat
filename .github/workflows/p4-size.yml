@@ -1,0 +1,98 @@
+# P4 (simplex-core): size of a foss arm64 release APK without R8 (master), with R8 as core/p4-r8 sets it
+# (-dontobfuscate), with R8 obfuscating, and with R8 plus shrinkResources, built like
+# scripts/android/build-android.sh (extracted, deflated libs; no compressApk task), and the installed size in the
+# x86_64 API 34 emulator. Lives only on the fork's core/p4-size branch; runs on push to it.
+name: p4-size
+on:
+  push:
+    branches: [core/p4-size]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  size:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Core library name (master's, built by android-emu run 49167041929 on core/p3-icons)
+        id: core
+        run: echo "name=android-core-${{ hashFiles('src/**', 'cabal.project', 'simplex-chat.cabal', 'PRIVACY.md', 'flake.nix', 'flake.lock', 'scripts/nix/**', 'scripts/ci/android/build-core.sh') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ steps.core.outputs.name }}
+          path: ~/core
+          run-id: 49167041929
+          github-token: ${{ github.token }}
+      - name: Install core library
+        run: scripts/ci/android/install-core.sh ~/core/android-core-arm64-v8a.tar.gz
+      - uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: 17
+      - name: Build release APKs (master, R8, R8 obfuscating, R8 + shrinkResources)
+        working-directory: apps/multiplatform
+        run: |
+          a=$RUNNER_TEMP/apk; o=$RUNNER_TEMP/out; mkdir -p "$a" "$o"
+          prep() {
+            git checkout -- android/build.gradle.kts android/proguard-rules.pro android/src/main/AndroidManifest.xml
+            sed -i 's/${extract_native_libs}/true/' android/src/main/AndroidManifest.xml
+            sed -i 's/jniLibs.useLegacyPackaging =.*/jniLibs.useLegacyPackaging = true/' android/build.gradle.kts
+            sed -i '/android {/a lint {abortOnError = false}' android/build.gradle.kts
+            sed -i '/^tasks {/Q' android/build.gradle.kts
+          }
+          build() {
+            rm -rf android/build/outputs android/build/intermediates/apk
+            sed -n '/buildTypes {/,/^    }/p' android/build.gradle.kts; tail -n 5 android/proguard-rules.pro
+            if ./gradlew --no-daemon --console=plain -Psimplex.assets.dir=../../assets -Pandroid.injected.build.abi=arm64-v8a :android:assembleFossRelease; then
+              find android/build -name '*.apk' | grep -i release | head -n 1 | xargs -I{} cp {} "$a/$1-unsigned.apk"
+            else
+              echo "== $1 build failed" | tee -a "$o/built.txt"
+            fi
+            m=android/build/outputs/mapping/fossRelease
+            [ -f $m/missing_rules.txt ] && cp $m/missing_rules.txt "$o/$1-missing_rules.txt"
+            [ -f $m/configuration.txt ] && gzip -c $m/configuration.txt > "$o/$1-configuration.txt.gz"
+            [ -f $m/usage.txt ] && gzip -c $m/usage.txt > "$o/$1-usage.txt.gz"
+            true
+          }
+          prep; sed -i 's/isMinifyEnabled = true/isMinifyEnabled = false/' android/build.gradle.kts; build trunk
+          prep; build r8
+          prep; sed -i '/^-dontobfuscate/d' android/proguard-rules.pro; build r8obf
+          prep; sed -i '/isMinifyEnabled = true/a\            isShrinkResources = true' android/build.gradle.kts; build r8res
+          ls -l "$a" | tee -a "$o/built.txt"
+      - name: Sign
+        run: |
+          a=$RUNNER_TEMP/apk; k=$RUNNER_TEMP/ks.jks
+          bt=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          keytool -genkeypair -keystore "$k" -storepass p4size -keypass p4size -alias p4 -keyalg RSA -keysize 2048 -validity 30 -dname CN=p4size
+          for v in trunk r8 r8obf r8res; do
+            [ -f "$a/$v-unsigned.apk" ] || continue
+            "$bt/zipalign" -P 16 -f 4 "$a/$v-unsigned.apk" "$a/$v-aligned.apk"
+            "$bt/apksigner" sign --ks "$k" --ks-pass pass:p4size --key-pass pass:p4size --out "$a/$v.apk" "$a/$v-aligned.apk"
+            rm -f "$a/$v.apk.idsig" "$a/$v-aligned.apk" "$a/$v-unsigned.apk"
+            unzip -lv "$a/$v.apk" > "$RUNNER_TEMP/out/$v-contents.txt"
+          done
+          ls -l "$a" | tee "$RUNNER_TEMP/out/apks.txt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: p4-apks
+          path: ${{ runner.temp }}/apk/*.apk
+          compression-level: 0
+      - name: Emulator libraries
+        run: sudo apt-get update && sudo apt-get install -y libpulse0 libegl1
+      - name: Install emulator and system image
+        run: scripts/ci/android/install-sdk.sh "$RUNNER_TEMP/sdk"
+      - name: Boot emulator
+        run: scripts/ci/android/emulator.sh start "$RUNNER_TEMP/out"
+      - name: Measure
+        run: |
+          a=$RUNNER_TEMP/apk; args=()
+          for v in trunk r8 r8obf r8res; do [ -f "$a/$v.apk" ] && args+=("$v=$a/$v.apk"); done
+          scripts/ci/p4/size.sh "$RUNNER_TEMP/out" "${args[@]}"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: p4-size
+          path: ${{ runner.temp }}/out
