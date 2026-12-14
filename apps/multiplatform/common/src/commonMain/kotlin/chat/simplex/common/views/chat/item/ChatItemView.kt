@@ -65,8 +65,14 @@ data class ChatItemReactionMenuItem (
   val icon: ImageResource = MR.images.ic_account_circle_filled
 )
 
-private val REACTION_SPACING = 5.dp
-private val REACTION_PADDING = 2.dp
+// the space between reactions is inside the chips (REACTION_PADDING), so that they are easier to hit
+private val REACTION_SPACING = 1.dp
+private val REACTION_PADDING = 6.dp
+private val REACTION_FONT_SIZE = 16.sp
+// the row in the message menu is as tall as before (36dp), so the menu covers no more of the message
+private val REACTION_MENU_CELL_WIDTH = 36.dp
+private val REACTION_MENU_CELL_HEIGHT = 36.dp
+private val REACTION_MENU_FONT_SIZE = 18.sp
 
 // Spec: spec/client/chat-view.md#ChatItemView
 @Composable
@@ -212,8 +218,8 @@ fun ChatItemView(
               )
               .onRightClick { showReactionsMenu() }
           }
-          Row(modifier.padding(REACTION_PADDING), verticalAlignment = Alignment.CenterVertically) {
-            ReactionIcon(r.reaction.text, fontSize = 12.sp)
+          Row(modifier.padding(horizontal = REACTION_PADDING, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            ReactionIcon(r.reaction.text, fontSize = REACTION_FONT_SIZE)
             DefaultDropdownMenu(showMenu = showReactionMenu) {
               reactionMenuItems.value.forEach { m ->
                 ItemAction(
@@ -235,7 +241,7 @@ fun ChatItemView(
               Spacer(Modifier.width(4.dp))
               Text(
                 "${r.totalReacted}",
-                fontSize = 11.5.sp,
+                fontSize = 14.sp,
                 fontWeight = if (r.userReacted) FontWeight.Bold else FontWeight.Normal,
                 color = if (r.userReacted) MaterialTheme.colors.primary else MaterialTheme.colors.secondary,
               )
@@ -364,16 +370,22 @@ fun ChatItemView(
                 }
               }
               if (rs.isNotEmpty()) {
-                Row(modifier = Modifier.padding(horizontal = DEFAULT_PADDING).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                   rs.forEach() { r ->
                     Box(
-                      Modifier.size(36.dp).clip(CircleShape).clickable {
-                        setReaction(cInfo, cItem, true, r)
-                        showMenu.value = false
-                      },
+                      Modifier
+                        .weight(1f)
+                        .sizeIn(minWidth = REACTION_MENU_CELL_WIDTH, minHeight = REACTION_MENU_CELL_HEIGHT)
+                        .clickable(
+                          interactionSource = remember { MutableInteractionSource() },
+                          indication = ripple(bounded = false, radius = REACTION_MENU_CELL_HEIGHT / 2)
+                        ) {
+                          setReaction(cInfo, cItem, true, r)
+                          showMenu.value = false
+                        },
                       contentAlignment = Alignment.Center
                     ) {
-                      ReactionIcon(r.text, 12.sp)
+                      ReactionIcon(r.text, REACTION_MENU_FONT_SIZE)
                     }
                   }
                 }
