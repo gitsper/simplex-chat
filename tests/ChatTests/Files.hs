@@ -14,7 +14,7 @@ import Control.Concurrent (isEmptyMVar, newEmptyMVar, putMVar, readMVar, threadD
 import Control.Concurrent.Async (concurrently_)
 import Control.Concurrent.STM (TVar, atomically, check, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Logger.Simple
-import Control.Monad (forever, void, when)
+import Control.Monad (forM_, forever, void, when)
 import Control.Monad.Except (runExceptT)
 import Control.Monad.Reader (runReaderT)
 import qualified Data.Aeson as J
@@ -66,6 +66,9 @@ chatFileTests = do
   describe "batch send messages with files" $ do
     it "with files folder: send multiple files to contact" testSendMultiFilesDirect
     it "with files folder: send multiple files to group" testSendMultiFilesGroup
+  describe "albums" $ do
+    it "send album of images and video to contact" testSendAlbumDirect
+    it "send album of images to group" testSendAlbumGroup
   describe "file transfer over XFTP" $ do
     it "round file description count" $ const testXFTPRoundFDCount
     it "send and receive file" testXFTPFileTransfer
@@ -636,6 +639,86 @@ testSendMultiFilesDirect =
 
       alice #$> ("/_get chat @2 count=3", chatF, [((1, "message without file"), Nothing), ((1, "sending file 1"), Just "test.jpg"), ((1, "sending file 2"), Just "test.pdf")])
       bob #$> ("/_get chat @2 count=3", chatF, [((0, "message without file"), Nothing), ((0, "sending file 1"), Just "test.jpg"), ((0, "sending file 2"), Just "test.pdf")])
+
+testSendAlbumDirect :: HasCallStack => TestParams -> IO ()
+testSendAlbumDirect =
+  testChat2 aliceProfile bobProfile $
+    \alice bob -> withXFTPServer alice $ do
+      connectUsers alice bob
+      let cm1 = "{\"msgContent\": {\"type\": \"text\", \"text\": \"photos\"}}"
+          cm2 = composedMediaJson "image" "./tests/fixtures/test.jpg" ""
+          cm3 = composedMediaJson "image" "./tests/fixtures/logo.jpg" ""
+          cm4 = composedMediaJson "video" "./tests/fixtures/test.pdf" ""
+      alice ##> ("/_send @2 json [" <> cm1 <> "," <> cm2 <> "," <> cm3 <> "," <> cm4 <> "]")
+      alice <# "@bob photos"
+      alice <# "/f @bob ./tests/fixtures/test.jpg"
+      alice <## "use /fc 1 to cancel sending"
+      alice <# "/f @bob ./tests/fixtures/logo.jpg"
+      alice <## "use /fc 2 to cancel sending"
+      alice <# "/f @bob ./tests/fixtures/test.pdf"
+      alice <## "use /fc 3 to cancel sending"
+      bob <# "alice> photos"
+      bob <# "alice> sends file test.jpg (136.5 KiB / 139737 bytes)"
+      bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
+      bob <# "alice> sends file logo.jpg (31.3 KiB / 32080 bytes)"
+      bob <## "use /fr 2 [<dir>/ | <path>] to receive it"
+      bob <# "alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+      bob <## "use /fr 3 [<dir>/ | <path>] to receive it"
+      alice
+        <### [ "completed uploading file 1 (test.jpg) for bob",
+               "completed uploading file 2 (logo.jpg) for bob",
+               "completed uploading file 3 (test.pdf) for bob"
+             ]
+      -- the recipient can receive a file of the album
+      bob ##> ("/fr 2 " <> tmpDir bob)
+      bob
+        <### [ ConsoleString $ "saving file 2 from alice to " <> tmpFile bob "logo.jpg",
+               "started receiving file 2 (logo.jpg) from alice"
+             ]
+      bob <## "completed receiving file 2 (logo.jpg) from alice"
+      -- a single image is not an album
+      alice ##> ("/_send @2 json [" <> composedMediaJson "image" "./tests/fixtures/logo.jpg" "" <> "]")
+      alice <# "/f @bob ./tests/fixtures/logo.jpg"
+      alice <## "use /fc 4 to cancel sending"
+      bob <# "alice> sends file logo.jpg (31.3 KiB / 32080 bytes)"
+      bob <## "use /fr 4 [<dir>/ | <path>] to receive it"
+      alice <## "completed uploading file 4 (logo.jpg) for bob"
+
+      aliceAlbums <- chatItemAlbums alice "/_get chat @2 count=5"
+      bobAlbums <- chatItemAlbums bob "/_get chat @2 count=5"
+      -- text is not in the album
+      map (take 1) [aliceAlbums, bobAlbums] `shouldBe` [[Nothing], [Nothing]]
+      map (drop 4) [aliceAlbums, bobAlbums] `shouldBe` [[Nothing], [Nothing]]
+      albumId <- albumOf 3 $ take 3 $ drop 1 aliceAlbums
+      albumOf 3 (take 3 $ drop 1 bobAlbums) `shouldReturn` albumId
+
+testSendAlbumGroup :: HasCallStack => TestParams -> IO ()
+testSendAlbumGroup =
+  testChat3 aliceProfile bobProfile cathProfile $
+    \alice bob cath -> withXFTPServer alice $ do
+      createGroup3 "team" alice bob cath
+      threadDelay 1000000
+      let cm1 = composedMediaJson "image" "./tests/fixtures/test.jpg" ""
+          cm2 = composedMediaJson "image" "./tests/fixtures/logo.jpg" "two photos"
+      alice ##> ("/_send #1 json [" <> cm1 <> "," <> cm2 <> "]")
+      alice <# "/f #team ./tests/fixtures/test.jpg"
+      alice <## "use /fc 1 to cancel sending"
+      alice <# "#team two photos"
+      alice <# "/f #team ./tests/fixtures/logo.jpg"
+      alice <## "use /fc 2 to cancel sending"
+      forM_ [bob, cath] $ \cc -> do
+        cc <# "#team alice> sends file test.jpg (136.5 KiB / 139737 bytes)"
+        cc <## "use /fr 1 [<dir>/ | <path>] to receive it"
+        cc <# "#team alice> two photos"
+        cc <# "#team alice> sends file logo.jpg (31.3 KiB / 32080 bytes)"
+        cc <## "use /fr 2 [<dir>/ | <path>] to receive it"
+      alice
+        <### [ "completed uploading file 1 (test.jpg) for #team",
+               "completed uploading file 2 (logo.jpg) for #team"
+             ]
+      albumId <- albumOf 2 =<< chatItemAlbums alice "/_get chat #1 content=image count=2"
+      forM_ [bob, cath] $ \cc ->
+        (albumOf 2 =<< chatItemAlbums cc "/_get chat #1 content=image count=2") `shouldReturn` albumId
 
 testSendMultiFilesGroup :: HasCallStack => TestParams -> IO ()
 testSendMultiFilesGroup =

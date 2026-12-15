@@ -13,7 +13,7 @@ import Data.ByteString.Char8 (ByteString)
 import qualified Data.ByteString.Char8 as B
 import Data.List (isInfixOf)
 import qualified Data.List.NonEmpty as L
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Time.Clock.System (SystemTime (..), systemToUTCTime)
 import Simplex.Chat.Call
 import Simplex.Chat.Library.Internal (decodeLinkUserData, encodeShortLinkData)
@@ -150,6 +150,9 @@ testE2ERatchetParams = E2ERatchetParamsUri supportedE2EEncryptVRange testDhPubKe
 testConnReq :: ConnectionRequestUri 'CMInvitation
 testConnReq = CRInvitationUri connReqData testE2ERatchetParams
 
+testAlbum :: MsgAlbum
+testAlbum = MsgAlbum {albumId = B64UrlByteString "\1\2\3\4\5\6\7\8\9\10\11\12", albumIdx = 1, albumSize = 3}
+
 testForwardLink :: ForwardLink
 testForwardLink =
   ForwardLink
@@ -269,6 +272,19 @@ decodeChatMessageTest = describe "Chat message encoding/decoding" $ do
   it "x.msg.new simple image with text" $
     "{\"v\":\"9\",\"event\":\"x.msg.new\",\"params\":{\"content\":{\"text\":\"here's an image\",\"type\":\"image\",\"image\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAIAQMAAAD+wSzIAAAABlBMVEX///+/v7+jQ3Y5AAAADklEQVQI12P4AIX8EAgALgAD/aNpbtEAAAAASUVORK5CYII=\"}}}"
       #==# XMsgNew (mcSimple (MCImage "here's an image" $ ImageData "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAIAQMAAAD+wSzIAAAABlBMVEX///+/v7+jQ3Y5AAAADklEQVQI12P4AIX8EAgALgAD/aNpbtEAAAAASUVORK5CYII="))
+  it "x.msg.new image in album" $
+    "{\"v\":\"9\",\"event\":\"x.msg.new\",\"params\":{\"content\":{\"text\":\"\",\"type\":\"image\",\"image\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAIAQMAAAD+wSzIAAAABlBMVEX///+/v7+jQ3Y5AAAADklEQVQI12P4AIX8EAgALgAD/aNpbtEAAAAASUVORK5CYII=\"},\"album\":{\"albumId\":\"AQIDBAUGBwgJCgsM\",\"albumIdx\":1,\"albumSize\":3}}}"
+      #==# XMsgNew ((mcSimple (MCImage "" $ ImageData "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAIAQMAAAD+wSzIAAAABlBMVEX///+/v7+jQ3Y5AAAADklEQVQI12P4AIX8EAgALgAD/aNpbtEAAAAASUVORK5CYII=")) {album = Just testAlbum})
+  it "x.msg.new without album property is parsed without album" $
+    case parseChatMessages "{\"v\":\"9\",\"event\":\"x.msg.new\",\"params\":{\"content\":{\"text\":\"\",\"type\":\"image\",\"image\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAIAQMAAAD+wSzIAAAABlBMVEX///+/v7+jQ3Y5AAAADklEQVQI12P4AIX8EAgALgAD/aNpbtEAAAAASUVORK5CYII=\"}}}" of
+      [Right (APMsg enc (ParsedMsg _ _ (ChatMessage _ _ ev)))] -> cmAlbum (ACME enc ev) `shouldBe` Nothing
+      r -> expectationFailure $ "unexpected parse result: " <> show (length r)
+  it "x.msg.new unknown container property is ignored, as album property is ignored by previous versions" $
+    "{\"v\":\"9\",\"event\":\"x.msg.new\",\"params\":{\"content\":{\"text\":\"hello\",\"type\":\"text\"},\"newAlbum\":{\"albumId\":\"AQIDBAUGBwgJCgsM\",\"albumIdx\":1,\"albumSize\":3}}}"
+      ==# XMsgNew (mcSimple (MCText "hello"))
+  it "x.msg.new album is accepted only with valid position and size" $ do
+    let albumAccepted (i, n) = isJust $ cmAlbum $ ACME SJson $ XMsgNew ((mcSimple (MCText "hello")) {album = Just testAlbum {albumIdx = i, albumSize = n}})
+    map albumAccepted [(0, 2), (1, 3), (9, 10), (2, 2), (-1, 3), (0, 1), (0, 11)] `shouldBe` [True, True, True, False, False, False, False]
   it "x.msg.new chat message" $
     "{\"v\":\"9\",\"msgId\":\"AQIDBA==\",\"event\":\"x.msg.new\",\"params\":{\"content\":{\"text\":\"hello\",\"type\":\"text\"}}}"
       ##==## ChatMessage chatInitialVRange (Just $ SharedMsgId "\1\2\3\4") (XMsgNew (mcSimple (MCText "hello")))
