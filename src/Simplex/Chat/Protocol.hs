@@ -768,6 +768,7 @@ data MsgContainer = MsgContainer
     scope :: Maybe MsgScope,
     asGroup :: Maybe Bool,
     priority :: MsgPriority,
+    album :: Maybe MsgAlbum,
     quote :: Maybe QuotedMsg,
     parent :: Maybe MsgRef,
     forward :: Maybe Bool,
@@ -784,6 +785,26 @@ data ForwardLink = ForwardLink
   }
   deriving (Eq, Show)
 
+-- Marks the media messages sent together in one batch, so that clients can show them as one album.
+-- Each message is still a separate chat item; clients without album support show them as before.
+data MsgAlbum = MsgAlbum
+  { albumId :: B64UrlByteString,
+    albumIdx :: Int,
+    albumSize :: Int
+  }
+  deriving (Eq, Show)
+
+maxAlbumSize :: Int
+maxAlbumSize = 10
+
+validAlbum :: MsgAlbum -> Bool
+validAlbum MsgAlbum {albumIdx, albumSize} = albumSize >= 2 && albumSize <= maxAlbumSize && albumIdx >= 0 && albumIdx < albumSize
+
+cmAlbum :: AChatMsgEvent -> Maybe MsgAlbum
+cmAlbum = \case
+  ACME _ (XMsgNew MsgContainer {album = Just a}) | validAlbum a -> Just a
+  _ -> Nothing
+
 mcSimple :: MsgContent -> MsgContainer
 mcSimple content =
   MsgContainer
@@ -795,6 +816,7 @@ mcSimple content =
       scope = Nothing,
       asGroup = Nothing,
       priority = MPNormal,
+      album = Nothing,
       quote = Nothing,
       parent = Nothing,
       forward = Nothing,
@@ -991,6 +1013,8 @@ instance ToJSON MsgContent where
     MCChat {text, chatLink, ownerSig} -> J.pairs $ "type" .= MCChat_ <> "text" .= text <> "chatLink" .= chatLink <> maybe mempty ("ownerSig" .=) ownerSig
 
 $(JQ.deriveJSON defaultJSON ''ForwardLink)
+
+$(JQ.deriveJSON defaultJSON ''MsgAlbum)
 
 $(JQ.deriveJSON defaultJSON ''MsgContainer)
 

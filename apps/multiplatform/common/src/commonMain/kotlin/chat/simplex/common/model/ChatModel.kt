@@ -3794,6 +3794,14 @@ data class ChatItem (
       else -> null
     }
 
+  /** The album this item is shown in: an image or video with its file, not deleted, not live. */
+  val albumId: String?
+    get() {
+      val album = meta.album ?: return null
+      val mc = content.msgContent
+      return if ((mc is MsgContent.MCImage || mc is MsgContent.MCVideo) && file != null && meta.itemDeleted == null && !meta.isLive) album.albumId else null
+    }
+
   val mergeCategory: CIMergeCategory?
     get() = if (meta.itemDeleted != null) {
       if (chatDir.sent) CIMergeCategory.SndItemDeleted else CIMergeCategory.RcvItemDeleted
@@ -4197,6 +4205,14 @@ sealed class CIDirection {
   }
 }
 
+// Images and videos sent together: each is a separate chat item, shown in one bubble.
+@Serializable
+data class MsgAlbum(
+  val albumId: String,
+  val albumIdx: Int,
+  val albumSize: Int
+)
+
 @Serializable
 data class CIMeta (
   val itemId: Long,
@@ -4216,7 +4232,8 @@ data class CIMeta (
   val editable: Boolean,
   val showGroupAsSender: Boolean,
   val msgVerified: MsgVerified? = null,
-  val priority: Int? = null
+  val priority: Int? = null,
+  val album: MsgAlbum? = null
 ) {
   val timestampText: String get() = getTimestampText(itemTs, true)
 

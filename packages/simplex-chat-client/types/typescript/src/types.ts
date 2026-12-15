@@ -1080,6 +1080,7 @@ export interface CIMeta {
   itemLive?: boolean
   userMention: boolean
   priority?: number // int
+  album?: MsgAlbum
   hasLink: boolean
   deletable: boolean
   editable: boolean
@@ -3639,6 +3640,12 @@ export interface MemberDeliveryStatus {
   groupMemberId: number // int64
   memberDeliveryStatus: GroupSndStatus
   sentViaProxy?: boolean
+}
+
+export interface MsgAlbum {
+  albumId: string
+  albumIdx: number // int
+  albumSize: number // int
 }
 // Connection link sent in a message - only short links are allowed.
 

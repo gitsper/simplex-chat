@@ -272,6 +272,7 @@ chatGroupTests = do
     it "file received from member with badge proof is received from history" testGroupHistoryRcvFileBadgeProof
     it "history is not sent if preference is disabled" testGroupHistoryPreferenceOff
     it "host's file" testGroupHistoryHostFile
+    it "album keeps its marker" testGroupHistoryAlbum
     it "member's file" testGroupHistoryMemberFile
     it "large file with text" testGroupHistoryLargeFile
     it "multiple files" testGroupHistoryMultipleFiles
@@ -8181,6 +8182,50 @@ testGroupHistoryHostFile =
       src <- B.readFile "./tests/fixtures/test.jpg"
       dest <- B.readFile (tmpFile cath "test.jpg")
       dest `shouldBe` src
+
+testGroupHistoryAlbum :: HasCallStack => TestParams -> IO ()
+testGroupHistoryAlbum =
+  testChat3 aliceProfile bobProfile cathProfile $
+    \alice bob cath -> withXFTPServer alice $ do
+      createGroup2 "team" alice bob
+
+      let cm1 = composedMediaJson "image" "./tests/fixtures/test.jpg" ""
+          cm2 = composedMediaJson "image" "./tests/fixtures/logo.jpg" ""
+      alice ##> ("/_send #1 json [" <> cm1 <> "," <> cm2 <> "]")
+      alice <# "/f #team ./tests/fixtures/test.jpg"
+      alice <## "use /fc 1 to cancel sending"
+      alice <# "/f #team ./tests/fixtures/logo.jpg"
+      alice <## "use /fc 2 to cancel sending"
+      alice
+        <### [ "completed uploading file 1 (test.jpg) for #team",
+               "completed uploading file 2 (logo.jpg) for #team"
+             ]
+      bob <# "#team alice> sends file test.jpg (136.5 KiB / 139737 bytes)"
+      bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
+      bob <# "#team alice> sends file logo.jpg (31.3 KiB / 32080 bytes)"
+      bob <## "use /fr 2 [<dir>/ | <path>] to receive it"
+
+      connectUsers alice cath
+      addMember "team" alice cath GRAdmin
+      cath ##> "/j team"
+      concurrentlyN_
+        [ alice <## "#team: cath joined the group",
+          cath
+            <### [ "#team: you joined the group",
+                   WithTime "#team alice> sends file test.jpg (136.5 KiB / 139737 bytes) [>>]",
+                   "use /fr 1 [<dir>/ | <path>] to receive it [>>]",
+                   WithTime "#team alice> sends file logo.jpg (31.3 KiB / 32080 bytes) [>>]",
+                   "use /fr 2 [<dir>/ | <path>] to receive it [>>]",
+                   "#team: member bob (Bob) is connected"
+                 ],
+          do
+            bob <## "#team: alice added cath (Catherine) to the group (connecting...)"
+            bob <## "#team: new member cath is connected"
+        ]
+
+      albumId <- albumOf 2 =<< chatItemAlbums alice "/_get chat #1 content=image count=2"
+      forM_ [bob, cath] $ \cc ->
+        (albumOf 2 =<< chatItemAlbums cc "/_get chat #1 content=image count=2") `shouldReturn` albumId
 
 testGroupHistoryMemberFile :: HasCallStack => TestParams -> IO ()
 testGroupHistoryMemberFile =
