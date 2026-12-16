@@ -50,7 +50,7 @@ import qualified Data.Map.Strict as M
 import Data.Maybe (isNothing)
 import System.IO.Unsafe (unsafePerformIO)
 import UnliftIO.Concurrent (forkIO)
-import Data.Time.Clock (UTCTime, getCurrentTime)
+import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime)
 import qualified Data.Aeson as J
 import qualified Data.ByteString.Lazy.Char8 as LB
 import Data.Int (Int64)
@@ -423,12 +423,17 @@ copiedHistoryItems = 30
 
 -- | Processes the event of the agent for the connection to another device of the user.
 processDeviceMessage :: User -> Device -> AEvent 'AEConn -> CM ()
-processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConnId acId} = \case
-  -- the device that made the invitation gets the information of the device that used it, and accepts it
+processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConnId acId, createdAt = invitedAt} = \case
+  -- the device that made the invitation gets the information of the device that used it, and accepts it.
+  -- The invitation is for the device that the user holds now: after 10 minutes it is not accepted.
   CONF confId _pqSupport _srvs connInfo -> do
-    saveDeviceInfo connInfo
-    info <- ownDeviceInfo
-    withAgent $ \a -> allowConnectionAsync a "" acId confId info
+    now <- liftIO getCurrentTime
+    if diffUTCTime now invitedAt > 600
+      then eToView $ ChatError $ CECommandError "the link for another device was used more than 10 minutes after it was created: it is not accepted, create a new link"
+      else do
+        saveDeviceInfo connInfo
+        info <- ownDeviceInfo
+        withAgent $ \a -> allowConnectionAsync a "" acId confId info
   INFO _pqSupport connInfo -> saveDeviceInfo connInfo
   CON _pqEnc -> do
     device' <- withStore' $ \db -> updateDeviceStatus db device DSConnected
