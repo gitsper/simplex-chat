@@ -700,6 +700,8 @@ data ChatCommand
   | APIVerifyDevice {userId :: UserId, deviceId :: Int64, connectionCode :: Maybe Text}
   | VerifyDevice Int64 (Maybe Text)
   | APIListDevices {userId :: UserId}
+  | APITakeContact {contactId :: ContactId}
+  | TakeContact ContactName
   | ListDevices
   | ListRemoteHosts
   | StartRemoteHost (Maybe (RemoteHostId, Bool)) (Maybe RCCtrlAddress) (Maybe Word16) -- Start new or known remote host with optional multicast for known host
@@ -785,6 +787,8 @@ allowRemoteCommand = \case
   APIVerifyDevice {} -> False
   VerifyDevice {} -> False
   APIListDevices {} -> False
+  APITakeContact {} -> False
+  TakeContact _ -> False
   ListDevices -> False
   ListRemoteHosts -> False
   StartRemoteHost {} -> False
@@ -1067,6 +1071,7 @@ data ChatEvent
   | CEvtContactAnotherClient {user :: User, contact :: Contact}
   | CEvtDeviceConnected {user :: User, device :: Device, connectionCode :: Text}
   | CEvtDeviceActive {user :: User, device :: Device}
+  | CEvtContactLease {user :: User, contact :: Contact, held :: Bool}
   | CEvtDeviceProfileCopied {user :: User, device :: Device, contactCount :: Int, sent :: Bool}
   | CEvtConnectionsDiff {userIds :: DatabaseDiff AgentUserId, connIds :: DatabaseDiff AgentConnId}
   | CEvtSubscriptionEnd {user :: User, connectionEntity :: ConnectionEntity}

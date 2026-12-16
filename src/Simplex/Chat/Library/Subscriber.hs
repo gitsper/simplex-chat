@@ -750,6 +750,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
             ratchetSyncEventItem ct' = do
               toView $ CEvtContactRatchetSync user ct' (RatchetSyncProgress rss cStats)
               createInternalChatItem user (CDDirectRcv ct') (CIRcvConnEvent $ RCERatchetSync rss) Nothing
+        -- this device got the connection from another device of the user, or gave it
+        LEASE held -> toView $ CEvtContactLease user ct held
         OK ->
           -- [async agent commands] continuation on receiving OK
           when (corrId /= "") $ withCompletedCommand conn agentMsg $ \_cmdData -> pure ()

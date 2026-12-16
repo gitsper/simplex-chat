@@ -72,6 +72,24 @@ testPairDevices =
     d2 ##> "/contacts"
     contacts2 <- getTermLine d2
     contacts2 `shouldContain` "cath (Catherine)"
+    -- the second device takes the conversation and continues it
+    d2 ##> "/device take @cath"
+    d2 <## "ok"
+    d2 <## "cath: this device has the conversation now"
+    d1 <## "cath: another device of yours has the conversation now"
+    d2 #> "@cath hello from the second device"
+    cath <# "alice> hello from the second device"
+    cath #> "@alice hello"
+    d2 <# "cath> hello"
+    -- and the first device takes it back
+    d1 ##> "/device take @cath"
+    d1 <## "ok"
+    d1 <## "cath: this device has the conversation now"
+    d2 <## "cath: another device of yours has the conversation now"
+    d1 #> "@cath back on the first device"
+    cath <# "alice> back on the first device"
+    cath #> "@alice good"
+    d1 <# "cath> good"
     d2 ##> "/user bob"
     showActiveUser d2 "bob (Bob)"
   where

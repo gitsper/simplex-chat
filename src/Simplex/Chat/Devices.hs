@@ -19,6 +19,7 @@ module Simplex.Chat.Devices
     verifyDevice,
     listDevices,
     checkDevicesSupported,
+    requestContactConnection,
     processDeviceMessage,
   )
 where
@@ -58,7 +59,19 @@ setDeviceConnection _ _ = pure ()
 
 sendDeviceMessage :: AgentClient -> ConnId -> MsgFlags -> MsgBody -> AE (AgentMsgId, PQEncryption)
 sendDeviceMessage c connId = sendMessage c connId PQEncOn
+
+requestConnection :: AgentClient -> ConnId -> AE ()
+requestConnection _ _ = pure ()
 #endif
+
+-- | Asks the other devices of the user for the connection of the contact. The device that has it gives it
+-- when it can; this device learns it with the event.
+requestContactConnection :: Contact -> CM ()
+requestContactConnection Contact {activeConn} = do
+  checkDevicesSupported
+  case activeConn of
+    Just Connection {agentConnId = AgentConnId acId} -> withAgent (`requestConnection` acId)
+    Nothing -> throwCmdError "the contact has no connection"
 
 checkDevicesSupported :: CM ()
 checkDevicesSupported = unless devicesSupported $ throwCmdError "devices are not supported with this database"

@@ -201,6 +201,7 @@ undocumentedEvents =
     "CEvtContactRatchetSync",
     "CEvtContactRequestAlreadyAccepted",
     "CEvtContactRequestRejected",
+    "CEvtContactLease",
     "CEvtContactSwitch",
     "CEvtCustomChatEvent",
     "CEvtDeviceActive",

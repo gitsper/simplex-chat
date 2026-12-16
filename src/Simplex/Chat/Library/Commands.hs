@@ -3816,6 +3816,10 @@ processChatCommand cxt nm = \case
   APIVerifyDevice userId deviceId code -> withUserId userId $ \_ -> verifyDevice deviceId code
   VerifyDevice deviceId code -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIVerifyDevice userId deviceId code
   APIListDevices userId -> withUserId userId listDevices
+  APITakeContact contactId -> withUser $ \user -> do
+    ct <- withFastStore $ \db -> getContact db cxt user contactId
+    requestContactConnection ct >> ok_
+  TakeContact cName -> withContactName cName APITakeContact
   ListDevices -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIListDevices userId
   ListRemoteHosts -> CRRemoteHostList <$> listRemoteHosts
   SwitchRemoteHost rh_ -> CRCurrentRemoteHost <$> switchRemoteHost rh_
@@ -7282,6 +7286,8 @@ chatCommandP =
       "/_devices " *> (APIListDevices <$> A.decimal),
       "/device add" $> AddDevice,
       "/device connect " *> (ConnectDevice <$> strP),
+      "/_device take @" *> (APITakeContact <$> A.decimal),
+      "/device take " *> char_ '@' *> (TakeContact <$> displayNameP),
       "/device verify " *> (VerifyDevice <$> A.decimal <*> optional (A.space *> verifyCodeP)),
       "/devices" $> ListDevices,
       "/list remote hosts" $> ListRemoteHosts,

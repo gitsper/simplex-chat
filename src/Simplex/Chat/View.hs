@@ -526,6 +526,8 @@ chatEventToView hu ChatConfig {logLevel, showReactions, showReceipts, testView} 
   CEvtDeviceConnected u d@Device {deviceId = dId} code ->
     ttyUser u [viewDeviceName d <> ": connected, compare this code with the code on the other device:", plain code, "if they are the same, confirm on both devices: " <> highlight' ("/device verify " <> show dId <> " <code>")]
   CEvtDeviceActive u d -> ttyUser u [viewDeviceName d <> ": confirmed on both devices"]
+  CEvtContactLease u ct held ->
+    ttyUser u [ttyContact' ct <> (if held then ": this device has the conversation now" else ": another device of yours has the conversation now")]
   CEvtDeviceProfileCopied u d n sent ->
     ttyUser u [viewDeviceName d <> ": the profile and " <> sShow n <> " contact(s) " <> (if sent then "sent to the device" else "received from the device")]
   CEvtConnectionsDiff userDiff connDiff -> viewConnDiffSync userDiff connDiff
