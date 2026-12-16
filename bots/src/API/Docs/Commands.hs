@@ -239,6 +239,10 @@ cliCommands =
     "AcceptMember",
     "AddBadge",
     "AddContact",
+    "AddDevice",
+    "ConnectDevice",
+    "ListDevices",
+    "VerifyDevice",
     "AddMember",
     "AllowRelayGroup",
     "BlockForAll",
@@ -361,6 +365,10 @@ cliCommands =
 undocumentedCommands :: [ConsName]
 undocumentedCommands =
   [ "APIAbortSwitchContact",
+    "APIAddDevice",
+    "APIConnectDevice",
+    "APIListDevices",
+    "APIVerifyDevice",
     "APIAbortSwitchGroupMember",
     "APIAcceptConditions",
     "APIAckBadgeAlert",

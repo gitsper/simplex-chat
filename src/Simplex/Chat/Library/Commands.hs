@@ -84,6 +84,7 @@ import Simplex.Chat.PaymentService.Types (PaymentProvider (..), StoreTransaction
 import Simplex.Chat.ProfileGenerator (generateRandomProfile)
 import Simplex.Chat.Protocol
 import Simplex.Chat.Remote
+import Simplex.Chat.Devices
 import Simplex.Chat.Remote.Types
 import Simplex.Chat.Library.Internal
 import Simplex.Chat.Stats
@@ -3799,6 +3800,14 @@ processChatCommand cxt nm = \case
     updateGroupProfileByName gName $ \p ->
       p {groupPreferences = Just . setGroupPreference' SGFTimedMessages pref $ groupPreferences p}
   SetLocalDeviceName name -> chatWriteVar localDeviceName name >> ok_
+  APIAddDevice userId -> withUserId userId $ addDevice nm
+  AddDevice -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIAddDevice userId
+  APIConnectDevice userId cReq -> withUserId userId $ \user -> connectDevice nm user cReq
+  ConnectDevice cReq -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIConnectDevice userId cReq
+  APIVerifyDevice userId deviceId code -> withUserId userId $ \user -> verifyDevice user deviceId code
+  VerifyDevice deviceId code -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIVerifyDevice userId deviceId code
+  APIListDevices userId -> withUserId userId listDevices
+  ListDevices -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIListDevices userId
   ListRemoteHosts -> CRRemoteHostList <$> listRemoteHosts
   SwitchRemoteHost rh_ -> CRCurrentRemoteHost <$> switchRemoteHost rh_
   StartRemoteHost rh_ ca_ bp_ -> do
@@ -7258,6 +7267,14 @@ chatCommandP =
       "/set layout #" *> (SetGroupChatLayout <$> displayNameP <* A.space <*> chatLayoutP_),
       ("/incognito" <* optional (A.space *> onOffP)) $> ChatHelp HSIncognito,
       "/set device name " *> (SetLocalDeviceName <$> textP),
+      "/_device add " *> (APIAddDevice <$> A.decimal),
+      "/_device connect " *> (APIConnectDevice <$> A.decimal <* A.space <*> strP),
+      "/_device verify " *> (APIVerifyDevice <$> A.decimal <* A.space <*> A.decimal <*> optional (A.space *> verifyCodeP)),
+      "/_devices " *> (APIListDevices <$> A.decimal),
+      "/device add" $> AddDevice,
+      "/device connect " *> (ConnectDevice <$> strP),
+      "/device verify " *> (VerifyDevice <$> A.decimal <*> optional (A.space *> verifyCodeP)),
+      "/devices" $> ListDevices,
       "/list remote hosts" $> ListRemoteHosts,
       "/switch remote host " *> (SwitchRemoteHost <$> ("local" $> Nothing <|> (Just <$> A.decimal))),
       "/start remote host " *> (StartRemoteHost <$> ("new" $> Nothing <|> (Just <$> ((,) <$> A.decimal <*> (" multicast=" *> onOffP <|> pure False)))) <*> optional (A.space *> rcCtrlAddressP) <*> optional (" port=" *> A.decimal)),

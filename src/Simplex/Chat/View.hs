@@ -52,6 +52,7 @@ import Simplex.Chat.Messages.CIContent
 import Simplex.Chat.Operators
 import Simplex.Chat.Protocol
 import Simplex.Chat.Remote.AppVersion (AppVersion (..), pattern AppVersionRange)
+import Simplex.Chat.Devices.Types
 import Simplex.Chat.Remote.Types
 import Simplex.Chat.Store (AddressSettings (..), AutoAccept (..), StoreError (..), UserContactLink (..))
 import Simplex.Chat.Styled
@@ -294,6 +295,13 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
         (\RemoteHostInfo {remoteHostId = rhId, hostDeviceName} -> "Using remote host " <> sShow rhId <> " (" <> plain hostDeviceName <> ")")
         rhi_
     ]
+  CRDeviceInvitation u _ cReq ->
+    ttyUser u ["open this invitation link on your other device:", "", plain $ strEncode cReq, "", "it can be used once: " <> highlight' "/device connect <invitation_link_above>"]
+  CRDeviceConnecting u d -> ttyUser u [viewDeviceName d <> ": connecting to the device"]
+  CRDeviceVerified u d verified code
+    | verified -> ttyUser u [viewDeviceName d <> ": confirmed on this device" <> deviceConfirmHint d]
+    | otherwise -> ttyUser u [viewDeviceName d <> ": not confirmed, the code on this device:", plain code]
+  CRDevices u ds -> ttyUser u $ if null ds then ["no other devices"] else map viewDevice ds
   CRRemoteHostList hs -> viewRemoteHosts hs
   CRRemoteHostStarted {remoteHost_, invitation, localAddrs = RCCtrlAddress {address} :| addrs, ctrlPort} ->
     [plain $ maybe ("new remote host" <> started) (\RemoteHostInfo {remoteHostId = rhId} -> "remote host " <> show rhId <> started) remoteHost_]
@@ -515,6 +523,9 @@ chatEventToView hu ChatConfig {logLevel, showReactions, showReceipts, testView} 
   CEvtContactConnected u ct userCustomProfile -> ttyUser u $ viewContactConnected ct userCustomProfile testView
   CEvtContactSndReady u ct -> ttyUser u [ttyFullContact ct <> ": you can send messages to contact"]
   CEvtContactAnotherClient u c -> ttyUser u [ttyContact' c <> ": contact is connected to another client"]
+  CEvtDeviceConnected u d@Device {deviceId = dId} code ->
+    ttyUser u [viewDeviceName d <> ": connected, compare this code with the code on the other device:", plain code, "if they are the same, confirm on both devices: " <> highlight' ("/device verify " <> show dId <> " <code>")]
+  CEvtDeviceActive u d -> ttyUser u [viewDeviceName d <> ": confirmed on both devices"]
   CEvtConnectionsDiff userDiff connDiff -> viewConnDiffSync userDiff connDiff
   CEvtSubscriptionEnd u acEntity ->
     let Connection {connId} = entityConnection acEntity
@@ -1069,6 +1080,22 @@ viewInvalidConnReq =
     "Please ask your contact to check " <> highlight' "/version" <> " and update if needed.",
     plain updateStr
   ]
+
+viewDeviceName :: Device -> StyledString
+viewDeviceName Device {deviceId, deviceName} = plain $ "device " <> tshow deviceId <> (if T.null deviceName then "" else " (" <> deviceName <> ")")
+
+deviceConfirmHint :: Device -> StyledString
+deviceConfirmHint Device {deviceStatus} = if deviceStatus == DSActive then "" else ", confirm it on the other device too"
+
+viewDevice :: Device -> StyledString
+viewDevice d@Device {deviceStatus, localVerified, peerVerified} = viewDeviceName d <> ": " <> plain (textEncode deviceStatus <> verified)
+  where
+    verified :: Text
+    verified
+      | deviceStatus /= DSConnected = ""
+      | localVerified = ", confirmed on this device"
+      | peerVerified = ", confirmed on the other device"
+      | otherwise = ", not confirmed"
 
 viewConnReqInvitation :: Bool -> CreatedLinkInvitation -> [StyledString]
 viewConnReqInvitation showFullLinks (CCLink cReq shortLink) =

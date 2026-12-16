@@ -1,0 +1,68 @@
+{-# LANGUAGE CPP #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PostfixOperators #-}
+
+module ChatTests.Devices where
+
+import ChatClient
+import ChatTests.DBUtils
+import ChatTests.Utils
+import Control.Concurrent.Async (concurrently)
+import Test.Hspec hiding (it)
+
+chatDeviceTests :: SpecWith TestParams
+#if defined(dbPostgres)
+chatDeviceTests = pure ()
+#else
+chatDeviceTests = do
+  describe "pairing" $ do
+    it "should pair two devices when the user confirms the code on both" testPairDevices
+
+-- The two chat clients stand for two devices of one user. Pairing does not copy the profile yet.
+testPairDevices :: HasCallStack => TestParams -> IO ()
+testPairDevices =
+  testChat2 aliceProfile bobProfile $ \d1 d2 -> do
+    d1 ##> "/devices"
+    d1 <## "no other devices"
+    d1 ##> "/device add"
+    d1 <## "open this invitation link on your other device:"
+    d1 <## ""
+    link <- getTermLine d1
+    d1 <## ""
+    d1 <## "it can be used once: /device connect <invitation_link_above>"
+    d2 ##> ("/device connect " <> link)
+    d2 <## "device 1: connecting to the device"
+    (code1, code2) <- concurrently (connected d1) (connected d2)
+    code1 `shouldBe` code2
+    -- a device is not confirmed with another code
+    d1 ##> "/device verify 1 12345"
+    d1 <##. "device 1"
+    d1 <## code1
+    d1 ##> "/devices"
+    d1 <##. "device 1"
+    -- confirmed on the first device only
+    d1 ##> ("/device verify 1 " <> code1)
+    confirmed1 <- getTermLine d1
+    confirmed1 `shouldContain` "confirmed on this device, confirm it on the other device too"
+    -- confirmed on both
+    d2 ##> ("/device verify 1 " <> code2)
+    active2 <- getTermLine d2
+    active2 `shouldContain` "confirmed on both devices"
+    confirmed2 <- getTermLine d2
+    confirmed2 `shouldContain` "confirmed on this device"
+    active1 <- getTermLine d1
+    active1 `shouldContain` "confirmed on both devices"
+    d1 ##> "/devices"
+    devices1 <- getTermLine d1
+    devices1 `shouldContain` ": active"
+    d2 ##> "/devices"
+    devices2 <- getTermLine d2
+    devices2 `shouldContain` ": active"
+  where
+    connected d = do
+      line <- getTermLine d
+      line `shouldContain` "connected, compare this code with the code on the other device:"
+      code <- getTermLine d
+      d <## "if they are the same, confirm on both devices: /device verify 1 <code>"
+      pure code
+#endif

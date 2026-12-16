@@ -71,6 +71,8 @@ import Simplex.Chat.Store.Profiles
 import Simplex.Chat.Store.RelayRequests
 import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
+import Simplex.Chat.Devices (processDeviceMessage)
+import Simplex.Chat.Devices.Store (getUserDevice)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
 import Simplex.Chat.Types.Preferences
@@ -143,7 +145,14 @@ processAgentMessage _ "" (ERR e) =
   eToView $ chatErrorAgent e
 processAgentMessage _ connId (SSENT _ _) =
   toView $ CEvtServiceReplySent (AgentConnId connId)
-processAgentMessage corrId connId msg = do
+processAgentMessage corrId connId msg =
+  -- a connection to another device of the user is not a connection of a chat entity
+  withStore' (`getUserDevice` AgentConnId connId) >>= \case
+    Just (user, device) -> processDeviceMessage user device msg `catchAllErrors` eToView
+    Nothing -> processAgentEntityMessage corrId connId msg
+
+processAgentEntityMessage :: ACorrId -> ConnId -> AEvent 'AEConn -> CM ()
+processAgentEntityMessage corrId connId msg = do
   lockEntity <- critical connId (withStore (`getChatLockEntity` AgentConnId connId))
   withEntityLock "processAgentMessage" lockEntity $ do
     cxt <- chatStoreCxt

@@ -49,6 +49,9 @@ library
       Simplex.Chat.Call
       Simplex.Chat.ChainAddress
       Simplex.Chat.Controller
+      Simplex.Chat.Devices
+      Simplex.Chat.Devices.Store
+      Simplex.Chat.Devices.Types
       Simplex.Chat.Delivery
       Simplex.Chat.Files
       Simplex.Chat.Image
@@ -762,6 +765,7 @@ test-suite simplex-chat-test
       ChatTests
       ChatTests.ChatList
       ChatTests.ChatRelays
+      ChatTests.Devices
       ChatTests.Direct
       ChatTests.DBUtils
       ChatTests.Files

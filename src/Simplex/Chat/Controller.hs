@@ -61,6 +61,7 @@ import Simplex.Chat.Messages.CIContent
 import Simplex.Chat.Operators
 import Simplex.Chat.Protocol
 import Simplex.Chat.Remote.AppVersion
+import Simplex.Chat.Devices.Types
 import Simplex.Chat.Remote.Types
 import Simplex.Chat.Stats (PresentedServersSummary)
 import Simplex.Chat.Store (AddressSettings, ChatLockEntity, GroupLinkInfo, StoreError (..), UserContactLink, UserMsgReceiptSettings)
@@ -692,6 +693,14 @@ data ChatCommand
   | SetContactTimedMessages ContactName (Maybe TimedMessagesEnabled)
   | SetGroupTimedMessages GroupName (Maybe Int)
   | SetLocalDeviceName Text
+  | APIAddDevice {userId :: UserId}
+  | AddDevice
+  | APIConnectDevice {userId :: UserId, connReqInvitation :: ConnReqInvitation}
+  | ConnectDevice ConnReqInvitation
+  | APIVerifyDevice {userId :: UserId, deviceId :: Int64, connectionCode :: Maybe Text}
+  | VerifyDevice Int64 (Maybe Text)
+  | APIListDevices {userId :: UserId}
+  | ListDevices
   | ListRemoteHosts
   | StartRemoteHost (Maybe (RemoteHostId, Bool)) (Maybe RCCtrlAddress) (Maybe Word16) -- Start new or known remote host with optional multicast for known host
   | SwitchRemoteHost (Maybe RemoteHostId) -- Switch current remote host
@@ -769,6 +778,14 @@ allowRemoteCommand = \case
   APISetNetworkConfig _ -> False
   APIGetNetworkConfig -> False
   SetLocalDeviceName _ -> False
+  APIAddDevice {} -> False
+  AddDevice -> False
+  APIConnectDevice {} -> False
+  ConnectDevice _ -> False
+  APIVerifyDevice {} -> False
+  VerifyDevice {} -> False
+  APIListDevices {} -> False
+  ListDevices -> False
   ListRemoteHosts -> False
   StartRemoteHost {} -> False
   SwitchRemoteHost {} -> False
@@ -904,6 +921,10 @@ data ChatResponse
   | CRUserPrivacy {user :: User, updatedUser :: User}
   | CRVersionInfo {versionInfo :: CoreVersionInfo, chatMigrations :: [UpMigration], agentMigrations :: [UpMigration]}
   | CRInvitation {user :: User, connLinkInvitation :: CreatedLinkInvitation, connection :: PendingContactConnection}
+  | CRDeviceInvitation {user :: User, device :: Device, connReqInvitation :: ConnReqInvitation}
+  | CRDeviceConnecting {user :: User, device :: Device}
+  | CRDeviceVerified {user :: User, device :: Device, verified :: Bool, expectedCode :: Text}
+  | CRDevices {user :: User, devices :: [Device]}
   | CRConnectionIncognitoUpdated {user :: User, toConnection :: PendingContactConnection, customUserProfile :: Maybe Profile}
   | CRConnectionUserChanged {user :: User, fromConnection :: PendingContactConnection, toConnection :: PendingContactConnection, newUser :: User}
   | CRConnectionPlan {user :: User, connLink :: ACreatedConnLink, planSimplexName :: Maybe SimplexNameInfo, otherSimplexName :: Maybe SimplexNameInfo, connectionPlan :: ConnectionPlan}
@@ -1044,6 +1065,8 @@ data ChatEvent
   | CEvtContactConnected {user :: User, contact :: Contact, userCustomProfile :: Maybe Profile}
   | CEvtContactSndReady {user :: User, contact :: Contact}
   | CEvtContactAnotherClient {user :: User, contact :: Contact}
+  | CEvtDeviceConnected {user :: User, device :: Device, connectionCode :: Text}
+  | CEvtDeviceActive {user :: User, device :: Device}
   | CEvtConnectionsDiff {userIds :: DatabaseDiff AgentUserId, connIds :: DatabaseDiff AgentConnId}
   | CEvtSubscriptionEnd {user :: User, connectionEntity :: ConnectionEntity}
   | CEvtSubscriptionStatus {server :: SMPServer, subscriptionStatus :: SubscriptionStatus, connections :: [AgentConnId]}
