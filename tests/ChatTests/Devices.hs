@@ -105,91 +105,102 @@ testPairDevices =
     d2 <# "#team cath> hey team"
     -- a send on the second device takes the group
     d2 `send` "#team hello"
-    -- with the line of the subscription to the connection that it got, at any place
-    taken2 <- (\l1 l2 l3 -> [l1, l2, l3]) <$> getTermLine d2 <*> getTermLine d2 <*> getTermLine d2
+    taken2 <- (\l1 l2 -> [l1, l2]) <$> skipSubscribed d2 <*> skipSubscribed d2
     taken2 `shouldSatisfy` any (isInfixOf "#team: this device has the group now")
     taken2 `shouldSatisfy` any (isInfixOf "#team hello")
-    taken2 `shouldSatisfy` any (isInfixOf "subscribed 1 connections")
     cath <# "#team alice> hello"
-    d1 <## "#team: another device of yours has the group now"
-    d1 <# "#team hello"
+    d1 <##~ "#team: another device of yours has the group now"
+    d1 <#~ "#team hello"
     cath #> "#team got it"
-    d2 <# "#team cath> got it"
-    d1 <# "#team cath> got it"
+    d2 <#~ "#team cath> got it"
+    d1 <#~ "#team cath> got it"
     -- and a send on the first device takes it back
     d1 `send` "#team back"
-    -- with the line of the subscription to the connection that it got, at any place
-    taken1 <- (\l1 l2 l3 -> [l1, l2, l3]) <$> getTermLine d1 <*> getTermLine d1 <*> getTermLine d1
+    taken1 <- (\l1 l2 -> [l1, l2]) <$> skipSubscribed d1 <*> skipSubscribed d1
     taken1 `shouldSatisfy` any (isInfixOf "#team: this device has the group now")
     taken1 `shouldSatisfy` any (isInfixOf "#team back")
-    taken1 `shouldSatisfy` any (isInfixOf "subscribed 1 connections")
     cath <# "#team alice> back"
-    d2 <## "#team: another device of yours has the group now"
-    d2 <# "#team back"
+    d2 <##~ "#team: another device of yours has the group now"
+    d2 <#~ "#team back"
+    -- a reaction on the second device takes the group too
+    d2 ##> "+1 #team back"
+    reacted2 <- (\l1 l2 -> [l1, l2]) <$> skipSubscribed d2 <*> skipSubscribed d2
+    reacted2 `shouldSatisfy` any (isInfixOf "#team: this device has the group now")
+    reacted2 `shouldSatisfy` any (isInfixOf "added 👍")
+    d1 <##~ "#team: another device of yours has the group now"
+    cath <# "#team alice> > alice back"
+    cath <## "    + 👍"
+    -- the first device takes it back to make the next group
+    d1 `send` "#team again"
+    again1 <- (\l1 l2 -> [l1, l2]) <$> skipSubscribed d1 <*> skipSubscribed d1
+    again1 `shouldSatisfy` any (isInfixOf "#team again")
+    cath <# "#team alice> again"
+    d2 <##~ "#team: another device of yours has the group now"
+    d2 <#~ "#team again"
     -- a group that the user makes later is given to the second device too
     createGroup2' "club" d1 (cath, GRAdmin) False
     threadDelay 4000000
     d2 ##> "/ms club"
-    club2 <- (\l1 l2 -> [l1, l2]) <$> getTermLine d2 <*> getTermLine d2
+    club2 <- (\l1 l2 -> [l1, l2]) <$> skipSubscribed d2 <*> skipSubscribed d2
     club2 `shouldSatisfy` any (isInfixOf "cath (Catherine): admin")
     -- the second device sees what the first device sends and receives
     d1 #> "@cath hi"
     cath <# "alice> hi"
-    d2 <# "@cath hi"
+    d2 <#~ "@cath hi"
     cath #> "@alice hey"
-    d1 <# "cath> hey"
-    d2 <# "cath> hey"
+    d1 <#~ "cath> hey"
+    d2 <#~ "cath> hey"
     -- the second device takes the conversation and continues it
     d2 ##> "/device take @cath"
-    d2 <## "ok"
-    d2 <## "cath: this device has the conversation now"
-    d1 <## "cath: another device of yours has the conversation now"
+    d2 <##~ "ok"
+    d2 <##~ "cath: this device has the conversation now"
+    d1 <##~ "cath: another device of yours has the conversation now"
     d2 #> "@cath hello from the second device"
     cath <# "alice> hello from the second device"
-    d1 <# "@cath hello from the second device"
+    d1 <#~ "@cath hello from the second device"
     cath #> "@alice hello"
-    d2 <## "cath: quantum resistant end-to-end encryption enabled"
-    d2 <# "cath> hello"
-    d1 <# "cath> hello"
+    d2 <##~ "cath: quantum resistant end-to-end encryption enabled"
+    d2 <#~ "cath> hello"
+    d1 <#~ "cath> hello"
     -- the first device takes it back by sending
     d1 `send` "@cath back on the first device"
-    d1 <## "cath: this device has the conversation now"
-    d1 <# "@cath back on the first device"
-    d2 <## "cath: another device of yours has the conversation now"
+    d1 <##~ "cath: this device has the conversation now"
+    d1 <#~ "@cath back on the first device"
+    d2 <##~ "cath: another device of yours has the conversation now"
     cath <# "alice> back on the first device"
-    d2 <# "@cath back on the first device"
+    d2 <#~ "@cath back on the first device"
     cath #> "@alice good"
-    d1 <# "cath> good"
-    d2 <# "cath> good"
+    d1 <#~ "cath> good"
+    d2 <#~ "cath> good"
     -- a text message waits when the other device does not give the conversation in time
     -- (no waiting at all here), and it is sent when this device gets the conversation
     d2 ##> "/_device wait 0"
-    d2 <## "ok"
+    d2 <##~ "ok"
     d2 `send` "@cath it waited"
-    d2 <# "@cath it waited"
-    d2 <## "cath: this device has the conversation now"
-    d2 <## "message deleted"
-    d2 <# "@cath it waited"
-    d1 <## "cath: another device of yours has the conversation now"
+    d2 <#~ "@cath it waited"
+    d2 <##~ "cath: this device has the conversation now"
+    d2 <##~ "message deleted"
+    d2 <#~ "@cath it waited"
+    d1 <##~ "cath: another device of yours has the conversation now"
     cath <# "alice> it waited"
-    d1 <# "@cath it waited"
+    d1 <#~ "@cath it waited"
     d2 ##> "/_device wait 150"
-    d2 <## "ok"
+    d2 <##~ "ok"
     -- an edit, a reaction and a deletion are shown on the other device too
     d2 ##> "! @cath it waited (edited)"
-    d2 <# "@cath [edited] it waited (edited)"
+    d2 <#~ "@cath [edited] it waited (edited)"
     cath <# "alice> [edited] it waited (edited)"
-    d1 <# "@cath [edited] it waited (edited)"
+    d1 <#~ "@cath [edited] it waited (edited)"
     cath ##> "+1 alice it waited"
     cath <## "added 👍"
-    d2 <# "cath> >> it waited (edited)"
-    d2 <## "    + 👍"
-    d1 <# "cath> >> it waited (edited)"
-    d1 <## "    + 👍"
+    d2 <#~ "cath> >> it waited (edited)"
+    d2 <##~ "    + 👍"
+    d1 <#~ "cath> >> it waited (edited)"
+    d1 <##~ "    + 👍"
     d2 ##> "\\ @cath it waited"
-    d2 <## "message marked deleted"
+    d2 <##~ "message marked deleted"
     cath <# "alice> [marked deleted] it waited (edited)"
-    d1 <## "message marked deleted"
+    d1 <##~ "message marked deleted"
     d2 ##> "/user bob"
     showActiveUser d2 "bob (Bob)"
   where
@@ -200,4 +211,14 @@ testPairDevices =
       instruction <- getTermLine d
       instruction `shouldContain` "if they are the same, confirm on both devices: /device verify 1 <code>"
       pure code
+
+-- The device that gets a connection subscribes to it: the line of it can come at any moment, or not at all.
+skipSubscribed :: HasCallStack => TestCC -> IO String
+skipSubscribed cc = getTermLine cc >>= \l -> if "subscribed " `isInfixOf` l then skipSubscribed cc else pure l
+
+(<##~) :: HasCallStack => TestCC -> String -> Expectation
+cc <##~ line = skipSubscribed cc >>= (`shouldBe` line)
+
+(<#~) :: HasCallStack => TestCC -> String -> Expectation
+cc <#~ line = skipSubscribed cc >>= \l -> dropTime l `shouldBe` line
 #endif

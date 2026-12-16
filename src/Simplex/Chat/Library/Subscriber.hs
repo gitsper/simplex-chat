@@ -71,8 +71,8 @@ import Simplex.Chat.Store.Profiles
 import Simplex.Chat.Store.RelayRequests
 import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
-import Simplex.Chat.Devices (syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact)
-import Simplex.Chat.Devices.Store (getConnHeld, getUserDevice)
+import Simplex.Chat.Devices (connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact)
+import Simplex.Chat.Devices.Store (getUserDevice)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
 import Simplex.Chat.Types.Preferences
@@ -472,7 +472,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
       RcvDirectMsgConnection _ (Just ct) -> contactSubscriptionEnded user ct
       -- the connection of a member that this device gave to another device of the user
       RcvGroupMsgConnection Connection {agentConnId = acId} _ _ ->
-        whenM (withStore' (`getConnHeld` acId)) $ toView $ CEvtSubscriptionEnd user entity
+        whenM (connStillHeld acId) $ toView $ CEvtSubscriptionEnd user entity
       _ -> toView $ CEvtSubscriptionEnd user entity
     MSGNTF msgId msgTs_ -> toView $ CEvtNtfMessage user entity $ ntfMsgAckInfo msgId msgTs_
     _ -> case entity of

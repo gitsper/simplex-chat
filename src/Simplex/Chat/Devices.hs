@@ -26,6 +26,7 @@ module Simplex.Chat.Devices
     setDeviceTakeWait,
     contactLeaseChanged,
     contactSubscriptionEnded,
+    connStillHeld,
     mirrorSndItems,
     mirrorRcvItem,
     mirrorItemUpdate,
@@ -43,7 +44,7 @@ module Simplex.Chat.Devices
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.STM (TVar, newTVarIO, readTVarIO, atomically, writeTVar)
+import Control.Concurrent.STM (TVar, modifyTVar', newTVarIO, readTVarIO, atomically, writeTVar)
 import Control.Monad
 import Control.Monad.Except (runExceptT)
 import Control.Monad.IO.Class (liftIO)
@@ -85,7 +86,7 @@ import Simplex.Messaging.Agent.Client (AgentClient)
 import Simplex.Messaging.Crypto.Ratchet (PQEncryption, pattern PQEncOn)
 #endif
 import Simplex.Messaging.Protocol (MsgFlags (..))
-import Simplex.Messaging.Util (catchAllErrors, ifM, unlessM)
+import Simplex.Messaging.Util (catchAllErrors, ifM, unlessM, whenM)
 
 #if defined(dbPostgres)
 -- The agent has no device connections with a PostgreSQL database: the commands fail in checkDevicesSupported before these.
@@ -182,7 +183,8 @@ takeContactForSend cxt user contactId = do
       | otherwise = do
           liftIO $ threadDelay 100000
           -- the holder does not answer a request that it cannot grant yet (it has messages to deliver or to
-          -- acknowledge, or its fence is closed), so the request is repeated: 4 more times in the 15 seconds
+          -- acknowledge, or its fence is closed), so the request is repeated: 4 more times in the 15 seconds.
+          -- Not more often: a request that comes late, after the conversation went back, takes it again.
           when (n `mod` 30 == 0) $ requestContactConnection ct'
           ifM (held acId) (pure True) (waitHeld ct' acId (n - 1))
 
@@ -254,7 +256,8 @@ takeContactNow cxt user contactId =
 -- device asks for them and waits until it has all of them, or the command fails. The other device has to be online.
 takeGroupNow :: User -> GroupId -> CM ()
 takeGroupNow _user groupId = do
-  wait <- liftIO $ readTVarIO deviceTakeWait
+  -- a group has many connections, and its members write when they want: it gets two times the wait of a contact
+  wait <- liftIO $ (* 2) <$> readTVarIO deviceTakeWait
   unlessM (waitHeld wait) $
     throwCmdError "another device of yours has this group and did not give it yet: it has to be online. Try again later"
   where
@@ -278,6 +281,7 @@ takeGroupNow _user groupId = do
 -- the other device can have an old list of them.
 memberLeaseChanged :: User -> GroupInfo -> Connection -> Bool -> CM ()
 memberLeaseChanged user gInfo@GroupInfo {groupId} Connection {agentConnId} held = do
+  leaseMoved agentConnId
   n <- withStore' $ \db -> setConnHeld db agentConnId held >> length <$> getGroupConnsNotHeld db groupId
   when (held && n == 0) $ toView $ CEvtGroupLease user gInfo True
   when (not held && n == 1) $ do
@@ -397,7 +401,7 @@ receiveDeviceChange user DeviceItemChange {changeConnId, changeMsgId, changeSent
 -- | The agent says that this device got the connection of the contact, or gave it.
 contactLeaseChanged :: User -> Contact -> Bool -> CM ()
 contactLeaseChanged user ct@Contact {activeConn} held = do
-  forM_ activeConn $ \Connection {agentConnId} -> withStore' $ \db -> setConnHeld db agentConnId held
+  forM_ activeConn $ \Connection {agentConnId} -> leaseMoved agentConnId >> withStore' (\db -> setConnHeld db agentConnId held)
   toView $ CEvtContactLease user ct held
   -- not in the thread that processes the messages from the agent: sending takes the lock of the contact
   when held . void . forkIO $ sendPendingMessages user ct `catchAllErrors` eToView
@@ -405,9 +409,33 @@ contactLeaseChanged user ct@Contact {activeConn} held = do
 -- | Another client subscribed to the connection of the contact. When it is the device of the user
 -- that this device gave the conversation to, there is nothing to tell the user.
 contactSubscriptionEnded :: User -> Contact -> CM ()
-contactSubscriptionEnded user ct@Contact {activeConn} = do
-  held <- maybe (pure True) (\Connection {agentConnId} -> withStore' (`getConnHeld` agentConnId)) activeConn
-  when held $ toView $ CEvtContactAnotherClient user ct
+contactSubscriptionEnded user ct@Contact {activeConn} =
+  whenM (maybe (pure True) (\Connection {agentConnId} -> connStillHeld agentConnId) activeConn) $
+    toView $ CEvtContactAnotherClient user ct
+
+-- | This device has the connection, also a moment after the end of its subscription: the event of the agent that
+-- says that the connection was given to another device can be processed after the end of the subscription.
+-- The end of the subscription that this device had before it gave the connection can also come when it takes
+-- the connection again: an end in the 10 seconds after the connection moved is not reported.
+-- TODO check in the agent that this is the end of the old subscription, and do not send the event for it.
+connStillHeld :: AgentConnId -> CM Bool
+connStillHeld acId =
+  ifM (not <$> held) (pure False) $
+    ifM (null <$> withStore' getDevices) (pure True) $ do
+      liftIO $ threadDelay 1500000
+      ts <- liftIO getCurrentTime
+      moved <- M.lookup acId <$> liftIO (readTVarIO deviceLeaseTimes)
+      if maybe False (\t -> diffUTCTime ts t < 10) moved then pure False else held
+  where
+    held = withStore' (`getConnHeld` acId)
+
+-- When the connections moved between the devices of the user (in this run of the app).
+deviceLeaseTimes :: TVar (M.Map AgentConnId UTCTime)
+deviceLeaseTimes = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceLeaseTimes #-}
+
+leaseMoved :: AgentConnId -> CM ()
+leaseMoved acId = liftIO $ getCurrentTime >>= \ts -> atomically $ modifyTVar' deviceLeaseTimes $ M.insert acId ts
 
 -- | Gives the messages that this device sent to the contact to the other devices of the user.
 mirrorSndItems :: User -> Contact -> [ChatItem 'CTDirect 'MDSnd] -> CM ()

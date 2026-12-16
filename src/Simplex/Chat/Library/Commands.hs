@@ -856,7 +856,7 @@ processChatCommand cxt nm = \case
                 else pure $ CRChatItemNotChanged user (AChatItem SCTDirect SMDSnd (DirectChat ct) ci)
             _ -> throwChatError CEInvalidChatItemUpdate
         CChatItem SMDRcv _ -> throwChatError CEInvalidChatItemUpdate
-    CTGroup -> withGroupLock "updateChatItem" chatId $ do
+    CTGroup -> (takeGroupNow user chatId >>) . withGroupLock "updateChatItem" chatId $ do
       g@(GIK gInfo@GroupInfo {groupId, membership} _) <- withFastStore $ \db -> getGroupInfoKeys db cxt user chatId
       when (isNothing scope) $ assertUserGroupRole gInfo GRAuthor
       let (_, ParsedMarkdown ft_ _) = msgContentTexts mc
@@ -947,7 +947,7 @@ processChatCommand cxt nm = \case
         takeForBroadcast = case mode of
           CIDMBroadcast -> takeContactNow cxt user chatId
           _ -> pure ()
-    CTGroup -> withGroupLock "deleteChatItem" chatId $ do
+    CTGroup -> ((case mode of CIDMInternal -> pure (); _ -> takeGroupNow user chatId) >>) . withGroupLock "deleteChatItem" chatId $ do
       (g@(GIK gInfo _), items) <- getCommandGroupChatItems user chatId itemIds
       -- TODO [knocking] check scope for all items?
       chatScopeInfo <- mapM (getChatScopeInfo cxt user) scope
@@ -1051,7 +1051,7 @@ processChatCommand cxt nm = \case
             pure $ CRChatItemReaction user add r
           _ -> throwCmdError "reaction not possible - no shared item ID"
     CTGroup ->
-      withGroupLock "chatItemReaction" chatId $ do
+      (takeGroupNow user chatId >>) . withGroupLock "chatItemReaction" chatId $ do
         -- TODO [knocking] check chat item scope?
         (gik@(GIK g@GroupInfo {membership} _), CChatItem md ci) <- withFastStore $ \db -> do
           gik@(GIK g _) <- getGroupInfoKeys db cxt user chatId
