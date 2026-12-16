@@ -12,13 +12,15 @@
 module Simplex.Chat.Devices.Types where
 
 import Data.Aeson (FromJSON (..), ToJSON (..), (.:), (.=))
+import qualified Data.Aeson.Types as JT
 import qualified Data.Aeson as J
 import qualified Data.Aeson.Encoding as JE
 import qualified Data.Aeson.TH as JQ
 import Data.Int (Int64)
 import Data.Text (Text)
 import Data.Time.Clock (UTCTime)
-import Simplex.Chat.Types (AgentConnId)
+import Simplex.Chat.Types (AgentConnId, LocalAlias, Profile, VersionChat, VersionRangeChat)
+import Simplex.Messaging.Crypto.Ratchet (PQSupport)
 import Simplex.Messaging.Agent.Store.DB (fromTextField_)
 import Simplex.Messaging.Encoding.String
 import Simplex.Messaging.Parsers (defaultJSON)
@@ -74,6 +76,8 @@ data Device = Device
     localVerified :: Bool,
     -- | the other device says that the user confirmed it there
     peerVerified :: Bool,
+    -- | this device made the invitation: it has the profile and sends its copy to the other device
+    initiator :: Bool,
     createdAt :: UTCTime
   }
   deriving (Eq, Show)
@@ -86,23 +90,56 @@ data DeviceInfo = DeviceInfo {name :: Text}
 data DeviceChatMsg
   = -- | the user confirmed the code on the sending device
     DCMVerified
+  | -- | the profile of the user, the first message of the copy
+    DCMProfile Profile
+  | -- | a contact of the profile
+    DCMContact DeviceContact
+  | -- | the end of the copy, with the number of the contacts that were sent
+    DCMCopyEnd Int
   | DCMUnknown Text
   deriving (Eq, Show)
 
+-- | A contact as one device gives it to another. The connection of the agent is not in it:
+-- the device asks for the connection when it needs it, and the device that holds it gives it.
+data DeviceContact = DeviceContact
+  { contactConnId :: AgentConnId,
+    contactProfile :: Profile,
+    contactAlias :: LocalAlias,
+    chatVersion :: VersionChat,
+    peerChatVRange :: VersionRangeChat,
+    pqSupport :: PQSupport
+  }
+  deriving (Eq, Show)
+
+$(JQ.deriveJSON defaultJSON ''DeviceContact)
+
 instance ToJSON DeviceChatMsg where
-  toJSON m = J.object ["event" .= deviceChatMsgTag m]
-  toEncoding m = J.pairs ("event" .= deviceChatMsgTag m)
+  toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m)
+  toEncoding m = J.pairs $ ("event" .= deviceChatMsgTag m) <> maybe mempty ("params" .=) (deviceChatMsgParams m)
 
 instance FromJSON DeviceChatMsg where
   parseJSON = J.withObject "DeviceChatMsg" $ \o ->
     (o .: "event") >>= \case
       "verified" -> pure DCMVerified
+      "profile" -> DCMProfile <$> o .: "params"
+      "contact" -> DCMContact <$> o .: "params"
+      "copyEnd" -> DCMCopyEnd <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
 deviceChatMsgTag = \case
   DCMVerified -> "verified"
+  DCMProfile _ -> "profile"
+  DCMContact _ -> "contact"
+  DCMCopyEnd _ -> "copyEnd"
   DCMUnknown tag -> tag
+
+deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
+deviceChatMsgParams = \case
+  DCMProfile p -> Just $ toJSON p
+  DCMContact c -> Just $ toJSON c
+  DCMCopyEnd n -> Just $ toJSON n
+  _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)
 

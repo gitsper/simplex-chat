@@ -1067,6 +1067,7 @@ data ChatEvent
   | CEvtContactAnotherClient {user :: User, contact :: Contact}
   | CEvtDeviceConnected {user :: User, device :: Device, connectionCode :: Text}
   | CEvtDeviceActive {user :: User, device :: Device}
+  | CEvtDeviceProfileCopied {user :: User, device :: Device, contactCount :: Int, sent :: Bool}
   | CEvtConnectionsDiff {userIds :: DatabaseDiff AgentUserId, connIds :: DatabaseDiff AgentConnId}
   | CEvtSubscriptionEnd {user :: User, connectionEntity :: ConnectionEntity}
   | CEvtSubscriptionStatus {server :: SMPServer, subscriptionStatus :: SubscriptionStatus, connections :: [AgentConnId]}

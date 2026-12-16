@@ -19,10 +19,11 @@ chatDeviceTests = do
   describe "pairing" $ do
     it "should pair two devices when the user confirms the code on both" testPairDevices
 
--- The two chat clients stand for two devices of one user. Pairing does not copy the profile yet.
+-- alice has a contact; bob's client is her second device: it gets its own profile for alice there.
 testPairDevices :: HasCallStack => TestParams -> IO ()
 testPairDevices =
-  testChat2 aliceProfile bobProfile $ \d1 d2 -> do
+  testChat3 aliceProfile bobProfile cathProfile $ \d1 d2 cath -> do
+    connectUsers d1 cath
     d1 ##> "/devices"
     d1 <## "no other devices"
     d1 ##> "/device add"
@@ -32,7 +33,8 @@ testPairDevices =
     d1 <## ""
     d1 <## "it can be used once: /device connect <invitation_link_above>"
     d2 ##> ("/device connect " <> link)
-    d2 <## "device 1: connecting to the device"
+    connecting <- getTermLine d2
+    connecting `shouldContain` "device 1: connecting to the device"
     (code1, code2) <- concurrently (connected d1) (connected d2)
     code1 `shouldBe` code2
     -- a device is not confirmed with another code
@@ -41,7 +43,7 @@ testPairDevices =
     d1 <## code1
     d1 ##> "/devices"
     d1 <##. "device 1"
-    -- confirmed on the first device only
+    -- confirmed on the first device only: nothing of the profile is sent
     d1 ##> ("/device verify 1 " <> code1)
     confirmed1 <- getTermLine d1
     confirmed1 `shouldContain` "confirmed on this device, confirm it on the other device too"
@@ -53,17 +55,31 @@ testPairDevices =
     any (isInfixOf "confirmed on this device") lines2 `shouldBe` True
     active1 <- getTermLine d1
     active1 `shouldContain` "confirmed on both devices"
+    -- the first device sends the profile and the contact
+    sent1 <- getTermLine d1
+    sent1 `shouldContain` "the profile and 1 contact(s) sent to the device"
+    received2 <- getTermLine d2
+    received2 `shouldContain` "the profile and 1 contact(s) received from the device"
     d1 ##> "/devices"
     devices1 <- getTermLine d1
     devices1 `shouldContain` ": active"
     d2 ##> "/devices"
     devices2 <- getTermLine d2
     devices2 `shouldContain` ": active"
+    -- the second device has the profile of alice with her contact, next to its own profile
+    d2 ##> "/user alice"
+    showActiveUser d2 "alice (Alice)"
+    d2 ##> "/contacts"
+    contacts2 <- getTermLine d2
+    contacts2 `shouldContain` "cath (Catherine)"
+    d2 ##> "/user bob"
+    showActiveUser d2 "bob (Bob)"
   where
     connected d = do
       line <- getTermLine d
       line `shouldContain` "connected, compare this code with the code on the other device:"
       code <- getTermLine d
-      d <## "if they are the same, confirm on both devices: /device verify 1 <code>"
+      instruction <- getTermLine d
+      instruction `shouldContain` "if they are the same, confirm on both devices: /device verify 1 <code>"
       pure code
 #endif

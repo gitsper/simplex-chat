@@ -3802,9 +3802,18 @@ processChatCommand cxt nm = \case
   SetLocalDeviceName name -> chatWriteVar localDeviceName name >> ok_
   APIAddDevice userId -> withUserId userId $ addDevice nm
   AddDevice -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIAddDevice userId
-  APIConnectDevice userId cReq -> withUserId userId $ \user -> connectDevice nm user cReq
+  -- The device gets its own profile here: the device that made the invitation sends the profile of the user to it.
+  -- TODO a failure after the profile is created leaves the profile
+  APIConnectDevice userId cReq -> withUserId userId $ \_ -> do
+    checkDevicesSupported
+    p <- liftIO $ generateRandomProfile Nothing
+    processChatCommand cxt nm (CreateActiveUser NewUser {profile = Just p, pastTimestamp = False, userChatRelay = BoolDef False, clientService = BoolDef False}) >>= \case
+      CRActiveUser deviceUser -> do
+        void $ processChatCommand cxt nm $ APISetActiveUser userId Nothing
+        connectDevice nm deviceUser cReq
+      r -> pure r
   ConnectDevice cReq -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIConnectDevice userId cReq
-  APIVerifyDevice userId deviceId code -> withUserId userId $ \user -> verifyDevice user deviceId code
+  APIVerifyDevice userId deviceId code -> withUserId userId $ \_ -> verifyDevice deviceId code
   VerifyDevice deviceId code -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIVerifyDevice userId deviceId code
   APIListDevices userId -> withUserId userId listDevices
   ListDevices -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIListDevices userId

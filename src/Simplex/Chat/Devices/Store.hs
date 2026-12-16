@@ -18,8 +18,10 @@ module Simplex.Chat.Devices.Store
     migrateDeviceSchema,
 #endif
     createDevice,
+    createDeviceContact,
     getDevice,
-    getUserDevices,
+    getDevices,
+    getDeviceUser,
     getUserDevice,
     updateDeviceStatus,
     setDeviceName,
@@ -28,14 +30,18 @@ module Simplex.Chat.Devices.Store
   )
 where
 
+import Control.Monad (void)
 import Control.Monad.Except (ExceptT (..), runExceptT)
+import Control.Monad.IO.Class (liftIO)
 import Data.Int (Int64)
 import Data.Text (Text)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Simplex.Chat.Devices.Types
 import Simplex.Chat.Store.Profiles (getUser)
-import Simplex.Chat.Store.Shared (StoreError (..), insertedRowId)
-import Simplex.Chat.Types (AgentConnId, User (..))
+import Simplex.Chat.Store.Direct (createDirectContact)
+import Simplex.Chat.Store.Shared (StoreError (..), createConnection_, insertedRowId)
+import Simplex.Chat.Types (AgentConnId (..), ConnStatus (..), ConnType (..), Connection (..), StoreCxt, User (..))
+import Simplex.Messaging.Protocol (SubscriptionMode (..))
 import Simplex.Messaging.Agent.Protocol (UserId)
 import Simplex.Messaging.Agent.Store.AgentStore (firstRow, maybeFirstRow)
 import Simplex.Messaging.Agent.Store.DB (BoolInt (..))
@@ -73,6 +79,7 @@ d20261215_devices =
       "  device_status TEXT NOT NULL,",
       "  local_verified INTEGER NOT NULL DEFAULT 0,",
       "  peer_verified INTEGER NOT NULL DEFAULT 0,",
+      "  initiator INTEGER NOT NULL DEFAULT 0,",
       "  created_at TEXT NOT NULL,",
       "  updated_at TEXT NOT NULL",
       ") STRICT;",
@@ -96,33 +103,45 @@ migrateDeviceSchema opts MigrationConfig {confirm} st = do
     Left e -> closeDBStore st $> Left e
 #endif
 
-type DeviceRow = (Int64, AgentConnId, Text, DeviceStatus, BoolInt, BoolInt, UTCTime)
+type DeviceRow = (Int64, AgentConnId, Text, DeviceStatus, BoolInt, BoolInt, BoolInt, UTCTime)
 
 toDevice :: DeviceRow -> Device
-toDevice (dId, acId, dName, status, BI lv, BI pv, ts) =
-  Device {deviceId = dId, agentConnId = acId, deviceName = dName, deviceStatus = status, localVerified = lv, peerVerified = pv, createdAt = ts}
+toDevice (dId, acId, dName, status, BI lv, BI pv, BI ini, ts) =
+  Device {deviceId = dId, agentConnId = acId, deviceName = dName, deviceStatus = status, localVerified = lv, peerVerified = pv, initiator = ini, createdAt = ts}
 
 deviceQuery :: Query
-deviceQuery = "SELECT device_id, agent_conn_id, device_name, device_status, local_verified, peer_verified, created_at FROM devices"
+deviceQuery = "SELECT device_id, agent_conn_id, device_name, device_status, local_verified, peer_verified, initiator, created_at FROM devices"
 
 createDevice :: DB.Connection -> User -> AgentConnId -> DeviceStatus -> IO Device
 createDevice db User {userId} acId status = do
   ts <- getCurrentTime
   DB.execute
     db
-    "INSERT INTO devices (user_id, agent_conn_id, device_status, created_at, updated_at) VALUES (?,?,?,?,?)"
-    (userId, acId, status, ts, ts)
+    "INSERT INTO devices (user_id, agent_conn_id, device_status, initiator, created_at, updated_at) VALUES (?,?,?,?,?,?)"
+    (userId, acId, status, BI ini, ts, ts)
   dId <- insertedRowId db
-  pure $ toDevice (dId, acId, "", status, BI False, BI False, ts)
+  pure $ toDevice (dId, acId, "", status, BI False, BI False, BI ini, ts)
+  where
+    -- the device that makes the invitation has the profile
+    ini = status == DSInvited
 
 getDevice :: DB.Connection -> User -> Int64 -> ExceptT StoreError IO Device
 getDevice db User {userId} dId =
   ExceptT . firstRow toDevice (SEInternalError $ "device " <> show dId <> " not found") $
     DB.query db (deviceQuery <> " WHERE user_id = ? AND device_id = ?") (userId, dId)
 
-getUserDevices :: DB.Connection -> User -> IO [Device]
-getUserDevices db User {userId} =
-  map toDevice <$> DB.query db (deviceQuery <> " WHERE user_id = ? ORDER BY device_id") (Only userId)
+-- | The devices of all profiles: the commands name a device by its ID, whichever profile is active.
+-- TODO the devices of the hidden profiles should not be listed
+getDevices :: DB.Connection -> IO [Device]
+getDevices db = map toDevice <$> DB.query_ db (deviceQuery <> " ORDER BY device_id")
+
+-- | The device and the profile that it belongs to.
+getDeviceUser :: DB.Connection -> Int64 -> ExceptT StoreError IO (User, Device)
+getDeviceUser db dId = do
+  uId <- ExceptT . firstRow fromOnly (SEInternalError $ "device " <> show dId <> " not found") $
+    DB.query db "SELECT user_id FROM devices WHERE device_id = ?" (Only dId)
+  user <- getUser db uId
+  (user,) <$> getDevice db user dId
 
 -- | The device and its user for the connection of the agent, when it is a connection to a device.
 getUserDevice :: DB.Connection -> AgentConnId -> IO (Maybe (User, Device))
@@ -130,14 +149,27 @@ getUserDevice :: DB.Connection -> AgentConnId -> IO (Maybe (User, Device))
 getUserDevice _ _ = pure Nothing
 #else
 getUserDevice db acId =
-  maybeFirstRow id (DB.query db "SELECT user_id, device_id, device_name, device_status, local_verified, peer_verified, created_at FROM devices WHERE agent_conn_id = ?" (Only acId)) >>= \case
+  maybeFirstRow id (DB.query db "SELECT user_id, device_id, device_name, device_status, local_verified, peer_verified, initiator, created_at FROM devices WHERE agent_conn_id = ?" (Only acId)) >>= \case
     Just row -> userDevice row
     Nothing -> pure Nothing
   where
-    userDevice :: (UserId, Int64, Text, DeviceStatus, BoolInt, BoolInt, UTCTime) -> IO (Maybe (User, Device))
-    userDevice (uId, dId, dName, status, lv, pv, ts) =
-      either (const Nothing) (Just . (,toDevice (dId, acId, dName, status, lv, pv, ts))) <$> runExceptT (getUser db uId)
+    userDevice :: (UserId, Int64, Text, DeviceStatus, BoolInt, BoolInt, BoolInt, UTCTime) -> IO (Maybe (User, Device))
+    userDevice (uId, dId, dName, status, lv, pv, ini, ts) =
+      either (const Nothing) (Just . (,toDevice (dId, acId, dName, status, lv, pv, ini, ts))) <$> runExceptT (getUser db uId)
 #endif
+
+-- | Creates the contact that another device of the user sent, unless there is one for this connection.
+-- The connection is ready for the chat; the agent gets it from the device that holds it.
+createDeviceContact :: DB.Connection -> StoreCxt -> User -> DeviceContact -> ExceptT StoreError IO Bool
+createDeviceContact db cxt user@User {userId} DeviceContact {contactConnId = AgentConnId acId, contactProfile, contactAlias, chatVersion, peerChatVRange, pqSupport} = do
+  exists <- liftIO $ fromOnly . head <$> DB.query db "SELECT EXISTS (SELECT 1 FROM connections WHERE agent_conn_id = ?)" (Only (AgentConnId acId))
+  if exists
+    then pure False
+    else do
+      ts <- liftIO getCurrentTime
+      conn <- liftIO $ createConnection_ db userId ConnContact Nothing acId ConnReady chatVersion peerChatVRange Nothing Nothing Nothing 0 ts SMSubscribe pqSupport
+      void $ createDirectContact db cxt user (conn :: Connection) {localAlias = contactAlias} Nothing contactProfile
+      pure True
 
 updateDeviceStatus :: DB.Connection -> Device -> DeviceStatus -> IO Device
 updateDeviceStatus db d@Device {deviceId} status = do

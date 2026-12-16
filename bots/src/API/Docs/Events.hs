@@ -205,6 +205,7 @@ undocumentedEvents =
     "CEvtCustomChatEvent",
     "CEvtDeviceActive",
     "CEvtDeviceConnected",
+    "CEvtDeviceProfileCopied",
     "CEvtDuplicateGroupMessage",
     "CEvtGroupMemberRatchetSync",
     "CEvtGroupMemberSwitch",
