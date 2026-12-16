@@ -70,6 +70,7 @@ import Simplex.Chat.Names (SimplexDomainProof (..), SimplexDomainClaim (..), cla
 import Simplex.Chat.Call
 import Simplex.Chat.Controller
 import Simplex.Chat.Devices
+import Simplex.Chat.Devices.Store (getConnHeld)
 import Simplex.Chat.Delivery (DeliveryJobScope (..), DeliveryJobSpec (..), DeliveryWorkerScope (..))
 import Simplex.Chat.Files
 import Simplex.Chat.Image (cropToSquare, decodeResizable, resizeImageDataUri)
@@ -1328,6 +1329,7 @@ processChatCommand cxt nm = \case
         updateDirectChatItemsRead db user chatId
         setDirectChatItemsDeleteAt db user chatId timedItems ts
       forM_ timedItems $ \(itemId, deleteAt) -> startProximateTimedItemThread user (chatRef, itemId) deleteAt
+      withFastStore (\db -> getContact db cxt user chatId) >>= mirrorContactRead user
       ok user
     CTGroup -> do
       (user, gInfo) <- withFastStore $ \db -> do
@@ -1342,6 +1344,7 @@ processChatCommand cxt nm = \case
             updateGroupChatItemsRead db user gInfo
             setGroupChatItemsDeleteAt db user chatId timedItems ts
           forM_ timedItems $ \(itemId, deleteAt) -> startProximateTimedItemThread user (chatRef, itemId) deleteAt
+          mirrorGroupRead user gInfo
           ok user
         Just scope -> do
           scopeInfo <- getChatScopeInfo cxt user scope
@@ -1368,6 +1371,7 @@ processChatCommand cxt nm = \case
         timedItems <- updateDirectChatItemsReadList db user chatId itemIds
         setDirectChatItemsDeleteAt db user chatId timedItems =<< getCurrentTime
       forM_ timedItems $ \(itemId, deleteAt) -> startProximateTimedItemThread user (chatRef, itemId) deleteAt
+      mirrorContactRead user ct
       pure $ CRItemsReadForChat user (AChatInfo SCTDirect $ DirectChat ct)
     CTGroup -> do
       (user, gInfo) <- withFastStore $ \db -> do
@@ -1380,6 +1384,7 @@ processChatCommand cxt nm = \case
         timedItems' <- liftIO $ setGroupChatItemsDeleteAt db user chatId timedItems =<< getCurrentTime
         pure (timedItems', gInfo')
       forM_ timedItems $ \(itemId, deleteAt) -> startProximateTimedItemThread user (chatRef, itemId) deleteAt
+      when (isNothing scope) $ mirrorGroupRead user gInfo'
       pure $ CRItemsReadForChat user (AChatInfo SCTGroup $ GroupChat gInfo' Nothing)
     CTLocal -> throwCmdError "not supported"
     CTContactRequest -> throwCmdError "not supported"
@@ -2007,8 +2012,10 @@ processChatCommand cxt nm = \case
         ct <- getContact db cxt user chatId
         liftIO $ updateContactSettings db user chatId chatSettings
         pure ct
+      -- the agent has the connection only on the device that has the conversation
       forM_ (contactConnId ct) $ \connId ->
-        withAgent $ \a -> toggleConnectionNtfs a connId (chatHasNtfs chatSettings)
+        whenM (withFastStore' (`getConnHeld` AgentConnId connId)) $
+          withAgent $ \a -> toggleConnectionNtfs a connId (chatHasNtfs chatSettings)
       ok user
     CTGroup | isNothing scope -> do
       ms <- withFastStore $ \db -> do
@@ -7312,7 +7319,7 @@ chatCommandP =
       "/set device name " *> (SetLocalDeviceName <$> textP),
       "/_device add " *> (APIAddDevice <$> A.decimal),
       "/_device connect " *> (APIConnectDevice <$> A.decimal <* A.space <*> strP),
-      "/_device verify " *> (APIVerifyDevice <$> A.decimal <* A.space <*> A.decimal <*> optional (A.space *> verifyCodeP)),
+      "/_device verify " *> (APIVerifyDevice <$> A.decimal <* A.space <*> A.decimal <*> optional (A.space *> textP)),
       "/_devices " *> (APIListDevices <$> A.decimal),
       "/device add" $> AddDevice,
       "/device connect " *> (ConnectDevice <$> strP),
@@ -7321,7 +7328,7 @@ chatCommandP =
       "/_device mode " *> (APISetDeviceMode <$> A.decimal <* A.space <*> onOffP),
       "/device mode " *> (SetDeviceMode <$> onOffP),
       "/device take " *> char_ '@' *> (TakeContact <$> displayNameP),
-      "/device verify " *> (VerifyDevice <$> A.decimal <*> optional (A.space *> verifyCodeP)),
+      "/device verify " *> (VerifyDevice <$> A.decimal <*> optional (A.space *> textP)),
       "/devices" $> ListDevices,
       "/list remote hosts" $> ListRemoteHosts,
       "/switch remote host " *> (SwitchRemoteHost <$> ("local" $> Nothing <|> (Just <$> A.decimal))),

@@ -24,7 +24,8 @@ import Data.Text (Text)
 import Data.Text.Encoding (decodeLatin1, encodeUtf8)
 import Data.Time.Clock (UTCTime)
 import Simplex.Chat.Protocol (MsgContent, MsgReaction)
-import Simplex.Chat.Types (MemberId, AgentConnId, LocalAlias, Profile, SharedMsgId, VersionChat, VersionRangeChat)
+import Simplex.FileTransfer.Description (FileDigest)
+import Simplex.Chat.Types (FileDescr, MemberId, AgentConnId, LocalAlias, Profile, SharedMsgId, VersionChat, VersionRangeChat)
 import Simplex.Chat.Types.Preferences (Preferences)
 import Simplex.Messaging.Crypto.Ratchet (PQSupport)
 import Simplex.Messaging.Agent.Store.DB (fromTextField_)
@@ -114,6 +115,10 @@ data DeviceChatMsg
     DCMGroupItem DeviceGroupItem
   | -- | a private note of the profile
     DCMNote DeviceNote
+  | -- | the file of a message that was given before: a part of the description to download it with
+    DCMFile DeviceFile
+  | -- | the user read the messages of a conversation
+    DCMRead DeviceRead
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -233,6 +238,30 @@ data DeviceGroupItem = DeviceGroupItem
   }
   deriving (Eq, Show)
 
+-- | The file of a message of a conversation with a contact. The devices of the user download it from the
+-- file servers with a description: the one that the contact sent (a received file), or one more description
+-- of the upload (a file that the user sent). A long description comes in parts.
+data DeviceFile = DeviceFile
+  { fileConnId :: AgentConnId,
+    fileMsgId :: SharedMsgId,
+    -- | the user sent the file (True) or the contact did (False)
+    fileSent :: Bool,
+    fileName :: String,
+    fileSize :: Integer,
+    fileDigest :: Maybe FileDigest,
+    fileDescr :: FileDescr
+  }
+  deriving (Eq, Show)
+
+-- | The user read the received messages of the conversation up to the time, on the sending device.
+-- The conversation is with a contact (the connection) or a group (the id of the group that the devices share).
+data DeviceRead = DeviceRead
+  { readConnId :: Maybe AgentConnId,
+    readGroup :: Maybe Text,
+    readTime :: UTCTime
+  }
+  deriving (Eq, Show)
+
 -- | A change of a message of a conversation, made by the user on the sending device or by the contact.
 -- Exactly one of the content (an edit), the deletion and the reaction is present.
 data DeviceItemChange = DeviceItemChange
@@ -261,6 +290,10 @@ $(JQ.deriveJSON defaultJSON ''DeviceItem)
 
 $(JQ.deriveJSON defaultJSON ''DeviceItemChange)
 
+$(JQ.deriveJSON defaultJSON ''DeviceFile)
+
+$(JQ.deriveJSON defaultJSON ''DeviceRead)
+
 $(JQ.deriveJSON defaultJSON ''DeviceGroup)
 
 $(JQ.deriveJSON defaultJSON ''DeviceGroupItem)
@@ -284,6 +317,8 @@ instance FromJSON DeviceChatMsg where
       "groupMember" -> DCMGroupMember <$> o .: "params"
       "groupItem" -> DCMGroupItem <$> o .: "params"
       "note" -> DCMNote <$> o .: "params"
+      "file" -> DCMFile <$> o .: "params"
+      "read" -> DCMRead <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -298,6 +333,8 @@ deviceChatMsgTag = \case
   DCMGroupMember _ -> "groupMember"
   DCMGroupItem _ -> "groupItem"
   DCMNote _ -> "note"
+  DCMFile _ -> "file"
+  DCMRead _ -> "read"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
@@ -311,6 +348,8 @@ deviceChatMsgParams = \case
   DCMGroupMember m -> Just $ toJSON m
   DCMGroupItem i -> Just $ toJSON i
   DCMNote n -> Just $ toJSON n
+  DCMFile f -> Just $ toJSON f
+  DCMRead r -> Just $ toJSON r
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)

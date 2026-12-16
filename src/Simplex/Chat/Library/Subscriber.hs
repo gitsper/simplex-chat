@@ -71,7 +71,7 @@ import Simplex.Chat.Store.Profiles
 import Simplex.Chat.Store.RelayRequests
 import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
-import Simplex.Chat.Devices (mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact)
+import Simplex.Chat.Devices (deviceFileReceived, mirrorRcvFile, mirrorRcvFileDescr, mirrorSndFile, mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact)
 import Simplex.Chat.Devices.Store (getUserDevice)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
@@ -299,8 +299,10 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
                       descrBadge <- pure binding_ $>>= \chatBinding ->
                         let FD.ValidFileDescription fd = sndDescr
                          in sndBadgeProof user PHFileDescr {chatBinding, fileSize = fromInteger fileSize, descrHash = FD.sharedDescriptionHash fd, fileExpires}
+                      -- the other devices of the user get a description each
+                      extraDescrs <- mirrorSndFile user ct sharedMsgId ft (map fileDescrText extraRFDs)
                       withStore' $ \db -> do
-                        createExtraSndFTDescrs db user fileId (map fileDescrText extraRFDs)
+                        createExtraSndFTDescrs db user fileId extraDescrs
                         forM_ descrBadge $ createFileBadgeProof db fileId BPKDescription
                       sendFileDescriptions (ConnectionId connId) ((conn, sft, fileDescrText rfd) :| []) sharedMsgId fileExpires descrBadge >>= \case
                         Just rs -> case L.last rs of
@@ -443,7 +445,10 @@ processAgentMsgRcvFile _corrId aFileId msg = do
                       updateCIFileStatus db user fileId CIFSRcvComplete
                     lookupChatItemByFileId db cxt user fileId
                   agentXFTPDeleteRcvFile aFileId fileId
-                  toView $ maybe (CEvtRcvStandaloneFileComplete user fsTargetPath ft) (CEvtRcvFileComplete user) ci_
+                  case ci_ of
+                    Just ci -> toView $ CEvtRcvFileComplete user ci
+                    -- a file that the user sent from another device becomes the file of its message
+                    Nothing -> unlessM (deviceFileReceived user fileId) $ toView $ CEvtRcvStandaloneFileComplete user fsTargetPath ft
         RFWARN e -> do
           ci <- withStore $ \db -> do
             liftIO $ updateCIFileStatus db user fileId (CIFSRcvWarning $ agentFileError e)
@@ -2023,6 +2028,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
               live = fromMaybe False live_
           file_ <- processFileInvitation fInv_ content (rcvDirectFileProhibited ct) $ \db -> createRcvFileTransfer db userId ct
           newChatItem (CIRcvMsgContent content, msgContentTexts content) (snd <$> file_) timed_ live
+          forM_ file_ $ \(ft, _) -> mirrorRcvFile user ct sharedMsgId_ ft `catchAllErrors` eToView
           autoAcceptFile file_
       where
         brokerTs = metaBrokerTs msgMeta
@@ -2082,7 +2088,9 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
           -- to prevent race condition with accept
           ft' <- getRcvFileTransfer db user fileId
           pure (rfd, ft')
-        when fileDescrComplete $ toView $ CEvtRcvFileDescrReady user aci ft' rfd
+        when fileDescrComplete $ do
+          toView $ CEvtRcvFileDescrReady user aci ft' rfd
+          mirrorRcvFileDescr user aci ft' rfd `catchAllErrors` eToView
         maxSize <- asks $ noBadge . fileSizeLimits . config
         let descrBadgeRequired = fileDescrComplete && fileSize > maxSize && isNothing fileProhibited
         prohibited_ <- case fileBadge of

@@ -41,6 +41,12 @@ module Simplex.Chat.Devices
     mirrorGroupRcvItem,
     mirrorNotes,
     mirrorReceipts,
+    mirrorContactRead,
+    mirrorGroupRead,
+    mirrorRcvFile,
+    mirrorRcvFileDescr,
+    mirrorSndFile,
+    deviceFileReceived,
     syncDeviceContact,
     processDeviceMessage,
   )
@@ -61,14 +67,19 @@ import System.IO.Unsafe (unsafePerformIO)
 import UnliftIO.Concurrent (forkIO)
 import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime)
 import qualified Data.Aeson as J
+import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy.Char8 as LB
+import Simplex.Messaging.Compression (compress1, limitDecompress1)
+import Simplex.Messaging.Encoding (smpDecode, smpEncode)
 import Data.Int (Int64)
 import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Simplex.Messaging.Crypto as C
 import Simplex.Chat.Controller
 import Simplex.Chat.Devices.Groups
 import Simplex.Chat.Devices.Store
 import Simplex.Chat.Devices.Types
-import Simplex.Chat.Library.Internal (NewSndChatItemData (..), createChatItem, startProximateTimedItemThread, deleteDirectCIs, markDirectCIsDeleted, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
+import Simplex.Chat.Library.Internal (NewSndChatItemData (..), dummyFileDescr, getRcvFilePath, receiveFileEvt', parseFileDescription, setFileToEncrypt, splitFileDescr, createChatItem, startProximateTimedItemThread, deleteDirectCIs, markDirectCIsDeleted, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
 import Simplex.Chat.Messages
 import Simplex.Chat.Messages.CIContent
 import Simplex.Chat.Protocol (ChatMsgEvent (..), ConnectionEntity (..), MsgContent (..), MsgPriority (..), MsgReaction, mcSimple, msgContentText)
@@ -76,11 +87,13 @@ import Simplex.Chat.Store.Connections (getConnectionEntity)
 import Simplex.Chat.Store.Direct (getContact, getUserContacts)
 import Simplex.Chat.Store.Groups (getGroupMemberByMemberId)
 import Simplex.Chat.Store.Shared (getGroupInfo)
-import Simplex.Chat.Store.Messages (getDirectCIReactions, getDirectChat, getDirectChatItem, getDirectChatItemBySharedMsgId, updateDirectChatItem', updateDirectChatItemStatus)
+import Simplex.Chat.Store.Messages (setDirectChatItemsDeleteAt, setGroupChatItemsDeleteAt, updateDirectChatItemsReadList, updateGroupChatItemsReadList, getChatItemByFileId, getDirectCIReactions, getDirectChat, getDirectChatItem, getDirectChatItemBySharedMsgId, updateDirectChatItem', updateDirectChatItemStatus)
 import Simplex.Chat.Store.NoteFolders (createNoteFolder, getNoteFolder, getUserNoteFolderId)
 import Simplex.Chat.Store.Messages (getLocalChat, getGroupChatItem, getGroupChatItemBySharedMsgId, updateGroupChatItemStatus)
+import Simplex.Chat.Store.Files (updateCIFileStatus, updateRcvFileAgentId, updateRcvFileStatus, appendRcvFD, createRcvFileTransfer, getRcvFileDescrByRcvFileId, getRcvFileTransfer)
 import Simplex.Chat.Store.Profiles (getUser, updateUserProfile)
 import Simplex.Chat.Types
+import Simplex.FileTransfer.Description (FileDigest)
 import Simplex.Messaging.Agent
 import Simplex.Messaging.Agent.Protocol
 import Simplex.Messaging.Client (NetworkRequestMode)
@@ -530,7 +543,198 @@ syncDeviceContact user ct = forM_ (deviceContact ct) $ \c -> do
   forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId (DCMContact c) `catchAllErrors` eToView
 
 sendDeviceChatMsg :: ConnId -> DeviceChatMsg -> CM ()
-sendDeviceChatMsg acId msg = void $ withAgent $ \a -> sendDeviceMessage a acId MsgFlags {notification = False} $ LB.toStrict $ J.encode msg
+sendDeviceChatMsg acId msg = void $ withAgent $ \a -> sendDeviceMessage a acId MsgFlags {notification = False} $ encodeDeviceMsg msg
+
+-- A message that is too long for a message of the agent is compressed (a message with the preview of an image is).
+-- A compressed message starts with Z, a message that is not compressed is a JSON object.
+encodeDeviceMsg :: DeviceChatMsg -> B.ByteString
+encodeDeviceMsg msg =
+  let body = LB.toStrict $ J.encode msg
+   in if B.length body > deviceMsgCompressOver then B.cons 'Z' $ smpEncode $ compress1 body else body
+
+deviceMsgCompressOver :: Int
+deviceMsgCompressOver = 12000
+
+decodeDeviceMsg :: B.ByteString -> Either String DeviceChatMsg
+decodeDeviceMsg body = case B.uncons body of
+  Just ('Z', z) -> smpDecode z >>= limitDecompress1 deviceMsgMaxLength >>= J.eitherDecodeStrict'
+  _ -> J.eitherDecodeStrict' body
+
+deviceMsgMaxLength :: Int
+deviceMsgMaxLength = 262144
+
+-- The length of a part of the description of a file in a device message.
+deviceDescrPartSize :: Int
+deviceDescrPartSize = 10000
+
+-- | Gives the description of the file that the contact sent, when this device has all of it,
+-- to the other devices of the user: they download the file from the file servers with the same description.
+mirrorRcvFileDescr :: User -> AChatItem -> RcvFileTransfer -> RcvFileDescr -> CM ()
+mirrorRcvFileDescr user aci RcvFileTransfer {fileInvitation = FileInvitation {fileName, fileSize, fileDigest}} RcvFileDescr {fileDescrText, fileDescrComplete} = case aci of
+  AChatItem SCTDirect SMDRcv (DirectChat ct) ChatItem {meta = CIMeta {itemSharedMsgId = Just msgId}}
+    | fileDescrComplete -> void $ mirrorFile user ct False msgId fileName fileSize fileDigest (repeat fileDescrText)
+  _ -> pure ()
+
+-- | The same for a file with the whole description in the message of the contact.
+mirrorRcvFile :: User -> Contact -> Maybe SharedMsgId -> RcvFileTransfer -> CM ()
+mirrorRcvFile user ct msgId_ RcvFileTransfer {xftpRcvFile, fileInvitation = FileInvitation {fileName, fileSize, fileDigest}} = case (msgId_, xftpRcvFile) of
+  (Just msgId, Just XFTPRcvFile {rcvFileDescription = RcvFileDescr {fileDescrText, fileDescrComplete = True}}) ->
+    void $ mirrorFile user ct False msgId fileName fileSize fileDigest (repeat fileDescrText)
+  _ -> pure ()
+
+-- | Gives the other devices of the user one description each of the file that this device sent to the contact
+-- (the upload has more descriptions than recipients). The result is the descriptions that were not given.
+mirrorSndFile :: User -> Contact -> SharedMsgId -> FileTransferMeta -> [Text] -> CM [Text]
+mirrorSndFile user ct msgId FileTransferMeta {fileName, fileSize} descrs =
+  mirrorFile user ct True msgId fileName fileSize Nothing descrs `catchAllErrors` \e -> eToView e $> descrs
+
+mirrorFile :: User -> Contact -> Bool -> SharedMsgId -> String -> Integer -> Maybe FileDigest -> [Text] -> CM [Text]
+mirrorFile user Contact {activeConn} fileSent fileMsgId fileName fileSize fileDigest descrs = case activeConn of
+  Just Connection {agentConnId = fileConnId, customUserProfileId = Nothing} -> do
+    devices <- withStore' (`getActiveUserDevices` user)
+    forM_ (zip devices descrs) $ \(Device {agentConnId = AgentConnId acId}, descr) ->
+      forM_ (splitFileDescr deviceDescrPartSize deviceDescrPartSize descr) $ \fileDescr ->
+        sendDeviceChatMsg acId (DCMFile DeviceFile {fileConnId, fileMsgId, fileSent, fileName, fileSize, fileDigest, fileDescr}) `catchAllErrors` eToView
+    pure $ drop (length devices) descrs
+  _ -> pure descrs
+
+-- Files up to this size are downloaded when another device gives them: the files that the user sent from it,
+-- and the images and voice messages that it received (the apps download these without asking too).
+deviceSndFileAutoSize :: Integer
+deviceSndFileAutoSize = 33554432
+
+deviceRcvFileAutoSize :: Integer
+deviceRcvFileAutoSize = 522240
+
+-- The file of a message that another device gave before. The file of a received message is the file of the
+-- item at once, as when the contact sends it; the file of a sent message is downloaded first.
+receiveDeviceFile :: User -> DeviceFile -> CM ()
+receiveDeviceFile user@User {userId} DeviceFile {fileConnId, fileMsgId, fileSent, fileName, fileSize, fileDigest, fileDescr = fileDescr@FileDescr {fileDescrPartNo, fileDescrComplete}} = do
+  cxt <- asks storeCxt
+  withStore (\db -> getConnectionEntity db cxt user fileConnId) >>= \case
+    RcvDirectMsgConnection _ (Just ct@Contact {contactId}) ->
+      withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId fileMsgId) >>= \case
+        Right (CChatItem md ChatItem {meta = CIMeta {itemId}, content})
+          | sentItem md == fileSent -> do
+              fileId_ <- withStore' $ \db -> getDeviceFile db user itemId
+              hasFile <- withStore' $ \db -> itemHasFile db user itemId
+              case fileId_ of
+                Just fileId | fileDescrPartNo > 1 -> do
+                  void $ withStore $ \db -> appendRcvFD db userId fileId fileDescr
+                  when fileDescrComplete $ ready cxt fileId content
+                Nothing | fileDescrPartNo == 1 && not hasFile -> do
+                  chSize <- asks $ fileChunkSize . config
+                  -- as when a contact sends a file: the description is empty at first, and its parts are added
+                  let fInv = FileInvitation {fileName, fileSize, fileDigest, fileConnReq = Nothing, fileInline = Nothing, fileDescr = Just dummyFileDescr, fileBadge = Nothing}
+                  fileId <- withStore $ \db -> do
+                    RcvFileTransfer {fileId} <- createRcvFileTransfer db userId ct fInv Nothing Nothing chSize
+                    void $ appendRcvFD db userId fileId fileDescr
+                    pure fileId
+                  withStore' $ \db -> do
+                    if fileSent then createDeviceFile db user itemId fileId else setFileItem db user fileId itemId
+                  when fileDescrComplete $ ready cxt fileId content
+                _ -> pure ()
+        _ -> pure ()
+    _ -> pure ()
+  where
+    sentItem :: SMsgDirection d -> Bool
+    sentItem = \case SMDSnd -> True; SMDRcv -> False
+    ready :: StoreCxt -> Int64 -> CIContent d -> CM ()
+    ready cxt fileId content
+      | fileSent = when (fileSize <= deviceSndFileAutoSize) $ do
+          ft <- setFileToEncrypt =<< withStore (\db -> getRcvFileTransfer db user fileId)
+          let RcvFileTransfer {cryptoArgs} = ft
+          filePath <- getRcvFilePath fileId Nothing fileName False
+          RcvFileDescr {fileDescrText} <- withStore $ \db -> do
+            liftIO $ acceptDeviceFile db user fileId filePath
+            getRcvFileDescrByRcvFileId db fileId
+          -- the servers of the file are the servers that the user sends files with: they are not asked about.
+          -- The file has no item yet, so it is received as a file without a conversation is.
+          rd <- parseFileDescription fileDescrText
+          aFileId <- withAgent $ \a -> xftpPrepareReceiveFile a (aUserId user) rd cryptoArgs True
+          withStore' $ \db -> do
+            updateRcvFileStatus db fileId FSConnected
+            updateCIFileStatus db user fileId $ CIFSRcvTransfer 0 1
+            updateRcvFileAgentId db fileId (Just $ AgentRcvFileId aFileId)
+          withAgent (`xftpStartReceiveFile` aFileId)
+      | otherwise = do
+          aci <- withStore $ \db -> getChatItemByFileId db cxt user fileId
+          toView $ CEvtChatItemUpdated user (itemUpdate aci)
+          when (fileSize <= deviceRcvFileAutoSize && autoRcv content) $ do
+            ft <- setFileToEncrypt =<< withStore (\db -> getRcvFileTransfer db user fileId)
+            receiveFileEvt' user ft False Nothing Nothing >>= toView
+    autoRcv :: CIContent d -> Bool
+    autoRcv = \case
+      CIRcvMsgContent MCImage {} -> True
+      CIRcvMsgContent MCVoice {} -> True
+      _ -> False
+
+-- | Tells the other devices of the user that the user read the messages of the contact on this device.
+mirrorContactRead :: User -> Contact -> CM ()
+mirrorContactRead user Contact {contactId, activeConn} = case activeConn of
+  Just Connection {agentConnId, customUserProfileId = Nothing} -> mirrorRead user (Left contactId) (Just agentConnId) Nothing
+  _ -> pure ()
+
+-- | The same for the messages of the group.
+mirrorGroupRead :: User -> GroupInfo -> CM ()
+mirrorGroupRead user gInfo@GroupInfo {groupId} = mirrorRead user (Right groupId) Nothing (Just $ groupDeviceKey gInfo)
+
+mirrorRead :: User -> Either Int64 Int64 -> Maybe AgentConnId -> Maybe Text -> CM ()
+mirrorRead user chat readConnId readGroup = (`catchAllErrors` eToView) $ do
+  devices <- withStore' (`getActiveUserDevices` user)
+  unless (null devices) $
+    withStore' (\db -> getReadTime db user chat) >>= mapM_ (\readTime ->
+      forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
+        sendDeviceChatMsg acId (DCMRead DeviceRead {readConnId, readGroup, readTime}) `catchAllErrors` eToView)
+
+-- The user read the messages on another device: the messages that this device has up to that time are read,
+-- and the disappearing messages among them start to disappear.
+receiveDeviceRead :: User -> DeviceRead -> CM ()
+receiveDeviceRead user DeviceRead {readConnId, readGroup, readTime} = do
+  cxt <- asks storeCxt
+  ts <- liftIO getCurrentTime
+  case (readConnId, readGroup) of
+    (Just acId, _) ->
+      withStore (\db -> getConnectionEntity db cxt user acId) >>= \case
+        RcvDirectMsgConnection _ (Just ct@Contact {contactId}) -> do
+          (itemIds, unread) <- withStore' $ \db -> getUnreadItemIds db user (Left contactId) readTime
+          forM_ (L.nonEmpty itemIds) $ \itemIds' -> do
+            timedItems <- withStore' $ \db -> do
+              timedItems <- updateDirectChatItemsReadList db user contactId itemIds'
+              setDirectChatItemsDeleteAt db user contactId timedItems ts
+            forM_ timedItems $ \(itemId, deleteAt) -> startProximateTimedItemThread user (ChatRef CTDirect contactId Nothing, itemId) deleteAt
+            toView $ CEvtDeviceItemsRead user (AChatInfo SCTDirect $ DirectChat ct) itemIds unread
+        _ -> pure ()
+    (_, Just key) ->
+      withStore' (\db -> localGroupId db user key) >>= mapM_ (\groupId -> do
+        gInfo <- withStore $ \db -> getGroupInfo db cxt user groupId
+        (itemIds, unread) <- withStore' $ \db -> getUnreadItemIds db user (Right groupId) readTime
+        forM_ (L.nonEmpty itemIds) $ \itemIds' -> do
+          (timedItems, gInfo') <- withStore $ \db -> do
+            (timedItems, gInfo') <- updateGroupChatItemsReadList db cxt user gInfo Nothing itemIds'
+            timedItems' <- liftIO $ setGroupChatItemsDeleteAt db user groupId timedItems ts
+            pure (timedItems', gInfo')
+          forM_ timedItems $ \(itemId, deleteAt) -> startProximateTimedItemThread user (ChatRef CTGroup groupId Nothing, itemId) deleteAt
+          toView $ CEvtDeviceItemsRead user (AChatInfo SCTGroup $ GroupChat gInfo' Nothing) itemIds unread)
+    _ -> pure ()
+
+itemUpdate :: AChatItem -> AChatItemUpdate
+itemUpdate (AChatItem c d cInfo ci) = AChatItemUpdate c d cInfo ci ci
+
+-- | The download of a file that the user sent from another device ended: it becomes the file of the message.
+-- False for any other file.
+deviceFileReceived :: User -> Int64 -> CM Bool
+deviceFileReceived user fileId =
+  withStore' (\db -> getDeviceFileItem db user fileId) >>= \case
+    Nothing -> pure False
+    Just itemId -> do
+      cxt <- asks storeCxt
+      aci <- withStore $ \db -> do
+        liftIO $ setDeviceSndFile db user fileId itemId
+        liftIO $ deleteDeviceFile db user fileId
+        getChatItemByFileId db cxt user fileId
+      toView $ CEvtChatItemUpdated user (itemUpdate aci)
+      pure True
 
 deviceContact :: Contact -> Maybe DeviceContact
 deviceContact Contact {profile = ctProfile@LocalProfile {localAlias}, activeConn, userPreferences, contactUsed, chatDeleted} = case activeConn of
@@ -579,7 +783,29 @@ forgetUserDevices :: User -> CM ()
 forgetUserDevices user = when devicesSupported $ withStore' (`deleteUserDevices` user)
 
 deviceCode :: ConnId -> CM Text
-deviceCode acId = verificationCode . codeAD <$> withAgent (`getConnectionVerifyCodes` acId)
+deviceCode acId = deviceEmojiCode . codeAD <$> withAgent (`getConnectionVerifyCodes` acId)
+
+-- The code that the user compares on the two devices: 12 pictures of 64, 72 bits of the hash of the keys of
+-- the connection. The devices are paired in the 10 minutes after the invitation: 72 bits are enough against a
+-- device that tries keys in that time. A shorter code needs a commitment to the keys before they are shown.
+deviceEmojiCode :: B.ByteString -> Text
+deviceEmojiCode ad = T.unwords $ map T.concat $ chunks $ map (deviceCodeEmoji !!) $ take 12 $ sextets $ B.unpack $ C.sha256Hash ad
+  where
+    chunks [] = []
+    chunks xs = let (h, t) = splitAt 4 xs in h : chunks t
+    sextets (a : b : c : rest) =
+      let n = fromEnum a * 65536 + fromEnum b * 256 + fromEnum c
+       in (n `div` 262144) : (n `div` 4096 `mod` 64) : (n `div` 64 `mod` 64) : (n `mod` 64) : sextets rest
+    sextets _ = []
+
+-- The 64 pictures of the Matrix specification for the verification of devices (SAS, emoji method).
+deviceCodeEmoji :: [Text]
+deviceCodeEmoji =
+  [ "🐶", "🐱", "🦁", "🐎", "🦄", "🐷", "🐘", "🐰", "🐼", "🐓", "🐧", "🐢", "🐟", "🐙", "🦋", "🌷",
+    "🌳", "🌵", "🍄", "🌏", "🌙", "☁️", "🔥", "🍌", "🍎", "🍓", "🌽", "🍕", "🎂", "❤️", "😀", "🤖",
+    "🎩", "👓", "🔧", "🎅", "👍", "☂️", "⌛", "⏰", "🎁", "💡", "📕", "✏️", "📎", "✂️", "🔒", "🔑",
+    "🔨", "☎️", "🏁", "🚂", "🚲", "✈️", "🚀", "🏆", "⚽", "🎸", "🎺", "🔔", "⚓", "🎧", "📁", "📌"
+  ]
 
 ownDeviceInfo :: CM ConnInfo
 ownDeviceInfo = do
@@ -664,7 +890,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
     toView $ CEvtDeviceConnected user device' code
   MSG MsgMeta {recipient = (msgId, _)} _msgFlags msgBody -> do
     -- the message is acknowledged also when it fails: the agent does not send to contacts while a device message waits
-    (`catchAllErrors` eToView) $ case J.eitherDecodeStrict' msgBody of
+    (`catchAllErrors` eToView) $ case decodeDeviceMsg msgBody of
       Right DCMVerified -> do
         void $ withStore' $ \db -> setDevicePeerVerified db device True
         void $ activateDevice user dId
@@ -685,6 +911,8 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
       Right (DCMItem i) -> whenActive $ receiveDeviceItem user i
       Right (DCMGroupItem i) -> whenActive $ receiveDeviceGroupItem user i
       Right (DCMNote n) -> whenActive $ receiveDeviceNote user n
+      Right (DCMFile f) -> whenActive $ receiveDeviceFile user f
+      Right (DCMRead r) -> whenActive $ receiveDeviceRead user r
       Right (DCMChange ch) -> whenActive $ receiveDeviceChange user ch
       Right (DCMCopyEnd n) -> whenCopyAllowed $ do
         -- the profile was changed

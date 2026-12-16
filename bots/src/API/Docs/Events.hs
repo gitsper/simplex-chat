@@ -204,6 +204,7 @@ undocumentedEvents =
     "CEvtContactLease",
     "CEvtGroupLease",
     "CEvtDeviceContact",
+    "CEvtDeviceItemsRead",
     "CEvtContactSwitch",
     "CEvtCustomChatEvent",
     "CEvtDeviceActive",

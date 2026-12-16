@@ -9,6 +9,15 @@ import ChatTests.DBUtils
 import ChatTests.Utils
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently)
+import Control.Monad.Except (runExceptT)
+import qualified Data.ByteString.Base64 as B64
+import qualified Data.ByteString.Char8 as B
+import qualified Data.ByteString.Lazy as LB
+import qualified Simplex.Messaging.Crypto as C
+import Simplex.Messaging.Crypto.File (CryptoFile (..), CryptoFileArgs (..))
+import qualified Simplex.Messaging.Crypto.File as CF
+import System.Directory (createDirectoryIfMissing)
+import System.FilePath ((</>))
 import Data.List (isInfixOf)
 import System.Timeout (timeout)
 import Database.SQLite.Simple (Only (..))
@@ -23,6 +32,7 @@ chatDeviceTests = pure ()
 chatDeviceTests = do
   describe "pairing" $ do
     it "should pair two devices when the user confirms the code on both" testPairDevices
+    it "should give the files of messages to the other device" testDeviceFiles
 
 -- alice has a contact; bob's client is her second device: it gets its own profile for alice there.
 testPairDevices :: HasCallStack => TestParams -> IO ()
@@ -53,6 +63,8 @@ testPairDevices =
     connecting `shouldContain` "device 1: connecting to the device"
     (code1, code2) <- concurrently (connected d1) (connected d2)
     code1 `shouldBe` code2
+    -- the code is 12 pictures in 3 groups
+    length (words code1) `shouldBe` 3
     -- a device is not confirmed with another code
     d1 ##> "/device verify 1 12345"
     d1 <##. "device 1"
@@ -161,6 +173,17 @@ testPairDevices =
     cath #> "@alice hey"
     d1 <#~ "cath> hey"
     d2 <#~ "cath> hey"
+    -- the messages that the user reads on one device are read on the other device
+    -- (the client of the test reads a message when it shows it, unless the contact is muted: the second device
+    -- has the contact muted here, so only the first device reads the message)
+    d2 ##> "/mute @cath"
+    d2 <##~ "ok"
+    cath #> "@alice read it"
+    d1 <#~ "cath> read it"
+    d2 <#~ "cath> read it <muted>"
+    readDirect d2 "read it" `shouldEventuallyReturn` [Only ("rcv_read" :: String)]
+    d2 ##> "/unmute @cath"
+    d2 <##~ "ok"
     -- an answer to a message is shown as an answer on the second device
     d1 `send` "> @cath (hey) hey to you"
     d1 <#~ "@cath > hey"
@@ -253,6 +276,7 @@ testPairDevices =
     connectUsers d2 cath
     d2 <##> cath
   where
+    readDirect cc text = withCCTransaction cc $ \db -> DB.query db "SELECT item_status FROM chat_items WHERE item_text = ? AND item_sent = 0" (Only (text :: String))
     received cc text =
       withCCTransaction cc (\db -> DB.query db "SELECT item_status FROM chat_items WHERE item_text = ? AND item_sent = 1" (Only (text :: String)))
         `shouldEventuallyReturn` [Only ("snd_rcvd ok complete" :: String)]
@@ -263,6 +287,67 @@ testPairDevices =
       instruction <- getTermLine d
       instruction `shouldContain` "if they are the same, confirm on both devices: /device verify 1 <code>"
       pure code
+
+-- An image that one device sends to the contact, and an image that the contact sends, are on the other device:
+-- the message with its preview (too long for a device message unless it is compressed) and the file.
+testDeviceFiles :: HasCallStack => TestParams -> IO ()
+testDeviceFiles =
+  testChat3 aliceProfile bobProfile cathProfile $ \d1 d2 cath -> withXFTPServer d1 $ do
+    connectUsers d1 cath
+    d1 ##> "/device mode on"
+    d1 <##~ "other devices are allowed for this profile"
+    d1 ##> "/device add"
+    d1 <##~ "open this invitation link on your other device:"
+    d1 <##~ ""
+    link <- getTermLine d1
+    d1 <##~ ""
+    d1 <##~ "it can be used once: /device connect <invitation_link_above>"
+    d2 ##> ("/device connect " <> link)
+    _ <- getTermLine d2
+    (code1, code2) <- concurrently (connected d1) (connected d2)
+    code1 `shouldBe` code2
+    d1 ##> ("/device verify 1 " <> code1)
+    _ <- getTermLine d1
+    d2 ##> ("/device verify 1 " <> code2)
+    -- the profile is copied
+    withCCTransaction d2 (\db -> DB.query_ db "SELECT COUNT(1) FROM contacts c JOIN users u ON u.user_id = c.user_id WHERE u.local_display_name = 'alice' AND c.local_display_name = 'cath'")
+      `shouldEventuallyReturn` [Only (1 :: Int)]
+    threadDelay 2000000
+    d2 `send` "/user alice"
+    let files2 = "./tests/tmp/d2_files"
+    createDirectoryIfMissing True files2
+    d2 `send` ("/_files_folder " <> files2)
+    src <- B.readFile "./tests/fixtures/test.jpg"
+    -- a preview as long as the apps make
+    let preview = B.unpack $ B64.encode $ B.take 9900 src
+        image f = "json [{\"filePath\": \"" <> f <> "\", \"msgContent\": {\"text\":\"\",\"type\":\"image\",\"image\":\"data:image/jpg;base64," <> preview <> "\"}}]"
+    -- the first device sends an image: the second device shows it as sent, with the file
+    d1 `send` ("/_send @2 " <> image "./tests/fixtures/test.jpg")
+    fileOf d2 True `shouldEventuallyReturn` ["snd_complete"]
+    readFileOf d2 True `shouldReturn` src
+    -- the contact sends an image: the first device has the conversation, the second device downloads the image too
+    cath `send` ("/_send @2 " <> image "./tests/fixtures/test.jpg")
+    fileOf d2 False `shouldEventuallyReturn` ["rcv_complete"]
+    readFileOf d2 False `shouldReturn` src
+    -- the lines about the files are not compared: their order differs between runs
+    mapM_ drain [d1, d2, cath]
+    where
+      connected d = do
+        line <- getTermLine d
+        line `shouldContain` "connected, compare this code with the code on the other device:"
+        code <- getTermLine d
+        _ <- getTermLine d
+        pure code
+      drain :: TestCC -> IO ()
+      drain cc = timeout 2000000 (getTermLine cc) >>= mapM_ (\_ -> drain cc)
+      fileOf :: TestCC -> Bool -> IO [String]
+      fileOf cc sent =
+        map fromOnly <$> withCCTransaction cc (\db -> DB.query db "SELECT f.ci_file_status FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = ?" (Only sent))
+      readFileOf :: TestCC -> Bool -> IO B.ByteString
+      readFileOf cc sent = do
+        [(path, key, nonce)] <- withCCTransaction cc (\db -> DB.query db "SELECT f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = ?" (Only sent))
+        r <- runExceptT $ CF.readFile $ CryptoFile ("./tests/tmp/d2_files" </> path) (CFArgs <$> (key :: Maybe C.SbKey) <*> (nonce :: Maybe C.CbNonce))
+        either (\e -> error $ show e) (pure . LB.toStrict) r
 
 -- Waits a moment for a line about subscriptions and takes it; any other line fails the test.
 drainSubscribed :: HasCallStack => TestCC -> IO ()

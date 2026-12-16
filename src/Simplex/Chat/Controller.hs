@@ -1082,6 +1082,8 @@ data ChatEvent
   | CEvtGroupLease {user :: User, groupInfo :: GroupInfo, held :: Bool}
   | -- | a contact that another device of the user gave: it is shown, and there is nothing to notify about
     CEvtDeviceContact {user :: User, contact :: Contact}
+  | -- | the user read the messages on another device: they are read on this device, unread are left in the conversation
+    CEvtDeviceItemsRead {user :: User, chatInfo :: AChatInfo, itemIds :: [ChatItemId], unread :: Int}
   | CEvtDeviceProfileCopied {user :: User, device :: Device, contactCount :: Int, sent :: Bool}
   | CEvtConnectionsDiff {userIds :: DatabaseDiff AgentUserId, connIds :: DatabaseDiff AgentConnId}
   | CEvtSubscriptionEnd {user :: User, connectionEntity :: ConnectionEntity}

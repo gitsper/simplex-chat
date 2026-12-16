@@ -28,6 +28,16 @@ module Simplex.Chat.Devices.Store
     removeDeviceReaction,
     getPendingSends,
     deletePendingSend,
+    getReadTime,
+    getUnreadItemIds,
+    createDeviceFile,
+    getDeviceFile,
+    getDeviceFileItem,
+    deleteDeviceFile,
+    itemHasFile,
+    setFileItem,
+    acceptDeviceFile,
+    setDeviceSndFile,
     setConnHeld,
     groupHeldElsewhere,
     setItemQuote,
@@ -53,7 +63,7 @@ import Data.Text (Text)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Simplex.Chat.Devices.Types
 import Simplex.Chat.Store.Profiles (getUser)
-import Control.Monad (forM_)
+import Control.Monad (forM_, join)
 import Simplex.Chat.Store.Direct (createDirectContact, getContact, updateContactUserPreferences)
 import Simplex.Chat.Store.Shared (StoreError (..), createConnection_, insertedRowId)
 import Simplex.Chat.Protocol (MsgReaction)
@@ -85,8 +95,23 @@ devicesSupported = True
 deviceMigrations :: [Migration]
 deviceMigrations =
   [ Migration {name = "d20261215_devices", up = d20261215_devices, down = Just down_d20261215_devices},
-    Migration {name = "d20261216_device_pending_sends", up = d20261216_device_pending_sends, down = Just "DROP TABLE device_pending_sends;"}
+    Migration {name = "d20261216_device_pending_sends", up = d20261216_device_pending_sends, down = Just "DROP TABLE device_pending_sends;"},
+    Migration {name = "d20261217_device_files", up = d20261217_device_files, down = Just "DROP TABLE device_files;"}
   ]
+
+-- The files that another device of the user gave for the messages of a conversation: file_id is the file
+-- that this device downloads for the item. The row is removed when the download ends.
+d20261217_device_files :: Text
+d20261217_device_files =
+  T.unlines
+    [ "CREATE TABLE device_files(",
+      "  chat_item_id INTEGER PRIMARY KEY,",
+      "  user_id INTEGER NOT NULL,",
+      "  file_id INTEGER NOT NULL,",
+      "  created_at TEXT NOT NULL DEFAULT(datetime('now'))",
+      ");",
+      "CREATE INDEX idx_device_files_file ON device_files(user_id, file_id);"
+    ]
 
 -- The messages that the user sent while another device had the conversation and did not give it.
 -- chat_item_id is the item that shows the message until it is sent.
@@ -333,6 +358,60 @@ createPendingSend db User {userId} contactId itemId msgText =
 getPendingSends :: DB.Connection -> User -> Int64 -> IO [(Int64, Int64, Text)]
 getPendingSends db User {userId} contactId =
   DB.query db "SELECT pending_id, chat_item_id, msg_text FROM device_pending_sends WHERE user_id = ? AND contact_id = ? ORDER BY pending_id" (userId, contactId)
+
+-- | The time of the newest received message of the conversation that the user read.
+getReadTime :: DB.Connection -> User -> Either Int64 Int64 -> IO (Maybe UTCTime)
+getReadTime db User {userId} chat = fmap join . maybeFirstRow fromOnly $ case chat of
+  Left contactId -> DB.query db "SELECT MAX(item_ts) FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_sent = 0 AND item_status = 'rcv_read'" (userId, contactId)
+  Right groupId -> DB.query db "SELECT MAX(item_ts) FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_sent = 0 AND item_status = 'rcv_read'" (userId, groupId)
+
+-- | The unread messages of the conversation up to the time, and the number of the unread messages after it.
+getUnreadItemIds :: DB.Connection -> User -> Either Int64 Int64 -> UTCTime -> IO ([Int64], Int)
+getUnreadItemIds db User {userId} chat ts = do
+  rows <- case chat of
+    Left contactId -> DB.query db "SELECT chat_item_id, item_ts FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_status = 'rcv_new'" (userId, contactId)
+    Right groupId -> DB.query db "SELECT chat_item_id, item_ts FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_status = 'rcv_new'" (userId, groupId)
+  let itemIds = [itemId | (itemId, itemTs) <- rows, (itemTs :: UTCTime) <= ts]
+  pure (itemIds, length rows - length itemIds)
+
+createDeviceFile :: DB.Connection -> User -> Int64 -> Int64 -> IO ()
+createDeviceFile db User {userId} itemId fileId =
+  DB.execute db "INSERT INTO device_files (chat_item_id, user_id, file_id) VALUES (?,?,?)" (itemId, userId, fileId)
+
+-- | The file that this device downloads for the item.
+getDeviceFile :: DB.Connection -> User -> Int64 -> IO (Maybe Int64)
+getDeviceFile db User {userId} itemId =
+  maybeFirstRow fromOnly $ DB.query db "SELECT file_id FROM device_files WHERE user_id = ? AND chat_item_id = ?" (userId, itemId)
+
+-- | The item that the file is downloaded for.
+getDeviceFileItem :: DB.Connection -> User -> Int64 -> IO (Maybe Int64)
+getDeviceFileItem db User {userId} fileId =
+  maybeFirstRow fromOnly $ DB.query db "SELECT chat_item_id FROM device_files WHERE user_id = ? AND file_id = ?" (userId, fileId)
+
+deleteDeviceFile :: DB.Connection -> User -> Int64 -> IO ()
+deleteDeviceFile db User {userId} fileId = DB.execute db "DELETE FROM device_files WHERE user_id = ? AND file_id = ?" (userId, fileId)
+
+itemHasFile :: DB.Connection -> User -> Int64 -> IO Bool
+itemHasFile db User {userId} itemId =
+  not . null <$> (DB.query db "SELECT 1 FROM files WHERE user_id = ? AND chat_item_id = ? LIMIT 1" (userId, itemId) :: IO [Only Int64])
+
+-- | Makes the file the file of the item.
+setFileItem :: DB.Connection -> User -> Int64 -> Int64 -> IO ()
+setFileItem db User {userId} fileId itemId =
+  DB.execute db "UPDATE files SET chat_item_id = ? WHERE user_id = ? AND file_id = ?" (itemId, userId, fileId)
+
+-- | The download of a file that has no item yet (a file that the user sent from another device) is accepted.
+acceptDeviceFile :: DB.Connection -> User -> Int64 -> FilePath -> IO ()
+acceptDeviceFile db User {userId} fileId filePath = do
+  currentTs <- getCurrentTime
+  DB.execute db "UPDATE files SET file_path = ?, ci_file_status = 'rcv_accepted', updated_at = ? WHERE user_id = ? AND file_id = ?" (filePath, currentTs, userId, fileId)
+  DB.execute db "UPDATE rcv_files SET user_approved_relays = 1, file_status = 'accepted', updated_at = ? WHERE file_id = ?" (currentTs, fileId)
+
+-- | The downloaded file becomes the file of the message that the user sent from another device.
+setDeviceSndFile :: DB.Connection -> User -> Int64 -> Int64 -> IO ()
+setDeviceSndFile db User {userId} fileId itemId = do
+  currentTs <- getCurrentTime
+  DB.execute db "UPDATE files SET chat_item_id = ?, ci_file_status = 'snd_complete', updated_at = ? WHERE user_id = ? AND file_id = ?" (itemId, currentTs, userId, fileId)
 
 deletePendingSend :: DB.Connection -> Int64 -> IO ()
 deletePendingSend db pendingId = DB.execute db "DELETE FROM device_pending_sends WHERE pending_id = ?" (Only pendingId)

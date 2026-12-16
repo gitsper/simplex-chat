@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import chat.simplex.common.model.*
 import chat.simplex.common.platform.*
 import chat.simplex.common.ui.theme.DEFAULT_PADDING
@@ -143,7 +144,7 @@ fun DevicesView() {
         }) { Text("Copy the link", color = MaterialTheme.colors.primary) }
       }
     }
-    SectionTextFooter("The link can be used once, in 10 minutes. Then both devices show a code: compare the codes and confirm on both.")
+    SectionTextFooter("The link can be used once, in 10 minutes. Then both devices show 12 pictures: compare them and confirm on both.")
 
     SectionDividerSpaced()
     SectionView("CONNECT THIS DEVICE TO A PROFILE ON ANOTHER DEVICE") {
@@ -189,11 +190,11 @@ fun DevicesView() {
                 val (res, err) = deviceCmd("/_device verify $userId ${d.id}")
                 val c = res?.str("expectedCode")
                 if (c != null) codes[d.id] = c
-                report(err, "Compare the code with the code on the other device.")
+                report(err, "Compare the pictures with the pictures on the other device.")
               }
             }) { Text("Show the code", color = MaterialTheme.colors.primary) }
           } else {
-            SectionItemView { Text(code, Modifier.padding(vertical = DEFAULT_PADDING)) }
+            SectionItemView { Text(code, Modifier.padding(vertical = DEFAULT_PADDING), fontSize = 30.sp, lineHeight = 44.sp) }
             if (!d.localVerified) {
               SectionItemView({
                 withBGApi {
@@ -202,7 +203,7 @@ fun DevicesView() {
                   report(err, if (verified) "Confirmed on this device." else "Not confirmed.")
                   devices.value = loadDevices(userId)
                 }
-              }) { Text("The other device shows the same code", color = MaterialTheme.colors.primary) }
+              }) { Text("The other device shows the same pictures", color = MaterialTheme.colors.primary) }
             }
           }
         }
