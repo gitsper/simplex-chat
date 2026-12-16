@@ -151,15 +151,18 @@ takeContactForSend cxt user contactId = do
   forM_ activeConn $ \Connection {agentConnId} ->
     unlessM (held agentConnId) $ do
       requestContactConnection ct
-      unlessM (waitHeld agentConnId (150 :: Int)) $
+      unlessM (waitHeld ct agentConnId (150 :: Int)) $
         throwCmdError "another device of yours has this conversation and did not give it yet: it has to be online. Try again later"
   where
     held acId = withFastStore' (`getConnHeld` acId)
-    waitHeld acId n
+    waitHeld ct' acId n
       | n <= 0 = pure False
       | otherwise = do
           liftIO $ threadDelay 100000
-          ifM (held acId) (pure True) (waitHeld acId (n - 1))
+          -- the holder does not answer a request that it cannot grant yet (it has messages to deliver or to
+          -- acknowledge, or its fence is closed), so the request is repeated: 4 more times in the 15 seconds
+          when (n `mod` 30 == 0 && n < 150) $ requestContactConnection ct'
+          ifM (held acId) (pure True) (waitHeld ct' acId (n - 1))
 
 -- | The agent says that this device got the connection of the contact, or gave it.
 contactLeaseChanged :: User -> Contact -> Bool -> CM ()
