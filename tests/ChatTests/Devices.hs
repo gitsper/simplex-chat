@@ -8,6 +8,7 @@ import ChatClient
 import ChatTests.DBUtils
 import ChatTests.Utils
 import Control.Concurrent.Async (concurrently)
+import Data.List (isInfixOf)
 import Test.Hspec hiding (it)
 
 chatDeviceTests :: SpecWith TestParams
@@ -46,10 +47,10 @@ testPairDevices =
     confirmed1 `shouldContain` "confirmed on this device, confirm it on the other device too"
     -- confirmed on both
     d2 ##> ("/device verify 1 " <> code2)
-    active2 <- getTermLine d2
-    active2 `shouldContain` "confirmed on both devices"
-    confirmed2 <- getTermLine d2
-    confirmed2 `shouldContain` "confirmed on this device"
+    -- the confirmation of the first device can come before or after this command
+    lines2 <- (\l1 l2 -> [l1, l2]) <$> getTermLine d2 <*> getTermLine d2
+    any (isInfixOf "confirmed on both devices") lines2 `shouldBe` True
+    any (isInfixOf "confirmed on this device") lines2 `shouldBe` True
     active1 <- getTermLine d1
     active1 `shouldContain` "confirmed on both devices"
     d1 ##> "/devices"

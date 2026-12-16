@@ -88,10 +88,10 @@ verifyDevice user dId code_ = do
   code <- deviceCode acId
   case code_ of
     Just code' | sameVerificationCode code' code -> do
-      device' <- withStore' $ \db -> setDeviceLocalVerified db device True
+      void $ withStore' $ \db -> setDeviceLocalVerified db device True
       void $ withAgent $ \a -> sendDeviceMessage a acId MsgFlags {notification = False} $ LB.toStrict $ J.encode DCMVerified
-      device'' <- activateDevice user device'
-      pure $ CRDeviceVerified user device'' True code
+      device' <- activateDevice user dId
+      pure $ CRDeviceVerified user device' True code
     _ -> pure $ CRDeviceVerified user device False code
 
 listDevices :: User -> CM ChatResponse
@@ -108,18 +108,22 @@ ownDeviceInfo = do
   pure $ LB.toStrict $ J.encode DeviceInfo {name}
 
 -- The device takes part in the leases when the user confirmed the code on both devices.
-activateDevice :: User -> Device -> CM Device
-activateDevice user device@Device {agentConnId = AgentConnId acId, deviceStatus = status, localVerified, peerVerified}
-  | status == DSConnected && localVerified && peerVerified = do
+-- The command and the message of the other device can come at the same time: each records its confirmation and
+-- then reads the device again here, so the later of the two sees both.
+activateDevice :: User -> Int64 -> CM Device
+activateDevice user dId = do
+  device@Device {agentConnId = AgentConnId acId, deviceStatus = status, localVerified, peerVerified} <- withStore $ \db -> getDevice db user dId
+  if status == DSConnected && localVerified && peerVerified
+    then do
       withAgent (`setDeviceConnection` acId)
       device' <- withStore' $ \db -> updateDeviceStatus db device DSActive
       toView $ CEvtDeviceActive user device'
       pure device'
-  | otherwise = pure device
+    else pure device
 
 -- | Processes the event of the agent for the connection to another device of the user.
 processDeviceMessage :: User -> Device -> AEvent 'AEConn -> CM ()
-processDeviceMessage user device@Device {agentConnId = AgentConnId acId} = \case
+processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConnId acId} = \case
   -- the device that made the invitation gets the information of the device that used it, and accepts it
   CONF confId _pqSupport _srvs connInfo -> do
     saveDeviceInfo connInfo
@@ -133,8 +137,8 @@ processDeviceMessage user device@Device {agentConnId = AgentConnId acId} = \case
   MSG MsgMeta {recipient = (msgId, _)} _msgFlags msgBody -> do
     case J.eitherDecodeStrict' msgBody of
       Right DCMVerified -> do
-        device' <- withStore' $ \db -> setDevicePeerVerified db device True
-        void $ activateDevice user device'
+        void $ withStore' $ \db -> setDevicePeerVerified db device True
+        void $ activateDevice user dId
       -- a message of a newer version: it is acknowledged and ignored
       Right (DCMUnknown _) -> pure ()
       Left _ -> pure ()
