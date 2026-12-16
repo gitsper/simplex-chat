@@ -71,8 +71,8 @@ import Simplex.Chat.Store.Profiles
 import Simplex.Chat.Store.RelayRequests
 import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
-import Simplex.Chat.Devices (contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact)
-import Simplex.Chat.Devices.Store (getUserDevice)
+import Simplex.Chat.Devices (memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact)
+import Simplex.Chat.Devices.Store (getConnHeld, getUserDevice)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
 import Simplex.Chat.Types.Preferences
@@ -470,6 +470,9 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
   case agentMessage of
     END -> case entity of
       RcvDirectMsgConnection _ (Just ct) -> contactSubscriptionEnded user ct
+      -- the connection of a member that this device gave to another device of the user
+      RcvGroupMsgConnection Connection {agentConnId = acId} _ _ ->
+        whenM (withStore' (`getConnHeld` acId)) $ toView $ CEvtSubscriptionEnd user entity
       _ -> toView $ CEvtSubscriptionEnd user entity
     MSGNTF msgId msgTs_ -> toView $ CEvtNtfMessage user entity $ ntfMsgAckInfo msgId msgTs_
     _ -> case entity of
@@ -1034,6 +1037,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
             memberStatus m `elem` ([GSMemRejected, GSMemLeft, GSMemRemoved, GSMemGroupDeleted] :: [GroupMemberStatus])
               || memberStatus membership == GSMemRejected
               || not (relayServesGroup gInfo)
+      -- this device got the connection of the member from another device of the user, or gave it
+      LEASE held -> memberLeaseChanged user gInfo conn held
       MSG msgMeta _msgFlags msgBody -> do
         tags <- newTVarIO []
         withAckMessage "group msg" agentConnId msgMeta True (Just tags) $ \eInfo -> do
@@ -2383,6 +2388,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
           let mentions' = if maybe False memberBlocked m' then M.empty else mentions
           (ci, cInfo) <- saveRcvCI gInfo' m' scopeInfo ciContent ciFile_ timed live mentions'
           ci' <- maybe (pure ci) (\m -> blockedMemberCI gInfo' m ci) m'
+          when (isNothing scopeInfo && not live && not sentAsGroup) $
+            forM_ m' $ \m -> unless (memberBlocked m) $ mirrorGroupRcvItem user gInfo' m ci
           let memberId_ = memberId' <$> m'
           reactions <- maybe (pure []) (\sharedMsgId -> withStore' $ \db -> getGroupCIReactions db gInfo' memberId_ sharedMsgId) sharedMsgId_
           groupMsgToView cInfo ci' {reactions}

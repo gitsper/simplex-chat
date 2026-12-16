@@ -202,6 +202,7 @@ undocumentedEvents =
     "CEvtContactRequestAlreadyAccepted",
     "CEvtContactRequestRejected",
     "CEvtContactLease",
+    "CEvtGroupLease",
     "CEvtContactSwitch",
     "CEvtCustomChatEvent",
     "CEvtDeviceActive",

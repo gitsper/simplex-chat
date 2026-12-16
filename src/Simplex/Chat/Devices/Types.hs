@@ -24,7 +24,7 @@ import Data.Text (Text)
 import Data.Text.Encoding (decodeLatin1, encodeUtf8)
 import Data.Time.Clock (UTCTime)
 import Simplex.Chat.Protocol (MsgContent, MsgReaction)
-import Simplex.Chat.Types (AgentConnId, LocalAlias, Profile, SharedMsgId, VersionChat, VersionRangeChat)
+import Simplex.Chat.Types (MemberId, AgentConnId, LocalAlias, Profile, SharedMsgId, VersionChat, VersionRangeChat)
 import Simplex.Messaging.Crypto.Ratchet (PQSupport)
 import Simplex.Messaging.Agent.Store.DB (fromTextField_)
 import Simplex.Messaging.Encoding.String
@@ -109,6 +109,8 @@ data DeviceChatMsg
     DCMGroup DeviceGroup
   | -- | a member of a group that was given before
     DCMGroupMember DeviceGroupMember
+  | -- | a message of a group, sent by the user or received from a member
+    DCMGroupItem DeviceGroupItem
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -185,6 +187,17 @@ data DeviceGroupMember = DeviceGroupMember
   }
   deriving (Eq, Show)
 
+-- | A message of a group (not of a conversation with one member or with the admins).
+data DeviceGroupItem = DeviceGroupItem
+  { itemGroupKey :: Text,
+    -- | the member that sent it; without it the user sent it
+    itemMemberId :: Maybe MemberId,
+    groupItemMsgId :: Maybe SharedMsgId,
+    groupItemContent :: MsgContent,
+    groupItemTime :: UTCTime
+  }
+  deriving (Eq, Show)
+
 -- | A change of a message of a conversation, made by the user on the sending device or by the contact.
 -- Exactly one of the content (an edit), the deletion and the reaction is present.
 data DeviceItemChange = DeviceItemChange
@@ -209,6 +222,8 @@ $(JQ.deriveJSON defaultJSON ''DeviceItemChange)
 
 $(JQ.deriveJSON defaultJSON ''DeviceGroup)
 
+$(JQ.deriveJSON defaultJSON ''DeviceGroupItem)
+
 $(JQ.deriveJSON defaultJSON ''DeviceGroupMember)
 
 instance ToJSON DeviceChatMsg where
@@ -226,6 +241,7 @@ instance FromJSON DeviceChatMsg where
       "change" -> DCMChange <$> o .: "params"
       "group" -> DCMGroup <$> o .: "params"
       "groupMember" -> DCMGroupMember <$> o .: "params"
+      "groupItem" -> DCMGroupItem <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -238,6 +254,7 @@ deviceChatMsgTag = \case
   DCMChange _ -> "change"
   DCMGroup _ -> "group"
   DCMGroupMember _ -> "groupMember"
+  DCMGroupItem _ -> "groupItem"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
@@ -249,6 +266,7 @@ deviceChatMsgParams = \case
   DCMChange c -> Just $ toJSON c
   DCMGroup g -> Just $ toJSON g
   DCMGroupMember m -> Just $ toJSON m
+  DCMGroupItem i -> Just $ toJSON i
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)

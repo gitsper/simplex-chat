@@ -529,6 +529,8 @@ chatEventToView hu ChatConfig {logLevel, showReactions, showReceipts, testView} 
   CEvtDeviceActive u d -> ttyUser u [viewDeviceName d <> ": confirmed on both devices"]
   CEvtContactLease u ct held ->
     ttyUser u [ttyContact' ct <> (if held then ": this device has the conversation now" else ": another device of yours has the conversation now")]
+  CEvtGroupLease u g held ->
+    ttyUser u [ttyGroup' g <> (if held then ": this device has the group now" else ": another device of yours has the group now")]
   CEvtDeviceProfileCopied u d n sent ->
     ttyUser u [viewDeviceName d <> ": the profile and " <> sShow n <> " contact(s) " <> (if sent then "sent to the device" else "received from the device")]
   CEvtConnectionsDiff userDiff connDiff -> viewConnDiffSync userDiff connDiff

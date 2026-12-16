@@ -787,6 +787,7 @@ processChatCommand cxt nm = \case
       case gsScope of
         Just (GCSMemberSupport _) -> when asGroup $ throwCmdError "cannot send as group in support scope"
         Nothing -> pure ()
+      takeGroupNow user chatId
       withGroupLock "sendMessage" chatId $ do
         (gInfo, cmrs) <- withFastStore $ \db -> do
           gik@(GIK g _) <- getGroupInfoKeys db cxt user chatId
@@ -5209,6 +5210,7 @@ processChatCommand cxt nm = \case
           createMemberSndStatuses cis_ msgs_ gsr
           let r@(_, cis) = partitionEithers cis_
           processSendErrs r
+          when (isNothing chatScopeInfo && not live && not showGroupAsSender) $ mirrorGroupSndItems user gInfo cis
           forM_ (timed_ >>= timedDeleteAt') $ \deleteAt ->
             forM_ cis $ \ci ->
               startProximateTimedItemThread user (ChatRef CTGroup groupId scope, chatItemId' ci) deleteAt

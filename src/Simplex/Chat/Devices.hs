@@ -32,6 +32,10 @@ module Simplex.Chat.Devices
     mirrorItemsDelete,
     mirrorReaction,
     takeContactNow,
+    takeGroupNow,
+    memberLeaseChanged,
+    mirrorGroupSndItems,
+    mirrorGroupRcvItem,
     syncDeviceContact,
     processDeviceMessage,
   )
@@ -65,8 +69,10 @@ import Simplex.Chat.Messages.CIContent
 import Simplex.Chat.Protocol (ChatMsgEvent (..), ConnectionEntity (..), MsgContent (..), MsgPriority (..), MsgReaction, mcSimple, msgContentText)
 import Simplex.Chat.Store.Connections (getConnectionEntity)
 import Simplex.Chat.Store.Direct (getContact, getUserContacts)
+import Simplex.Chat.Store.Groups (getGroupMemberByMemberId)
 import Simplex.Chat.Store.Shared (getGroupInfo)
 import Simplex.Chat.Store.Messages (getDirectCIReactions, getDirectChat, getDirectChatItem, getDirectChatItemBySharedMsgId, updateDirectChatItem', updateDirectChatItemStatus)
+import Simplex.Chat.Store.Messages (getGroupChatItemBySharedMsgId, updateGroupChatItemStatus)
 import Simplex.Chat.Store.Profiles (getUser, updateUserProfile)
 import Simplex.Chat.Types
 import Simplex.Messaging.Agent
@@ -243,6 +249,79 @@ takeContactNow cxt user contactId =
   unlessM (takeContactForSend cxt user contactId) $
     throwCmdError "another device of yours has this conversation and did not give it yet: it has to be online. Try again later"
 
+-- | For a command that sends to the group: when another device of the user has connections of its members, this
+-- device asks for them and waits until it has all of them, or the command fails. The other device has to be online.
+takeGroupNow :: User -> GroupId -> CM ()
+takeGroupNow _user groupId = do
+  wait <- liftIO $ readTVarIO deviceTakeWait
+  unlessM (waitHeld wait) $
+    throwCmdError "another device of yours has this group and did not give it yet: it has to be online. Try again later"
+  where
+    notHeld = withFastStore' (`getGroupConnsNotHeld` groupId)
+    request = mapM_ $ \(AgentConnId acId) -> withAgent (`requestConnection` acId) `catchAllErrors` eToView
+    waitHeld :: Int -> CM Bool
+    waitHeld wait = notHeld >>= \case
+      [] -> pure True
+      conns -> request conns >> go wait
+    go n
+      | n <= 0 = pure False
+      | otherwise = do
+          liftIO $ threadDelay 100000
+          notHeld >>= \case
+            [] -> pure True
+            -- as for a contact: the holder does not answer a request that it cannot grant yet
+            conns -> when (n `mod` 30 == 0) (request conns) >> go (n - 1)
+
+-- | This device got the connection of a member from another device of the user, or gave it.
+-- When it gives the first connection of the group, it gives the members that the group has now too:
+-- the other device can have an old list of them.
+memberLeaseChanged :: User -> GroupInfo -> Connection -> Bool -> CM ()
+memberLeaseChanged user gInfo@GroupInfo {groupId} Connection {agentConnId} held = do
+  n <- withStore' $ \db -> setConnHeld db agentConnId held >> length <$> getGroupConnsNotHeld db groupId
+  when (held && n == 0) $ toView $ CEvtGroupLease user gInfo True
+  when (not held && n == 1) $ do
+    toView $ CEvtGroupLease user gInfo False
+    void . forkIO $ (`catchAllErrors` eToView) $ do
+      devices <- withStore' (`getActiveUserDevices` user)
+      groups <- withStore' $ \db -> exportDeviceGroups db user (Just groupId)
+      forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
+        forM_ groups $ \(g, ms) -> sendDeviceChatMsg acId (DCMGroup g) >> mapM_ (sendDeviceChatMsg acId . DCMGroupMember) ms
+
+-- | Gives the messages that this device sent to the group to the other devices of the user.
+mirrorGroupSndItems :: User -> GroupInfo -> [ChatItem 'CTGroup 'MDSnd] -> CM ()
+mirrorGroupSndItems user gInfo cis = mirrorGroupItems user gInfo [(Nothing, itemSharedMsgId, mc, itemTs) | ChatItem {meta = CIMeta {itemSharedMsgId, itemTs}, content = CISndMsgContent mc} <- cis]
+
+-- | Gives the message that this device received from a member to the other devices of the user.
+mirrorGroupRcvItem :: User -> GroupInfo -> GroupMember -> ChatItem 'CTGroup 'MDRcv -> CM ()
+mirrorGroupRcvItem user gInfo GroupMember {memberId} ci = mirrorGroupItems user gInfo [(Just memberId, itemSharedMsgId, mc, itemTs) | ChatItem {meta = CIMeta {itemSharedMsgId, itemTs}, content = CIRcvMsgContent mc} <- [ci]]
+
+-- As for a contact: the text of the message; a group with an incognito membership is not given.
+mirrorGroupItems :: User -> GroupInfo -> [(Maybe MemberId, Maybe SharedMsgId, MsgContent, UTCTime)] -> CM ()
+mirrorGroupItems user gInfo items =
+  when (not (incognitoMembership gInfo) && not (null items)) $ do
+    devices <- withStore' (`getActiveUserDevices` user)
+    forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
+      forM_ items $ \(itemMemberId, groupItemMsgId, groupItemContent, groupItemTime) ->
+        sendDeviceChatMsg acId (DCMGroupItem DeviceGroupItem {itemGroupKey = groupDeviceKey gInfo, itemMemberId, groupItemMsgId, groupItemContent, groupItemTime}) `catchAllErrors` eToView
+
+-- The message of a group from another device: it is shown in the group unless this device has it already.
+receiveDeviceGroupItem :: User -> DeviceGroupItem -> CM ()
+receiveDeviceGroupItem user DeviceGroupItem {itemGroupKey, itemMemberId, groupItemMsgId, groupItemContent, groupItemTime} = do
+  cxt <- asks storeCxt
+  withStore' (\db -> localGroupId db user itemGroupKey) >>= mapM_ (\gId -> do
+    gInfo <- withStore $ \db -> getGroupInfo db cxt user gId
+    m_ <- forM itemMemberId $ \mId -> withStore $ \db -> getGroupMemberByMemberId db cxt user gInfo mId
+    let gmId_ = (\GroupMember {groupMemberId} -> groupMemberId) <$> m_
+    exists <- maybe (pure False) (\smId -> isRight <$> withStore' (\db -> runExceptT $ getGroupChatItemBySharedMsgId db user gInfo gmId_ smId)) groupItemMsgId
+    unless exists $ do
+      ci <- case m_ of
+        Nothing -> do
+          AChatItem _ _ _ ci0 <- createChatItem user (CDGroupSnd gInfo Nothing) False (CISndMsgContent groupItemContent) groupItemMsgId Nothing (Just groupItemTime)
+          ci' <- withStore $ \db -> updateGroupChatItemStatus db user gInfo (chatItemId' ci0) (CISSndSent SSPComplete)
+          pure $ AChatItem SCTGroup SMDSnd (GroupChat gInfo Nothing) ci'
+        Just m -> createChatItem user (CDGroupRcv gInfo Nothing m) False (CIRcvMsgContent groupItemContent) groupItemMsgId Nothing (Just groupItemTime)
+      toView $ CEvtNewChatItems user [ci])
+
 -- | Gives a change of a message to the other devices of the user.
 mirrorChange :: User -> Contact -> [SharedMsgId] -> (DeviceItemChange -> DeviceItemChange) -> CM ()
 mirrorChange user Contact {activeConn} msgIds change = forM_ activeConn $ \Connection {agentConnId = changeConnId, customUserProfileId} ->
@@ -405,7 +484,7 @@ sendProfileCopy user@User {profile = userProfile} device@Device {agentConnId = A
     (send (DCMContact c) >> sendHistory cxt ct c $> True) `catchAllErrors` \e -> eToView e $> False
   let n = length $ filter id sent
   -- the groups: the records only (the other device shows them and cannot send to them)
-  groups <- withStore' (`exportDeviceGroups` user)
+  groups <- withStore' $ \db -> exportDeviceGroups db user Nothing
   forM_ groups $ \(g, ms) ->
     (send (DCMGroup g) >> mapM_ (send . DCMGroupMember) ms) `catchAllErrors` eToView
   send $ DCMCopyEnd n
@@ -466,6 +545,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
           toView $ CEvtGroupUpdated user gInfo gInfo Nothing Nothing
       Right (DCMGroupMember m) -> whenActive $ void $ withStore' $ \db -> importDeviceGroupMember db user m
       Right (DCMItem i) -> whenActive $ receiveDeviceItem user i
+      Right (DCMGroupItem i) -> whenActive $ receiveDeviceGroupItem user i
       Right (DCMChange ch) -> whenActive $ receiveDeviceChange user ch
       Right (DCMCopyEnd n) -> whenCopyAllowed $ do
         -- the profile was changed

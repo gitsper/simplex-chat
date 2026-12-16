@@ -90,15 +90,41 @@ testPairDevices =
     d2 ##> "/contacts"
     contacts2 <- getTermLine d2
     contacts2 `shouldContain` "cath (Catherine)"
-    -- and with her group: its members are shown, and this device cannot send to it
+    -- and with her group
     d2 ##> "/ms team"
     members2 <- (\l1 l2 -> [l1, l2]) <$> getTermLine d2 <*> getTermLine d2
     members2 `shouldSatisfy` any (isInfixOf "alice (Alice): owner, you")
     members2 `shouldSatisfy` any (isInfixOf "cath (Catherine): admin")
+    -- the second device sees the messages of the group
+    d1 #> "#team hi team"
+    cath <# "#team alice> hi team"
+    d2 <# "#team hi team"
+    cath #> "#team hey team"
+    d1 <# "#team cath> hey team"
+    d2 <# "#team cath> hey team"
+    -- a send on the second device takes the group
     d2 `send` "#team hello"
-    -- the refusal comes two times (for the update of the profile in the group and for the message), around the line of the command
-    refused2 <- (\l1 l2 l3 -> [l1, l2, l3]) <$> getTermLine d2 <*> getTermLine d2 <*> getTermLine d2
-    length (filter (isInfixOf "another device of yours has this group") refused2) `shouldBe` 2
+    -- with the line of the subscription to the connection that it got, at any place
+    taken2 <- (\l1 l2 l3 -> [l1, l2, l3]) <$> getTermLine d2 <*> getTermLine d2 <*> getTermLine d2
+    taken2 `shouldSatisfy` any (isInfixOf "#team: this device has the group now")
+    taken2 `shouldSatisfy` any (isInfixOf "#team hello")
+    taken2 `shouldSatisfy` any (isInfixOf "subscribed 1 connections")
+    cath <# "#team alice> hello"
+    d1 <## "#team: another device of yours has the group now"
+    d1 <# "#team hello"
+    cath #> "#team got it"
+    d2 <# "#team cath> got it"
+    d1 <# "#team cath> got it"
+    -- and a send on the first device takes it back
+    d1 `send` "#team back"
+    -- with the line of the subscription to the connection that it got, at any place
+    taken1 <- (\l1 l2 l3 -> [l1, l2, l3]) <$> getTermLine d1 <*> getTermLine d1 <*> getTermLine d1
+    taken1 `shouldSatisfy` any (isInfixOf "#team: this device has the group now")
+    taken1 `shouldSatisfy` any (isInfixOf "#team back")
+    taken1 `shouldSatisfy` any (isInfixOf "subscribed 1 connections")
+    cath <# "#team alice> back"
+    d2 <## "#team: another device of yours has the group now"
+    d2 <# "#team back"
     -- the second device sees what the first device sends and receives
     d1 #> "@cath hi"
     cath <# "alice> hi"

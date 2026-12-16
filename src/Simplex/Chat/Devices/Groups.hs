@@ -12,32 +12,42 @@
 -- The connections of the agent are not given: as for a contact, a device asks for them when it needs them.
 module Simplex.Chat.Devices.Groups
   ( exportDeviceGroups,
+    localGroupId,
+    groupDeviceKey,
     importDeviceGroup,
     importDeviceGroupMember,
   )
 where
 
 import Simplex.Chat.Devices.Types
-import Simplex.Chat.Types (GroupId, User (..))
+import qualified Data.ByteString.Base64 as B64
+import Data.Text (Text)
+import Data.Text.Encoding (decodeLatin1)
+import Simplex.Chat.Types (GroupId, GroupInfo (..), GroupMember (..), MemberId (..), User (..))
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 #if !defined(dbPostgres)
 import Control.Monad
-import qualified Data.ByteString.Base64 as B64
 import Data.Int (Int64)
 import qualified Data.Map.Strict as M
 import Data.Maybe (listToMaybe)
-import Data.Text (Text)
 import qualified Data.Text as T
-import Data.Text.Encoding (decodeLatin1, encodeUtf8)
+import Data.Text.Encoding (encodeUtf8)
 import Database.SQLite.Simple (Only (..), Query (..), SQLData (..))
 import Simplex.Chat.Devices.Store (setConnHeld)
 import Simplex.Chat.Store.Shared (insertedRowId, withLocalDisplayName)
 import Simplex.Chat.Types (AgentConnId (..), LocalProfile (..))
 #endif
 
+-- | The id of the group that the devices of the user share: the member id of the user in the group.
+groupDeviceKey :: GroupInfo -> Text
+groupDeviceKey GroupInfo {membership = GroupMember {memberId = MemberId mId}} = decodeLatin1 $ B64.encode mId
+
 #if defined(dbPostgres)
-exportDeviceGroups :: DB.Connection -> User -> IO [(DeviceGroup, [DeviceGroupMember])]
-exportDeviceGroups _ _ = pure []
+exportDeviceGroups :: DB.Connection -> User -> Maybe GroupId -> IO [(DeviceGroup, [DeviceGroupMember])]
+exportDeviceGroups _ _ _ = pure []
+
+localGroupId :: DB.Connection -> User -> Text -> IO (Maybe GroupId)
+localGroupId _ _ _ = pure Nothing
 
 importDeviceGroup :: DB.Connection -> User -> DeviceGroup -> IO (Maybe GroupId)
 importDeviceGroup _ _ _ = pure Nothing
@@ -106,9 +116,12 @@ withoutLargeImage row = case M.lookup "image" row of
   _ -> row
 
 -- | The groups of the profile where the user is a member with the main profile, each with its members.
-exportDeviceGroups :: DB.Connection -> User -> IO [(DeviceGroup, [DeviceGroupMember])]
-exportDeviceGroups db User {userId} = do
-  groups <- selectRows db "groups" "user_id = ?" [SQLInteger userId]
+-- (or one of them).
+exportDeviceGroups :: DB.Connection -> User -> Maybe GroupId -> IO [(DeviceGroup, [DeviceGroupMember])]
+exportDeviceGroups db User {userId} groupId_ = do
+  groups <- case groupId_ of
+    Nothing -> selectRows db "groups" "user_id = ?" [SQLInteger userId]
+    Just gId -> selectRows db "groups" "user_id = ? AND group_id = ?" [SQLInteger userId, SQLInteger gId]
   fmap concat . forM groups $ \g -> case (int g "group_id", int g "group_profile_id") of
     (Just gId, Just pId) -> do
       profiles <- selectRows db "group_profiles" "group_profile_id = ?" [SQLInteger pId]
