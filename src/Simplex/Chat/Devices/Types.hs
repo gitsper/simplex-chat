@@ -127,13 +127,26 @@ data DeviceContact = DeviceContact
   deriving (Eq, Show)
 
 -- | A message of a conversation as the device that has the conversation gives it to the other devices.
+-- | The message that a message answers, as the item of the conversation keeps it.
+data DeviceQuote = DeviceQuote
+  { quoteMsgId :: Maybe SharedMsgId,
+    quoteSentAt :: UTCTime,
+    quoteContent :: MsgContent,
+    -- | the user sent the message that is answered
+    quoteSent :: Bool,
+    -- | in a group: the member that sent it
+    quoteMemberId :: Maybe MemberId
+  }
+  deriving (Eq, Show)
+
 data DeviceItem = DeviceItem
   { itemConnId :: AgentConnId,
     -- | the user sent it (True) or the contact did (False)
     itemSent :: Bool,
     itemMsgId :: Maybe SharedMsgId,
     itemContent :: MsgContent,
-    itemTime :: UTCTime
+    itemTime :: UTCTime,
+    itemQuote :: Maybe DeviceQuote
   }
   deriving (Eq, Show)
 
@@ -194,7 +207,8 @@ data DeviceGroupItem = DeviceGroupItem
     itemMemberId :: Maybe MemberId,
     groupItemMsgId :: Maybe SharedMsgId,
     groupItemContent :: MsgContent,
-    groupItemTime :: UTCTime
+    groupItemTime :: UTCTime,
+    groupItemQuote :: Maybe DeviceQuote
   }
   deriving (Eq, Show)
 
@@ -215,6 +229,8 @@ data DeviceItemChange = DeviceItemChange
   deriving (Eq, Show)
 
 $(JQ.deriveJSON defaultJSON ''DeviceContact)
+
+$(JQ.deriveJSON defaultJSON ''DeviceQuote)
 
 $(JQ.deriveJSON defaultJSON ''DeviceItem)
 

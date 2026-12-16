@@ -30,6 +30,7 @@ module Simplex.Chat.Devices.Store
     deletePendingSend,
     setConnHeld,
     groupHeldElsewhere,
+    setItemQuote,
     getGroupConnsNotHeld,
     getDevice,
     getDevices,
@@ -257,6 +258,14 @@ groupHeldElsewhere db groupId =
       "SELECT EXISTS (SELECT 1 FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN group_members m ON m.group_member_id = c.group_member_id WHERE m.group_id = ? AND l.held = 0)"
       (Only groupId)
 #endif
+
+-- | Records the message that the item answers (for an item that another device of the user gave).
+setItemQuote :: DB.Connection -> Int64 -> DeviceQuote -> IO ()
+setItemQuote db itemId DeviceQuote {quoteMsgId, quoteSentAt, quoteContent, quoteSent, quoteMemberId} =
+  DB.execute
+    db
+    "UPDATE chat_items SET quoted_shared_msg_id = ?, quoted_sent_at = ?, quoted_content = ?, quoted_sent = ?, quoted_member_id = ? WHERE chat_item_id = ?"
+    (quoteMsgId, quoteSentAt, quoteContent, BI quoteSent, quoteMemberId, itemId)
 
 -- | The member connections of the group that this device does not have.
 getGroupConnsNotHeld :: DB.Connection -> Int64 -> IO [AgentConnId]

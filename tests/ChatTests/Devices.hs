@@ -150,6 +150,14 @@ testPairDevices =
     cath #> "@alice hey"
     d1 <#~ "cath> hey"
     d2 <#~ "cath> hey"
+    -- an answer to a message is shown as an answer on the second device
+    d1 `send` "> @cath (hey) hey to you"
+    d1 <#~ "@cath > hey"
+    d1 <##~ "      hey to you"
+    cath <# "alice> > hey"
+    cath <## "      hey to you"
+    d2 <#~ "@cath > hey"
+    d2 <##~ "      hey to you"
     -- the second device takes the conversation and continues it
     d2 ##> "/device take @cath"
     d2 <##~ "ok"
