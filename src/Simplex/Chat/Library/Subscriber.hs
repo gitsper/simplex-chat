@@ -71,7 +71,7 @@ import Simplex.Chat.Store.Profiles
 import Simplex.Chat.Store.RelayRequests
 import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
-import Simplex.Chat.Devices (contactLeaseChanged, mirrorRcvItem, processDeviceMessage, syncDeviceContact)
+import Simplex.Chat.Devices (contactLeaseChanged, contactSubscriptionEnded, mirrorRcvItem, processDeviceMessage, syncDeviceContact)
 import Simplex.Chat.Devices.Store (getUserDevice)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
@@ -469,7 +469,7 @@ processAgentMessageConn :: StoreCxt -> User -> ConnectionEntity -> Maybe GroupIn
 processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId agentMessage =
   case agentMessage of
     END -> case entity of
-      RcvDirectMsgConnection _ (Just ct) -> toView $ CEvtContactAnotherClient user ct
+      RcvDirectMsgConnection _ (Just ct) -> contactSubscriptionEnded user ct
       _ -> toView $ CEvtSubscriptionEnd user entity
     MSGNTF msgId msgTs_ -> toView $ CEvtNtfMessage user entity $ ntfMsgAckInfo msgId msgTs_
     _ -> case entity of

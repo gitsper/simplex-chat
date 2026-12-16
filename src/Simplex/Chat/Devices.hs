@@ -23,6 +23,7 @@ module Simplex.Chat.Devices
     setProfileDeviceMode,
     takeContactForSend,
     contactLeaseChanged,
+    contactSubscriptionEnded,
     mirrorSndItems,
     mirrorRcvItem,
     syncDeviceContact,
@@ -165,6 +166,13 @@ contactLeaseChanged :: User -> Contact -> Bool -> CM ()
 contactLeaseChanged user ct@Contact {activeConn} held = do
   forM_ activeConn $ \Connection {agentConnId} -> withStore' $ \db -> setConnHeld db agentConnId held
   toView $ CEvtContactLease user ct held
+
+-- | Another client subscribed to the connection of the contact. When it is the device of the user
+-- that this device gave the conversation to, there is nothing to tell the user.
+contactSubscriptionEnded :: User -> Contact -> CM ()
+contactSubscriptionEnded user ct@Contact {activeConn} = do
+  held <- maybe (pure True) (\Connection {agentConnId} -> withStore' (`getConnHeld` agentConnId)) activeConn
+  when held $ toView $ CEvtContactAnotherClient user ct
 
 -- | Gives the messages that this device sent to the contact to the other devices of the user.
 mirrorSndItems :: User -> Contact -> [ChatItem 'CTDirect 'MDSnd] -> CM ()
