@@ -71,7 +71,7 @@ import Simplex.Chat.Store.Profiles
 import Simplex.Chat.Store.RelayRequests
 import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
-import Simplex.Chat.Devices (memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact)
+import Simplex.Chat.Devices (syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact)
 import Simplex.Chat.Devices.Store (getConnHeld, getUserDevice)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
@@ -910,6 +910,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
           _ -> messageError "INFO from member must have x.grp.mem.info, x.info or x.ok"
         pure ()
       CON _pqEnc -> unless rejected $ do
+        -- the other devices of the user get the group and this member (after this event is processed)
+        syncDeviceGroupMember user gInfo m
         -- TODO [knocking] send pending messages after accepting?
         -- possible improvement: check for each pending message, requires keeping track of connection state
         unless (connDisabled conn) $ sendPendingGroupMessages user gInfo m conn

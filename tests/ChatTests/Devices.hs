@@ -7,6 +7,7 @@ module ChatTests.Devices where
 import ChatClient
 import ChatTests.DBUtils
 import ChatTests.Utils
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently)
 import Data.List (isInfixOf)
 import Simplex.Chat.Types.Shared (GroupMemberRole (..))
@@ -125,6 +126,12 @@ testPairDevices =
     cath <# "#team alice> back"
     d2 <## "#team: another device of yours has the group now"
     d2 <# "#team back"
+    -- a group that the user makes later is given to the second device too
+    createGroup2' "club" d1 (cath, GRAdmin) False
+    threadDelay 4000000
+    d2 ##> "/ms club"
+    club2 <- (\l1 l2 -> [l1, l2]) <$> getTermLine d2 <*> getTermLine d2
+    club2 `shouldSatisfy` any (isInfixOf "cath (Catherine): admin")
     -- the second device sees what the first device sends and receives
     d1 #> "@cath hi"
     cath <# "alice> hi"

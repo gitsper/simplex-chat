@@ -34,6 +34,7 @@ module Simplex.Chat.Devices
     takeContactNow,
     takeGroupNow,
     memberLeaseChanged,
+    syncDeviceGroupMember,
     mirrorGroupSndItems,
     mirrorGroupRcvItem,
     syncDeviceContact,
@@ -286,6 +287,22 @@ memberLeaseChanged user gInfo@GroupInfo {groupId} Connection {agentConnId} held 
       groups <- withStore' $ \db -> exportDeviceGroups db user (Just groupId)
       forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
         forM_ groups $ \(g, ms) -> sendDeviceChatMsg acId (DCMGroup g) >> mapM_ (sendDeviceChatMsg acId . DCMGroupMember) ms
+
+-- | Gives the group and the member whose connection is ready to the other devices of the user: a group that the
+-- user made or joined after the copy of the profile, or a new member. It waits until the event of the connection
+-- is processed: the records of the member change with it.
+syncDeviceGroupMember :: User -> GroupInfo -> GroupMember -> CM ()
+syncDeviceGroupMember user GroupInfo {groupId} GroupMember {memberId = MemberId mId} =
+  unless (not devicesSupported) . void . forkIO $ (`catchAllErrors` eToView) $ do
+    devices <- withStore' (`getActiveUserDevices` user)
+    unless (null devices) $ do
+      liftIO $ threadDelay 2000000
+      groups <- withStore' $ \db -> exportDeviceGroups db user (Just groupId)
+      forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
+        forM_ groups $ \(g, ms) -> do
+          sendDeviceChatMsg acId (DCMGroup g)
+          forM_ ms $ \m@DeviceGroupMember {memberRow} ->
+            when (M.lookup "member_id" memberRow == Just (RVBlob mId)) $ sendDeviceChatMsg acId (DCMGroupMember m)
 
 -- | Gives the messages that this device sent to the group to the other devices of the user.
 mirrorGroupSndItems :: User -> GroupInfo -> [ChatItem 'CTGroup 'MDSnd] -> CM ()
