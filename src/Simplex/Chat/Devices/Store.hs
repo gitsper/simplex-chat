@@ -373,9 +373,10 @@ getPendingSends db User {userId} contactId =
   DB.query db "SELECT pending_id, chat_item_id, msg_text, composed_msg FROM device_pending_sends WHERE user_id = ? AND contact_id = ? ORDER BY pending_id" (userId, contactId)
 
 -- | The connections of the profile that another device of the user has.
+-- The connection of a member that left or was removed is not counted: the device that had it deleted it.
 getUserConnsNotHeld :: DB.Connection -> User -> IO [AgentConnId]
 getUserConnsNotHeld db User {userId} =
-  map fromOnly <$> DB.query db "SELECT l.agent_conn_id FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id WHERE c.user_id = ? AND l.held = 0" (Only userId)
+  map fromOnly <$> DB.query db "SELECT l.agent_conn_id FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id LEFT JOIN group_members m ON m.group_member_id = c.group_member_id WHERE c.user_id = ? AND l.held = 0 AND c.conn_status != 'deleted' AND (m.group_member_id IS NULL OR m.member_status NOT IN ('left', 'removed', 'deleted', 'rejected'))" (Only userId)
 
 deleteDevice :: DB.Connection -> Device -> IO ()
 deleteDevice db Device {deviceId} = DB.execute db "DELETE FROM devices WHERE device_id = ?" (Only deviceId)

@@ -116,6 +116,21 @@ selectRows db table cond params = do
   rows <- DB.query db (Query $ "SELECT " <> T.intercalate ", " cols <> " FROM " <> table <> " WHERE " <> cond) params :: IO [[SQLData]]
   pure $ map (M.fromList . zip cols . map toVal) rows
 
+-- | Sets the columns of the row that this table has, without the given ones, in the record with this id.
+updateRow :: DB.Connection -> Text -> Text -> Int64 -> [Text] -> Row -> IO ()
+updateRow db table idCol rowId except row = do
+  cols <- tableColumns db table
+  let kvs = [(c, fromVal v) | c <- cols, c /= idCol, c `notElem` except, Just v <- [M.lookup c row]]
+  unless (null kvs) $
+    DB.execute db (Query $ "UPDATE " <> table <> " SET " <> T.intercalate ", " (map ((<> " = ?") . fst) kvs) <> " WHERE " <> idCol <> " = ?") (map snd kvs <> [SQLInteger rowId])
+
+-- A picture that was too large for the message is not in the row: the picture that this device has stays.
+-- (So the removal of a picture is not given to the other devices.)
+withoutNoImage :: Row -> Row
+withoutNoImage row = case M.lookup "image" row of
+  Just RVNull -> M.delete "image" row
+  _ -> row
+
 -- | Inserts the columns of the row that this table has; the other columns of the table get their defaults.
 insertRow :: DB.Connection -> Text -> Row -> IO Int64
 insertRow db table row = do
@@ -187,7 +202,12 @@ localGroupId db User {userId} groupKey = case B64.decode $ encodeUtf8 groupKey o
 importDeviceGroup :: DB.Connection -> User -> DeviceGroup -> IO (Maybe GroupId)
 importDeviceGroup db user@User {userId, userContactId, localDisplayName = userName, profile = LocalProfile {profileId}} DeviceGroup {groupKey, groupRow, groupProfileRow, membershipRow} =
   localGroupId db user groupKey >>= \case
-    Just _ -> pure Nothing
+    -- the group that this device has: its profile, and the role and the status of the user in it
+    Just gId -> do
+      DB.query db "SELECT group_profile_id FROM groups WHERE group_id = ?" (Only gId) >>= mapM_ (\(Only pId) ->
+        updateRow db "group_profiles" "group_profile_id" pId ["user_id", "created_at"] $ withoutNoImage groupProfileRow)
+      DB.execute db "UPDATE group_members SET member_role = ?, member_status = ? WHERE group_id = ? AND member_category = 'user'" (text membershipRow "member_role", text membershipRow "member_status", gId)
+      pure Nothing
     Nothing -> do
       r <- withLocalDisplayName db userId (text groupProfileRow "display_name") $ \ldn -> do
         pId <- insertRow db "group_profiles" $ set "user_id" (RVInt userId) $ M.delete "group_profile_id" groupProfileRow
@@ -219,6 +239,10 @@ importDeviceGroupMember db user@User {userId} DeviceGroupMember {memberGroupKey,
         case existing of
           Just (Only mId) -> do
             DB.execute db "UPDATE group_members SET member_role = ?, member_status = ?, member_category = ? WHERE group_member_id = ?" (text memberRow "member_role", text memberRow "member_status", text memberRow "member_category", mId)
+            -- the profile of the member, unless it is the profile of a contact that this device has
+            DB.query db "SELECT contact_profile_id FROM group_members WHERE group_member_id = ? AND contact_id IS NULL" (Only mId) >>= mapM_ (\(Only pId) ->
+              updateRow db "contact_profiles" "contact_profile_id" pId ["user_id", "created_at", "local_alias", "incognito"] $ withoutNoImage memberProfileRow)
+            forM_ (M.lookup "member_restrictions" memberRow) $ \r -> DB.execute db "UPDATE group_members SET member_restrictions = ? WHERE group_member_id = ?" (fromVal r, mId)
             createConn mId
             pure False
           Nothing -> localContact >>= \case

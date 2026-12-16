@@ -457,7 +457,10 @@ execChatCommand src s retryNum =
 execChatCommand' :: ChatCommand -> Int -> CM' (Either ChatError ChatResponse)
 execChatCommand' cmd retryNum = handleCommandError $ do
   cxt <- chatStoreCxt
-  processChatCommand cxt (NRMInteractive' retryNum) cmd
+  r <- processChatCommand cxt (NRMInteractive' retryNum) cmd
+  -- the other devices of the user get the changes that the user made in a group
+  syncDeviceGroupResponse r `catchAllErrors` \_ -> pure ()
+  pure r
 
 execRemoteCommand :: RemoteHostId -> ChatCommand -> ByteString -> Int -> CM' (Either ChatError ChatResponse)
 execRemoteCommand rhId cmd s retryNum = handleCommandError $ getRemoteHostClient rhId >>= \rh -> processRemoteCommand rhId rh cmd s retryNum

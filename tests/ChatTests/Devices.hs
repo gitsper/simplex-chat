@@ -189,6 +189,28 @@ testPairDevices =
     d2 ##> "/ms club"
     club2 <- (\l1 l2 -> [l1, l2]) <$> skipSubscribed d2 <*> skipSubscribed d2
     club2 `shouldSatisfy` any (isInfixOf "cath (Catherine): admin")
+    -- the changes of the group after that are on the second device: a role, the description of the group
+    d1 `send` "/mr club cath member"
+    role1 <- skipSubscribed d1 >> skipSubscribed d1
+    role1 `shouldContain` "#club: you changed the role of cath to member"
+    roleCath <- getTermLine cath
+    roleCath `shouldContain` "from admin to member"
+    withCCTransaction d2 (\db -> DB.query_ db "SELECT m.member_role FROM group_members m JOIN groups g ON g.group_id = m.group_id WHERE g.local_display_name = 'club' AND m.local_display_name = 'cath'")
+      `shouldEventuallyReturn` [Only ("member" :: String)]
+    d1 `send` "/gp club club The club"
+    name1 <- skipSubscribed d1 >> skipSubscribed d1
+    name1 `shouldContain` "description changed to: The club"
+    _ <- getTermLine cath
+    _ <- getTermLine cath
+    d2 <##~ "description changed to: The club"
+    -- and the change that a member makes: the member leaves the group
+    cath ##> "/l club"
+    _ <- getTermLine cath
+    _ <- getTermLine cath
+    left1 <- skipSubscribed d1
+    left1 `shouldContain` "#club: cath left the group"
+    withCCTransaction d2 (\db -> DB.query_ db "SELECT m.member_status FROM group_members m JOIN groups g ON g.group_id = m.group_id WHERE g.local_display_name = 'club' AND m.local_display_name = 'cath'")
+      `shouldEventuallyReturn` [Only ("left" :: String)]
     -- the second device sees what the first device sends and receives
     d1 #>~ "@cath hi"
     cath <# "alice> hi"

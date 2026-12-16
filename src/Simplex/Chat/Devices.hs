@@ -39,6 +39,8 @@ module Simplex.Chat.Devices
     takeGroupNow,
     memberLeaseChanged,
     syncDeviceGroupMember,
+    syncDeviceGroupEvent,
+    syncDeviceGroupResponse,
     mirrorGroupSndItems,
     mirrorGroupRcvItem,
     mirrorNotes,
@@ -92,7 +94,7 @@ import Simplex.Chat.Devices.Types
 import Simplex.Chat.Library.Internal (NewSndChatItemData (..), deleteGroupCIs, markGroupCIsDeleted, deleteAgentConnectionAsync, deleteAgentConnectionAsync', dummyFileDescr, getRcvFilePath, receiveFileEvt', parseFileDescription, setFileToEncrypt, splitFileDescr, createChatItem, startProximateTimedItemThread, deleteDirectCIs, markDirectCIsDeleted, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
 import Simplex.Chat.Messages
 import Simplex.Chat.Messages.CIContent
-import Simplex.Chat.Protocol (ChatMsgEvent (..), ConnectionEntity (..), MsgContent (..), MsgPriority (..), MsgReaction, mcSimple, msgContentText)
+import Simplex.Chat.Protocol (ChatMsgEvent (..), GrpMemDel (..), ConnectionEntity (..), MsgContent (..), MsgPriority (..), MsgReaction, mcSimple, msgContentText)
 import Simplex.Chat.Store.Connections (getConnectionEntity)
 import Simplex.Chat.Store.Direct (getContact, getUserContacts)
 import Simplex.Chat.Store.Groups (getGroupMemberByMemberId)
@@ -356,7 +358,37 @@ memberLeaseChanged user gInfo@GroupInfo {groupId} Connection {agentConnId} held 
 -- user made or joined after the copy of the profile, or a new member. It waits until the event of the connection
 -- is processed: the records of the member change with it.
 syncDeviceGroupMember :: User -> GroupInfo -> GroupMember -> CM ()
-syncDeviceGroupMember user GroupInfo {groupId} GroupMember {memberId = MemberId mId} =
+syncDeviceGroupMember user gInfo m = syncDeviceGroupState user gInfo [memberId' m]
+
+-- | After a message of a member that changes the group: its profile, a role, a removal, the profile of the member.
+syncDeviceGroupEvent :: User -> GroupInfo -> Maybe GroupMember -> ChatMsgEvent e -> CM ()
+syncDeviceGroupEvent user gInfo sender_ = \case
+  XInfo {} -> sync sender
+  XGrpMemRole memId _ _ _ -> sync [memId]
+  XGrpMemRestrict memId _ -> sync [memId]
+  XGrpMemDel (GrpMemDel memId _ _ _ _) -> sync [memId]
+  XGrpLeave -> sync sender
+  XGrpDel -> sync []
+  XGrpInfo _ -> sync []
+  XGrpPrefs _ -> sync []
+  _ -> pure ()
+  where
+    sender = maybe [] ((: []) . memberId') sender_
+    sync = syncDeviceGroupState user gInfo
+
+-- | After a command of the user that changes the group.
+syncDeviceGroupResponse :: ChatResponse -> CM ()
+syncDeviceGroupResponse = \case
+  CRMembersRoleUser {user, groupInfo, members} -> syncDeviceGroupState user groupInfo $ map memberId' members
+  CRMembersBlockedForAllUser {user, groupInfo, members} -> syncDeviceGroupState user groupInfo $ map memberId' members
+  CRUserDeletedMembers {user, groupInfo, members} -> syncDeviceGroupState user groupInfo $ map memberId' members
+  CRLeftMemberUser {user, groupInfo} -> syncDeviceGroupState user groupInfo []
+  CRGroupUpdated {user, toGroup} -> syncDeviceGroupState user toGroup []
+  _ -> pure ()
+
+-- Gives the group (its profile, the role and the status of the user) and these members to the other devices.
+syncDeviceGroupState :: User -> GroupInfo -> [MemberId] -> CM ()
+syncDeviceGroupState user GroupInfo {groupId} memberIds =
   unless (not devicesSupported) . void . forkIO $ (`catchAllErrors` eToView) $ do
     devices <- withStore' (`getActiveUserDevices` user)
     unless (null devices) $ do
@@ -366,7 +398,7 @@ syncDeviceGroupMember user GroupInfo {groupId} GroupMember {memberId = MemberId 
         forM_ groups $ \(g, ms) -> do
           sendDeviceChatMsg acId (DCMGroup g)
           forM_ ms $ \m@DeviceGroupMember {memberRow} ->
-            when (M.lookup "member_id" memberRow == Just (RVBlob mId)) $ sendDeviceChatMsg acId (DCMGroupMember m)
+            when (any (\(MemberId mId) -> M.lookup "member_id" memberRow == Just (RVBlob mId)) memberIds) $ sendDeviceChatMsg acId (DCMGroupMember m)
 
 -- | Gives the new private notes (text) to the other devices of the user.
 mirrorNotes :: User -> [ChatItem 'CTLocal 'MDSnd] -> CM ()
@@ -1100,11 +1132,17 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
         forM_ ct_ $ \ct -> toView $ CEvtDeviceContact user ct
       Right (DCMGroup g) -> whenActive $ do
         cxt <- asks storeCxt
+        let DeviceGroup {groupKey} = g
+        before_ <- withStore $ \db -> liftIO (localGroupId db user groupKey) >>= mapM (getGroupInfo db cxt user)
         gId_ <- withStore' $ \db -> importDeviceGroup db user g
         forM_ gId_ $ \gId -> do
           gInfo <- withStore $ \db -> getGroupInfo db cxt user gId
           -- the event that the apps have: it adds the group to the list of chats
           toView $ CEvtGroupUpdated user gInfo gInfo Nothing Nothing
+        -- the group that this device has: the apps show its changes
+        forM_ before_ $ \before@GroupInfo {groupId = gId, groupProfile = p, membership = GroupMember {memberRole = role, memberStatus = status}} -> do
+          after@GroupInfo {groupProfile = p', membership = GroupMember {memberRole = role', memberStatus = status'}} <- withStore $ \db -> getGroupInfo db cxt user gId
+          when (p /= p' || role /= role' || status /= status') $ toView $ CEvtGroupUpdated user before after Nothing Nothing
       Right (DCMGroupMember m) -> whenActive $ void $ withStore' $ \db -> importDeviceGroupMember db user m
       Right (DCMItem i) -> whenActive $ receiveDeviceItem user i
       Right (DCMGroupItem i) -> whenActive $ receiveDeviceGroupItem user i
