@@ -10,6 +10,9 @@ import ChatTests.Utils
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently)
 import Data.List (isInfixOf)
+import System.Timeout (timeout)
+import Database.SQLite.Simple (Only (..))
+import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Simplex.Chat.Types.Shared (GroupMemberRole (..))
 import Test.Hspec hiding (it)
 
@@ -141,6 +144,8 @@ testPairDevices =
     d2 <##~ "#team: another device of yours has the group now"
     d2 <#~ "#team again"
     -- a group that the user makes later is given to the second device too
+    -- the line of the subscription of the group that came back can be late: the helper below does not expect it
+    drainSubscribed d1
     createGroup2' "club" d1 (cath, GRAdmin) False
     threadDelay 4000000
     d2 ##> "/ms club"
@@ -150,6 +155,9 @@ testPairDevices =
     d1 #>~ "@cath hi"
     cath <# "alice> hi"
     d2 <#~ "@cath hi"
+    -- the receipt of the contact is shown on both devices
+    received d1 "hi"
+    received d2 "hi"
     cath #> "@alice hey"
     d1 <#~ "cath> hey"
     d2 <#~ "cath> hey"
@@ -245,6 +253,9 @@ testPairDevices =
     connectUsers d2 cath
     d2 <##> cath
   where
+    received cc text =
+      withCCTransaction cc (\db -> DB.query db "SELECT item_status FROM chat_items WHERE item_text = ? AND item_sent = 1" (Only (text :: String)))
+        `shouldEventuallyReturn` [Only ("snd_rcvd ok complete" :: String)]
     connected d = do
       line <- getTermLine d
       line `shouldContain` "connected, compare this code with the code on the other device:"
@@ -252,6 +263,10 @@ testPairDevices =
       instruction <- getTermLine d
       instruction `shouldContain` "if they are the same, confirm on both devices: /device verify 1 <code>"
       pure code
+
+-- Waits a moment for a line about subscriptions and takes it; any other line fails the test.
+drainSubscribed :: HasCallStack => TestCC -> IO ()
+drainSubscribed cc = timeout 1500000 (getTermLine cc) >>= mapM_ (\l -> l `shouldContain` "subscribed ") >> pure ()
 
 -- The device that gets a connection subscribes to it: the line of it can come at any moment, or not at all.
 skipSubscribed :: HasCallStack => TestCC -> IO String
