@@ -3831,7 +3831,7 @@ processChatCommand cxt nm = \case
   APISetDeviceTakeWait n -> setDeviceTakeWait n >> ok_
   APITakeContact contactId -> withUser $ \user -> do
     ct <- withFastStore $ \db -> getContact db cxt user contactId
-    requestContactConnection ct >> ok_
+    requestContactConnection user ct >> ok_
   TakeContact cName -> withContactName cName APITakeContact
   ListDevices -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIListDevices userId
   SetGroupTimedMessages gName ttl_ -> do

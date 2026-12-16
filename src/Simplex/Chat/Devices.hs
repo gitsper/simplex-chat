@@ -102,17 +102,18 @@ setDeviceConnection _ _ = pure ()
 sendDeviceMessage :: AgentClient -> ConnId -> MsgFlags -> MsgBody -> AE (AgentMsgId, PQEncryption)
 sendDeviceMessage c connId = sendMessage c connId PQEncOn
 
-requestConnection :: AgentClient -> ConnId -> AE ()
-requestConnection _ _ = pure ()
+requestConnection :: AgentClient -> UserId -> ConnId -> AE ()
+requestConnection _ _ _ = pure ()
 #endif
 
 -- | Asks the other devices of the user for the connection of the contact. The device that has it gives it
 -- when it can; this device learns it with the event.
-requestContactConnection :: Contact -> CM ()
-requestContactConnection Contact {activeConn} = do
+requestContactConnection :: User -> Contact -> CM ()
+requestContactConnection user Contact {activeConn} = do
   checkDevicesSupported
   case activeConn of
-    Just Connection {agentConnId = AgentConnId acId} -> withAgent (`requestConnection` acId)
+    -- the devices of this profile only are asked
+    Just Connection {agentConnId = AgentConnId acId} -> withAgent (\a -> requestConnection a (aUserId user) acId)
     Nothing -> throwCmdError "the contact has no connection"
 
 checkDevicesSupported :: CM ()
@@ -176,7 +177,7 @@ takeContactForSend cxt user contactId = do
     Nothing -> pure True
     Just Connection {agentConnId} ->
       ifM (held agentConnId) (pure True) $ do
-        requestContactConnection ct
+        requestContactConnection user ct
         wait <- liftIO $ readTVarIO deviceTakeWait
         waitHeld ct agentConnId wait
   where
@@ -188,7 +189,7 @@ takeContactForSend cxt user contactId = do
           -- the holder does not answer a request that it cannot grant yet (it has messages to deliver or to
           -- acknowledge, or its fence is closed), so the request is repeated: 4 more times in the 15 seconds.
           -- Not more often: a request that comes late, after the conversation went back, takes it again.
-          when (n `mod` 30 == 0) $ requestContactConnection ct'
+          when (n `mod` 30 == 0) $ requestContactConnection user ct'
           ifM (held acId) (pure True) (waitHeld ct' acId (n - 1))
 
 -- How long a send waits for the conversation, in tenths of a second. A variable for the tests only
@@ -225,7 +226,7 @@ queueContactSends cxt user contactId = \case
       unless (null pending) $
         if held
           then sendPendingMessages user ct
-          else (requestContactConnection ct `catchAllErrors` eToView) >> repeatRequest ct ds
+          else (requestContactConnection user ct `catchAllErrors` eToView) >> repeatRequest ct ds
 
 -- | Sends the messages that waited for the conversation, in their order, and replaces the items that showed them.
 -- A message whose item the user deleted is not sent.
@@ -258,14 +259,14 @@ takeContactNow cxt user contactId =
 -- | For a command that sends to the group: when another device of the user has connections of its members, this
 -- device asks for them and waits until it has all of them, or the command fails. The other device has to be online.
 takeGroupNow :: User -> GroupId -> CM ()
-takeGroupNow _user groupId = do
+takeGroupNow user groupId = do
   -- a group has many connections, and its members write when they want: it gets two times the wait of a contact
   wait <- liftIO $ (* 2) <$> readTVarIO deviceTakeWait
   unlessM (waitHeld wait) $
     throwCmdError "another device of yours has this group and did not give it yet: it has to be online. Try again later"
   where
     notHeld = withFastStore' (`getGroupConnsNotHeld` groupId)
-    request = mapM_ $ \(AgentConnId acId) -> withAgent (`requestConnection` acId) `catchAllErrors` eToView
+    request = mapM_ $ \(AgentConnId acId) -> withAgent (\a -> requestConnection a (aUserId user) acId) `catchAllErrors` eToView
     waitHeld :: Int -> CM Bool
     waitHeld wait = notHeld >>= \case
       [] -> pure True
