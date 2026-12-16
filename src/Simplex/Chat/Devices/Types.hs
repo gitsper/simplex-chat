@@ -25,6 +25,7 @@ import Data.Text.Encoding (decodeLatin1, encodeUtf8)
 import Data.Time.Clock (UTCTime)
 import Simplex.Chat.Protocol (MsgContent, MsgReaction)
 import Simplex.Chat.Types (MemberId, AgentConnId, LocalAlias, Profile, SharedMsgId, VersionChat, VersionRangeChat)
+import Simplex.Chat.Types.Preferences (Preferences)
 import Simplex.Messaging.Crypto.Ratchet (PQSupport)
 import Simplex.Messaging.Agent.Store.DB (fromTextField_)
 import Simplex.Messaging.Encoding.String
@@ -124,7 +125,13 @@ data DeviceContact = DeviceContact
     contactAlias :: LocalAlias,
     chatVersion :: VersionChat,
     peerVRange :: VersionRangeChat,
-    contactPQSupport :: PQSupport
+    contactPQSupport :: PQSupport,
+    -- | what the user set for this contact (disappearing messages and the other preferences)
+    contactUserPrefs :: Maybe Preferences,
+    -- | the contact is in the list of chats (a contact that was not used is not), and its conversation was deleted:
+    -- the other device shows the contact in the same places
+    contactShown :: Maybe Bool,
+    contactChatDeleted :: Maybe Bool
   }
   deriving (Eq, Show)
 
@@ -155,7 +162,10 @@ data DeviceItem = DeviceItem
     itemMsgId :: Maybe SharedMsgId,
     itemContent :: MsgContent,
     itemTime :: UTCTime,
-    itemQuote :: Maybe DeviceQuote
+    itemQuote :: Maybe DeviceQuote,
+    -- | a disappearing message: the seconds, and when it is deleted (for a received message, when it was read)
+    itemTtl :: Maybe Int,
+    itemDeleteAt :: Maybe UTCTime
   }
   deriving (Eq, Show)
 
@@ -217,7 +227,9 @@ data DeviceGroupItem = DeviceGroupItem
     groupItemMsgId :: Maybe SharedMsgId,
     groupItemContent :: MsgContent,
     groupItemTime :: UTCTime,
-    groupItemQuote :: Maybe DeviceQuote
+    groupItemQuote :: Maybe DeviceQuote,
+    groupItemTtl :: Maybe Int,
+    groupItemDeleteAt :: Maybe UTCTime
   }
   deriving (Eq, Show)
 
@@ -233,7 +245,9 @@ data DeviceItemChange = DeviceItemChange
     changeDelete :: Maybe Bool,
     changeReaction :: Maybe MsgReaction,
     changeReactionAdd :: Bool,
-    changeTime :: UTCTime
+    changeTime :: UTCTime,
+    -- | the contact received the message that the user sent: the receipt is correct (True) or not
+    changeRcvd :: Maybe Bool
   }
   deriving (Eq, Show)
 

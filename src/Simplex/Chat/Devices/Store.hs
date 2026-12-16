@@ -31,6 +31,7 @@ module Simplex.Chat.Devices.Store
     setConnHeld,
     groupHeldElsewhere,
     setItemQuote,
+    setItemTimed,
     noteExists,
     getGroupConnsNotHeld,
     getDevice,
@@ -51,10 +52,11 @@ import Data.Text (Text)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Simplex.Chat.Devices.Types
 import Simplex.Chat.Store.Profiles (getUser)
-import Simplex.Chat.Store.Direct (createDirectContact)
+import Control.Monad (forM_)
+import Simplex.Chat.Store.Direct (createDirectContact, getContact, updateContactUserPreferences)
 import Simplex.Chat.Store.Shared (StoreError (..), createConnection_, insertedRowId)
 import Simplex.Chat.Protocol (MsgReaction)
-import Simplex.Chat.Types (AgentConnId (..), ConnStatus (..), ConnType (..), Connection (..), Contact, SharedMsgId, StoreCxt, User (..))
+import Simplex.Chat.Types (AgentConnId (..), ConnStatus (..), ConnType (..), Connection (..), Contact (..), SharedMsgId, StoreCxt, User (..))
 import Simplex.Messaging.Protocol (SubscriptionMode (..))
 import Simplex.Messaging.Agent.Protocol (UserId)
 import Simplex.Messaging.Agent.Store.AgentStore (firstRow, maybeFirstRow)
@@ -206,15 +208,24 @@ getUserDevice db acId =
 -- | Creates the contact that another device of the user sent, unless there is one for this connection.
 -- The connection is ready for the chat; the agent gets it from the device that holds it.
 createDeviceContact :: DB.Connection -> StoreCxt -> User -> DeviceContact -> ExceptT StoreError IO (Maybe Contact)
-createDeviceContact db cxt user@User {userId} DeviceContact {contactConnId = AgentConnId acId, contactProfile, contactAlias, chatVersion, peerVRange, contactPQSupport} = do
-  exists <- liftIO $ fromOnly . head <$> DB.query db "SELECT EXISTS (SELECT 1 FROM connections WHERE agent_conn_id = ?)" (Only (AgentConnId acId))
-  if exists
-    then pure Nothing
-    else do
+createDeviceContact db cxt user@User {userId} DeviceContact {contactConnId = AgentConnId acId, contactProfile, contactAlias, chatVersion, peerVRange, contactPQSupport, contactUserPrefs, contactShown, contactChatDeleted} = do
+  existing <- liftIO $ DB.query db "SELECT contact_id FROM connections WHERE agent_conn_id = ?" (Only (AgentConnId acId)) :: ExceptT StoreError IO [Only (Maybe Int64)]
+  case existing of
+    -- the contact that this device has gets what the user set for it on the other device
+    Only (Just ctId) : _ -> do
+      ct <- getContact db cxt user ctId
+      forM_ contactUserPrefs $ \prefs -> liftIO $ updateContactUserPreferences db user ct prefs
+      pure Nothing
+    _ : _ -> pure Nothing
+    [] -> do
       ts <- liftIO getCurrentTime
       conn <- liftIO $ createConnection_ db userId ConnContact Nothing acId ConnReady chatVersion peerVRange Nothing Nothing Nothing 0 ts SMSubscribe contactPQSupport
       liftIO $ setConnHeld db (AgentConnId acId) False
-      Just <$> createDirectContact db cxt user (conn :: Connection) {localAlias = contactAlias} Nothing contactProfile
+      ct@Contact {contactId} <- createDirectContact db cxt user (conn :: Connection) {localAlias = contactAlias} Nothing contactProfile
+      forM_ contactUserPrefs $ liftIO . updateContactUserPreferences db user ct
+      liftIO $ forM_ contactShown $ \shown -> DB.execute db "UPDATE contacts SET contact_used = ? WHERE contact_id = ?" (BI shown, contactId)
+      liftIO $ forM_ contactChatDeleted $ \del -> DB.execute db "UPDATE contacts SET chat_deleted = ? WHERE contact_id = ?" (BI del, contactId)
+      Just <$> getContact db cxt user contactId
 
 -- | The devices of the profile that the user confirmed.
 getActiveUserDevices :: DB.Connection -> User -> IO [Device]
@@ -264,6 +275,11 @@ groupHeldElsewhere db groupId =
 noteExists :: DB.Connection -> User -> Text -> UTCTime -> IO Bool
 noteExists db User {userId} text ts =
   fromOnly . head <$> DB.query db "SELECT EXISTS (SELECT 1 FROM chat_items WHERE user_id = ? AND note_folder_id IS NOT NULL AND item_text = ? AND item_ts = ?)" (userId, text, ts)
+
+-- | Makes the item a disappearing message (for an item that another device of the user gave).
+setItemTimed :: DB.Connection -> Int64 -> Int -> Maybe UTCTime -> IO ()
+setItemTimed db itemId ttl deleteAt =
+  DB.execute db "UPDATE chat_items SET timed_ttl = ?, timed_delete_at = ? WHERE chat_item_id = ?" (ttl, deleteAt, itemId)
 
 -- | Records the message that the item answers (for an item that another device of the user gave).
 setItemQuote :: DB.Connection -> Int64 -> DeviceQuote -> IO ()

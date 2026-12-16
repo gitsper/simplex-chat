@@ -39,6 +39,7 @@ module Simplex.Chat.Devices
     mirrorGroupSndItems,
     mirrorGroupRcvItem,
     mirrorNotes,
+    mirrorReceipts,
     syncDeviceContact,
     processDeviceMessage,
   )
@@ -66,7 +67,7 @@ import Simplex.Chat.Controller
 import Simplex.Chat.Devices.Groups
 import Simplex.Chat.Devices.Store
 import Simplex.Chat.Devices.Types
-import Simplex.Chat.Library.Internal (NewSndChatItemData (..), createChatItem, deleteDirectCIs, markDirectCIsDeleted, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
+import Simplex.Chat.Library.Internal (NewSndChatItemData (..), createChatItem, startProximateTimedItemThread, deleteDirectCIs, markDirectCIsDeleted, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
 import Simplex.Chat.Messages
 import Simplex.Chat.Messages.CIContent
 import Simplex.Chat.Protocol (ChatMsgEvent (..), ConnectionEntity (..), MsgContent (..), MsgPriority (..), MsgReaction, mcSimple, msgContentText)
@@ -333,24 +334,24 @@ receiveDeviceNote user DeviceNote {noteContent, noteTime} =
 
 -- | Gives the messages that this device sent to the group to the other devices of the user.
 mirrorGroupSndItems :: User -> GroupInfo -> [ChatItem 'CTGroup 'MDSnd] -> CM ()
-mirrorGroupSndItems user gInfo cis = mirrorGroupItems user gInfo [(Nothing, itemSharedMsgId, mc, itemTs, groupQuote <$> quotedItem) | ChatItem {meta = CIMeta {itemSharedMsgId, itemTs}, content = CISndMsgContent mc, quotedItem} <- cis]
+mirrorGroupSndItems user gInfo cis = mirrorGroupItems user gInfo [(Nothing, itemSharedMsgId, mc, itemTs, groupQuote <$> quotedItem, itemTimed) | ChatItem {meta = CIMeta {itemSharedMsgId, itemTs, itemTimed}, content = CISndMsgContent mc, quotedItem} <- cis]
 
 -- | Gives the message that this device received from a member to the other devices of the user.
 mirrorGroupRcvItem :: User -> GroupInfo -> GroupMember -> ChatItem 'CTGroup 'MDRcv -> CM ()
-mirrorGroupRcvItem user gInfo GroupMember {memberId} ci = mirrorGroupItems user gInfo [(Just memberId, itemSharedMsgId, mc, itemTs, groupQuote <$> quotedItem) | ChatItem {meta = CIMeta {itemSharedMsgId, itemTs}, content = CIRcvMsgContent mc, quotedItem} <- [ci]]
+mirrorGroupRcvItem user gInfo GroupMember {memberId} ci = mirrorGroupItems user gInfo [(Just memberId, itemSharedMsgId, mc, itemTs, groupQuote <$> quotedItem, itemTimed) | ChatItem {meta = CIMeta {itemSharedMsgId, itemTs, itemTimed}, content = CIRcvMsgContent mc, quotedItem} <- [ci]]
 
 -- As for a contact: the text of the message; a group with an incognito membership is not given.
-mirrorGroupItems :: User -> GroupInfo -> [(Maybe MemberId, Maybe SharedMsgId, MsgContent, UTCTime, Maybe DeviceQuote)] -> CM ()
+mirrorGroupItems :: User -> GroupInfo -> [(Maybe MemberId, Maybe SharedMsgId, MsgContent, UTCTime, Maybe DeviceQuote, Maybe CITimed)] -> CM ()
 mirrorGroupItems user gInfo items =
   when (not (incognitoMembership gInfo) && not (null items)) $ do
     devices <- withStore' (`getActiveUserDevices` user)
     forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
-      forM_ items $ \(itemMemberId, groupItemMsgId, groupItemContent, groupItemTime, groupItemQuote) ->
-        sendDeviceChatMsg acId (DCMGroupItem DeviceGroupItem {itemGroupKey = groupDeviceKey gInfo, itemMemberId, groupItemMsgId, groupItemContent, groupItemTime, groupItemQuote}) `catchAllErrors` eToView
+      forM_ items $ \(itemMemberId, groupItemMsgId, groupItemContent, groupItemTime, groupItemQuote, timed) ->
+        sendDeviceChatMsg acId (DCMGroupItem DeviceGroupItem {itemGroupKey = groupDeviceKey gInfo, itemMemberId, groupItemMsgId, groupItemContent, groupItemTime, groupItemQuote, groupItemTtl = timedTtl timed, groupItemDeleteAt = timedDeleteAt timed}) `catchAllErrors` eToView
 
 -- The message of a group from another device: it is shown in the group unless this device has it already.
 receiveDeviceGroupItem :: User -> DeviceGroupItem -> CM ()
-receiveDeviceGroupItem user DeviceGroupItem {itemGroupKey, itemMemberId, groupItemMsgId, groupItemContent, groupItemTime, groupItemQuote} = do
+receiveDeviceGroupItem user DeviceGroupItem {itemGroupKey, itemMemberId, groupItemMsgId, groupItemContent, groupItemTime, groupItemQuote, groupItemTtl, groupItemDeleteAt} = do
   cxt <- asks storeCxt
   withStore' (\db -> localGroupId db user itemGroupKey) >>= mapM_ (\gId -> do
     gInfo <- withStore $ \db -> getGroupInfo db cxt user gId
@@ -364,11 +365,16 @@ receiveDeviceGroupItem user DeviceGroupItem {itemGroupKey, itemMemberId, groupIt
           ci' <- withStore $ \db -> updateGroupChatItemStatus db user gInfo (chatItemId' ci0) (CISSndSent SSPComplete)
           pure $ AChatItem SCTGroup SMDSnd (GroupChat gInfo Nothing) ci'
         Just m -> createChatItem user (CDGroupRcv gInfo Nothing m) False (CIRcvMsgContent groupItemContent) groupItemMsgId Nothing (Just groupItemTime)
-      ci' <- case groupItemQuote of
-        Nothing -> pure ci
-        Just q -> do
-          CChatItem md qci <- withStore $ \db -> liftIO (setItemQuote db (aChatItemId ci) q) >> getGroupChatItem db user gInfo (aChatItemId ci)
-          pure $ AChatItem SCTGroup md (GroupChat gInfo Nothing) qci
+      ci' <-
+        if isNothing groupItemQuote && isNothing groupItemTtl
+          then pure ci
+          else do
+            CChatItem md qci <- withStore $ \db -> do
+              liftIO $ forM_ groupItemQuote $ setItemQuote db (aChatItemId ci)
+              liftIO $ forM_ groupItemTtl $ \ttl -> setItemTimed db (aChatItemId ci) ttl groupItemDeleteAt
+              getGroupChatItem db user gInfo (aChatItemId ci)
+            pure $ AChatItem SCTGroup md (GroupChat gInfo Nothing) qci
+      forM_ (groupItemTtl >> groupItemDeleteAt) $ startProximateTimedItemThread user (ChatRef CTGroup gId Nothing, aChatItemId ci)
       toView $ CEvtNewChatItems user [ci'])
 
 -- | Gives a change of a message to the other devices of the user.
@@ -379,8 +385,16 @@ mirrorChange user Contact {activeConn} msgIds change = forM_ activeConn $ \Conne
     unless (null devices) $ do
       changeTime <- liftIO getCurrentTime
       forM_ devices $ \Device {agentConnId = AgentConnId acId} -> forM_ msgIds $ \changeMsgId -> do
-        let ch = change DeviceItemChange {changeConnId, changeMsgId, changeSent = True, changeContent = Nothing, changeDelete = Nothing, changeReaction = Nothing, changeReactionAdd = False, changeTime}
+        let ch = change DeviceItemChange {changeConnId, changeMsgId, changeSent = True, changeContent = Nothing, changeDelete = Nothing, changeReaction = Nothing, changeReactionAdd = False, changeRcvd = Nothing, changeTime}
         sendDeviceChatMsg acId (DCMChange ch) `catchAllErrors` eToView
+
+-- | The receipts of the contact for the messages that the user sent.
+mirrorReceipts :: User -> Contact -> [ChatItem 'CTDirect 'MDSnd] -> CM ()
+mirrorReceipts user ct cis =
+  forM_ cis $ \case
+    ChatItem {meta = CIMeta {itemSharedMsgId = Just msgId, itemStatus = CISSndRcvd st _}} ->
+      mirrorChange user ct [msgId] $ \ch -> ch {changeRcvd = Just (st == MROk)}
+    _ -> pure ()
 
 -- | An edit: by the user (True) or by the contact (False).
 mirrorItemUpdate :: User -> Contact -> Bool -> SharedMsgId -> MsgContent -> CM ()
@@ -395,13 +409,19 @@ mirrorReaction user ct sent msgId reaction add = mirrorChange user ct [msgId] $ 
 
 -- | A change of a message that another device of the user gives. A message that this device does not have is skipped.
 receiveDeviceChange :: User -> DeviceItemChange -> CM ()
-receiveDeviceChange user DeviceItemChange {changeConnId, changeMsgId, changeSent, changeContent, changeDelete, changeReaction, changeReactionAdd, changeTime} = do
+receiveDeviceChange user DeviceItemChange {changeConnId, changeMsgId, changeSent, changeContent, changeDelete, changeReaction, changeReactionAdd, changeTime, changeRcvd} = do
   cxt <- asks storeCxt
   withStore (\db -> getConnectionEntity db cxt user changeConnId) >>= \case
     RcvDirectMsgConnection _ (Just ct@Contact {contactId}) ->
       withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId changeMsgId) >>= \case
         Left _ -> pure ()
         Right cci@(CChatItem md ci) -> do
+          forM_ changeRcvd $ \ok -> case (md, ci) of
+            (SMDSnd, ChatItem {meta = CIMeta {itemStatus = CISSndRcvd _ _}}) -> pure ()
+            (SMDSnd, _) -> do
+              ci' <- withStore $ \db -> updateDirectChatItemStatus db user ct (chatItemId' ci) (CISSndRcvd (if ok then MROk else MRBadMsgHash) SSPComplete)
+              toView $ CEvtChatItemsStatusesUpdated user [AChatItem SCTDirect SMDSnd (DirectChat ct) ci']
+            _ -> pure ()
           forM_ changeContent $ \mc -> case (md, ci) of
             (SMDSnd, ChatItem {content = CISndMsgContent _}) -> do
               ci' <- withStore' $ \db -> updateDirectChatItem' db user contactId ci (CISndMsgContent mc) True False Nothing Nothing
@@ -467,7 +487,13 @@ leaseMoved acId = liftIO $ getCurrentTime >>= \ts -> atomically $ modifyTVar' de
 
 -- | Gives the messages that this device sent to the contact to the other devices of the user.
 mirrorSndItems :: User -> Contact -> [ChatItem 'CTDirect 'MDSnd] -> CM ()
-mirrorSndItems user ct cis = mirrorItems user ct [(True, itemSharedMsgId, mc, itemTs, directQuote <$> quotedItem) | ChatItem {meta = CIMeta {itemSharedMsgId, itemTs}, content = CISndMsgContent mc, quotedItem} <- cis]
+mirrorSndItems user ct cis = mirrorItems user ct [(True, itemSharedMsgId, mc, itemTs, directQuote <$> quotedItem, itemTimed) | ChatItem {meta = CIMeta {itemSharedMsgId, itemTs, itemTimed}, content = CISndMsgContent mc, quotedItem} <- cis]
+
+timedTtl :: Maybe CITimed -> Maybe Int
+timedTtl = fmap (\CITimed {ttl} -> ttl)
+
+timedDeleteAt :: Maybe CITimed -> Maybe UTCTime
+timedDeleteAt t = t >>= \CITimed {deleteAt} -> deleteAt
 
 directQuote :: CIQuote 'CTDirect -> DeviceQuote
 directQuote CIQuote {chatDir, sharedMsgId, sentAt, content} =
@@ -482,17 +508,17 @@ groupQuote CIQuote {chatDir, sharedMsgId, sentAt, content} =
 
 -- | Gives the message that this device received from the contact to the other devices of the user.
 mirrorRcvItem :: User -> Contact -> ChatItem 'CTDirect 'MDRcv -> CM ()
-mirrorRcvItem user ct ci = mirrorItems user ct [(False, itemSharedMsgId, mc, itemTs, directQuote <$> quotedItem) | ChatItem {meta = CIMeta {itemSharedMsgId, itemTs}, content = CIRcvMsgContent mc, quotedItem} <- [ci]]
+mirrorRcvItem user ct ci = mirrorItems user ct [(False, itemSharedMsgId, mc, itemTs, directQuote <$> quotedItem, itemTimed) | ChatItem {meta = CIMeta {itemSharedMsgId, itemTs, itemTimed}, content = CIRcvMsgContent mc, quotedItem} <- [ci]]
 
 -- Not given yet: files, delivery statuses, timed messages.
 -- A message that does not fit a device message is not given (the error is shown).
-mirrorItems :: User -> Contact -> [(Bool, Maybe SharedMsgId, MsgContent, UTCTime, Maybe DeviceQuote)] -> CM ()
+mirrorItems :: User -> Contact -> [(Bool, Maybe SharedMsgId, MsgContent, UTCTime, Maybe DeviceQuote, Maybe CITimed)] -> CM ()
 mirrorItems user Contact {activeConn} items = forM_ activeConn $ \Connection {agentConnId = itemConnId, customUserProfileId} ->
   when (isNothing customUserProfileId && not (null items)) $ do
     devices <- withStore' (`getActiveUserDevices` user)
     forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
-      forM_ items $ \(itemSent, itemMsgId, itemContent, itemTime, itemQuote) ->
-        sendDeviceChatMsg acId (DCMItem DeviceItem {itemConnId, itemSent, itemMsgId, itemContent, itemTime, itemQuote}) `catchAllErrors` eToView
+      forM_ items $ \(itemSent, itemMsgId, itemContent, itemTime, itemQuote, timed) ->
+        sendDeviceChatMsg acId (DCMItem DeviceItem {itemConnId, itemSent, itemMsgId, itemContent, itemTime, itemQuote, itemTtl = timedTtl timed, itemDeleteAt = timedDeleteAt timed}) `catchAllErrors` eToView
 
 -- | Gives the new contact of the profile to the other devices of the user.
 syncDeviceContact :: User -> Contact -> CM ()
@@ -504,16 +530,15 @@ sendDeviceChatMsg :: ConnId -> DeviceChatMsg -> CM ()
 sendDeviceChatMsg acId msg = void $ withAgent $ \a -> sendDeviceMessage a acId MsgFlags {notification = False} $ LB.toStrict $ J.encode msg
 
 deviceContact :: Contact -> Maybe DeviceContact
-deviceContact Contact {contactUsed = False} = Nothing -- a contact that the list of chats does not show
-deviceContact Contact {profile = ctProfile@LocalProfile {localAlias}, activeConn} = case activeConn of
+deviceContact Contact {profile = ctProfile@LocalProfile {localAlias}, activeConn, userPreferences, contactUsed, chatDeleted} = case activeConn of
   Just Connection {agentConnId, connStatus, connChatVersion, peerChatVRange, pqSupport, customUserProfileId = Nothing}
     | connStatus == ConnReady || connStatus == ConnSndReady ->
-        Just DeviceContact {contactConnId = agentConnId, contactProfile = fromLocalProfile ctProfile, contactAlias = localAlias, chatVersion = connChatVersion, peerVRange = peerChatVRange, contactPQSupport = pqSupport}
+        Just DeviceContact {contactConnId = agentConnId, contactProfile = fromLocalProfile ctProfile, contactAlias = localAlias, chatVersion = connChatVersion, peerVRange = peerChatVRange, contactPQSupport = pqSupport, contactUserPrefs = Just userPreferences, contactShown = Just contactUsed, contactChatDeleted = Just chatDeleted}
   _ -> Nothing
 
 -- The message of another device: it is shown in the conversation unless this device has it already.
 receiveDeviceItem :: User -> DeviceItem -> CM ()
-receiveDeviceItem user DeviceItem {itemConnId, itemSent, itemMsgId, itemContent, itemTime, itemQuote} = do
+receiveDeviceItem user DeviceItem {itemConnId, itemSent, itemMsgId, itemContent, itemTime, itemQuote, itemTtl, itemDeleteAt} = do
   cxt <- asks storeCxt
   withStore (\db -> getConnectionEntity db cxt user itemConnId) >>= \case
     RcvDirectMsgConnection _ (Just ct@Contact {contactId}) -> do
@@ -527,11 +552,17 @@ receiveDeviceItem user DeviceItem {itemConnId, itemSent, itemMsgId, itemContent,
               ci' <- withStore $ \db -> updateDirectChatItemStatus db user ct (chatItemId' ci0) (CISSndSent SSPComplete)
               pure $ AChatItem SCTDirect SMDSnd (DirectChat ct) ci'
             else createChatItem user (CDDirectRcv ct) False (CIRcvMsgContent itemContent) itemMsgId Nothing (Just itemTime)
-        ci' <- case itemQuote of
-          Nothing -> pure ci
-          Just q -> do
-            CChatItem md qci <- withStore $ \db -> liftIO (setItemQuote db (aChatItemId ci) q) >> getDirectChatItem db user contactId (aChatItemId ci)
-            pure $ AChatItem SCTDirect md (DirectChat ct) qci
+        -- a disappearing message disappears on this device too
+        ci' <-
+          if isNothing itemQuote && isNothing itemTtl
+            then pure ci
+            else do
+              CChatItem md qci <- withStore $ \db -> do
+                liftIO $ forM_ itemQuote $ setItemQuote db (aChatItemId ci)
+                liftIO $ forM_ itemTtl $ \ttl -> setItemTimed db (aChatItemId ci) ttl itemDeleteAt
+                getDirectChatItem db user contactId (aChatItemId ci)
+              pure $ AChatItem SCTDirect md (DirectChat ct) qci
+        forM_ (itemTtl >> itemDeleteAt) $ startProximateTimedItemThread user (ChatRef CTDirect contactId Nothing, aChatItemId ci)
         toView $ CEvtNewChatItems user [ci']
     _ -> pure ()
 
@@ -596,10 +627,10 @@ sendProfileCopy user@User {profile = userProfile} device@Device {agentConnId = A
     sendHistory cxt Contact {contactId} DeviceContact {contactConnId = itemConnId} = do
       (Chat _ cis _, _) <- withStore $ \db -> getDirectChat db cxt user contactId Nothing (CPLast copiedHistoryItems) Nothing
       forM_ cis $ \case
-        CChatItem SMDSnd ChatItem {meta = CIMeta {itemSharedMsgId, itemTs}, content = CISndMsgContent mc, quotedItem} ->
-          send $ DCMItem DeviceItem {itemConnId, itemSent = True, itemMsgId = itemSharedMsgId, itemContent = mc, itemTime = itemTs, itemQuote = directQuote <$> quotedItem}
-        CChatItem SMDRcv ChatItem {meta = CIMeta {itemSharedMsgId, itemTs}, content = CIRcvMsgContent mc, quotedItem} ->
-          send $ DCMItem DeviceItem {itemConnId, itemSent = False, itemMsgId = itemSharedMsgId, itemContent = mc, itemTime = itemTs, itemQuote = directQuote <$> quotedItem}
+        CChatItem SMDSnd ChatItem {meta = CIMeta {itemSharedMsgId, itemTs, itemTimed}, content = CISndMsgContent mc, quotedItem} ->
+          send $ DCMItem DeviceItem {itemConnId, itemSent = True, itemMsgId = itemSharedMsgId, itemContent = mc, itemTime = itemTs, itemQuote = directQuote <$> quotedItem, itemTtl = timedTtl itemTimed, itemDeleteAt = timedDeleteAt itemTimed}
+        CChatItem SMDRcv ChatItem {meta = CIMeta {itemSharedMsgId, itemTs, itemTimed}, content = CIRcvMsgContent mc, quotedItem} ->
+          send $ DCMItem DeviceItem {itemConnId, itemSent = False, itemMsgId = itemSharedMsgId, itemContent = mc, itemTime = itemTs, itemQuote = directQuote <$> quotedItem, itemTtl = timedTtl itemTimed, itemDeleteAt = timedDeleteAt itemTimed}
         _ -> pure ()
 
 -- The number of the last messages of each conversation that are copied to a new device.

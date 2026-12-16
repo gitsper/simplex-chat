@@ -4321,6 +4321,8 @@ processChatCommand cxt nm = \case
       | otherwise = do
           assertDirectAllowed user MDSnd ct XInfo_
           ct' <- withStore' $ \db -> updateContactUserPreferences db user ct contactUserPrefs'
+          -- the other devices of the user get what the user set for the contact
+          syncDeviceContact user ct' `catchAllErrors` eToView
           incognitoProfile <- forM customUserProfileId $ \profileId -> withStore $ \db -> getProfileById db userId profileId
           let mergedProfile = userProfileDirect user (fromLocalProfile <$> incognitoProfile) (Just ct) False
               mergedProfile' = userProfileDirect user (fromLocalProfile <$> incognitoProfile) (Just ct') False

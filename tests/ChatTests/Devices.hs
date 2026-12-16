@@ -26,25 +26,25 @@ testPairDevices :: HasCallStack => TestParams -> IO ()
 testPairDevices =
   testChat3 aliceProfile bobProfile cathProfile $ \d1 d2 cath -> do
     connectUsers d1 cath
-    d1 #> "@cath before the second device"
+    d1 #>~ "@cath before the second device"
     cath <# "alice> before the second device"
     cath #> "@alice it will see this"
-    d1 <# "cath> it will see this"
+    d1 <#~ "cath> it will see this"
     -- a group of the profile
     createGroup2' "team" d1 (cath, GRAdmin) False
     d1 ##> "/devices"
-    d1 <## "no other devices"
+    d1 <##~ "no other devices"
     -- other devices have to be allowed for the profile
     d1 ##> "/device add"
-    d1 <## "bad chat command: other devices are not allowed for this profile, to allow: /device mode on"
+    d1 <##~ "bad chat command: other devices are not allowed for this profile, to allow: /device mode on"
     d1 ##> "/device mode on"
-    d1 <## "other devices are allowed for this profile"
+    d1 <##~ "other devices are allowed for this profile"
     d1 ##> "/device add"
-    d1 <## "open this invitation link on your other device:"
-    d1 <## ""
+    d1 <##~ "open this invitation link on your other device:"
+    d1 <##~ ""
     link <- getTermLine d1
-    d1 <## ""
-    d1 <## "it can be used once: /device connect <invitation_link_above>"
+    d1 <##~ ""
+    d1 <##~ "it can be used once: /device connect <invitation_link_above>"
     d2 ##> ("/device connect " <> link)
     connecting <- getTermLine d2
     connecting `shouldContain` "device 1: connecting to the device"
@@ -53,7 +53,7 @@ testPairDevices =
     -- a device is not confirmed with another code
     d1 ##> "/device verify 1 12345"
     d1 <##. "device 1"
-    d1 <## code1
+    d1 <##~ code1
     d1 ##> "/devices"
     d1 <##. "device 1"
     -- confirmed on the first device only: nothing of the profile is sent
@@ -97,12 +97,12 @@ testPairDevices =
     members2 `shouldSatisfy` any (isInfixOf "alice (Alice): owner, you")
     members2 `shouldSatisfy` any (isInfixOf "cath (Catherine): admin")
     -- the second device sees the messages of the group
-    d1 #> "#team hi team"
+    d1 #>~ "#team hi team"
     cath <# "#team alice> hi team"
-    d2 <# "#team hi team"
+    d2 <#~ "#team hi team"
     cath #> "#team hey team"
-    d1 <# "#team cath> hey team"
-    d2 <# "#team cath> hey team"
+    d1 <#~ "#team cath> hey team"
+    d2 <#~ "#team cath> hey team"
     -- a send on the second device takes the group
     d2 `send` "#team hello"
     taken2 <- (\l1 l2 -> [l1, l2]) <$> skipSubscribed d2 <*> skipSubscribed d2
@@ -144,7 +144,7 @@ testPairDevices =
     club2 <- (\l1 l2 -> [l1, l2]) <$> skipSubscribed d2 <*> skipSubscribed d2
     club2 `shouldSatisfy` any (isInfixOf "cath (Catherine): admin")
     -- the second device sees what the first device sends and receives
-    d1 #> "@cath hi"
+    d1 #>~ "@cath hi"
     cath <# "alice> hi"
     d2 <#~ "@cath hi"
     cath #> "@alice hey"
@@ -168,7 +168,7 @@ testPairDevices =
     d2 <##~ "ok"
     d2 <##~ "cath: this device has the conversation now"
     d1 <##~ "cath: another device of yours has the conversation now"
-    d2 #> "@cath hello from the second device"
+    d2 #>~ "@cath hello from the second device"
     cath <# "alice> hello from the second device"
     d1 <#~ "@cath hello from the second device"
     cath #> "@alice hello"
@@ -214,6 +214,24 @@ testPairDevices =
     d2 <##~ "message marked deleted"
     cath <# "alice> [marked deleted] it waited (edited)"
     d1 <##~ "message marked deleted"
+    -- disappearing messages that the user set for the contact on one device are set on the other device,
+    -- and a message disappears on both
+    d2 ##> "/set disappear @cath yes 2"
+    d2 <##~ "you updated preferences for cath:"
+    d2 <##~ "Disappearing messages: enabled (you allow: yes (2 sec), contact allows: yes)"
+    cath <## "alice updated preferences for you:"
+    cath <## "Disappearing messages: enabled (you allow: yes (2 sec), contact allows: yes (2 sec))"
+    threadDelay 1000000
+    d1 `send` "@cath gone soon"
+    d1 <##~ "cath: this device has the conversation now"
+    d1 <#~ "@cath gone soon"
+    d2 <##~ "cath: another device of yours has the conversation now"
+    cath <# "alice> gone soon"
+    d2 <#~ "@cath gone soon"
+    threadDelay 4000000
+    d1 <##~ "timed message deleted: gone soon"
+    d2 <##~ "timed message deleted: gone soon"
+    cath <## "timed message deleted: gone soon"
     d2 ##> "/user bob"
     showActiveUser d2 "bob (Bob)"
   where
@@ -231,6 +249,10 @@ skipSubscribed cc = getTermLine cc >>= \l -> if "subscribed " `isInfixOf` l then
 
 (<##~) :: HasCallStack => TestCC -> String -> Expectation
 cc <##~ line = skipSubscribed cc >>= (`shouldBe` line)
+
+-- sends the message and checks its line, as (#>), after a line about subscriptions if there is one
+(#>~) :: HasCallStack => TestCC -> String -> IO ()
+cc #>~ cmd = cc `send` cmd >> cc <#~ cmd
 
 (<#~) :: HasCallStack => TestCC -> String -> Expectation
 cc <#~ line = skipSubscribed cc >>= \l -> dropTime l `shouldBe` line

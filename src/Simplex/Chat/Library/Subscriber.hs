@@ -71,7 +71,7 @@ import Simplex.Chat.Store.Profiles
 import Simplex.Chat.Store.RelayRequests
 import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
-import Simplex.Chat.Devices (connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact)
+import Simplex.Chat.Devices (mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact)
 import Simplex.Chat.Devices.Store (getUserDevice)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
@@ -2912,6 +2912,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
               createProfileUpdatedItem c' p''
               lift $ createRcvFeatureItems user c c'
             toView $ CEvtContactUpdated user c c'
+            -- the other devices of the user get the profile of the contact with its preferences
+            syncDeviceContact user c' `catchAllErrors` eToView
             pure c'
         | otherwise ->
             pure c
@@ -4255,6 +4257,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
     updateDirectItemStatus :: Contact -> Connection -> AgentMsgId -> CIStatus 'MDSnd -> CM ()
     updateDirectItemStatus ct conn msgId newStatus = do
       cis <- withStore $ \db -> updateDirectItemsStatus' db ct conn msgId newStatus
+      -- the other devices of the user get the receipt
+      mirrorReceipts user ct cis `catchAllErrors` eToView
       let acis = map ctItem cis
       unless (null acis) $ toView $ CEvtChatItemsStatusesUpdated user acis
       where
