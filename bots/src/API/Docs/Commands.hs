@@ -371,6 +371,7 @@ undocumentedCommands =
     "APIConnectDevice",
     "APIListDevices",
     "APISetDeviceMode",
+    "APISetDeviceTakeWait",
     "APITakeContact",
     "APIVerifyDevice",
     "APIAbortSwitchGroupMember",

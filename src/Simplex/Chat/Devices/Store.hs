@@ -23,6 +23,9 @@ module Simplex.Chat.Devices.Store
     getDeviceMode,
     setDeviceMode,
     getConnHeld,
+    createPendingSend,
+    getPendingSends,
+    deletePendingSend,
     setConnHeld,
     getDevice,
     getDevices,
@@ -35,7 +38,6 @@ module Simplex.Chat.Devices.Store
   )
 where
 
-import Control.Monad (void)
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.Int (Int64)
@@ -71,7 +73,26 @@ devicesSupported = True
 
 -- | The list of device migrations in ascending order by date
 deviceMigrations :: [Migration]
-deviceMigrations = [Migration {name = "d20261215_devices", up = d20261215_devices, down = Just down_d20261215_devices}]
+deviceMigrations =
+  [ Migration {name = "d20261215_devices", up = d20261215_devices, down = Just down_d20261215_devices},
+    Migration {name = "d20261216_device_pending_sends", up = d20261216_device_pending_sends, down = Just "DROP TABLE device_pending_sends;"}
+  ]
+
+-- The messages that the user sent while another device had the conversation and did not give it.
+-- chat_item_id is the item that shows the message until it is sent.
+d20261216_device_pending_sends :: Text
+d20261216_device_pending_sends =
+  T.unlines
+    [ "CREATE TABLE device_pending_sends(",
+      "  pending_id INTEGER PRIMARY KEY AUTOINCREMENT,",
+      "  user_id INTEGER NOT NULL,",
+      "  contact_id INTEGER NOT NULL,",
+      "  chat_item_id INTEGER NOT NULL,",
+      "  msg_text TEXT NOT NULL,",
+      "  created_at TEXT NOT NULL DEFAULT(datetime('now'))",
+      ");",
+      "CREATE INDEX idx_device_pending_sends_contact ON device_pending_sends(user_id, contact_id);"
+    ]
 
 d20261215_devices :: Text
 d20261215_devices =
@@ -222,6 +243,18 @@ getConnHeld db acId =
 setConnHeld :: DB.Connection -> AgentConnId -> Bool -> IO ()
 setConnHeld db acId held =
   DB.execute db "INSERT INTO device_leases (agent_conn_id, held) VALUES (?,?) ON CONFLICT (agent_conn_id) DO UPDATE SET held = EXCLUDED.held" (acId, BI held)
+
+createPendingSend :: DB.Connection -> User -> Int64 -> Int64 -> Text -> IO ()
+createPendingSend db User {userId} contactId itemId msgText =
+  DB.execute db "INSERT INTO device_pending_sends (user_id, contact_id, chat_item_id, msg_text) VALUES (?,?,?,?)" (userId, contactId, itemId, msgText)
+
+-- | (pending id, chat item id, text), in the order of sending.
+getPendingSends :: DB.Connection -> User -> Int64 -> IO [(Int64, Int64, Text)]
+getPendingSends db User {userId} contactId =
+  DB.query db "SELECT pending_id, chat_item_id, msg_text FROM device_pending_sends WHERE user_id = ? AND contact_id = ? ORDER BY pending_id" (userId, contactId)
+
+deletePendingSend :: DB.Connection -> Int64 -> IO ()
+deletePendingSend db pendingId = DB.execute db "DELETE FROM device_pending_sends WHERE pending_id = ?" (Only pendingId)
 
 updateDeviceStatus :: DB.Connection -> Device -> DeviceStatus -> IO Device
 updateDeviceStatus db d@Device {deviceId} status = do

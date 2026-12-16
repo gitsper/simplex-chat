@@ -700,6 +700,7 @@ data ChatCommand
   | APIVerifyDevice {userId :: UserId, deviceId :: Int64, connectionCode :: Maybe Text}
   | VerifyDevice Int64 (Maybe Text)
   | APIListDevices {userId :: UserId}
+  | APISetDeviceTakeWait Int
   | APITakeContact {contactId :: ContactId}
   | APISetDeviceMode {userId :: UserId, enable :: Bool}
   | SetDeviceMode Bool
@@ -790,6 +791,7 @@ allowRemoteCommand = \case
   VerifyDevice {} -> False
   APIListDevices {} -> False
   APITakeContact {} -> False
+  APISetDeviceTakeWait _ -> False
   APISetDeviceMode {} -> False
   SetDeviceMode _ -> False
   TakeContact _ -> False

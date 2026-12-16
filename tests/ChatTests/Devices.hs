@@ -116,6 +116,20 @@ testPairDevices =
     cath #> "@alice good"
     d1 <# "cath> good"
     d2 <# "cath> good"
+    -- a text message waits when the other device does not give the conversation in time
+    -- (no waiting at all here), and it is sent when this device gets the conversation
+    d2 ##> "/_device wait 0"
+    d2 <## "ok"
+    d2 `send` "@cath it waited"
+    d2 <# "@cath it waited"
+    d2 <## "cath: this device has the conversation now"
+    d2 <## "message deleted"
+    d2 <# "@cath it waited"
+    d1 <## "cath: another device of yours has the conversation now"
+    cath <# "alice> it waited"
+    d1 <# "@cath it waited"
+    d2 ##> "/_device wait 150"
+    d2 <## "ok"
     d2 ##> "/user bob"
     showActiveUser d2 "bob (Bob)"
   where

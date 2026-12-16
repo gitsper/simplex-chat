@@ -777,9 +777,12 @@ processChatCommand cxt nm = \case
     SRDirect chatId -> do
       mapM_ assertNoMentions cms
       -- when another device of the user has the conversation, this device asks for it and waits (outside the lock)
-      takeContactForSend cxt user chatId
-      withContactLock "sendMessage" chatId $
-        sendContactContentMessages user chatId live itemTTL (L.map composedMessageReq cms)
+      held <- takeContactForSend cxt user chatId
+      if held
+        then
+          withContactLock "sendMessage" chatId $
+            sendContactContentMessages user chatId live itemTTL (L.map composedMessageReq cms)
+        else queueContactSends cxt user chatId $ if live || isJust itemTTL then Nothing else mapM pendingText (L.toList cms)
     SRGroup chatId gsScope asGroup -> do
       case gsScope of
         Just (GCSMemberSupport _) -> when asGroup $ throwCmdError "cannot send as group in support scope"
@@ -3816,6 +3819,7 @@ processChatCommand cxt nm = \case
   APIListDevices userId -> withUserId userId listDevices
   APISetDeviceMode userId enable -> withUserId userId $ \user -> setProfileDeviceMode user enable
   SetDeviceMode enable -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetDeviceMode userId enable
+  APISetDeviceTakeWait n -> setDeviceTakeWait n >> ok_
   APITakeContact contactId -> withUser $ \user -> do
     ct <- withFastStore $ \db -> getContact db cxt user contactId
     requestContactConnection ct >> ok_
@@ -5502,6 +5506,11 @@ type ComposedMessageReq = (ComposedMessage, Maybe CIForwardedFrom, (Text, Parsed
 
 composedMessage :: Maybe CryptoFile -> MsgContent -> ComposedMessage
 composedMessage f mc = ComposedMessage {fileSource = f, quotedItemId = Nothing, msgContent = mc, mentions = M.empty, priority = MPNormal}
+
+-- a message that can wait for the conversation that another device of the user has: text only
+pendingText :: ComposedMessage -> Maybe MsgContent
+pendingText ComposedMessage {fileSource = Nothing, quotedItemId = Nothing, msgContent = mc@(MCText _)} = Just mc
+pendingText _ = Nothing
 
 composedMessageReq :: ComposedMessage -> ComposedMessageReq
 composedMessageReq cm@ComposedMessage {msgContent = mc} = (cm, Nothing, msgContentTexts mc, M.empty)
@@ -7293,6 +7302,7 @@ chatCommandP =
       "/device add" $> AddDevice,
       "/device connect " *> (ConnectDevice <$> strP),
       "/_device take @" *> (APITakeContact <$> A.decimal),
+      "/_device wait " *> (APISetDeviceTakeWait <$> A.decimal),
       "/_device mode " *> (APISetDeviceMode <$> A.decimal <* A.space <*> onOffP),
       "/device mode " *> (SetDeviceMode <$> onOffP),
       "/device take " *> char_ '@' *> (TakeContact <$> displayNameP),

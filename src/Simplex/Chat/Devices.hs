@@ -22,6 +22,8 @@ module Simplex.Chat.Devices
     requestContactConnection,
     setProfileDeviceMode,
     takeContactForSend,
+    queueContactSends,
+    setDeviceTakeWait,
     contactLeaseChanged,
     contactSubscriptionEnded,
     mirrorSndItems,
@@ -32,13 +34,18 @@ module Simplex.Chat.Devices
 where
 
 import Control.Concurrent (threadDelay)
+import Control.Concurrent.STM (TVar, newTVarIO, readTVarIO, atomically, writeTVar)
 import Control.Monad
 import Control.Monad.Except (runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Reader (asks)
 import Data.Functor (($>))
-import Data.Either (isRight)
-import Data.Maybe (isNothing, mapMaybe)
+import Data.Either (isRight, rights)
+import qualified Data.List.NonEmpty as L
+import qualified Data.Map.Strict as M
+import Data.Maybe (isNothing)
+import System.IO.Unsafe (unsafePerformIO)
+import UnliftIO.Concurrent (forkIO)
 import Data.Time.Clock (UTCTime)
 import qualified Data.Aeson as J
 import qualified Data.ByteString.Lazy.Char8 as LB
@@ -47,13 +54,13 @@ import Data.Text (Text)
 import Simplex.Chat.Controller
 import Simplex.Chat.Devices.Store
 import Simplex.Chat.Devices.Types
-import Simplex.Chat.Library.Internal (createChatItem)
+import Simplex.Chat.Library.Internal (NewSndChatItemData (..), createChatItem, deleteDirectCIs, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
 import Simplex.Chat.Messages
 import Simplex.Chat.Messages.CIContent
-import Simplex.Chat.Protocol (ConnectionEntity (..), MsgContent)
+import Simplex.Chat.Protocol (ChatMsgEvent (..), ConnectionEntity (..), MsgContent (..), MsgPriority (..), mcSimple, msgContentText)
 import Simplex.Chat.Store.Connections (getConnectionEntity)
 import Simplex.Chat.Store.Direct (getContact, getUserContacts)
-import Simplex.Chat.Store.Messages (getDirectChat, getDirectChatItemBySharedMsgId)
+import Simplex.Chat.Store.Messages (getDirectChat, getDirectChatItem, getDirectChatItemBySharedMsgId)
 import Simplex.Chat.Store.Profiles (getUser, updateUserProfile)
 import Simplex.Chat.Types
 import Simplex.Messaging.Agent
@@ -145,14 +152,16 @@ setProfileDeviceMode user enabled = do
 
 -- | Before sending to the contact: when another device of the user has the conversation, asks for it
 -- and waits until this device has it. The other device has to be online to give it.
-takeContactForSend :: StoreCxt -> User -> ContactId -> CM ()
+takeContactForSend :: StoreCxt -> User -> ContactId -> CM Bool
 takeContactForSend cxt user contactId = do
   ct@Contact {activeConn} <- withFastStore $ \db -> getContact db cxt user contactId
-  forM_ activeConn $ \Connection {agentConnId} ->
-    unlessM (held agentConnId) $ do
-      requestContactConnection ct
-      unlessM (waitHeld ct agentConnId (150 :: Int)) $
-        throwCmdError "another device of yours has this conversation and did not give it yet: it has to be online. Try again later"
+  case activeConn of
+    Nothing -> pure True
+    Just Connection {agentConnId} ->
+      ifM (held agentConnId) (pure True) $ do
+        requestContactConnection ct
+        wait <- liftIO $ readTVarIO deviceTakeWait
+        waitHeld ct agentConnId wait
   where
     held acId = withFastStore' (`getConnHeld` acId)
     waitHeld ct' acId n
@@ -161,14 +170,73 @@ takeContactForSend cxt user contactId = do
           liftIO $ threadDelay 100000
           -- the holder does not answer a request that it cannot grant yet (it has messages to deliver or to
           -- acknowledge, or its fence is closed), so the request is repeated: 4 more times in the 15 seconds
-          when (n `mod` 30 == 0 && n < 150) $ requestContactConnection ct'
+          when (n `mod` 30 == 0) $ requestContactConnection ct'
           ifM (held acId) (pure True) (waitHeld ct' acId (n - 1))
+
+-- How long a send waits for the conversation, in tenths of a second. A variable for the tests only
+-- (`/_device wait`): with 0 every send on a device without the conversation goes to the pending messages.
+deviceTakeWait :: TVar Int
+deviceTakeWait = unsafePerformIO $ newTVarIO 150
+{-# NOINLINE deviceTakeWait #-}
+
+setDeviceTakeWait :: Int -> CM ()
+setDeviceTakeWait = liftIO . atomically . writeTVar deviceTakeWait
+
+-- | The other device did not give the conversation in time (it is offline, or busy): text messages are kept and
+-- shown, and they are sent when this device gets the conversation. Other messages are refused.
+-- The request stays in the queue of the other device; it is repeated a few times, less and less often,
+-- because a device that is offline for long must not get its queue filled with requests.
+queueContactSends :: StoreCxt -> User -> ContactId -> Maybe [MsgContent] -> CM ChatResponse
+queueContactSends cxt user contactId = \case
+  Nothing -> throwCmdError "another device of yours has this conversation and did not give it yet: it has to be online. Only text messages can wait for it"
+  Just mcs -> do
+    ct <- withFastStore $ \db -> getContact db cxt user contactId
+    cis <- forM mcs $ \mc -> do
+      aci@(AChatItem _ _ _ ci) <- createChatItem user (CDDirectSnd ct) False (CISndMsgContent mc) Nothing Nothing Nothing
+      withStore' $ \db -> createPendingSend db user contactId (chatItemId' ci) (msgContentText mc)
+      pure aci
+    void . forkIO $ repeatRequest ct [30, 60, 120, 300, 600, 900, 900, 900, 1800, 1800, 3600, 3600]
+    pure $ CRNewChatItems user cis
+  where
+    repeatRequest :: Contact -> [Int] -> CM ()
+    repeatRequest _ [] = pure ()
+    repeatRequest ct@Contact {activeConn} (d : ds) = do
+      liftIO $ threadDelay $ d * 1000000
+      pending <- withStore' $ \db -> getPendingSends db user contactId
+      held <- maybe (pure True) (\Connection {agentConnId} -> withStore' (`getConnHeld` agentConnId)) activeConn
+      unless (null pending) $
+        if held
+          then sendPendingMessages user ct
+          else (requestContactConnection ct `catchAllErrors` eToView) >> repeatRequest ct ds
+
+-- | Sends the messages that waited for the conversation, in their order, and replaces the items that showed them.
+-- A message whose item the user deleted is not sent.
+sendPendingMessages :: User -> Contact -> CM ()
+sendPendingMessages user ct@Contact {contactId} = withContactLock "devicePendingSends" contactId $ do
+  pending <- withStore' $ \db -> getPendingSends db user contactId
+  forM_ pending $ \(pendingId, itemId, text) ->
+    withStore' (\db -> runExceptT $ getDirectChatItem db user contactId itemId) >>= \case
+      Left _ -> withStore' (`deletePendingSend` pendingId)
+      Right placeholder -> do
+        let mc = MCText text
+        msgs_ <- sendDirectContactMessages user ct $ L.singleton $ XMsgNew $ mcSimple mc
+        let itemsData = map (fmap $ \msg -> NewSndChatItemData msg (CISndMsgContent mc) (msgContentTexts mc) M.empty Nothing Nothing Nothing MPNormal) msgs_
+        cis <- rights <$> saveSndChatItems user (CDDirectSnd ct) False itemsData Nothing False
+        -- when it was not sent (this device gave the conversation again), the message stays pending
+        unless (null cis) $ do
+          withStore' (`deletePendingSend` pendingId)
+          deletions <- deleteDirectCIs user ct [placeholder]
+          toView $ CEvtChatItemsDeleted user deletions True False
+          toView $ CEvtNewChatItems user $ map (AChatItem SCTDirect SMDSnd (DirectChat ct)) cis
+          mirrorSndItems user ct cis
 
 -- | The agent says that this device got the connection of the contact, or gave it.
 contactLeaseChanged :: User -> Contact -> Bool -> CM ()
 contactLeaseChanged user ct@Contact {activeConn} held = do
   forM_ activeConn $ \Connection {agentConnId} -> withStore' $ \db -> setConnHeld db agentConnId held
   toView $ CEvtContactLease user ct held
+  -- not in the thread that processes the messages from the agent: sending takes the lock of the contact
+  when held . void . forkIO $ sendPendingMessages user ct `catchAllErrors` eToView
 
 -- | Another client subscribed to the connection of the contact. When it is the device of the user
 -- that this device gave the conversation to, there is nothing to tell the user.
