@@ -29,6 +29,8 @@ module Simplex.Chat.Devices.Store
     getPendingSends,
     deletePendingSend,
     getReadTime,
+    getUserConnsNotHeld,
+    deleteDevice,
     getUnreadItemIds,
     createDeviceFile,
     getDeviceFile,
@@ -96,7 +98,9 @@ deviceMigrations :: [Migration]
 deviceMigrations =
   [ Migration {name = "d20261215_devices", up = d20261215_devices, down = Just down_d20261215_devices},
     Migration {name = "d20261216_device_pending_sends", up = d20261216_device_pending_sends, down = Just "DROP TABLE device_pending_sends;"},
-    Migration {name = "d20261217_device_files", up = d20261217_device_files, down = Just "DROP TABLE device_files;"}
+    Migration {name = "d20261217_device_files", up = d20261217_device_files, down = Just "DROP TABLE device_files;"},
+    -- the whole message that waits (with its file and the message it answers), as the command to send it has it
+    Migration {name = "d20261217_device_pending_composed", up = "ALTER TABLE device_pending_sends ADD COLUMN composed_msg TEXT;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN composed_msg;"}
   ]
 
 -- The files that another device of the user gave for the messages of a conversation: file_id is the file
@@ -350,14 +354,23 @@ removeDeviceReaction :: DB.Connection -> Int64 -> SharedMsgId -> Bool -> MsgReac
 removeDeviceReaction db contactId sharedMsgId sent reaction =
   DB.execute db "DELETE FROM chat_item_reactions WHERE contact_id = ? AND shared_msg_id = ? AND reaction_sent = ? AND reaction = ?" (contactId, sharedMsgId, BI sent, reaction)
 
-createPendingSend :: DB.Connection -> User -> Int64 -> Int64 -> Text -> IO ()
-createPendingSend db User {userId} contactId itemId msgText =
-  DB.execute db "INSERT INTO device_pending_sends (user_id, contact_id, chat_item_id, msg_text) VALUES (?,?,?,?)" (userId, contactId, itemId, msgText)
+createPendingSend :: DB.Connection -> User -> Int64 -> Int64 -> Text -> Text -> IO ()
+createPendingSend db User {userId} contactId itemId msgText composedMsg =
+  DB.execute db "INSERT INTO device_pending_sends (user_id, contact_id, chat_item_id, msg_text, composed_msg) VALUES (?,?,?,?,?)" (userId, contactId, itemId, msgText, composedMsg)
 
--- | (pending id, chat item id, text), in the order of sending.
-getPendingSends :: DB.Connection -> User -> Int64 -> IO [(Int64, Int64, Text)]
+-- | (pending id, chat item id, text, the whole message), in the order of sending.
+-- A message that waited since a version that kept only the text has no whole message.
+getPendingSends :: DB.Connection -> User -> Int64 -> IO [(Int64, Int64, Text, Maybe Text)]
 getPendingSends db User {userId} contactId =
-  DB.query db "SELECT pending_id, chat_item_id, msg_text FROM device_pending_sends WHERE user_id = ? AND contact_id = ? ORDER BY pending_id" (userId, contactId)
+  DB.query db "SELECT pending_id, chat_item_id, msg_text, composed_msg FROM device_pending_sends WHERE user_id = ? AND contact_id = ? ORDER BY pending_id" (userId, contactId)
+
+-- | The connections of the profile that another device of the user has.
+getUserConnsNotHeld :: DB.Connection -> User -> IO [AgentConnId]
+getUserConnsNotHeld db User {userId} =
+  map fromOnly <$> DB.query db "SELECT l.agent_conn_id FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id WHERE c.user_id = ? AND l.held = 0" (Only userId)
+
+deleteDevice :: DB.Connection -> Device -> IO ()
+deleteDevice db Device {deviceId} = DB.execute db "DELETE FROM devices WHERE device_id = ?" (Only deviceId)
 
 -- | The time of the newest received message of the conversation that the user read.
 getReadTime :: DB.Connection -> User -> Either Int64 Int64 -> IO (Maybe UTCTime)

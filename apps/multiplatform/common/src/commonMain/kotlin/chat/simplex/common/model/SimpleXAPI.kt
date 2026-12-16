@@ -3051,6 +3051,12 @@ object ChatController {
           }
         }
       }
+      is CR.DeviceTags -> {
+        // the user changed the lists of chats on another device: the chats and the lists are read again
+        if (active(r.user)) {
+          getUserChatData(rhId, chatModel.chatId.value)
+        }
+      }
       is CR.DeviceItemsRead -> {
         // the user read the messages on another device: they are read here too
         if (active(r.user)) {
@@ -6993,6 +6999,7 @@ sealed class CR {
   @Serializable @SerialName("userContactLinkCreated") class UserContactLinkCreated(val user: User, val connLinkContact: CreatedConnLink): CR()
   @Serializable @SerialName("userContactLinkDeleted") class UserContactLinkDeleted(val user: User): CR()
   @Serializable @SerialName("deviceContact") class DeviceContact(val user: UserRef, val contact: Contact): CR()
+  @Serializable @SerialName("deviceTags") class DeviceTags(val user: UserRef, val userTags: List<ChatTag>): CR()
   @Serializable @SerialName("deviceItemsRead") class DeviceItemsRead(val user: UserRef, val chatInfo: ChatInfo, val itemIds: List<Long>, val unread: Int): CR()
   @Serializable @SerialName("contactConnected") class ContactConnected(val user: UserRef, val contact: Contact, val userCustomProfile: Profile? = null): CR()
   @Serializable @SerialName("contactConnecting") class ContactConnecting(val user: UserRef, val contact: Contact): CR()
@@ -7204,6 +7211,7 @@ sealed class CR {
     is ContactConnected -> "contactConnected"
     is DeviceContact -> "deviceContact"
     is DeviceItemsRead -> "deviceItemsRead"
+    is DeviceTags -> "deviceTags"
     is ContactConnecting -> "contactConnecting"
     is ContactSndReady -> "contactSndReady"
     is ReceivedContactRequest -> "receivedContactRequest"
@@ -7402,6 +7410,7 @@ sealed class CR {
     is UserContactLinkDeleted -> withUser(user, noDetails())
     is ContactConnected -> withUser(user, json.encodeToString(contact))
     is DeviceContact -> withUser(user, json.encodeToString(contact))
+    is DeviceTags -> withUser(user, json.encodeToString(userTags))
     is DeviceItemsRead -> withUser(user, "chat: ${chatInfo.id}\nitemIds: $itemIds")
     is ContactConnecting -> withUser(user, json.encodeToString(contact))
     is ContactSndReady -> withUser(user, json.encodeToString(contact))

@@ -119,6 +119,10 @@ data DeviceChatMsg
     DCMFile DeviceFile
   | -- | the user read the messages of a conversation
     DCMRead DeviceRead
+  | -- | all the lists of chats of the profile, in their order: they replace the lists of the receiving device
+    DCMTags [DeviceTag]
+  | -- | the sending device removed the receiving device from the profile
+    DCMRemoved
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -238,11 +242,14 @@ data DeviceGroupItem = DeviceGroupItem
   }
   deriving (Eq, Show)
 
--- | The file of a message of a conversation with a contact. The devices of the user download it from the
+-- | The file of a message of a conversation with a contact (the connection) or of a group (the id of the group
+-- that the devices share, and the member that sent the message, if the user did not). The devices of the user download it from the
 -- file servers with a description: the one that the contact sent (a received file), or one more description
 -- of the upload (a file that the user sent). A long description comes in parts.
 data DeviceFile = DeviceFile
-  { fileConnId :: AgentConnId,
+  { fileConnId :: Maybe AgentConnId,
+    fileGroup :: Maybe Text,
+    fileMemberId :: Maybe MemberId,
     fileMsgId :: SharedMsgId,
     -- | the user sent the file (True) or the contact did (False)
     fileSent :: Bool,
@@ -259,6 +266,16 @@ data DeviceRead = DeviceRead
   { readConnId :: Maybe AgentConnId,
     readGroup :: Maybe Text,
     readTime :: UTCTime
+  }
+  deriving (Eq, Show)
+
+-- | A list of chats that the user made, with the conversations in it: the connections of the contacts and
+-- the ids of the groups that the devices share.
+data DeviceTag = DeviceTag
+  { tagText :: Text,
+    tagEmoji :: Maybe Text,
+    tagConns :: [AgentConnId],
+    tagGroups :: [Text]
   }
   deriving (Eq, Show)
 
@@ -294,6 +311,8 @@ $(JQ.deriveJSON defaultJSON ''DeviceFile)
 
 $(JQ.deriveJSON defaultJSON ''DeviceRead)
 
+$(JQ.deriveJSON defaultJSON ''DeviceTag)
+
 $(JQ.deriveJSON defaultJSON ''DeviceGroup)
 
 $(JQ.deriveJSON defaultJSON ''DeviceGroupItem)
@@ -308,6 +327,7 @@ instance FromJSON DeviceChatMsg where
   parseJSON = J.withObject "DeviceChatMsg" $ \o ->
     (o .: "event") >>= \case
       "verified" -> pure DCMVerified
+      "removed" -> pure DCMRemoved
       "profile" -> DCMProfile <$> o .: "params"
       "contact" -> DCMContact <$> o .: "params"
       "copyEnd" -> DCMCopyEnd <$> o .: "params"
@@ -319,11 +339,13 @@ instance FromJSON DeviceChatMsg where
       "note" -> DCMNote <$> o .: "params"
       "file" -> DCMFile <$> o .: "params"
       "read" -> DCMRead <$> o .: "params"
+      "tags" -> DCMTags <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
 deviceChatMsgTag = \case
   DCMVerified -> "verified"
+  DCMRemoved -> "removed"
   DCMProfile _ -> "profile"
   DCMContact _ -> "contact"
   DCMCopyEnd _ -> "copyEnd"
@@ -335,6 +357,7 @@ deviceChatMsgTag = \case
   DCMNote _ -> "note"
   DCMFile _ -> "file"
   DCMRead _ -> "read"
+  DCMTags _ -> "tags"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
@@ -350,6 +373,7 @@ deviceChatMsgParams = \case
   DCMNote n -> Just $ toJSON n
   DCMFile f -> Just $ toJSON f
   DCMRead r -> Just $ toJSON r
+  DCMTags ts -> Just $ toJSON ts
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)

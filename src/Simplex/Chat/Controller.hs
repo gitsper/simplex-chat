@@ -700,6 +700,8 @@ data ChatCommand
   | APIVerifyDevice {userId :: UserId, deviceId :: Int64, connectionCode :: Maybe Text}
   | VerifyDevice Int64 (Maybe Text)
   | APIListDevices {userId :: UserId}
+  | APIRemoveDevice {userId :: UserId, deviceId :: Int64}
+  | RemoveDevice Int64
   | APISetDeviceTakeWait Int
   | APITakeContact {contactId :: ContactId}
   | APISetDeviceMode {userId :: UserId, enable :: Bool}
@@ -790,6 +792,8 @@ allowRemoteCommand = \case
   APIVerifyDevice {} -> False
   VerifyDevice {} -> False
   APIListDevices {} -> False
+  APIRemoveDevice {} -> False
+  RemoveDevice _ -> False
   APITakeContact {} -> False
   APISetDeviceTakeWait _ -> False
   APISetDeviceMode {} -> False
@@ -935,6 +939,7 @@ data ChatResponse
   | CRDeviceConnecting {user :: User, device :: Device}
   | CRDeviceVerified {user :: User, device :: Device, verified :: Bool, expectedCode :: Text}
   | CRDevices {user :: User, devices :: [Device]}
+  | CRDeviceRemoved {user :: User, device :: Device}
   | CRDeviceMode {user :: User, enabled :: Bool}
   | CRConnectionIncognitoUpdated {user :: User, toConnection :: PendingContactConnection, customUserProfile :: Maybe Profile}
   | CRConnectionUserChanged {user :: User, fromConnection :: PendingContactConnection, toConnection :: PendingContactConnection, newUser :: User}
@@ -1078,12 +1083,16 @@ data ChatEvent
   | CEvtContactAnotherClient {user :: User, contact :: Contact}
   | CEvtDeviceConnected {user :: User, device :: Device, connectionCode :: Text}
   | CEvtDeviceActive {user :: User, device :: Device}
+  | -- | another device of the user removed this device from the profile
+    CEvtDeviceRemoved {user :: User, device :: Device}
   | CEvtContactLease {user :: User, contact :: Contact, held :: Bool}
   | CEvtGroupLease {user :: User, groupInfo :: GroupInfo, held :: Bool}
   | -- | a contact that another device of the user gave: it is shown, and there is nothing to notify about
     CEvtDeviceContact {user :: User, contact :: Contact}
   | -- | the user read the messages on another device: they are read on this device, unread are left in the conversation
     CEvtDeviceItemsRead {user :: User, chatInfo :: AChatInfo, itemIds :: [ChatItemId], unread :: Int}
+  | -- | the user changed the lists of chats on another device: the lists of this device were replaced
+    CEvtDeviceTags {user :: User, userTags :: [ChatTag]}
   | CEvtDeviceProfileCopied {user :: User, device :: Device, contactCount :: Int, sent :: Bool}
   | CEvtConnectionsDiff {userIds :: DatabaseDiff AgentUserId, connIds :: DatabaseDiff AgentConnId}
   | CEvtSubscriptionEnd {user :: User, connectionEntity :: ConnectionEntity}

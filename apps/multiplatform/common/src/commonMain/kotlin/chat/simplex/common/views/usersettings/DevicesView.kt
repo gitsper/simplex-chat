@@ -182,6 +182,23 @@ fun DevicesView() {
           else -> d.status
         }
         InfoRow(title, status)
+        if (userId != null) {
+          SectionItemView({
+            AlertManager.shared.showAlertDialog(
+              title = "Remove the device?",
+              text = "This device takes all conversations of the profile first, so the other device has to be online. The other device keeps its copy of the messages, and cannot send or receive in this profile.",
+              confirmText = "Remove",
+              destructive = true,
+              onConfirm = {
+                withBGApi {
+                  val (_, err) = deviceCmd("/_device remove $userId ${d.id}")
+                  report(err, "The device was removed.")
+                  devices.value = loadDevices(userId)
+                }
+              }
+            )
+          }) { Text("Remove the device", color = MaterialTheme.colors.error) }
+        }
         if (d.status == "connected" && userId != null) {
           val code = codes[d.id]
           if (code == null) {

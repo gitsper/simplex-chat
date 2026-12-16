@@ -3,6 +3,7 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE ViewPatterns #-}
 
 -- | The groups of a profile as one device of the user gives them to another (floating endpoints).
@@ -16,6 +17,8 @@ module Simplex.Chat.Devices.Groups
     groupDeviceKey,
     importDeviceGroup,
     importDeviceGroupMember,
+    exportDeviceTags,
+    importDeviceTags,
   )
 where
 
@@ -54,7 +57,37 @@ importDeviceGroup _ _ _ = pure Nothing
 
 importDeviceGroupMember :: DB.Connection -> User -> DeviceGroupMember -> IO Bool
 importDeviceGroupMember _ _ _ = pure False
+
+exportDeviceTags :: DB.Connection -> User -> IO [DeviceTag]
+exportDeviceTags _ _ = pure []
+
+importDeviceTags :: DB.Connection -> User -> [DeviceTag] -> IO ()
+importDeviceTags _ _ _ = pure ()
 #else
+-- | The lists of chats of the profile, in their order.
+exportDeviceTags :: DB.Connection -> User -> IO [DeviceTag]
+exportDeviceTags db User {userId} = do
+  tags <- DB.query db "SELECT chat_tag_id, chat_tag_text, chat_tag_emoji FROM chat_tags WHERE user_id = ? ORDER BY tag_order" (Only userId)
+  forM tags $ \(tagId :: Int64, tagText, tagEmoji) -> do
+    tagConns <- map fromOnly <$> DB.query db "SELECT c.agent_conn_id FROM chat_tags_chats t JOIN connections c ON c.contact_id = t.contact_id WHERE t.chat_tag_id = ? AND c.user_id = ?" (tagId, userId)
+    memberIds <- DB.query db "SELECT m.member_id FROM chat_tags_chats t JOIN group_members m ON m.group_id = t.group_id WHERE t.chat_tag_id = ? AND m.user_id = ? AND m.member_category = 'user'" (tagId, userId)
+    pure DeviceTag {tagText, tagEmoji, tagConns, tagGroups = [decodeLatin1 $ B64.encode mId | Only (SQLBlob mId) <- memberIds]}
+
+-- | Replaces the lists of chats of the profile with the lists that another device of the user gave.
+-- A conversation that this device does not have is not in a list.
+importDeviceTags :: DB.Connection -> User -> [DeviceTag] -> IO ()
+importDeviceTags db user@User {userId} tags = do
+  DB.execute db "DELETE FROM chat_tags_chats WHERE chat_tag_id IN (SELECT chat_tag_id FROM chat_tags WHERE user_id = ?)" (Only userId)
+  DB.execute db "DELETE FROM chat_tags WHERE user_id = ?" (Only userId)
+  forM_ tags $ \DeviceTag {tagText, tagEmoji, tagConns, tagGroups} -> do
+    DB.execute db "INSERT INTO chat_tags (user_id, chat_tag_emoji, chat_tag_text, tag_order) VALUES (?,?,?, COALESCE((SELECT MAX(tag_order) + 1 FROM chat_tags WHERE user_id = ?), 1))" (userId, tagEmoji, tagText, userId)
+    tagId <- insertedRowId db
+    forM_ tagConns $ \acId -> do
+      contactIds <- DB.query db "SELECT contact_id FROM connections WHERE user_id = ? AND agent_conn_id = ? AND contact_id IS NOT NULL" (userId, acId)
+      forM_ contactIds $ \(Only (contactId :: Int64)) -> DB.execute db "INSERT INTO chat_tags_chats (contact_id, chat_tag_id) VALUES (?,?)" (contactId, tagId)
+    forM_ tagGroups $ \key ->
+      localGroupId db user key >>= mapM_ (\groupId -> DB.execute db "INSERT INTO chat_tags_chats (group_id, chat_tag_id) VALUES (?,?)" (groupId, tagId))
+
 toVal :: SQLData -> RowVal
 toVal = \case
   SQLNull -> RVNull

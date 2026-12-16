@@ -20,7 +20,7 @@ import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 import Data.List (isInfixOf)
 import System.Timeout (timeout)
-import Database.SQLite.Simple (Only (..))
+import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Simplex.Chat.Types.Shared (GroupMemberRole (..))
 import Test.Hspec hiding (it)
@@ -266,6 +266,32 @@ testPairDevices =
     d1 <##~ "timed message deleted: gone soon"
     d2 <##~ "timed message deleted: gone soon"
     cath <## "timed message deleted: gone soon"
+    -- the lists of chats that the user makes on one device are on the other device
+    d1 ##> "/_create tag {\"text\": \"friends\"}"
+    _ <- skipSubscribed d1
+    d2 <##~ "the lists of chats changed on another device: friends"
+    d1 ##> "/_tags @2 1"
+    d1 <##~ "chat tags updated"
+    d2 <##~ "the lists of chats changed on another device: friends"
+    withCCTransaction d2 (\db -> DB.query_ db "SELECT c.local_display_name FROM chat_tags_chats t JOIN contacts c ON c.contact_id = t.contact_id JOIN chat_tags g ON g.chat_tag_id = t.chat_tag_id WHERE g.chat_tag_text = 'friends'")
+      `shouldReturn` [Only ("cath" :: String)]
+    -- the information of the contact is shown on the device that does not have the conversation
+    d2 ##> "/info cath"
+    info2 <- skipSubscribed d2
+    info2 `shouldContain` "contact ID:"
+    quiet d2
+    -- the second device removes the first device from the profile: it takes the conversation and the groups first
+    d2 ##> "/device remove 1"
+    until' d2 "removed, this device has all conversations of the profile"
+    until' d1 "the other device removed this device from the profile"
+    quiet d1
+    quiet d2
+    d1 ##> "/devices"
+    d1 <##~ "no other devices"
+    d2 ##> "/devices"
+    d2 <##~ "no other devices"
+    d2 #>~ "@cath alone"
+    cath <# "alice> alone"
     d2 ##> "/user bob"
     showActiveUser d2 "bob (Bob)"
     -- the profile that the second device got is deleted there (the data of this device only):
@@ -276,6 +302,10 @@ testPairDevices =
     connectUsers d2 cath
     d2 <##> cath
   where
+    -- takes the lines until the line with the text
+    until' cc text = getTermLine cc >>= \l -> if text `isInfixOf` l then pure () else until' cc text
+    -- takes the lines that come in a second
+    quiet cc = timeout 1000000 (getTermLine cc) >>= mapM_ (\_ -> quiet cc)
     readDirect cc text = withCCTransaction cc $ \db -> DB.query db "SELECT item_status FROM chat_items WHERE item_text = ? AND item_sent = 0" (Only (text :: String))
     received cc text =
       withCCTransaction cc (\db -> DB.query db "SELECT item_status FROM chat_items WHERE item_text = ? AND item_sent = 1" (Only (text :: String)))
@@ -294,6 +324,7 @@ testDeviceFiles :: HasCallStack => TestParams -> IO ()
 testDeviceFiles =
   testChat3 aliceProfile bobProfile cathProfile $ \d1 d2 cath -> withXFTPServer d1 $ do
     connectUsers d1 cath
+    createGroup2' "team" d1 (cath, GRAdmin) False
     d1 ##> "/device mode on"
     d1 <##~ "other devices are allowed for this profile"
     d1 ##> "/device add"
@@ -312,6 +343,8 @@ testDeviceFiles =
     -- the profile is copied
     withCCTransaction d2 (\db -> DB.query_ db "SELECT COUNT(1) FROM contacts c JOIN users u ON u.user_id = c.user_id WHERE u.local_display_name = 'alice' AND c.local_display_name = 'cath'")
       `shouldEventuallyReturn` [Only (1 :: Int)]
+    withCCTransaction d2 (\db -> DB.query_ db "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name = 'cath'")
+      `shouldEventuallyReturn` [Only (1 :: Int)]
     threadDelay 2000000
     d2 `send` "/user alice"
     let files2 = "./tests/tmp/d2_files"
@@ -323,12 +356,19 @@ testDeviceFiles =
         image f = "json [{\"filePath\": \"" <> f <> "\", \"msgContent\": {\"text\":\"\",\"type\":\"image\",\"image\":\"data:image/jpg;base64," <> preview <> "\"}}]"
     -- the first device sends an image: the second device shows it as sent, with the file
     d1 `send` ("/_send @2 " <> image "./tests/fixtures/test.jpg")
-    fileOf d2 True `shouldEventuallyReturn` ["snd_complete"]
-    readFileOf d2 True `shouldReturn` src
+    fileOf d2 direct True `shouldEventuallyReturn` ["snd_complete"]
+    readFileOf d2 direct True `shouldReturn` src
     -- the contact sends an image: the first device has the conversation, the second device downloads the image too
     cath `send` ("/_send @2 " <> image "./tests/fixtures/test.jpg")
-    fileOf d2 False `shouldEventuallyReturn` ["rcv_complete"]
-    readFileOf d2 False `shouldReturn` src
+    fileOf d2 direct False `shouldEventuallyReturn` ["rcv_complete"]
+    readFileOf d2 direct False `shouldReturn` src
+    -- the same in the group
+    d1 `send` ("/_send #1 " <> image "./tests/fixtures/test.jpg")
+    fileOf d2 group True `shouldEventuallyReturn` ["snd_complete"]
+    readFileOf d2 group True `shouldReturn` src
+    cath `send` ("/_send #1 " <> image "./tests/fixtures/test.jpg")
+    fileOf d2 group False `shouldEventuallyReturn` ["rcv_complete"]
+    readFileOf d2 group False `shouldReturn` src
     -- the lines about the files are not compared: their order differs between runs
     mapM_ drain [d1, d2, cath]
     where
@@ -340,12 +380,14 @@ testDeviceFiles =
         pure code
       drain :: TestCC -> IO ()
       drain cc = timeout 2000000 (getTermLine cc) >>= mapM_ (\_ -> drain cc)
-      fileOf :: TestCC -> Bool -> IO [String]
-      fileOf cc sent =
-        map fromOnly <$> withCCTransaction cc (\db -> DB.query db "SELECT f.ci_file_status FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = ?" (Only sent))
-      readFileOf :: TestCC -> Bool -> IO B.ByteString
-      readFileOf cc sent = do
-        [(path, key, nonce)] <- withCCTransaction cc (\db -> DB.query db "SELECT f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = ?" (Only sent))
+      direct = " AND i.contact_id IS NOT NULL"
+      group = " AND i.group_id IS NOT NULL"
+      fileOf :: TestCC -> Query -> Bool -> IO [String]
+      fileOf cc inChat sent =
+        map fromOnly <$> withCCTransaction cc (\db -> DB.query db ("SELECT f.ci_file_status FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = ?" <> inChat) (Only sent))
+      readFileOf :: TestCC -> Query -> Bool -> IO B.ByteString
+      readFileOf cc inChat sent = do
+        [(path, key, nonce)] <- withCCTransaction cc (\db -> DB.query db ("SELECT f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = ?" <> inChat) (Only sent))
         r <- runExceptT $ CF.readFile $ CryptoFile ("./tests/tmp/d2_files" </> path) (CFArgs <$> (key :: Maybe C.SbKey) <*> (nonce :: Maybe C.CbNonce))
         either (\e -> error $ show e) (pure . LB.toStrict) r
 

@@ -176,6 +176,7 @@ undocumentedResponses =
     "CRDeviceMode",
     "CRDeviceVerified",
     "CRDevices",
+    "CRDeviceRemoved",
     "CRFileTransferStatus",
     "CRFileTransferStatusXFTP",
     "CRForwardPlan",

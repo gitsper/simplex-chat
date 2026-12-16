@@ -251,6 +251,8 @@ videoFilePrefix = "video_"
 -- enableSndFiles has no effect when mainApp is True
 startChatController :: Bool -> Bool -> Bool -> CM' (Async ())
 startChatController mainApp enableSndFiles serviceRequests = do
+  -- the messages that waited for a conversation from another device of the user are sent with the command of the user
+  liftIO $ setDeviceCommand $ \cmd -> chatStoreCxt >>= \cxt -> processChatCommand cxt NRMBackground cmd
   asks smpAgent >>= liftIO . resumeAgentClient
   chatWriteVar' processServiceRequests serviceRequests
   unless mainApp $ chatWriteVar' subscriptionMode SMOnlyCreate
@@ -783,7 +785,7 @@ processChatCommand cxt nm = \case
         then
           withContactLock "sendMessage" chatId $
             sendContactContentMessages user chatId live itemTTL (L.map composedMessageReq cms)
-        else queueContactSends cxt user chatId $ if live || isJust itemTTL then Nothing else mapM pendingText (L.toList cms)
+        else queueContactSends cxt user chatId $ if live || isJust itemTTL then Nothing else Just (L.toList cms)
     SRGroup chatId gsScope asGroup -> do
       case gsScope of
         Just (GCSMemberSupport _) -> when asGroup $ throwCmdError "cannot send as group in support scope"
@@ -794,10 +796,10 @@ processChatCommand cxt nm = \case
           gik@(GIK g _) <- getGroupInfoKeys db cxt user chatId
           (gik,) <$> mapM (composedMessageReqMentions db user g) cms
         sendGroupContentMessages user gInfo gsScope asGroup live itemTTL sign cmrs
-  APICreateChatTag (ChatTagData emoji text) -> withUser $ \user -> withFastStore' $ \db -> do
+  APICreateChatTag (ChatTagData emoji text) -> withUser $ \user -> tagsChanged user $ withFastStore' $ \db -> do
     _ <- createChatTag db user emoji text
     CRChatTags user <$> getUserChatTags db user
-  APISetChatTags (ChatRef cType chatId scope) tagIds -> withUser $ \user -> case cType of
+  APISetChatTags (ChatRef cType chatId scope) tagIds -> withUser $ \user -> tagsChanged user $ case cType of
     CTDirect -> withFastStore $ \db -> do
       Contact {contactId} <- getContact db cxt user chatId
       liftIO $ updateDirectChatTags db contactId (maybe [] L.toList tagIds)
@@ -807,13 +809,13 @@ processChatCommand cxt nm = \case
       liftIO $ updateGroupChatTags db groupId (maybe [] L.toList tagIds)
       CRTagsUpdated user <$> liftIO (getUserChatTags db user) <*> liftIO (getGroupChatTags db groupId)
     _ -> throwCmdError "not supported"
-  APIDeleteChatTag tagId -> withUser $ \user -> do
+  APIDeleteChatTag tagId -> withUser $ \user -> tagsChanged user $ do
     withFastStore' $ \db -> deleteChatTag db user tagId
     ok user
-  APIUpdateChatTag tagId (ChatTagData emoji text) -> withUser $ \user -> do
+  APIUpdateChatTag tagId (ChatTagData emoji text) -> withUser $ \user -> tagsChanged user $ do
     withFastStore' $ \db -> updateChatTag db user tagId emoji text
     ok user
-  APIReorderChatTags tagIds -> withUser $ \user -> do
+  APIReorderChatTags tagIds -> withUser $ \user -> tagsChanged user $ do
     withFastStore' $ \db -> reorderChatTags db user $ L.toList tagIds
     ok user
   APICreateChatItems folderId cms -> withUser $ \user -> do
@@ -2045,7 +2047,8 @@ processChatCommand cxt nm = \case
       Nothing -> pure Nothing
       Just Connection {customUserProfileId} ->
         forM customUserProfileId $ \profileId -> withFastStore (\db -> getProfileById db userId profileId)
-    connectionStats <- mapM (withAgent . flip getConnectionServers) (contactConnId ct)
+    -- the agent has the connection only on the device that has the conversation: another device shows no servers
+    connectionStats <- heldConnStats (contactConnId ct)
     pure $ CRContactInfo user ct connectionStats (fmap fromLocalProfile incognitoProfile)
   APIContactQueueInfo contactId -> withUser $ \user -> do
     ct@Contact {activeConn} <- withFastStore $ \db -> getContact db cxt user contactId
@@ -2070,7 +2073,8 @@ processChatCommand cxt nm = \case
       _ -> throwCmdError "group link data not available"
   APIGroupMemberInfo gId gMemberId -> withUser $ \user -> do
     (g, m) <- withFastStore $ \db -> (,) <$> getGroupInfo db cxt user gId <*> getGroupMember db cxt user gId gMemberId
-    connectionStats <- mapM (withAgent . flip getConnectionServers) (memberConnId m)
+    -- the agent has the connection only on the device that has the conversation: another device shows no servers
+    connectionStats <- heldConnStats (memberConnId m)
     pure $ CRGroupMemberInfo user g m connectionStats
   APIGroupMemberQueueInfo gId gMemberId -> withUser $ \user -> do
     GroupMember {activeConn} <- withFastStore $ \db -> getGroupMember db cxt user gId gMemberId
@@ -3833,6 +3837,8 @@ processChatCommand cxt nm = \case
   APIVerifyDevice userId deviceId code -> withUserId userId $ \_ -> verifyDevice deviceId code
   VerifyDevice deviceId code -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIVerifyDevice userId deviceId code
   APIListDevices userId -> withUserId userId listDevices
+  APIRemoveDevice userId deviceId -> withUserId userId $ \_ -> removeDevice deviceId
+  RemoveDevice deviceId -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIRemoveDevice userId deviceId
   APISetDeviceMode userId enable -> withUserId userId $ \user -> setProfileDeviceMode user enable
   SetDeviceMode enable -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetDeviceMode userId enable
   APISetDeviceTakeWait n -> setDeviceTakeWait n >> ok_
@@ -4660,6 +4666,12 @@ processChatCommand cxt nm = \case
             pure (gId, chatSettings)
         _ -> throwCmdError "not supported"
       processChatCommand cxt nm $ APISetChatSettings (ChatRef cType chatId Nothing) $ updateSettings chatSettings
+    -- the other devices of the user get the lists of chats when the user changes them
+    tagsChanged :: User -> CM ChatResponse -> CM ChatResponse
+    tagsChanged user a = a >>= \r -> syncDeviceTags user $> r
+    heldConnStats :: Maybe ConnId -> CM (Maybe ConnectionStats)
+    heldConnStats connId_ = fmap join . forM connId_ $ \connId ->
+      ifM (withFastStore' (`getConnHeld` AgentConnId connId)) (Just <$> withAgent (`getConnectionServers` connId)) (pure Nothing)
     connectPlan :: User -> AConnectTarget -> PlanResolveMode -> Maybe LinkOwnerSig -> Maybe (Either ChatError NameRecord) -> CM (ACreatedConnLink, Maybe SimplexNameInfo, Maybe SimplexNameInfo, ConnectionPlan)
     connectPlan user (ACTarget SCMInvitation (CTInv cLink)) _ sig_ _ = case cLink of
       CLFull cReq -> invitationReqAndPlan cReq Nothing Nothing Nothing
@@ -5211,7 +5223,9 @@ processChatCommand cxt nm = \case
         processComposedMessages ::  CM ChatResponse
         processComposedMessages = do
           -- TODO [relays] single description for all recipients
-          (fInvs_, ciFiles_) <- L.unzip <$> setupSndFileTransfers (length recipients)
+          -- the upload has a description for each recipient and for each other device of the user
+          deviceDescrs <- deviceFileDescrCount user
+          (fInvs_, ciFiles_) <- L.unzip <$> setupSndFileTransfers (length recipients + deviceDescrs)
           timed_ <- sndGroupCITimed live gInfo itemTTL
           (chatMsgEvents, quotedItems_) <- L.unzip <$> prepareMsgs (L.zip cmrs' fInvs_) timed_
           (msgs_, gsr) <- sendGroupMessages user g Nothing showGroupAsSender recipients signMsgs chatMsgEvents
@@ -5530,10 +5544,6 @@ composedMessage :: Maybe CryptoFile -> MsgContent -> ComposedMessage
 composedMessage f mc = ComposedMessage {fileSource = f, quotedItemId = Nothing, msgContent = mc, mentions = M.empty, priority = MPNormal}
 
 -- a message that can wait for the conversation that another device of the user has: text only
-pendingText :: ComposedMessage -> Maybe MsgContent
-pendingText ComposedMessage {fileSource = Nothing, quotedItemId = Nothing, msgContent = mc@(MCText _)} = Just mc
-pendingText _ = Nothing
-
 composedMessageReq :: ComposedMessage -> ComposedMessageReq
 composedMessageReq cm@ComposedMessage {msgContent = mc} = (cm, Nothing, msgContentTexts mc, M.empty)
 
@@ -7321,6 +7331,8 @@ chatCommandP =
       "/_device connect " *> (APIConnectDevice <$> A.decimal <* A.space <*> strP),
       "/_device verify " *> (APIVerifyDevice <$> A.decimal <* A.space <*> A.decimal <*> optional (A.space *> textP)),
       "/_devices " *> (APIListDevices <$> A.decimal),
+      "/_device remove " *> (APIRemoveDevice <$> A.decimal <* A.space <*> A.decimal),
+      "/device remove " *> (RemoveDevice <$> A.decimal),
       "/device add" $> AddDevice,
       "/device connect " *> (ConnectDevice <$> strP),
       "/_device take @" *> (APITakeContact <$> A.decimal),

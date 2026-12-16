@@ -303,6 +303,7 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
     | otherwise -> ttyUser u [viewDeviceName d <> ": not confirmed, the code on this device:", plain code]
   CRDeviceMode u enabled -> ttyUser u ["other devices are " <> (if enabled then "allowed" else "not allowed") <> " for this profile"]
   CRDevices u ds -> ttyUser u $ if null ds then ["no other devices"] else map viewDevice ds
+  CRDeviceRemoved u d -> ttyUser u [viewDeviceName d <> ": removed, this device has all conversations of the profile"]
   CRRemoteHostList hs -> viewRemoteHosts hs
   CRRemoteHostStarted {remoteHost_, invitation, localAddrs = RCCtrlAddress {address} :| addrs, ctrlPort} ->
     [plain $ maybe ("new remote host" <> started) (\RemoteHostInfo {remoteHostId = rhId} -> "remote host " <> show rhId <> started) remoteHost_]
@@ -527,10 +528,12 @@ chatEventToView hu ChatConfig {logLevel, showReactions, showReceipts, testView} 
   CEvtDeviceConnected u d@Device {deviceId = dId} code ->
     ttyUser u [viewDeviceName d <> ": connected, compare this code with the code on the other device:", plain code, "if they are the same, confirm on both devices: " <> highlight' ("/device verify " <> show dId <> " <code>")]
   CEvtDeviceActive u d -> ttyUser u [viewDeviceName d <> ": confirmed on both devices"]
+  CEvtDeviceRemoved u d -> ttyUser u [viewDeviceName d <> ": the other device removed this device from the profile. The conversations are on the other device: this device cannot send or receive in this profile"]
   CEvtContactLease u ct held ->
     ttyUser u [ttyContact' ct <> (if held then ": this device has the conversation now" else ": another device of yours has the conversation now")]
   CEvtDeviceContact u ct -> ttyUser u $ viewContactConnected ct Nothing testView
   CEvtDeviceItemsRead {} -> []
+  CEvtDeviceTags u tags -> ttyUser u [plain $ "the lists of chats changed on another device: " <> T.unpack (T.intercalate ", " [t | ChatTag {chatTagText = t} <- tags])]
   CEvtGroupLease u g held ->
     ttyUser u [ttyGroup' g <> (if held then ": this device has the group now" else ": another device of yours has the group now")]
   CEvtDeviceProfileCopied u d n sent ->
