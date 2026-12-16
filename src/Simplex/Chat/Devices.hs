@@ -149,7 +149,7 @@ sendProfileCopy user@User {profile = userProfile} device@Device {agentConnId = A
     deviceContact Contact {profile = ctProfile@LocalProfile {localAlias}, activeConn} = case activeConn of
       Just Connection {agentConnId, connStatus, connChatVersion, peerChatVRange, pqSupport, customUserProfileId = Nothing}
         | connStatus == ConnReady || connStatus == ConnSndReady ->
-            Just DeviceContact {contactConnId = agentConnId, contactProfile = fromLocalProfile ctProfile, contactAlias = localAlias, chatVersion = connChatVersion, peerChatVRange, pqSupport}
+            Just DeviceContact {contactConnId = agentConnId, contactProfile = fromLocalProfile ctProfile, contactAlias = localAlias, chatVersion = connChatVersion, peerVRange = peerChatVRange, contactPQSupport = pqSupport}
       _ -> Nothing
 
 -- | Processes the event of the agent for the connection to another device of the user.

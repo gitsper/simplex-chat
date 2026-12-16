@@ -161,13 +161,13 @@ getUserDevice db acId =
 -- | Creates the contact that another device of the user sent, unless there is one for this connection.
 -- The connection is ready for the chat; the agent gets it from the device that holds it.
 createDeviceContact :: DB.Connection -> StoreCxt -> User -> DeviceContact -> ExceptT StoreError IO Bool
-createDeviceContact db cxt user@User {userId} DeviceContact {contactConnId = AgentConnId acId, contactProfile, contactAlias, chatVersion, peerChatVRange, pqSupport} = do
+createDeviceContact db cxt user@User {userId} DeviceContact {contactConnId = AgentConnId acId, contactProfile, contactAlias, chatVersion, peerVRange, contactPQSupport} = do
   exists <- liftIO $ fromOnly . head <$> DB.query db "SELECT EXISTS (SELECT 1 FROM connections WHERE agent_conn_id = ?)" (Only (AgentConnId acId))
   if exists
     then pure False
     else do
       ts <- liftIO getCurrentTime
-      conn <- liftIO $ createConnection_ db userId ConnContact Nothing acId ConnReady chatVersion peerChatVRange Nothing Nothing Nothing 0 ts SMSubscribe pqSupport
+      conn <- liftIO $ createConnection_ db userId ConnContact Nothing acId ConnReady chatVersion peerVRange Nothing Nothing Nothing 0 ts SMSubscribe contactPQSupport
       void $ createDirectContact db cxt user (conn :: Connection) {localAlias = contactAlias} Nothing contactProfile
       pure True
 

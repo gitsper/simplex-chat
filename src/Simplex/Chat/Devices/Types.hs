@@ -106,8 +106,8 @@ data DeviceContact = DeviceContact
     contactProfile :: Profile,
     contactAlias :: LocalAlias,
     chatVersion :: VersionChat,
-    peerChatVRange :: VersionRangeChat,
-    pqSupport :: PQSupport
+    peerVRange :: VersionRangeChat,
+    contactPQSupport :: PQSupport
   }
   deriving (Eq, Show)
 
