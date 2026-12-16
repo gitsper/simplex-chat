@@ -828,7 +828,7 @@ processChatCommand cxt nm = \case
     reportedItemId <- withFastStore $ \db -> getGroupChatItemIdByText db user gId contactName_ reportedMessage
     processChatCommand cxt nm $ APIReportMessage gId reportedItemId reportReason ""
   APIUpdateChatItem (ChatRef cType chatId scope) itemId live asNew (UpdatedMessage mc mentions priority_) -> withUser $ \user -> assertAllowedContent mc >> case cType of
-    CTDirect -> withContactLock "updateChatItem" chatId $ do
+    CTDirect -> (takeContactNow cxt user chatId >>) . withContactLock "updateChatItem" chatId $ do
       unless (null mentions) $ throwCmdError "mentions are not supported in this chat"
       ct@Contact {contactId} <- withFastStore $ \db -> getContact db cxt user chatId
       assertDirectAllowed user MDSnd ct XMsgUpdate_
@@ -850,6 +850,7 @@ processChatCommand cxt nm = \case
                     let edited = changed && itemLive /= Just True
                     updateDirectChatItem' db user contactId ci {meta = (meta :: CIMeta 'CTDirect 'MDSnd) {priority = priority'}} (CISndMsgContent mc) edited live Nothing $ Just msgId
                   startUpdatedTimedItemThread user (ChatRef CTDirect contactId Nothing) ci ci'
+                  when changed $ mirrorItemUpdate user ct True itemSharedMId mc
                   pure $ CRChatItemUpdated user (AChatItem SCTDirect SMDSnd (DirectChat ct) ci')
                 else pure $ CRChatItemNotChanged user (AChatItem SCTDirect SMDSnd (DirectChat ct) ci)
             _ -> throwChatError CEInvalidChatItemUpdate
@@ -922,7 +923,7 @@ processChatCommand cxt nm = \case
     CTContactRequest -> throwCmdError "not supported"
     CTContactConnection -> throwCmdError "not supported"
   APIDeleteChatItem (ChatRef cType chatId scope) itemIds mode -> withUser $ \user -> case cType of
-    CTDirect -> withContactLock "deleteChatItem" chatId $ do
+    CTDirect -> (takeForBroadcast >>) . withContactLock "deleteChatItem" chatId $ do
       (ct, items) <- getCommandDirectChatItems user chatId itemIds
       deletions <- case mode of
         CIDMInternal -> deleteDirectCIs user ct items
@@ -935,10 +936,16 @@ processChatCommand cxt nm = \case
               events = map (\msgId -> XMsgDel msgId Nothing Nothing False) msgIds
           forM_ (L.nonEmpty events) $ \events' ->
             sendDirectContactMessages user ct events'
-          if featureAllowed SCFFullDelete forUser ct
+          let full = featureAllowed SCFFullDelete forUser ct
+          mirrorItemsDelete user ct True msgIds full
+          if full
             then deleteDirectCIs user ct items
             else markDirectCIsDeleted user ct items =<< liftIO getCurrentTime
       pure $ CRChatItemsDeleted user deletions True False
+      where
+        takeForBroadcast = case mode of
+          CIDMBroadcast -> takeContactNow cxt user chatId
+          _ -> pure ()
     CTGroup -> withGroupLock "deleteChatItem" chatId $ do
       (g@(GIK gInfo _), items) <- getCommandGroupChatItems user chatId itemIds
       -- TODO [knocking] check scope for all items?
@@ -1023,7 +1030,7 @@ processChatCommand cxt nm = \case
         _ -> False
   APIChatItemReaction (ChatRef cType chatId scope) itemId add reaction -> withUser $ \user -> case cType of
     CTDirect ->
-      withContactLock "chatItemReaction" chatId $
+      (takeContactNow cxt user chatId >>) . withContactLock "chatItemReaction" chatId $
         withFastStore (\db -> (,) <$> getContact db cxt user chatId <*> getDirectChatItem db user chatId itemId) >>= \case
           (ct, CChatItem md ci@ChatItem {meta = CIMeta {itemSharedMsgId = Just itemSharedMId}}) -> do
             unless (featureAllowed SCFReactions forUser ct) $
@@ -1039,6 +1046,7 @@ processChatCommand cxt nm = \case
               liftIO $ getDirectCIReactions db ct itemSharedMId
             let ci' = CChatItem md ci {reactions}
                 r = ACIReaction SCTDirect SMDSnd (DirectChat ct) $ CIReaction CIDirectSnd ci' createdAt reaction
+            mirrorReaction user ct True itemSharedMId reaction add
             pure $ CRChatItemReaction user add r
           _ -> throwCmdError "reaction not possible - no shared item ID"
     CTGroup ->

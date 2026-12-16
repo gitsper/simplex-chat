@@ -24,6 +24,8 @@ module Simplex.Chat.Devices.Store
     setDeviceMode,
     getConnHeld,
     createPendingSend,
+    addDeviceReaction,
+    removeDeviceReaction,
     getPendingSends,
     deletePendingSend,
     setConnHeld,
@@ -47,7 +49,8 @@ import Simplex.Chat.Devices.Types
 import Simplex.Chat.Store.Profiles (getUser)
 import Simplex.Chat.Store.Direct (createDirectContact)
 import Simplex.Chat.Store.Shared (StoreError (..), createConnection_, insertedRowId)
-import Simplex.Chat.Types (AgentConnId (..), ConnStatus (..), ConnType (..), Connection (..), Contact, StoreCxt, User (..))
+import Simplex.Chat.Protocol (MsgReaction)
+import Simplex.Chat.Types (AgentConnId (..), ConnStatus (..), ConnType (..), Connection (..), Contact, SharedMsgId, StoreCxt, User (..))
 import Simplex.Messaging.Protocol (SubscriptionMode (..))
 import Simplex.Messaging.Agent.Protocol (UserId)
 import Simplex.Messaging.Agent.Store.AgentStore (firstRow, maybeFirstRow)
@@ -243,6 +246,16 @@ getConnHeld db acId =
 setConnHeld :: DB.Connection -> AgentConnId -> Bool -> IO ()
 setConnHeld db acId held =
   DB.execute db "INSERT INTO device_leases (agent_conn_id, held) VALUES (?,?) ON CONFLICT (agent_conn_id) DO UPDATE SET held = EXCLUDED.held" (acId, BI held)
+
+-- | A reaction that another device of the user gives: there is no message of this device that made it.
+addDeviceReaction :: DB.Connection -> Int64 -> SharedMsgId -> Bool -> MsgReaction -> UTCTime -> IO ()
+addDeviceReaction db contactId sharedMsgId sent reaction ts = do
+  DB.execute db "DELETE FROM chat_item_reactions WHERE contact_id = ? AND shared_msg_id = ? AND reaction_sent = ? AND reaction = ?" (contactId, sharedMsgId, BI sent, reaction)
+  DB.execute db "INSERT INTO chat_item_reactions (contact_id, shared_msg_id, reaction_sent, reaction, reaction_ts) VALUES (?,?,?,?,?)" (contactId, sharedMsgId, BI sent, reaction, ts)
+
+removeDeviceReaction :: DB.Connection -> Int64 -> SharedMsgId -> Bool -> MsgReaction -> IO ()
+removeDeviceReaction db contactId sharedMsgId sent reaction =
+  DB.execute db "DELETE FROM chat_item_reactions WHERE contact_id = ? AND shared_msg_id = ? AND reaction_sent = ? AND reaction = ?" (contactId, sharedMsgId, BI sent, reaction)
 
 createPendingSend :: DB.Connection -> User -> Int64 -> Int64 -> Text -> IO ()
 createPendingSend db User {userId} contactId itemId msgText =

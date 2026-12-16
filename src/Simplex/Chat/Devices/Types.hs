@@ -19,7 +19,7 @@ import qualified Data.Aeson.TH as JQ
 import Data.Int (Int64)
 import Data.Text (Text)
 import Data.Time.Clock (UTCTime)
-import Simplex.Chat.Protocol (MsgContent)
+import Simplex.Chat.Protocol (MsgContent, MsgReaction)
 import Simplex.Chat.Types (AgentConnId, LocalAlias, Profile, SharedMsgId, VersionChat, VersionRangeChat)
 import Simplex.Messaging.Crypto.Ratchet (PQSupport)
 import Simplex.Messaging.Agent.Store.DB (fromTextField_)
@@ -99,6 +99,8 @@ data DeviceChatMsg
     DCMCopyEnd Int
   | -- | a message that the sending device sent to a contact or received from it
     DCMItem DeviceItem
+  | -- | a change of a message: an edit, a deletion or a reaction
+    DCMChange DeviceItemChange
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -125,9 +127,27 @@ data DeviceItem = DeviceItem
   }
   deriving (Eq, Show)
 
+-- | A change of a message of a conversation, made by the user on the sending device or by the contact.
+-- Exactly one of the content (an edit), the deletion and the reaction is present.
+data DeviceItemChange = DeviceItemChange
+  { changeConnId :: AgentConnId,
+    changeMsgId :: SharedMsgId,
+    -- | the user made the change (True) or the contact did (False)
+    changeSent :: Bool,
+    changeContent :: Maybe MsgContent,
+    -- | the message is deleted: fully (True) or marked as deleted (False)
+    changeDelete :: Maybe Bool,
+    changeReaction :: Maybe MsgReaction,
+    changeReactionAdd :: Bool,
+    changeTime :: UTCTime
+  }
+  deriving (Eq, Show)
+
 $(JQ.deriveJSON defaultJSON ''DeviceContact)
 
 $(JQ.deriveJSON defaultJSON ''DeviceItem)
+
+$(JQ.deriveJSON defaultJSON ''DeviceItemChange)
 
 instance ToJSON DeviceChatMsg where
   toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m)
@@ -141,6 +161,7 @@ instance FromJSON DeviceChatMsg where
       "contact" -> DCMContact <$> o .: "params"
       "copyEnd" -> DCMCopyEnd <$> o .: "params"
       "item" -> DCMItem <$> o .: "params"
+      "change" -> DCMChange <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -150,6 +171,7 @@ deviceChatMsgTag = \case
   DCMContact _ -> "contact"
   DCMCopyEnd _ -> "copyEnd"
   DCMItem _ -> "item"
+  DCMChange _ -> "change"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
@@ -158,6 +180,7 @@ deviceChatMsgParams = \case
   DCMContact c -> Just $ toJSON c
   DCMCopyEnd n -> Just $ toJSON n
   DCMItem i -> Just $ toJSON i
+  DCMChange c -> Just $ toJSON c
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)

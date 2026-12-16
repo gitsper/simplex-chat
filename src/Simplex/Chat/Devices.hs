@@ -28,6 +28,10 @@ module Simplex.Chat.Devices
     contactSubscriptionEnded,
     mirrorSndItems,
     mirrorRcvItem,
+    mirrorItemUpdate,
+    mirrorItemsDelete,
+    mirrorReaction,
+    takeContactNow,
     syncDeviceContact,
     processDeviceMessage,
   )
@@ -46,7 +50,7 @@ import qualified Data.Map.Strict as M
 import Data.Maybe (isNothing)
 import System.IO.Unsafe (unsafePerformIO)
 import UnliftIO.Concurrent (forkIO)
-import Data.Time.Clock (UTCTime)
+import Data.Time.Clock (UTCTime, getCurrentTime)
 import qualified Data.Aeson as J
 import qualified Data.ByteString.Lazy.Char8 as LB
 import Data.Int (Int64)
@@ -54,13 +58,13 @@ import Data.Text (Text)
 import Simplex.Chat.Controller
 import Simplex.Chat.Devices.Store
 import Simplex.Chat.Devices.Types
-import Simplex.Chat.Library.Internal (NewSndChatItemData (..), createChatItem, deleteDirectCIs, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
+import Simplex.Chat.Library.Internal (NewSndChatItemData (..), createChatItem, deleteDirectCIs, markDirectCIsDeleted, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
 import Simplex.Chat.Messages
 import Simplex.Chat.Messages.CIContent
-import Simplex.Chat.Protocol (ChatMsgEvent (..), ConnectionEntity (..), MsgContent (..), MsgPriority (..), mcSimple, msgContentText)
+import Simplex.Chat.Protocol (ChatMsgEvent (..), ConnectionEntity (..), MsgContent (..), MsgPriority (..), MsgReaction, mcSimple, msgContentText)
 import Simplex.Chat.Store.Connections (getConnectionEntity)
 import Simplex.Chat.Store.Direct (getContact, getUserContacts)
-import Simplex.Chat.Store.Messages (getDirectChat, getDirectChatItem, getDirectChatItemBySharedMsgId)
+import Simplex.Chat.Store.Messages (getDirectCIReactions, getDirectChat, getDirectChatItem, getDirectChatItemBySharedMsgId, updateDirectChatItem')
 import Simplex.Chat.Store.Profiles (getUser, updateUserProfile)
 import Simplex.Chat.Types
 import Simplex.Messaging.Agent
@@ -230,6 +234,68 @@ sendPendingMessages user ct@Contact {contactId} = withContactLock "devicePending
           toView $ CEvtNewChatItems user $ map (AChatItem SCTDirect SMDSnd (DirectChat ct)) cis
           mirrorSndItems user ct cis
 
+-- | For a command that sends to the contact at once (an edit, a deletion, a reaction):
+-- this device takes the conversation, or the command fails.
+takeContactNow :: StoreCxt -> User -> ContactId -> CM ()
+takeContactNow cxt user contactId =
+  unlessM (takeContactForSend cxt user contactId) $
+    throwCmdError "another device of yours has this conversation and did not give it yet: it has to be online. Try again later"
+
+-- | Gives a change of a message to the other devices of the user.
+mirrorChange :: User -> Contact -> [SharedMsgId] -> (DeviceItemChange -> DeviceItemChange) -> CM ()
+mirrorChange user Contact {activeConn} msgIds change = forM_ activeConn $ \Connection {agentConnId = changeConnId, customUserProfileId} ->
+  when (isNothing customUserProfileId && not (null msgIds)) $ do
+    devices <- withStore' (`getActiveUserDevices` user)
+    unless (null devices) $ do
+      changeTime <- liftIO getCurrentTime
+      forM_ devices $ \Device {agentConnId = AgentConnId acId} -> forM_ msgIds $ \changeMsgId -> do
+        let ch = change DeviceItemChange {changeConnId, changeMsgId, changeSent = True, changeContent = Nothing, changeDelete = Nothing, changeReaction = Nothing, changeReactionAdd = False, changeTime}
+        sendDeviceChatMsg acId (DCMChange ch) `catchAllErrors` eToView
+
+-- | An edit: by the user (True) or by the contact (False).
+mirrorItemUpdate :: User -> Contact -> Bool -> SharedMsgId -> MsgContent -> CM ()
+mirrorItemUpdate user ct sent msgId mc = mirrorChange user ct [msgId] $ \ch -> ch {changeSent = sent, changeContent = Just mc}
+
+-- | A deletion for both sides of the conversation: full, or the messages are marked as deleted.
+mirrorItemsDelete :: User -> Contact -> Bool -> [SharedMsgId] -> Bool -> CM ()
+mirrorItemsDelete user ct sent msgIds full = mirrorChange user ct msgIds $ \ch -> ch {changeSent = sent, changeDelete = Just full}
+
+mirrorReaction :: User -> Contact -> Bool -> SharedMsgId -> MsgReaction -> Bool -> CM ()
+mirrorReaction user ct sent msgId reaction add = mirrorChange user ct [msgId] $ \ch -> ch {changeSent = sent, changeReaction = Just reaction, changeReactionAdd = add}
+
+-- | A change of a message that another device of the user gives. A message that this device does not have is skipped.
+receiveDeviceChange :: User -> DeviceItemChange -> CM ()
+receiveDeviceChange user DeviceItemChange {changeConnId, changeMsgId, changeSent, changeContent, changeDelete, changeReaction, changeReactionAdd, changeTime} = do
+  cxt <- asks storeCxt
+  withStore (\db -> getConnectionEntity db cxt user changeConnId) >>= \case
+    RcvDirectMsgConnection _ (Just ct@Contact {contactId}) ->
+      withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId changeMsgId) >>= \case
+        Left _ -> pure ()
+        Right cci@(CChatItem md ci) -> do
+          forM_ changeContent $ \mc -> case (md, ci) of
+            (SMDSnd, ChatItem {content = CISndMsgContent _}) -> do
+              ci' <- withStore' $ \db -> updateDirectChatItem' db user contactId ci (CISndMsgContent mc) True False Nothing Nothing
+              toView $ CEvtChatItemUpdated user (AChatItemUpdate SCTDirect SMDSnd (DirectChat ct) ci' ci)
+            (SMDRcv, ChatItem {content = CIRcvMsgContent _}) -> do
+              ci' <- withStore' $ \db -> updateDirectChatItem' db user contactId ci (CIRcvMsgContent mc) True False Nothing Nothing
+              toView $ CEvtChatItemUpdated user (AChatItemUpdate SCTDirect SMDRcv (DirectChat ct) ci' ci)
+            _ -> pure ()
+          forM_ changeDelete $ \full -> do
+            deletions <- if full then deleteDirectCIs user ct [cci] else markDirectCIsDeleted user ct [cci] changeTime
+            toView $ CEvtChatItemsDeleted user deletions changeSent False
+          forM_ changeReaction $ \reaction -> do
+            reactions <- withStore' $ \db -> do
+              if changeReactionAdd
+                then addDeviceReaction db contactId changeMsgId changeSent reaction changeTime
+                else removeDeviceReaction db contactId changeMsgId changeSent reaction
+              getDirectCIReactions db ct changeMsgId
+            let cci' = CChatItem md ci {reactions}
+                r
+                  | changeSent = ACIReaction SCTDirect SMDSnd (DirectChat ct) $ CIReaction CIDirectSnd cci' changeTime reaction
+                  | otherwise = ACIReaction SCTDirect SMDRcv (DirectChat ct) $ CIReaction CIDirectRcv cci' changeTime reaction
+            toView $ CEvtChatItemReaction user changeReactionAdd r
+    _ -> pure ()
+
 -- | The agent says that this device got the connection of the contact, or gave it.
 contactLeaseChanged :: User -> Contact -> Bool -> CM ()
 contactLeaseChanged user ct@Contact {activeConn} held = do
@@ -377,6 +443,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
         ct_ <- withStore $ \db -> createDeviceContact db cxt user c
         forM_ ct_ $ \ct -> toView $ CEvtContactConnected user ct Nothing
       Right (DCMItem i) -> whenActive $ receiveDeviceItem user i
+      Right (DCMChange ch) -> whenActive $ receiveDeviceChange user ch
       Right (DCMCopyEnd n) -> whenCopyAllowed $ do
         -- the profile was changed
         user' <- withStore $ \db -> getUser db userId

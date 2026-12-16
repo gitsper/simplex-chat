@@ -71,7 +71,7 @@ import Simplex.Chat.Store.Profiles
 import Simplex.Chat.Store.RelayRequests
 import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
-import Simplex.Chat.Devices (contactLeaseChanged, contactSubscriptionEnded, mirrorRcvItem, processDeviceMessage, syncDeviceContact)
+import Simplex.Chat.Devices (contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact)
 import Simplex.Chat.Devices.Store (getUserDevice)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
@@ -2179,6 +2179,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
                             edited = changed && itemLive /= Just True
                         (ciR,) <$> updateDirectChatItem' db user contactId ciR {meta = (meta :: CIMeta 'CTDirect 'MDRcv) {priority = priority'}} content edited live Nothing (Just msgId)
                       toView $ CEvtChatItemUpdated user (AChatItemUpdate SCTDirect SMDRcv (DirectChat ct) ci' ciR)
+                      when changed $ mirrorItemUpdate user ct False sharedMsgId mc
                       startUpdatedTimedItemThread user (ChatRef CTDirect contactId Nothing) ci ci'
                     else toView $ CEvtChatItemNotChanged user (AChatItem SCTDirect SMDRcv (DirectChat ct) ci)
             _ -> messageError "x.msg.update: contact attempted invalid message update"
@@ -2193,11 +2194,13 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
           case msgDir of
             SMDRcv
               | rcvItemDeletable (contactMsgEditTimeLimit ct sharedMsgId) ci brokerTs -> do
+                  let full = featureAllowed SCFFullDelete forContact ct
                   deletions <-
-                    if featureAllowed SCFFullDelete forContact ct
+                    if full
                       then deleteDirectCIs user ct [cci]
                       else markDirectCIsDeleted user ct [cci] brokerTs
                   toView $ CEvtChatItemsDeleted user deletions False False
+                  mirrorItemsDelete user ct False [sharedMsgId] full
               | otherwise -> messageError "x.msg.del: contact attempted invalid message delete"
             SMDSnd -> messageError "x.msg.del: contact attempted invalid message delete"
 
@@ -2235,6 +2238,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
                 pure $ Just $ CEvtChatItemReaction user add r
               else pure Nothing
           mapM_ toView cEvt_
+          forM_ cEvt_ $ \_ -> mirrorReaction user ct False sharedMsgId reaction add
 
     groupMsgReaction :: GroupInfo -> GroupMember -> SharedMsgId -> Maybe MemberId -> Maybe MsgScope -> MsgReaction -> Bool -> RcvMessage -> UTCTime -> CM (Maybe DeliveryTaskContext)
     groupMsgReaction g m sharedMsgId itemMemberId scope_ reaction add RcvMessage {msgId} brokerTs
