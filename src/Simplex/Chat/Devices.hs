@@ -38,6 +38,7 @@ module Simplex.Chat.Devices
     syncDeviceGroupMember,
     mirrorGroupSndItems,
     mirrorGroupRcvItem,
+    mirrorNotes,
     syncDeviceContact,
     processDeviceMessage,
   )
@@ -74,7 +75,8 @@ import Simplex.Chat.Store.Direct (getContact, getUserContacts)
 import Simplex.Chat.Store.Groups (getGroupMemberByMemberId)
 import Simplex.Chat.Store.Shared (getGroupInfo)
 import Simplex.Chat.Store.Messages (getDirectCIReactions, getDirectChat, getDirectChatItem, getDirectChatItemBySharedMsgId, updateDirectChatItem', updateDirectChatItemStatus)
-import Simplex.Chat.Store.Messages (getGroupChatItem, getGroupChatItemBySharedMsgId, updateGroupChatItemStatus)
+import Simplex.Chat.Store.NoteFolders (createNoteFolder, getNoteFolder, getUserNoteFolderId)
+import Simplex.Chat.Store.Messages (getLocalChat, getGroupChatItem, getGroupChatItemBySharedMsgId, updateGroupChatItemStatus)
 import Simplex.Chat.Store.Profiles (getUser, updateUserProfile)
 import Simplex.Chat.Types
 import Simplex.Messaging.Agent
@@ -308,6 +310,27 @@ syncDeviceGroupMember user GroupInfo {groupId} GroupMember {memberId = MemberId 
           forM_ ms $ \m@DeviceGroupMember {memberRow} ->
             when (M.lookup "member_id" memberRow == Just (RVBlob mId)) $ sendDeviceChatMsg acId (DCMGroupMember m)
 
+-- | Gives the new private notes (text) to the other devices of the user.
+mirrorNotes :: User -> [ChatItem 'CTLocal 'MDSnd] -> CM ()
+mirrorNotes user cis = do
+  let notes = [DeviceNote {noteContent = mc, noteTime = itemTs} | ChatItem {meta = CIMeta {itemTs}, content = CISndMsgContent mc, file = Nothing} <- cis]
+  unless (null notes) $ do
+    devices <- withStore' (`getActiveUserDevices` user)
+    forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
+      forM_ notes $ \n -> sendDeviceChatMsg acId (DCMNote n) `catchAllErrors` eToView
+
+-- The private note of another device: it is added unless this device has a note with this text and time.
+receiveDeviceNote :: User -> DeviceNote -> CM ()
+receiveDeviceNote user DeviceNote {noteContent, noteTime} =
+  unlessM (withStore' $ \db -> noteExists db user (msgContentText noteContent) noteTime) $ do
+    -- a profile that this device got from another device can be without the notes yet
+    nf <- withStore $ \db -> do
+      nfId_ <- liftIO $ runExceptT $ getUserNoteFolderId db user
+      nfId <- either (const $ createNoteFolder db user >> getUserNoteFolderId db user) pure nfId_
+      getNoteFolder db user nfId
+    ci <- createChatItem user (CDLocalSnd nf) False (CISndMsgContent noteContent) Nothing Nothing (Just noteTime)
+    toView $ CEvtNewChatItems user [ci]
+
 -- | Gives the messages that this device sent to the group to the other devices of the user.
 mirrorGroupSndItems :: User -> GroupInfo -> [ChatItem 'CTGroup 'MDSnd] -> CM ()
 mirrorGroupSndItems user gInfo cis = mirrorGroupItems user gInfo [(Nothing, itemSharedMsgId, mc, itemTs, groupQuote <$> quotedItem) | ChatItem {meta = CIMeta {itemSharedMsgId, itemTs}, content = CISndMsgContent mc, quotedItem} <- cis]
@@ -481,6 +504,7 @@ sendDeviceChatMsg :: ConnId -> DeviceChatMsg -> CM ()
 sendDeviceChatMsg acId msg = void $ withAgent $ \a -> sendDeviceMessage a acId MsgFlags {notification = False} $ LB.toStrict $ J.encode msg
 
 deviceContact :: Contact -> Maybe DeviceContact
+deviceContact Contact {contactUsed = False} = Nothing -- a contact that the list of chats does not show
 deviceContact Contact {profile = ctProfile@LocalProfile {localAlias}, activeConn} = case activeConn of
   Just Connection {agentConnId, connStatus, connChatVersion, peerChatVRange, pqSupport, customUserProfileId = Nothing}
     | connStatus == ConnReady || connStatus == ConnSndReady ->
@@ -549,6 +573,16 @@ sendProfileCopy user@User {profile = userProfile} device@Device {agentConnId = A
   sent <- forM [(ct, c) | ct <- contacts, Just c <- [deviceContact ct]] $ \(ct, c) ->
     (send (DCMContact c) >> sendHistory cxt ct c $> True) `catchAllErrors` \e -> eToView e $> False
   let n = length $ filter id sent
+  -- the last private notes (text)
+  (`catchAllErrors` eToView) $ do
+    -- a profile can be without the notes
+    notes <- withStore $ \db ->
+      liftIO (runExceptT $ getUserNoteFolderId db user) >>= \case
+        Right nfId -> (\(Chat _ notes _, _) -> notes) <$> getLocalChat db user nfId Nothing (CPLast copiedHistoryItems) Nothing
+        Left _ -> pure []
+    forM_ notes $ \case
+      CChatItem SMDSnd ChatItem {meta = CIMeta {itemTs}, content = CISndMsgContent mc, file = Nothing} -> send $ DCMNote DeviceNote {noteContent = mc, noteTime = itemTs}
+      _ -> pure ()
   -- the groups: the records only (the other device shows them and cannot send to them)
   groups <- withStore' $ \db -> exportDeviceGroups db user Nothing
   forM_ groups $ \(g, ms) ->
@@ -601,7 +635,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
       Right (DCMContact c) -> whenActive $ do
         cxt <- asks storeCxt
         ct_ <- withStore $ \db -> createDeviceContact db cxt user c
-        forM_ ct_ $ \ct -> toView $ CEvtContactConnected user ct Nothing
+        forM_ ct_ $ \ct -> toView $ CEvtDeviceContact user ct
       Right (DCMGroup g) -> whenActive $ do
         cxt <- asks storeCxt
         gId_ <- withStore' $ \db -> importDeviceGroup db user g
@@ -612,6 +646,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
       Right (DCMGroupMember m) -> whenActive $ void $ withStore' $ \db -> importDeviceGroupMember db user m
       Right (DCMItem i) -> whenActive $ receiveDeviceItem user i
       Right (DCMGroupItem i) -> whenActive $ receiveDeviceGroupItem user i
+      Right (DCMNote n) -> whenActive $ receiveDeviceNote user n
       Right (DCMChange ch) -> whenActive $ receiveDeviceChange user ch
       Right (DCMCopyEnd n) -> whenCopyAllowed $ do
         -- the profile was changed

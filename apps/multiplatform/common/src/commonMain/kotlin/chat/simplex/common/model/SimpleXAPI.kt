@@ -3043,6 +3043,14 @@ object ChatController {
           ntfManager.notifyContactConnected(r.user, r.contact)
         }
       }
+      is CR.DeviceContact -> {
+        // a contact that another device of the user gave: it is shown, without a notification
+        if (active(r.user)) {
+          withContext(Dispatchers.Main) {
+            chatModel.chatsContext.updateContact(rhId, r.contact)
+          }
+        }
+      }
       is CR.ContactConnecting -> {
         if (active(r.user) && r.contact.directOrUsed) {
           withContext(Dispatchers.Main) {
@@ -6969,6 +6977,7 @@ sealed class CR {
   @Serializable @SerialName("userContactLinkUpdated") class UserContactLinkUpdated(val user: User, val contactLink: UserContactLinkRec): CR()
   @Serializable @SerialName("userContactLinkCreated") class UserContactLinkCreated(val user: User, val connLinkContact: CreatedConnLink): CR()
   @Serializable @SerialName("userContactLinkDeleted") class UserContactLinkDeleted(val user: User): CR()
+  @Serializable @SerialName("deviceContact") class DeviceContact(val user: UserRef, val contact: Contact): CR()
   @Serializable @SerialName("contactConnected") class ContactConnected(val user: UserRef, val contact: Contact, val userCustomProfile: Profile? = null): CR()
   @Serializable @SerialName("contactConnecting") class ContactConnecting(val user: UserRef, val contact: Contact): CR()
   @Serializable @SerialName("contactSndReady") class ContactSndReady(val user: UserRef, val contact: Contact): CR()
@@ -7177,6 +7186,7 @@ sealed class CR {
     is UserContactLinkCreated -> "userContactLinkCreated"
     is UserContactLinkDeleted -> "userContactLinkDeleted"
     is ContactConnected -> "contactConnected"
+    is DeviceContact -> "deviceContact"
     is ContactConnecting -> "contactConnecting"
     is ContactSndReady -> "contactSndReady"
     is ReceivedContactRequest -> "receivedContactRequest"
@@ -7374,6 +7384,7 @@ sealed class CR {
     is UserContactLinkCreated -> withUser(user, json.encodeToString(connLinkContact))
     is UserContactLinkDeleted -> withUser(user, noDetails())
     is ContactConnected -> withUser(user, json.encodeToString(contact))
+    is DeviceContact -> withUser(user, json.encodeToString(contact))
     is ContactConnecting -> withUser(user, json.encodeToString(contact))
     is ContactSndReady -> withUser(user, json.encodeToString(contact))
     is ReceivedContactRequest -> withUser(user, "contactRequest: ${json.encodeToString(contactRequest)}\nchat_: ${json.encodeToString(chat_)}")

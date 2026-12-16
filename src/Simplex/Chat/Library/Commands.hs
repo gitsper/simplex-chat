@@ -5360,6 +5360,7 @@ processChatCommand cxt nm = \case
       ciFiles_ <- createLocalFiles nf createdAt
       let itemsData = prepareLocalItemsData cmrs ciFiles_
       cis <- createLocalChatItems user (CDLocalSnd nf) itemsData createdAt
+      mirrorNotes user cis `catchAllErrors` eToView
       pure $ CRNewChatItems user (map (AChatItem SCTLocal SMDSnd (LocalChat nf)) cis)
       where
         assertNoQuotes :: CM ()

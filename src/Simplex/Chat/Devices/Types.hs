@@ -111,6 +111,8 @@ data DeviceChatMsg
     DCMGroupMember DeviceGroupMember
   | -- | a message of a group, sent by the user or received from a member
     DCMGroupItem DeviceGroupItem
+  | -- | a private note of the profile
+    DCMNote DeviceNote
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -127,6 +129,13 @@ data DeviceContact = DeviceContact
   deriving (Eq, Show)
 
 -- | A message of a conversation as the device that has the conversation gives it to the other devices.
+-- | A private note (its text; files are not given).
+data DeviceNote = DeviceNote
+  { noteContent :: MsgContent,
+    noteTime :: UTCTime
+  }
+  deriving (Eq, Show)
+
 -- | The message that a message answers, as the item of the conversation keeps it.
 data DeviceQuote = DeviceQuote
   { quoteMsgId :: Maybe SharedMsgId,
@@ -232,6 +241,8 @@ $(JQ.deriveJSON defaultJSON ''DeviceContact)
 
 $(JQ.deriveJSON defaultJSON ''DeviceQuote)
 
+$(JQ.deriveJSON defaultJSON ''DeviceNote)
+
 $(JQ.deriveJSON defaultJSON ''DeviceItem)
 
 $(JQ.deriveJSON defaultJSON ''DeviceItemChange)
@@ -258,6 +269,7 @@ instance FromJSON DeviceChatMsg where
       "group" -> DCMGroup <$> o .: "params"
       "groupMember" -> DCMGroupMember <$> o .: "params"
       "groupItem" -> DCMGroupItem <$> o .: "params"
+      "note" -> DCMNote <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -271,6 +283,7 @@ deviceChatMsgTag = \case
   DCMGroup _ -> "group"
   DCMGroupMember _ -> "groupMember"
   DCMGroupItem _ -> "groupItem"
+  DCMNote _ -> "note"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
@@ -283,6 +296,7 @@ deviceChatMsgParams = \case
   DCMGroup g -> Just $ toJSON g
   DCMGroupMember m -> Just $ toJSON m
   DCMGroupItem i -> Just $ toJSON i
+  DCMNote n -> Just $ toJSON n
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)

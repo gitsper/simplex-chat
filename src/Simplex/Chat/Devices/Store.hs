@@ -31,6 +31,7 @@ module Simplex.Chat.Devices.Store
     setConnHeld,
     groupHeldElsewhere,
     setItemQuote,
+    noteExists,
     getGroupConnsNotHeld,
     getDevice,
     getDevices,
@@ -258,6 +259,11 @@ groupHeldElsewhere db groupId =
       "SELECT EXISTS (SELECT 1 FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN group_members m ON m.group_member_id = c.group_member_id WHERE m.group_id = ? AND l.held = 0)"
       (Only groupId)
 #endif
+
+-- | The private notes of the profile have a note with this text and time.
+noteExists :: DB.Connection -> User -> Text -> UTCTime -> IO Bool
+noteExists db User {userId} text ts =
+  fromOnly . head <$> DB.query db "SELECT EXISTS (SELECT 1 FROM chat_items WHERE user_id = ? AND note_folder_id IS NOT NULL AND item_text = ? AND item_ts = ?)" (userId, text, ts)
 
 -- | Records the message that the item answers (for an item that another device of the user gave).
 setItemQuote :: DB.Connection -> Int64 -> DeviceQuote -> IO ()

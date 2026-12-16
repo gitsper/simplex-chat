@@ -158,6 +158,11 @@ testPairDevices =
     cath <## "      hey to you"
     d2 <#~ "@cath > hey"
     d2 <##~ "      hey to you"
+    -- a private note is given to the second device
+    createCCNoteFolder d1
+    d1 `send` "/* a note"
+    d1 <#~ "* a note"
+    d2 <#~ "* a note"
     -- the second device takes the conversation and continues it
     d2 ##> "/device take @cath"
     d2 <##~ "ok"

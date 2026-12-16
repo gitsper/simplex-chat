@@ -66,6 +66,7 @@ private suspend fun loadDevices(userId: Long): List<DeviceRow> {
 @Composable
 fun DevicesView() {
   val userId = remember { chatModel.currentUser.value?.userId }
+  val profileName = remember { chatModel.currentUser.value?.displayName ?: "" }
   val devices = remember { mutableStateOf<List<DeviceRow>>(emptyList()) }
   val message = remember { mutableStateOf("") }
   val invitation = remember { mutableStateOf("") }
@@ -104,22 +105,22 @@ fun DevicesView() {
   }
 
   ColumnWithScrollBar {
-    AppBarTitle("Your devices")
+    AppBarTitle("Devices of $profileName")
     SectionView("EXPERIMENTAL") {
       SectionItemView({
         if (userId != null) withBGApi {
           val (_, err) = deviceCmd("/_device mode $userId on")
-          report(err, "Other devices are allowed for this profile.")
+          report(err, "Other devices are allowed for the profile $profileName.")
         }
-      }) { Text("Allow other devices for this profile", color = MaterialTheme.colors.primary) }
+      }) { Text("Allow other devices for the profile $profileName", color = MaterialTheme.colors.primary) }
       SectionItemView({
         if (userId != null) withBGApi {
           val (_, err) = deviceCmd("/_device mode $userId off")
-          report(err, "Other devices are not allowed for this profile. The devices it has stay.")
+          report(err, "Other devices are not allowed for the profile $profileName. The devices it has stay.")
         }
-      }) { Text("Do not allow other devices", color = MaterialTheme.colors.primary) }
+      }) { Text("Do not allow other devices for $profileName", color = MaterialTheme.colors.primary) }
     }
-    SectionTextFooter("A prototype: use it with a profile that you can lose. A conversation is on one device at a time and moves to the device that sends. When the other device is offline, text messages wait until it gives the conversation. Groups are not copied.")
+    SectionTextFooter("A prototype: use it with a profile that you can lose. A conversation is on one device at a time and moves to the device that sends. When the other device is offline, text messages wait until it gives the conversation. This screen is for the profile $profileName only: your other profiles are not changed.")
     if (message.value.isNotEmpty()) {
       SectionTextFooter(message.value, color = MaterialTheme.colors.onBackground)
     }

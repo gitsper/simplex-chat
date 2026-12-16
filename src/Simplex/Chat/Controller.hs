@@ -1080,6 +1080,8 @@ data ChatEvent
   | CEvtDeviceActive {user :: User, device :: Device}
   | CEvtContactLease {user :: User, contact :: Contact, held :: Bool}
   | CEvtGroupLease {user :: User, groupInfo :: GroupInfo, held :: Bool}
+  | -- | a contact that another device of the user gave: it is shown, and there is nothing to notify about
+    CEvtDeviceContact {user :: User, contact :: Contact}
   | CEvtDeviceProfileCopied {user :: User, device :: Device, contactCount :: Int, sent :: Bool}
   | CEvtConnectionsDiff {userIds :: DatabaseDiff AgentUserId, connIds :: DatabaseDiff AgentConnId}
   | CEvtSubscriptionEnd {user :: User, connectionEntity :: ConnectionEntity}
