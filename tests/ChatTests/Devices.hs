@@ -24,6 +24,10 @@ testPairDevices :: HasCallStack => TestParams -> IO ()
 testPairDevices =
   testChat3 aliceProfile bobProfile cathProfile $ \d1 d2 cath -> do
     connectUsers d1 cath
+    d1 #> "@cath before the second device"
+    cath <# "alice> before the second device"
+    cath #> "@alice it will see this"
+    d1 <# "cath> it will see this"
     d1 ##> "/devices"
     d1 <## "no other devices"
     -- other devices have to be allowed for the profile
@@ -65,6 +69,10 @@ testPairDevices =
     sent1 `shouldContain` "the profile and 1 contact(s) sent to the device"
     contact2 <- getTermLine d2
     contact2 `shouldContain` "cath (Catherine): contact is connected"
+    -- with the last messages of the conversation
+    history2 <- (\l1 l2 -> [l1, l2]) <$> getTermLine d2 <*> getTermLine d2
+    (history2 !! 0) `shouldContain` "before the second device"
+    (history2 !! 1) `shouldContain` "it will see this"
     received2 <- getTermLine d2
     received2 `shouldContain` "the profile and 1 contact(s) received from the device"
     d1 ##> "/devices"

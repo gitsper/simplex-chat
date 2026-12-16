@@ -52,7 +52,7 @@ import Simplex.Chat.Messages.CIContent
 import Simplex.Chat.Protocol (ConnectionEntity (..), MsgContent)
 import Simplex.Chat.Store.Connections (getConnectionEntity)
 import Simplex.Chat.Store.Direct (getContact, getUserContacts)
-import Simplex.Chat.Store.Messages (getDirectChatItemBySharedMsgId)
+import Simplex.Chat.Store.Messages (getDirectChat, getDirectChatItemBySharedMsgId)
 import Simplex.Chat.Store.Profiles (getUser, updateUserProfile)
 import Simplex.Chat.Types
 import Simplex.Messaging.Agent
@@ -250,12 +250,27 @@ sendProfileCopy user@User {profile = userProfile} device@Device {agentConnId = A
   cxt <- asks storeCxt
   contacts <- withStore' $ \db -> getUserContacts db cxt user
   send $ DCMProfile $ fromLocalProfile userProfile
-  sent <- forM (mapMaybe deviceContact contacts) $ \c -> (send (DCMContact c) $> True) `catchAllErrors` \e -> eToView e $> False
+  sent <- forM [(ct, c) | ct <- contacts, Just c <- [deviceContact ct]] $ \(ct, c) ->
+    (send (DCMContact c) >> sendHistory cxt ct c $> True) `catchAllErrors` \e -> eToView e $> False
   let n = length $ filter id sent
   send $ DCMCopyEnd n
   toView $ CEvtDeviceProfileCopied user device n True
   where
     send = sendDeviceChatMsg acId
+    -- the last messages of the conversation (text; see mirrorItems for what is not given)
+    sendHistory :: StoreCxt -> Contact -> DeviceContact -> CM ()
+    sendHistory cxt Contact {contactId} DeviceContact {contactConnId = itemConnId} = do
+      (Chat _ cis _, _) <- withStore $ \db -> getDirectChat db cxt user contactId Nothing (CPLast copiedHistoryItems) Nothing
+      forM_ cis $ \case
+        CChatItem SMDSnd ChatItem {meta = CIMeta {itemSharedMsgId, itemTs}, content = CISndMsgContent mc} ->
+          send $ DCMItem DeviceItem {itemConnId, itemSent = True, itemMsgId = itemSharedMsgId, itemContent = mc, itemTime = itemTs}
+        CChatItem SMDRcv ChatItem {meta = CIMeta {itemSharedMsgId, itemTs}, content = CIRcvMsgContent mc} ->
+          send $ DCMItem DeviceItem {itemConnId, itemSent = False, itemMsgId = itemSharedMsgId, itemContent = mc, itemTime = itemTs}
+        _ -> pure ()
+
+-- The number of the last messages of each conversation that are copied to a new device.
+copiedHistoryItems :: Int
+copiedHistoryItems = 30
 
 -- | Processes the event of the agent for the connection to another device of the user.
 processDeviceMessage :: User -> Device -> AEvent 'AEConn -> CM ()
