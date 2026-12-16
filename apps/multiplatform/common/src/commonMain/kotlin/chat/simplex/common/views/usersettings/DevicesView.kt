@@ -119,7 +119,7 @@ fun DevicesView() {
         }
       }) { Text("Do not allow other devices", color = MaterialTheme.colors.primary) }
     }
-    SectionTextFooter("A prototype: use it with a profile that you can lose. A conversation is on one device at a time; the other device has to be online to give it. Groups are not copied.")
+    SectionTextFooter("A prototype: use it with a profile that you can lose. A conversation is on one device at a time and moves to the device that sends. When the other device is offline, text messages wait until it gives the conversation. Groups are not copied.")
     if (message.value.isNotEmpty()) {
       SectionTextFooter(message.value, color = MaterialTheme.colors.onBackground)
     }
@@ -142,7 +142,7 @@ fun DevicesView() {
         }) { Text("Copy the link", color = MaterialTheme.colors.primary) }
       }
     }
-    SectionTextFooter("The link can be used once. Then both devices show a code: compare the codes and confirm on both.")
+    SectionTextFooter("The link can be used once, in 10 minutes. Then both devices show a code: compare the codes and confirm on both.")
 
     SectionDividerSpaced()
     SectionView("CONNECT THIS DEVICE TO A PROFILE ON ANOTHER DEVICE") {
