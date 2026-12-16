@@ -26,6 +26,11 @@ testPairDevices =
     connectUsers d1 cath
     d1 ##> "/devices"
     d1 <## "no other devices"
+    -- other devices have to be allowed for the profile
+    d1 ##> "/device add"
+    d1 <## "other devices are not allowed for this profile, to allow: /device mode on"
+    d1 ##> "/device mode on"
+    d1 <## "other devices are allowed for this profile"
     d1 ##> "/device add"
     d1 <## "open this invitation link on your other device:"
     d1 <## ""
@@ -58,6 +63,8 @@ testPairDevices =
     -- the first device sends the profile and the contact
     sent1 <- getTermLine d1
     sent1 `shouldContain` "the profile and 1 contact(s) sent to the device"
+    contact2 <- getTermLine d2
+    contact2 `shouldContain` "cath (Catherine): contact is connected"
     received2 <- getTermLine d2
     received2 `shouldContain` "the profile and 1 contact(s) received from the device"
     d1 ##> "/devices"
@@ -72,6 +79,13 @@ testPairDevices =
     d2 ##> "/contacts"
     contacts2 <- getTermLine d2
     contacts2 `shouldContain` "cath (Catherine)"
+    -- the second device sees what the first device sends and receives
+    d1 #> "@cath hi"
+    cath <# "alice> hi"
+    d2 <# "@cath hi"
+    cath #> "@alice hey"
+    d1 <# "cath> hey"
+    d2 <# "cath> hey"
     -- the second device takes the conversation and continues it
     d2 ##> "/device take @cath"
     d2 <## "ok"
@@ -79,17 +93,21 @@ testPairDevices =
     d1 <## "cath: another device of yours has the conversation now"
     d2 #> "@cath hello from the second device"
     cath <# "alice> hello from the second device"
+    d1 <# "@cath hello from the second device"
     cath #> "@alice hello"
+    d2 <## "cath: quantum resistant end-to-end encryption enabled"
     d2 <# "cath> hello"
-    -- and the first device takes it back
-    d1 ##> "/device take @cath"
-    d1 <## "ok"
+    d1 <# "cath> hello"
+    -- the first device takes it back by sending
+    d1 `send` "@cath back on the first device"
     d1 <## "cath: this device has the conversation now"
+    d1 <# "@cath back on the first device"
     d2 <## "cath: another device of yours has the conversation now"
-    d1 #> "@cath back on the first device"
     cath <# "alice> back on the first device"
+    d2 <# "@cath back on the first device"
     cath #> "@alice good"
     d1 <# "cath> good"
+    d2 <# "cath> good"
     d2 ##> "/user bob"
     showActiveUser d2 "bob (Bob)"
   where

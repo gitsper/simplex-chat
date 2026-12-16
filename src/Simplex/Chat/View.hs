@@ -301,6 +301,7 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
   CRDeviceVerified u d verified code
     | verified -> ttyUser u [viewDeviceName d <> ": confirmed on this device" <> deviceConfirmHint d]
     | otherwise -> ttyUser u [viewDeviceName d <> ": not confirmed, the code on this device:", plain code]
+  CRDeviceMode u enabled -> ttyUser u ["other devices are " <> (if enabled then "allowed" else "not allowed") <> " for this profile"]
   CRDevices u ds -> ttyUser u $ if null ds then ["no other devices"] else map viewDevice ds
   CRRemoteHostList hs -> viewRemoteHosts hs
   CRRemoteHostStarted {remoteHost_, invitation, localAddrs = RCCtrlAddress {address} :| addrs, ctrlPort} ->

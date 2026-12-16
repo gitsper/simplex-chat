@@ -776,6 +776,8 @@ processChatCommand cxt nm = \case
   APISendMessages sendRef live itemTTL sign cms -> withUser $ \user -> mapM_ assertAllowedContent' cms >> case sendRef of
     SRDirect chatId -> do
       mapM_ assertNoMentions cms
+      -- when another device of the user has the conversation, this device asks for it and waits (outside the lock)
+      takeContactForSend cxt user chatId
       withContactLock "sendMessage" chatId $
         sendContactContentMessages user chatId live itemTTL (L.map composedMessageReq cms)
     SRGroup chatId gsScope asGroup -> do
@@ -3810,12 +3812,15 @@ processChatCommand cxt nm = \case
     processChatCommand cxt nm (CreateActiveUser NewUser {profile = Just p, pastTimestamp = False, userChatRelay = BoolDef False, clientService = BoolDef False}) >>= \case
       CRActiveUser deviceUser -> do
         void $ processChatCommand cxt nm $ APISetActiveUser userId Nothing
+        void $ setProfileDeviceMode deviceUser True
         connectDevice nm deviceUser cReq
       r -> pure r
   ConnectDevice cReq -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIConnectDevice userId cReq
   APIVerifyDevice userId deviceId code -> withUserId userId $ \_ -> verifyDevice deviceId code
   VerifyDevice deviceId code -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIVerifyDevice userId deviceId code
   APIListDevices userId -> withUserId userId listDevices
+  APISetDeviceMode userId enable -> withUserId userId $ \user -> setProfileDeviceMode user enable
+  SetDeviceMode enable -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetDeviceMode userId enable
   APITakeContact contactId -> withUser $ \user -> do
     ct <- withFastStore $ \db -> getContact db cxt user contactId
     requestContactConnection ct >> ok_
@@ -5104,6 +5109,7 @@ processChatCommand cxt nm = \case
           when (length itemsData /= length cmrs) $ logError "sendContactContentMessages: cmrs and itemsData length mismatch"
           r@(_, cis) <- partitionEithers <$> saveSndChatItems user (CDDirectSnd ct) False itemsData timed_ live
           processSendErrs r
+          mirrorSndItems user ct cis
           forM_ (timed_ >>= timedDeleteAt') $ \deleteAt ->
             forM_ cis $ \ci ->
               startProximateTimedItemThread user (ChatRef CTDirect contactId Nothing, chatItemId' ci) deleteAt
@@ -7287,6 +7293,8 @@ chatCommandP =
       "/device add" $> AddDevice,
       "/device connect " *> (ConnectDevice <$> strP),
       "/_device take @" *> (APITakeContact <$> A.decimal),
+      "/_device mode " *> (APISetDeviceMode <$> A.decimal <* A.space <*> onOffP),
+      "/device mode " *> (SetDeviceMode <$> onOffP),
       "/device take " *> char_ '@' *> (TakeContact <$> displayNameP),
       "/device verify " *> (VerifyDevice <$> A.decimal <*> optional (A.space *> verifyCodeP)),
       "/devices" $> ListDevices,

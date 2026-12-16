@@ -173,6 +173,7 @@ undocumentedResponses =
     "CRDebugLocks",
     "CRDeviceConnecting",
     "CRDeviceInvitation",
+    "CRDeviceMode",
     "CRDeviceVerified",
     "CRDevices",
     "CRFileTransferStatus",

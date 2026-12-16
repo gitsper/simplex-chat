@@ -20,14 +20,25 @@ module Simplex.Chat.Devices
     listDevices,
     checkDevicesSupported,
     requestContactConnection,
+    setProfileDeviceMode,
+    takeContactForSend,
+    contactLeaseChanged,
+    mirrorSndItems,
+    mirrorRcvItem,
+    syncDeviceContact,
     processDeviceMessage,
   )
 where
 
+import Control.Concurrent (threadDelay)
 import Control.Monad
+import Control.Monad.Except (runExceptT)
+import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Reader (asks)
 import Data.Functor (($>))
-import Data.Maybe (mapMaybe)
+import Data.Either (isRight)
+import Data.Maybe (isNothing, mapMaybe)
+import Data.Time.Clock (UTCTime)
 import qualified Data.Aeson as J
 import qualified Data.ByteString.Lazy.Char8 as LB
 import Data.Int (Int64)
@@ -35,7 +46,13 @@ import Data.Text (Text)
 import Simplex.Chat.Controller
 import Simplex.Chat.Devices.Store
 import Simplex.Chat.Devices.Types
-import Simplex.Chat.Store.Direct (getUserContacts)
+import Simplex.Chat.Library.Internal (createChatItem)
+import Simplex.Chat.Messages
+import Simplex.Chat.Messages.CIContent
+import Simplex.Chat.Protocol (ConnectionEntity (..), MsgContent)
+import Simplex.Chat.Store.Connections (getConnectionEntity)
+import Simplex.Chat.Store.Direct (getContact, getUserContacts)
+import Simplex.Chat.Store.Messages (getDirectChatItemBySharedMsgId)
 import Simplex.Chat.Store.Profiles (getUser, updateUserProfile)
 import Simplex.Chat.Types
 import Simplex.Messaging.Agent
@@ -47,7 +64,7 @@ import Simplex.Messaging.Agent.Client (AgentClient)
 import Simplex.Messaging.Crypto.Ratchet (PQEncryption, pattern PQEncOn)
 #endif
 import Simplex.Messaging.Protocol (MsgFlags (..))
-import Simplex.Messaging.Util (catchAllErrors)
+import Simplex.Messaging.Util (catchAllErrors, ifM, unlessM)
 
 #if defined(dbPostgres)
 -- The agent has no device connections with a PostgreSQL database: the commands fail in checkDevicesSupported before these.
@@ -80,6 +97,7 @@ checkDevicesSupported = unless devicesSupported $ throwCmdError "devices are not
 addDevice :: NetworkRequestMode -> User -> CM ChatResponse
 addDevice nm user = do
   checkDevicesSupported
+  unlessM (withStore' (`getDeviceMode` user)) $ throwCmdError "other devices are not allowed for this profile, to allow: /device mode on"
   subMode <- chatReadVar subscriptionMode
   (acId, CCLink cReq _) <- withAgent $ \a -> createConnection a nm (aUserId user) True False SCMInvitation Nothing Nothing IKPQOn True subMode
   -- the agent must know that this is a device connection before a message can come
@@ -115,6 +133,87 @@ verifyDevice dId code_ = do
       device' <- activateDevice user dId
       pure $ CRDeviceVerified user device' True code
     _ -> pure $ CRDeviceVerified user device False code
+
+-- | Allows or forbids other devices for the profile. It only decides whether a device can be added:
+-- the devices that the profile already has stay.
+setProfileDeviceMode :: User -> Bool -> CM ChatResponse
+setProfileDeviceMode user enabled = do
+  checkDevicesSupported
+  withStore' $ \db -> setDeviceMode db user enabled
+  pure $ CRDeviceMode user enabled
+
+-- | Before sending to the contact: when another device of the user has the conversation, asks for it
+-- and waits until this device has it. The other device has to be online to give it.
+takeContactForSend :: StoreCxt -> User -> ContactId -> CM ()
+takeContactForSend cxt user contactId = do
+  ct@Contact {activeConn} <- withFastStore $ \db -> getContact db cxt user contactId
+  forM_ activeConn $ \Connection {agentConnId} ->
+    unlessM (held agentConnId) $ do
+      requestContactConnection ct
+      unlessM (waitHeld agentConnId (150 :: Int)) $
+        throwCmdError "another device of yours has this conversation and did not give it yet: it has to be online. Try again later"
+  where
+    held acId = withFastStore' (`getConnHeld` acId)
+    waitHeld acId n
+      | n <= 0 = pure False
+      | otherwise = do
+          liftIO $ threadDelay 100000
+          ifM (held acId) (pure True) (waitHeld acId (n - 1))
+
+-- | The agent says that this device got the connection of the contact, or gave it.
+contactLeaseChanged :: User -> Contact -> Bool -> CM ()
+contactLeaseChanged user ct@Contact {activeConn} held = do
+  forM_ activeConn $ \Connection {agentConnId} -> withStore' $ \db -> setConnHeld db agentConnId held
+  toView $ CEvtContactLease user ct held
+
+-- | Gives the messages that this device sent to the contact to the other devices of the user.
+mirrorSndItems :: User -> Contact -> [ChatItem 'CTDirect 'MDSnd] -> CM ()
+mirrorSndItems user ct cis = mirrorItems user ct [(True, itemSharedMsgId, mc, itemTs) | ChatItem {meta = CIMeta {itemSharedMsgId, itemTs}, content = CISndMsgContent mc} <- cis]
+
+-- | Gives the message that this device received from the contact to the other devices of the user.
+mirrorRcvItem :: User -> Contact -> ChatItem 'CTDirect 'MDRcv -> CM ()
+mirrorRcvItem user ct ci = mirrorItems user ct [(False, itemSharedMsgId, mc, itemTs) | ChatItem {meta = CIMeta {itemSharedMsgId, itemTs}, content = CIRcvMsgContent mc} <- [ci]]
+
+-- Not given yet: files, quotes, edits, deletions, reactions, delivery statuses, timed messages.
+-- A message that does not fit a device message is not given (the error is shown).
+mirrorItems :: User -> Contact -> [(Bool, Maybe SharedMsgId, MsgContent, UTCTime)] -> CM ()
+mirrorItems user Contact {activeConn} items = forM_ activeConn $ \Connection {agentConnId = itemConnId, customUserProfileId} ->
+  when (isNothing customUserProfileId && not (null items)) $ do
+    devices <- withStore' (`getActiveUserDevices` user)
+    forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
+      forM_ items $ \(itemSent, itemMsgId, itemContent, itemTime) ->
+        sendDeviceChatMsg acId (DCMItem DeviceItem {itemConnId, itemSent, itemMsgId, itemContent, itemTime}) `catchAllErrors` eToView
+
+-- | Gives the new contact of the profile to the other devices of the user.
+syncDeviceContact :: User -> Contact -> CM ()
+syncDeviceContact user ct = forM_ (deviceContact ct) $ \c -> do
+  devices <- withStore' (`getActiveUserDevices` user)
+  forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId (DCMContact c) `catchAllErrors` eToView
+
+sendDeviceChatMsg :: ConnId -> DeviceChatMsg -> CM ()
+sendDeviceChatMsg acId msg = void $ withAgent $ \a -> sendDeviceMessage a acId MsgFlags {notification = False} $ LB.toStrict $ J.encode msg
+
+deviceContact :: Contact -> Maybe DeviceContact
+deviceContact Contact {profile = ctProfile@LocalProfile {localAlias}, activeConn} = case activeConn of
+  Just Connection {agentConnId, connStatus, connChatVersion, peerChatVRange, pqSupport, customUserProfileId = Nothing}
+    | connStatus == ConnReady || connStatus == ConnSndReady ->
+        Just DeviceContact {contactConnId = agentConnId, contactProfile = fromLocalProfile ctProfile, contactAlias = localAlias, chatVersion = connChatVersion, peerVRange = peerChatVRange, contactPQSupport = pqSupport}
+  _ -> Nothing
+
+-- The message of another device: it is shown in the conversation unless this device has it already.
+receiveDeviceItem :: User -> DeviceItem -> CM ()
+receiveDeviceItem user DeviceItem {itemConnId, itemSent, itemMsgId, itemContent, itemTime} = do
+  cxt <- asks storeCxt
+  withStore (\db -> getConnectionEntity db cxt user itemConnId) >>= \case
+    RcvDirectMsgConnection _ (Just ct@Contact {contactId}) -> do
+      exists <- maybe (pure False) (\smId -> isRight <$> withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId smId)) itemMsgId
+      unless exists $ do
+        ci <-
+          if itemSent
+            then createChatItem user (CDDirectSnd ct) False (CISndMsgContent itemContent) itemMsgId Nothing (Just itemTime)
+            else createChatItem user (CDDirectRcv ct) False (CIRcvMsgContent itemContent) itemMsgId Nothing (Just itemTime)
+        toView $ CEvtNewChatItems user [ci]
+    _ -> pure ()
 
 listDevices :: User -> CM ChatResponse
 listDevices user = do
@@ -156,14 +255,7 @@ sendProfileCopy user@User {profile = userProfile} device@Device {agentConnId = A
   send $ DCMCopyEnd n
   toView $ CEvtDeviceProfileCopied user device n True
   where
-    send :: DeviceChatMsg -> CM ()
-    send msg = void $ withAgent $ \a -> sendDeviceMessage a acId MsgFlags {notification = False} $ LB.toStrict $ J.encode msg
-    deviceContact :: Contact -> Maybe DeviceContact
-    deviceContact Contact {profile = ctProfile@LocalProfile {localAlias}, activeConn} = case activeConn of
-      Just Connection {agentConnId, connStatus, connChatVersion, peerChatVRange, pqSupport, customUserProfileId = Nothing}
-        | connStatus == ConnReady || connStatus == ConnSndReady ->
-            Just DeviceContact {contactConnId = agentConnId, contactProfile = fromLocalProfile ctProfile, contactAlias = localAlias, chatVersion = connChatVersion, peerVRange = peerChatVRange, contactPQSupport = pqSupport}
-      _ -> Nothing
+    send = sendDeviceChatMsg acId
 
 -- | Processes the event of the agent for the connection to another device of the user.
 processDeviceMessage :: User -> Device -> AEvent 'AEConn -> CM ()
@@ -179,14 +271,18 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
     code <- deviceCode acId
     toView $ CEvtDeviceConnected user device' code
   MSG MsgMeta {recipient = (msgId, _)} _msgFlags msgBody -> do
-    case J.eitherDecodeStrict' msgBody of
+    -- the message is acknowledged also when it fails: the agent does not send to contacts while a device message waits
+    (`catchAllErrors` eToView) $ case J.eitherDecodeStrict' msgBody of
       Right DCMVerified -> do
         void $ withStore' $ \db -> setDevicePeerVerified db device True
         void $ activateDevice user dId
       Right (DCMProfile p) -> whenCopyAllowed $ void $ withStore $ \db -> updateUserProfile db user p
-      Right (DCMContact c) -> whenCopyAllowed $ do
+      -- a contact comes in the copy of the profile, and later from the device where the user added it
+      Right (DCMContact c) -> whenActive $ do
         cxt <- asks storeCxt
-        void $ withStore $ \db -> createDeviceContact db cxt user c
+        ct_ <- withStore $ \db -> createDeviceContact db cxt user c
+        forM_ ct_ $ \ct -> toView $ CEvtContactConnected user ct Nothing
+      Right (DCMItem i) -> whenActive $ receiveDeviceItem user i
       Right (DCMCopyEnd n) -> whenCopyAllowed $ do
         -- the profile was changed
         user' <- withStore $ \db -> getUser db userId
@@ -203,7 +299,12 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
     whenCopyAllowed :: CM () -> CM ()
     whenCopyAllowed a = do
       Device {deviceStatus = status, initiator} <- withStore $ \db -> getDevice db user dId
-      when (status == DSActive && not initiator) $ a `catchAllErrors` eToView
+      when (status == DSActive && not initiator) a
+    -- nothing is accepted from a device that the user did not confirm
+    whenActive :: CM () -> CM ()
+    whenActive a = do
+      Device {deviceStatus = status} <- withStore $ \db -> getDevice db user dId
+      when (status == DSActive) a
     saveDeviceInfo connInfo = case J.eitherDecodeStrict' connInfo of
       Right DeviceInfo {name} -> void $ withStore' $ \db -> setDeviceName db device name
       Left _ -> pure ()

@@ -19,6 +19,11 @@ module Simplex.Chat.Devices.Store
 #endif
     createDevice,
     createDeviceContact,
+    getActiveUserDevices,
+    getDeviceMode,
+    setDeviceMode,
+    getConnHeld,
+    setConnHeld,
     getDevice,
     getDevices,
     getDeviceUser,
@@ -40,7 +45,7 @@ import Simplex.Chat.Devices.Types
 import Simplex.Chat.Store.Profiles (getUser)
 import Simplex.Chat.Store.Direct (createDirectContact)
 import Simplex.Chat.Store.Shared (StoreError (..), createConnection_, insertedRowId)
-import Simplex.Chat.Types (AgentConnId (..), ConnStatus (..), ConnType (..), Connection (..), StoreCxt, User (..))
+import Simplex.Chat.Types (AgentConnId (..), ConnStatus (..), ConnType (..), Connection (..), Contact, StoreCxt, User (..))
 import Simplex.Messaging.Protocol (SubscriptionMode (..))
 import Simplex.Messaging.Agent.Protocol (UserId)
 import Simplex.Messaging.Agent.Store.AgentStore (firstRow, maybeFirstRow)
@@ -83,13 +88,25 @@ d20261215_devices =
       "  created_at TEXT NOT NULL,",
       "  updated_at TEXT NOT NULL",
       ") STRICT;",
-      "CREATE INDEX idx_devices_user_id ON devices(user_id);"
+      "CREATE INDEX idx_devices_user_id ON devices(user_id);",
+      -- the profiles of the user that can have other devices
+      "CREATE TABLE device_profiles(",
+      "  user_id INTEGER PRIMARY KEY,",
+      "  enabled INTEGER NOT NULL",
+      ") STRICT;",
+      -- the connections that another device of the user has; a connection without a row is on this device
+      "CREATE TABLE device_leases(",
+      "  agent_conn_id BLOB PRIMARY KEY,",
+      "  held INTEGER NOT NULL",
+      ") STRICT;"
     ]
 
 down_d20261215_devices :: Text
 down_d20261215_devices =
   T.unlines
-    [ "DROP INDEX idx_devices_user_id;",
+    [ "DROP TABLE device_leases;",
+      "DROP TABLE device_profiles;",
+      "DROP INDEX idx_devices_user_id;",
       "DROP TABLE devices;"
     ]
 
@@ -160,16 +177,51 @@ getUserDevice db acId =
 
 -- | Creates the contact that another device of the user sent, unless there is one for this connection.
 -- The connection is ready for the chat; the agent gets it from the device that holds it.
-createDeviceContact :: DB.Connection -> StoreCxt -> User -> DeviceContact -> ExceptT StoreError IO Bool
+createDeviceContact :: DB.Connection -> StoreCxt -> User -> DeviceContact -> ExceptT StoreError IO (Maybe Contact)
 createDeviceContact db cxt user@User {userId} DeviceContact {contactConnId = AgentConnId acId, contactProfile, contactAlias, chatVersion, peerVRange, contactPQSupport} = do
   exists <- liftIO $ fromOnly . head <$> DB.query db "SELECT EXISTS (SELECT 1 FROM connections WHERE agent_conn_id = ?)" (Only (AgentConnId acId))
   if exists
-    then pure False
+    then pure Nothing
     else do
       ts <- liftIO getCurrentTime
       conn <- liftIO $ createConnection_ db userId ConnContact Nothing acId ConnReady chatVersion peerVRange Nothing Nothing Nothing 0 ts SMSubscribe contactPQSupport
-      void $ createDirectContact db cxt user (conn :: Connection) {localAlias = contactAlias} Nothing contactProfile
-      pure True
+      liftIO $ setConnHeld db (AgentConnId acId) False
+      Just <$> createDirectContact db cxt user (conn :: Connection) {localAlias = contactAlias} Nothing contactProfile
+
+-- | The devices of the profile that the user confirmed.
+getActiveUserDevices :: DB.Connection -> User -> IO [Device]
+#if defined(dbPostgres)
+getActiveUserDevices _ _ = pure []
+#else
+getActiveUserDevices db User {userId} =
+  map toDevice <$> DB.query db (deviceQuery <> " WHERE user_id = ? AND device_status = ? ORDER BY device_id") (userId, DSActive)
+#endif
+
+-- | The profile can have other devices: the user turned it on for this profile.
+getDeviceMode :: DB.Connection -> User -> IO Bool
+#if defined(dbPostgres)
+getDeviceMode _ _ = pure False
+#else
+getDeviceMode db User {userId} =
+  maybe False (\(Only (BI enabled)) -> enabled) <$> maybeFirstRow id (DB.query db "SELECT enabled FROM device_profiles WHERE user_id = ?" (Only userId))
+#endif
+
+setDeviceMode :: DB.Connection -> User -> Bool -> IO ()
+setDeviceMode db User {userId} enabled =
+  DB.execute db "INSERT INTO device_profiles (user_id, enabled) VALUES (?,?) ON CONFLICT (user_id) DO UPDATE SET enabled = EXCLUDED.enabled" (userId, BI enabled)
+
+-- | This device has the connection (as the chat knows it from the events of the agent).
+getConnHeld :: DB.Connection -> AgentConnId -> IO Bool
+#if defined(dbPostgres)
+getConnHeld _ _ = pure True
+#else
+getConnHeld db acId =
+  maybe True (\(Only (BI held)) -> held) <$> maybeFirstRow id (DB.query db "SELECT held FROM device_leases WHERE agent_conn_id = ?" (Only acId))
+#endif
+
+setConnHeld :: DB.Connection -> AgentConnId -> Bool -> IO ()
+setConnHeld db acId held =
+  DB.execute db "INSERT INTO device_leases (agent_conn_id, held) VALUES (?,?) ON CONFLICT (agent_conn_id) DO UPDATE SET held = EXCLUDED.held" (acId, BI held)
 
 updateDeviceStatus :: DB.Connection -> Device -> DeviceStatus -> IO Device
 updateDeviceStatus db d@Device {deviceId} status = do

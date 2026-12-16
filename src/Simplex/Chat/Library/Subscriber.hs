@@ -71,7 +71,7 @@ import Simplex.Chat.Store.Profiles
 import Simplex.Chat.Store.RelayRequests
 import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
-import Simplex.Chat.Devices (processDeviceMessage)
+import Simplex.Chat.Devices (contactLeaseChanged, mirrorRcvItem, processDeviceMessage, syncDeviceContact)
 import Simplex.Chat.Devices.Store (getUserDevice)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
@@ -704,6 +704,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
                 Just UserContactRequest {pqSupport} | CR.pqSupportToEnc pqSupport == pqEnc -> pure ()
                 _ -> createE2EItem
           toView $ CEvtContactConnected user ct' (fmap fromLocalProfile incognitoProfile)
+          syncDeviceContact user ct'
           when (contactConnInitiated conn') $ do
             probeMatchingMembers ct' (contactConnIncognito ct')
             withStore' $ \db -> resetContactConnInitiated db user conn'
@@ -751,7 +752,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
               toView $ CEvtContactRatchetSync user ct' (RatchetSyncProgress rss cStats)
               createInternalChatItem user (CDDirectRcv ct') (CIRcvConnEvent $ RCERatchetSync rss) Nothing
         -- this device got the connection from another device of the user, or gave it
-        LEASE held -> toView $ CEvtContactLease user ct held
+        LEASE held -> contactLeaseChanged user ct held
         OK ->
           -- [async agent commands] continuation on receiving OK
           when (corrId /= "") $ withCompletedCommand conn agentMsg $ \_cmdData -> pure ()
@@ -2020,6 +2021,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
         brokerTs = metaBrokerTs msgMeta
         newChatItem content ciFile_ timed_ live = do
           (ci, cInfo) <- saveRcvChatItem' user (CDDirectRcv ct) msg sharedMsgId_ brokerTs content ciFile_ timed_ live M.empty
+          mirrorRcvItem user ct ci
           reactions <- maybe (pure []) (\sharedMsgId -> withStore' $ \db -> getDirectCIReactions db ct sharedMsgId) sharedMsgId_
           toView $ CEvtNewChatItems user [AChatItem SCTDirect SMDRcv cInfo ci {reactions}]
 

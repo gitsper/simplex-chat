@@ -701,6 +701,8 @@ data ChatCommand
   | VerifyDevice Int64 (Maybe Text)
   | APIListDevices {userId :: UserId}
   | APITakeContact {contactId :: ContactId}
+  | APISetDeviceMode {userId :: UserId, enable :: Bool}
+  | SetDeviceMode Bool
   | TakeContact ContactName
   | ListDevices
   | ListRemoteHosts
@@ -788,6 +790,8 @@ allowRemoteCommand = \case
   VerifyDevice {} -> False
   APIListDevices {} -> False
   APITakeContact {} -> False
+  APISetDeviceMode {} -> False
+  SetDeviceMode _ -> False
   TakeContact _ -> False
   ListDevices -> False
   ListRemoteHosts -> False
@@ -929,6 +933,7 @@ data ChatResponse
   | CRDeviceConnecting {user :: User, device :: Device}
   | CRDeviceVerified {user :: User, device :: Device, verified :: Bool, expectedCode :: Text}
   | CRDevices {user :: User, devices :: [Device]}
+  | CRDeviceMode {user :: User, enabled :: Bool}
   | CRConnectionIncognitoUpdated {user :: User, toConnection :: PendingContactConnection, customUserProfile :: Maybe Profile}
   | CRConnectionUserChanged {user :: User, fromConnection :: PendingContactConnection, toConnection :: PendingContactConnection, newUser :: User}
   | CRConnectionPlan {user :: User, connLink :: ACreatedConnLink, planSimplexName :: Maybe SimplexNameInfo, otherSimplexName :: Maybe SimplexNameInfo, connectionPlan :: ConnectionPlan}
