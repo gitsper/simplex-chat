@@ -33,6 +33,7 @@ chatDeviceTests = do
   describe "pairing" $ do
     it "should pair two devices when the user confirms the code on both" testPairDevices
     it "should give the files of messages to the other device" testDeviceFiles
+    it "should keep the devices of two profiles apart" testTwoProfiles
 
 -- alice has a contact; bob's client is her second device: it gets its own profile for alice there.
 testPairDevices :: HasCallStack => TestParams -> IO ()
@@ -368,6 +369,97 @@ testPairDevices =
 
 -- An image that one device sends to the contact, and an image that the contact sends, are on the other device:
 -- the message with its preview (too long for a device message unless it is compressed) and the file.
+-- The profile of alice is on the devices 1 and 2, the profile of dan is on the devices 2 and 3: the first device
+-- gets nothing of dan, the third device gets nothing of alice, and the second device has each pairing in its profile.
+testTwoProfiles :: HasCallStack => TestParams -> IO ()
+testTwoProfiles =
+  testChat4 aliceProfile bobProfile danProfile cathProfile $ \d1 d2 d3 cath -> do
+    connectUsers d1 cath
+    connectUsers d3 cath
+    pair d1 d2 "1" "1"
+    quiet d1 >> quiet d2
+    pair d3 d2 "1" "2"
+    quiet d3 >> quiet d2
+    withCCTransaction d1 (\db -> DB.query_ db "SELECT COUNT(*) FROM devices") `shouldReturn` [Only (1 :: Int)]
+    withCCTransaction d3 (\db -> DB.query_ db "SELECT COUNT(*) FROM devices") `shouldReturn` [Only (1 :: Int)]
+    withCCTransaction d2 (\db -> DB.query_ db "SELECT COUNT(DISTINCT user_id), COUNT(*) FROM devices") `shouldReturn` [(2 :: Int, 2 :: Int)]
+    -- each profile of the second device has its device only
+    cmd d2 "/user alice"
+    showActiveUser d2 "alice (Alice)"
+    cmd d2 "/devices"
+    devicesA <- collect d2
+    length devicesA `shouldBe` 1
+    head devicesA `shouldContain` "device 1"
+    -- and a command of the profile cannot name the device of the other profile
+    cmd d2 "/device remove 2"
+    d2 <##~ "bad chat command: no device 2 in this profile"
+    cmd d2 "/user dan"
+    showActiveUser d2 "dan (Daniel)"
+    cmd d2 "/devices"
+    devicesD <- collect d2
+    length devicesD `shouldBe` 1
+    head devicesD `shouldContain` "device 2"
+    cmd d2 "/device remove 1"
+    d2 <##~ "bad chat command: no device 1 in this profile"
+    -- a message of alice is on the second device in her profile, and not on the third device
+    d1 #>~ "@cath from alice"
+    cath <# "alice> from alice"
+    fromAlice <- skipSubscribed d2
+    fromAlice `shouldContain` "[user: alice]"
+    fromAlice `shouldContain` "@cath from alice"
+    none d3
+    -- a message of dan is on the second device, and not on the first device
+    d3 #>~ "@cath from dan"
+    cath <# "dan> from dan"
+    fromDan <- skipSubscribed d2
+    fromDan `shouldContain` "@cath from dan"
+    fromDan `shouldNotContain` "[user: alice]"
+    none d1
+    -- the second device takes the conversation of dan from the third device: the first device is not asked
+    d2 `send` "@cath dan on the second device"
+    cath <# "dan> dan on the second device"
+    until' d3 "@cath dan on the second device"
+    none d1
+    quiet d2
+    withCCTransaction d1 (\db -> DB.query_ db "SELECT COUNT(*) FROM chat_items WHERE item_text LIKE '%dan%'") `shouldReturn` [Only (0 :: Int)]
+    withCCTransaction d3 (\db -> DB.query_ db "SELECT COUNT(*) FROM chat_items WHERE item_text LIKE '%alice%'") `shouldReturn` [Only (0 :: Int)]
+    -- the second device removes the third device from the profile of dan: the pairing of the profile of alice stays
+    cmd d2 "/device remove 2"
+    until' d2 "removed, this device has all conversations of the profile"
+    until' d3 "the other device removed this device from the profile"
+    quiet d2 >> quiet d3
+    none d1
+    withCCTransaction d1 (\db -> DB.query_ db "SELECT COUNT(*) FROM devices") `shouldReturn` [Only (1 :: Int)]
+    withCCTransaction d2 (\db -> DB.query_ db "SELECT COUNT(*) FROM devices") `shouldReturn` [Only (1 :: Int)]
+    d1 #>~ "@cath still two"
+    cath <# "alice> still two"
+    still <- skipSubscribed d2
+    still `shouldContain` "@cath still two"
+    quiet d1 >> quiet d2 >> quiet d3
+  where
+    cmd cc s = cc `send` s >> (cc <##~ s)
+    until' cc text = getTermLine cc >>= \l -> if text `isInfixOf` l then pure () else until' cc text
+    quiet cc = timeout 1500000 (getTermLine cc) >>= mapM_ (\_ -> quiet cc)
+    collect cc = timeout 1500000 (getTermLine cc) >>= maybe (pure []) (\l -> (l :) <$> collect cc)
+    -- no line in two seconds, but the lines about subscriptions
+    none cc = filter (not . isInfixOf "subscribed ") <$> collect cc >>= (`shouldBe` [])
+    codeOf cc = until' cc "compare this code with the code on the other device:" >> getTermLine cc
+    pair from to idFrom idTo = do
+      cmd from "/device mode on"
+      from <##~ "other devices are allowed for this profile"
+      cmd from "/device add"
+      from <##~ "open this invitation link on your other device:"
+      from <##~ ""
+      link <- getTermLine from
+      cmd to ("/device connect " <> link)
+      (code1, code2) <- concurrently (codeOf from) (codeOf to)
+      code1 `shouldBe` code2
+      from `send` ("/device verify " <> idFrom <> " " <> code1)
+      until' from "confirmed on this device"
+      to `send` ("/device verify " <> idTo <> " " <> code2)
+      until' from "contact(s) sent to the device"
+      until' to "contact(s) received from the device"
+
 testDeviceFiles :: HasCallStack => TestParams -> IO ()
 testDeviceFiles =
   testChat3 aliceProfile bobProfile cathProfile $ \d1 d2 cath -> withXFTPServer d1 $ do

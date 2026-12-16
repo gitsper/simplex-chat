@@ -40,6 +40,7 @@ module Simplex.Chat.Devices
     memberLeaseChanged,
     syncDeviceGroupMember,
     syncDeviceGroupEvent,
+    checkUserDevice,
     syncDeviceGroupResponse,
     mirrorGroupSndItems,
     mirrorGroupRcvItem,
@@ -170,6 +171,14 @@ connectDevice nm user cReq = do
   info <- ownDeviceInfo
   void $ withAgent $ \a -> joinConnection a nm (aUserId user) acId True cReq info PQSupportOn subMode
   pure $ CRDeviceConnecting user device
+
+-- | The devices are of one profile: a command of another profile of this device cannot remove the device.
+-- (The confirmation of the code is not checked so: the device that used the invitation confirms it from the profile
+-- that was active, before it has the profile of the other device.)
+checkUserDevice :: User -> Int64 -> CM ()
+checkUserDevice User {userId} dId = do
+  (User {userId = deviceUserId}, _) <- withStore $ \db -> getDeviceUser db dId
+  unless (deviceUserId == userId) $ throwCmdError $ "no device " <> show dId <> " in this profile"
 
 -- | Without the code it shows the code of the device. With the code that the other device shows, it confirms the device.
 -- The device can belong to another profile than the active one: the device that used the invitation has

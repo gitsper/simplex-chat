@@ -3846,7 +3846,7 @@ processChatCommand cxt nm = \case
   APIVerifyDevice userId deviceId code -> withUserId userId $ \_ -> verifyDevice deviceId code
   VerifyDevice deviceId code -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIVerifyDevice userId deviceId code
   APIListDevices userId -> withUserId userId listDevices
-  APIRemoveDevice userId deviceId -> withUserId userId $ \_ -> removeDevice deviceId
+  APIRemoveDevice userId deviceId -> withUserId userId $ \user -> checkUserDevice user deviceId >> removeDevice deviceId
   RemoveDevice deviceId -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIRemoveDevice userId deviceId
   APISetDeviceMode userId enable -> withUserId userId $ \user -> setProfileDeviceMode user enable
   SetDeviceMode enable -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetDeviceMode userId enable
