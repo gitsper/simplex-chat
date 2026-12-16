@@ -64,7 +64,7 @@ import Simplex.Chat.Messages.CIContent
 import Simplex.Chat.Protocol (ChatMsgEvent (..), ConnectionEntity (..), MsgContent (..), MsgPriority (..), MsgReaction, mcSimple, msgContentText)
 import Simplex.Chat.Store.Connections (getConnectionEntity)
 import Simplex.Chat.Store.Direct (getContact, getUserContacts)
-import Simplex.Chat.Store.Messages (getDirectCIReactions, getDirectChat, getDirectChatItem, getDirectChatItemBySharedMsgId, updateDirectChatItem')
+import Simplex.Chat.Store.Messages (getDirectCIReactions, getDirectChat, getDirectChatItem, getDirectChatItemBySharedMsgId, updateDirectChatItem', updateDirectChatItemStatus)
 import Simplex.Chat.Store.Profiles (getUser, updateUserProfile)
 import Simplex.Chat.Types
 import Simplex.Messaging.Agent
@@ -355,7 +355,11 @@ receiveDeviceItem user DeviceItem {itemConnId, itemSent, itemMsgId, itemContent,
       unless exists $ do
         ci <-
           if itemSent
-            then createChatItem user (CDDirectSnd ct) False (CISndMsgContent itemContent) itemMsgId Nothing (Just itemTime)
+            then do
+              -- the other device gives the message when it is sent: it is not shown as being sent here
+              AChatItem _ _ _ ci0 <- createChatItem user (CDDirectSnd ct) False (CISndMsgContent itemContent) itemMsgId Nothing (Just itemTime)
+              ci' <- withStore $ \db -> updateDirectChatItemStatus db user ct (chatItemId' ci0) (CISSndSent SSPComplete)
+              pure $ AChatItem SCTDirect SMDSnd (DirectChat ct) ci'
             else createChatItem user (CDDirectRcv ct) False (CIRcvMsgContent itemContent) itemMsgId Nothing (Just itemTime)
         toView $ CEvtNewChatItems user [ci]
     _ -> pure ()
