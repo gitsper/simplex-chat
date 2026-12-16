@@ -31,6 +31,7 @@ fun DeveloperView(withAuth: (title: String, desc: String, block: () -> Unit) -> 
       InstallTerminalAppItem(uriHandler)
       ChatConsoleItem { withAuth(generalGetString(MR.strings.auth_open_chat_console), generalGetString(MR.strings.auth_log_in_using_credential)) { ModalManager.start.showModalCloseable { TerminalView(false) } } }
       ResetHintsItem(unchangedHints)
+      SettingsActionItem(painterResource(MR.images.ic_smartphone_300), "Your devices (experimental)", { ModalManager.start.showModal { DevicesView() } })
       SettingsPreferenceItem(painterResource(MR.images.ic_code), stringResource(MR.strings.show_developer_options), developerTools)
     }
     SectionTextFooter(
