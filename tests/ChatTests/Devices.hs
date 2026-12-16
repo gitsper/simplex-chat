@@ -234,6 +234,13 @@ testPairDevices =
     cath <## "timed message deleted: gone soon"
     d2 ##> "/user bob"
     showActiveUser d2 "bob (Bob)"
+    -- the profile that the second device got is deleted there (the data of this device only):
+    -- the other profile of that device sends and receives as before
+    d2 ##> "/_delete user 2 del_smp=off"
+    d2 <##~ "ok"
+    threadDelay 1000000
+    connectUsers d2 cath
+    d2 <##> cath
   where
     connected d = do
       line <- getTermLine d
