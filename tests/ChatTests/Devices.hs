@@ -32,7 +32,7 @@ testPairDevices =
     d1 <## "no other devices"
     -- other devices have to be allowed for the profile
     d1 ##> "/device add"
-    d1 <## "other devices are not allowed for this profile, to allow: /device mode on"
+    d1 <## "bad chat command: other devices are not allowed for this profile, to allow: /device mode on"
     d1 ##> "/device mode on"
     d1 <## "other devices are allowed for this profile"
     d1 ##> "/device add"
