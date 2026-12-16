@@ -9,6 +9,7 @@ import ChatTests.DBUtils
 import ChatTests.Utils
 import Control.Concurrent.Async (concurrently)
 import Data.List (isInfixOf)
+import Simplex.Chat.Types.Shared (GroupMemberRole (..))
 import Test.Hspec hiding (it)
 
 chatDeviceTests :: SpecWith TestParams
@@ -28,6 +29,8 @@ testPairDevices =
     cath <# "alice> before the second device"
     cath #> "@alice it will see this"
     d1 <# "cath> it will see this"
+    -- a group of the profile
+    createGroup2' "team" d1 (cath, GRAdmin) False
     d1 ##> "/devices"
     d1 <## "no other devices"
     -- other devices have to be allowed for the profile
@@ -87,6 +90,15 @@ testPairDevices =
     d2 ##> "/contacts"
     contacts2 <- getTermLine d2
     contacts2 `shouldContain` "cath (Catherine)"
+    -- and with her group: its members are shown, and this device cannot send to it
+    d2 ##> "/ms team"
+    members2 <- (\l1 l2 -> [l1, l2]) <$> getTermLine d2 <*> getTermLine d2
+    members2 `shouldSatisfy` any (isInfixOf "alice (Alice): owner, you")
+    members2 `shouldSatisfy` any (isInfixOf "cath (Catherine): admin")
+    d2 `send` "#team hello"
+    -- the refusal comes two times (for the update of the profile in the group and for the message), around the line of the command
+    refused2 <- (\l1 l2 l3 -> [l1, l2, l3]) <$> getTermLine d2 <*> getTermLine d2 <*> getTermLine d2
+    length (filter (isInfixOf "another device of yours has this group") refused2) `shouldBe` 2
     -- the second device sees what the first device sends and receives
     d1 #> "@cath hi"
     cath <# "alice> hi"

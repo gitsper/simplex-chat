@@ -56,6 +56,7 @@ import qualified Data.ByteString.Lazy.Char8 as LB
 import Data.Int (Int64)
 import Data.Text (Text)
 import Simplex.Chat.Controller
+import Simplex.Chat.Devices.Groups
 import Simplex.Chat.Devices.Store
 import Simplex.Chat.Devices.Types
 import Simplex.Chat.Library.Internal (NewSndChatItemData (..), createChatItem, deleteDirectCIs, markDirectCIsDeleted, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
@@ -64,6 +65,7 @@ import Simplex.Chat.Messages.CIContent
 import Simplex.Chat.Protocol (ChatMsgEvent (..), ConnectionEntity (..), MsgContent (..), MsgPriority (..), MsgReaction, mcSimple, msgContentText)
 import Simplex.Chat.Store.Connections (getConnectionEntity)
 import Simplex.Chat.Store.Direct (getContact, getUserContacts)
+import Simplex.Chat.Store.Shared (getGroupInfo)
 import Simplex.Chat.Store.Messages (getDirectCIReactions, getDirectChat, getDirectChatItem, getDirectChatItemBySharedMsgId, updateDirectChatItem', updateDirectChatItemStatus)
 import Simplex.Chat.Store.Profiles (getUser, updateUserProfile)
 import Simplex.Chat.Types
@@ -402,6 +404,10 @@ sendProfileCopy user@User {profile = userProfile} device@Device {agentConnId = A
   sent <- forM [(ct, c) | ct <- contacts, Just c <- [deviceContact ct]] $ \(ct, c) ->
     (send (DCMContact c) >> sendHistory cxt ct c $> True) `catchAllErrors` \e -> eToView e $> False
   let n = length $ filter id sent
+  -- the groups: the records only (the other device shows them and cannot send to them)
+  groups <- withStore' (`exportDeviceGroups` user)
+  forM_ groups $ \(g, ms) ->
+    (send (DCMGroup g) >> mapM_ (send . DCMGroupMember) ms) `catchAllErrors` eToView
   send $ DCMCopyEnd n
   toView $ CEvtDeviceProfileCopied user device n True
   where
@@ -451,6 +457,14 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
         cxt <- asks storeCxt
         ct_ <- withStore $ \db -> createDeviceContact db cxt user c
         forM_ ct_ $ \ct -> toView $ CEvtContactConnected user ct Nothing
+      Right (DCMGroup g) -> whenActive $ do
+        cxt <- asks storeCxt
+        gId_ <- withStore' $ \db -> importDeviceGroup db user g
+        forM_ gId_ $ \gId -> do
+          gInfo <- withStore $ \db -> getGroupInfo db cxt user gId
+          -- the event that the apps have: it adds the group to the list of chats
+          toView $ CEvtGroupUpdated user gInfo gInfo Nothing Nothing
+      Right (DCMGroupMember m) -> whenActive $ void $ withStore' $ \db -> importDeviceGroupMember db user m
       Right (DCMItem i) -> whenActive $ receiveDeviceItem user i
       Right (DCMChange ch) -> whenActive $ receiveDeviceChange user ch
       Right (DCMCopyEnd n) -> whenCopyAllowed $ do

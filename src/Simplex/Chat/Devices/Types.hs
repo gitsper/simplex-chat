@@ -11,13 +11,17 @@
 -- of the profile, and the chat uses it for its own messages between the devices.
 module Simplex.Chat.Devices.Types where
 
-import Data.Aeson (FromJSON (..), ToJSON (..), (.:), (.=))
+import Data.Aeson (FromJSON (..), ToJSON (..), (.:), (.:?), (.=))
 import qualified Data.Aeson.Types as JT
 import qualified Data.Aeson as J
 import qualified Data.Aeson.Encoding as JE
 import qualified Data.Aeson.TH as JQ
+import Data.ByteString.Char8 (ByteString)
+import qualified Data.ByteString.Base64 as B64
 import Data.Int (Int64)
+import Data.Map.Strict (Map)
 import Data.Text (Text)
+import Data.Text.Encoding (decodeLatin1, encodeUtf8)
 import Data.Time.Clock (UTCTime)
 import Simplex.Chat.Protocol (MsgContent, MsgReaction)
 import Simplex.Chat.Types (AgentConnId, LocalAlias, Profile, SharedMsgId, VersionChat, VersionRangeChat)
@@ -101,6 +105,10 @@ data DeviceChatMsg
     DCMItem DeviceItem
   | -- | a change of a message: an edit, a deletion or a reaction
     DCMChange DeviceItemChange
+  | -- | a group of the profile: its records without the members
+    DCMGroup DeviceGroup
+  | -- | a member of a group that was given before
+    DCMGroupMember DeviceGroupMember
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -127,6 +135,56 @@ data DeviceItem = DeviceItem
   }
   deriving (Eq, Show)
 
+-- | A value of a column of a database row.
+data RowVal = RVNull | RVInt Int64 | RVReal Double | RVText Text | RVBlob ByteString
+  deriving (Eq, Show)
+
+instance ToJSON RowVal where
+  toJSON = \case
+    RVNull -> JT.Null
+    RVInt n -> toJSON n
+    RVReal d -> J.object ["r" .= d]
+    RVText t -> JT.String t
+    RVBlob b -> J.object ["b" .= decodeLatin1 (B64.encode b)]
+
+instance FromJSON RowVal where
+  parseJSON = \case
+    JT.Null -> pure RVNull
+    JT.String t -> pure $ RVText t
+    v@(JT.Number _) -> RVInt <$> parseJSON v
+    JT.Object o -> do
+      b_ <- o .:? "b"
+      case b_ of
+        Just b -> either fail (pure . RVBlob) $ B64.decode $ encodeUtf8 b
+        Nothing -> RVReal <$> o .: "r"
+    _ -> fail "bad row value"
+
+-- | A database row as the names of its columns and their values. The device that gets it keeps the columns
+-- that its own table has, and replaces the local ids.
+type Row = Map Text RowVal
+
+-- | A group as one device gives it to another: the rows of the group, of its profile and of the user's membership.
+-- The key is the member id of the user in the group: the group has no other id that the devices share.
+data DeviceGroup = DeviceGroup
+  { groupKey :: Text,
+    groupRow :: Row,
+    groupProfileRow :: Row,
+    membershipRow :: Row
+  }
+  deriving (Eq, Show)
+
+-- | A member of a group with its profile and its connection (the record of the chat; the connection of the agent
+-- is not in it, as for a contact).
+data DeviceGroupMember = DeviceGroupMember
+  { memberGroupKey :: Text,
+    memberRow :: Row,
+    memberProfileRow :: Row,
+    memberConnRow :: Maybe Row,
+    -- | the agent connection id of the contact of the member, when the member is a contact of the user
+    memberContactConn :: Maybe RowVal
+  }
+  deriving (Eq, Show)
+
 -- | A change of a message of a conversation, made by the user on the sending device or by the contact.
 -- Exactly one of the content (an edit), the deletion and the reaction is present.
 data DeviceItemChange = DeviceItemChange
@@ -149,6 +207,10 @@ $(JQ.deriveJSON defaultJSON ''DeviceItem)
 
 $(JQ.deriveJSON defaultJSON ''DeviceItemChange)
 
+$(JQ.deriveJSON defaultJSON ''DeviceGroup)
+
+$(JQ.deriveJSON defaultJSON ''DeviceGroupMember)
+
 instance ToJSON DeviceChatMsg where
   toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m)
   toEncoding m = J.pairs $ ("event" .= deviceChatMsgTag m) <> maybe mempty ("params" .=) (deviceChatMsgParams m)
@@ -162,6 +224,8 @@ instance FromJSON DeviceChatMsg where
       "copyEnd" -> DCMCopyEnd <$> o .: "params"
       "item" -> DCMItem <$> o .: "params"
       "change" -> DCMChange <$> o .: "params"
+      "group" -> DCMGroup <$> o .: "params"
+      "groupMember" -> DCMGroupMember <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -172,6 +236,8 @@ deviceChatMsgTag = \case
   DCMCopyEnd _ -> "copyEnd"
   DCMItem _ -> "item"
   DCMChange _ -> "change"
+  DCMGroup _ -> "group"
+  DCMGroupMember _ -> "groupMember"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
@@ -181,6 +247,8 @@ deviceChatMsgParams = \case
   DCMCopyEnd n -> Just $ toJSON n
   DCMItem i -> Just $ toJSON i
   DCMChange c -> Just $ toJSON c
+  DCMGroup g -> Just $ toJSON g
+  DCMGroupMember m -> Just $ toJSON m
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)

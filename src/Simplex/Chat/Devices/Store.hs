@@ -29,6 +29,7 @@ module Simplex.Chat.Devices.Store
     getPendingSends,
     deletePendingSend,
     setConnHeld,
+    groupHeldElsewhere,
     getDevice,
     getDevices,
     getDeviceUser,
@@ -241,6 +242,19 @@ getConnHeld _ _ = pure True
 #else
 getConnHeld db acId =
   maybe True (\(Only (BI held)) -> held) <$> maybeFirstRow id (DB.query db "SELECT held FROM device_leases WHERE agent_conn_id = ?" (Only acId))
+#endif
+
+-- | The group has a member connection that this device does not have.
+groupHeldElsewhere :: DB.Connection -> Int64 -> IO Bool
+#if defined(dbPostgres)
+groupHeldElsewhere _ _ = pure False
+#else
+groupHeldElsewhere db groupId =
+  fromOnly . head
+    <$> DB.query
+      db
+      "SELECT EXISTS (SELECT 1 FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN group_members m ON m.group_member_id = c.group_member_id WHERE m.group_id = ? AND l.held = 0)"
+      (Only groupId)
 #endif
 
 setConnHeld :: DB.Connection -> AgentConnId -> Bool -> IO ()

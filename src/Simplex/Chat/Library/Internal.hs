@@ -71,6 +71,7 @@ import Simplex.Chat.Store
 import Simplex.Chat.Store.ContactRequest
 import Simplex.Chat.Store.Direct
 import Simplex.Chat.Store.Files
+import Simplex.Chat.Devices.Store (groupHeldElsewhere)
 import Simplex.Chat.Store.Groups
 import Simplex.Chat.Store.Messages
 import Simplex.Chat.Store.Profiles
@@ -2810,6 +2811,9 @@ sendGroupMessages_ _user gInfo@(GIK g _) recipientMembers sign events =
 
 sendGroupSignedMessages_ :: MsgEncodingI e => GroupInfo -> [GroupMember] -> MsgFlags -> NonEmpty (Maybe MsgSigning, ChatMsgEvent e) -> CM (NonEmpty (Either ChatError SndMessage), GroupSndResult)
 sendGroupSignedMessages_ gInfo@GroupInfo {groupId} recipientMembers msgFlags signedEvents = do
+  -- a group that another device of the user gave to this one: this device has the records and not the connections
+  whenM (withStore' $ \db -> groupHeldElsewhere db groupId) $
+    throwCmdError "another device of yours has this group: this device shows it and cannot send to it yet"
   sndMsgs_ <- lift $ createSndMessages idsEvts
   recipientMembers' <- liftIO $ shuffleMembers recipientMembers
   let (toSend, toPending, forwarded, _, dups) =

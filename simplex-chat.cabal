@@ -50,6 +50,7 @@ library
       Simplex.Chat.ChainAddress
       Simplex.Chat.Controller
       Simplex.Chat.Devices
+      Simplex.Chat.Devices.Groups
       Simplex.Chat.Devices.Store
       Simplex.Chat.Devices.Types
       Simplex.Chat.Delivery
