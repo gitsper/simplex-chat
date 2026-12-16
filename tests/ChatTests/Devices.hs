@@ -146,6 +146,8 @@ testPairDevices =
     reacted2 `shouldSatisfy` any (isInfixOf "#team: this device has the group now")
     reacted2 `shouldSatisfy` any (isInfixOf "added 👍")
     d1 <##~ "#team: another device of yours has the group now"
+    -- the reaction of the user is on the first device too
+    d1 <##~ "added 👍"
     cath <# "#team alice> > alice back"
     cath <## "    + 👍"
     -- the first device takes it back to make the next group
@@ -155,6 +157,30 @@ testPairDevices =
     cath <# "#team alice> again"
     d2 <##~ "#team: another device of yours has the group now"
     d2 <#~ "#team again"
+    -- an edit, a reaction of a member and a deletion in the group are on the second device too
+    d1 `send` "! #team again (edited)"
+    d1 <##~ "! #team again (edited)"
+    d1 <#~ "#team [edited] again (edited)"
+    cath <# "#team alice> [edited] again (edited)"
+    d2 <#~ "#team [edited] again (edited)"
+    cath ##> "+1 #team again"
+    cath <## "added 👍"
+    reaction1 <- (\l1 l2 -> [l1, l2]) <$> skipSubscribed d1 <*> skipSubscribed d1
+    reaction1 `shouldSatisfy` any (isInfixOf "+ 👍")
+    reaction2 <- (\l1 l2 -> [l1, l2]) <$> skipSubscribed d2 <*> skipSubscribed d2
+    reaction2 `shouldSatisfy` any (isInfixOf "+ 👍")
+    cath #> "#team mine"
+    d1 <#~ "#team cath> mine"
+    d2 <#~ "#team cath> mine"
+    cath ##> "! #team mine (edited)"
+    cath <# "#team [edited] mine (edited)"
+    d1 <#~ "#team cath> [edited] mine (edited)"
+    d2 <#~ "#team cath> [edited] mine (edited)"
+    d1 `send` "\\ #team again"
+    d1 <##~ "\\ #team again"
+    d1 <##~ "message marked deleted"
+    cath <# "#team alice> [marked deleted] again (edited)"
+    d2 <##~ "message marked deleted"
     -- a group that the user makes later is given to the second device too
     -- the line of the subscription of the group that came back can be late: the helper below does not expect it
     drainSubscribed d1

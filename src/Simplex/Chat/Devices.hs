@@ -43,6 +43,10 @@ module Simplex.Chat.Devices
     mirrorGroupRcvItem,
     mirrorNotes,
     mirrorReceipts,
+    mirrorGroupItemUpdate,
+    mirrorGroupItemDeleted,
+    mirrorGroupReaction,
+    mirrorGroupReceipts,
     syncDeviceTags,
     mirrorContactRead,
     mirrorGroupRead,
@@ -85,7 +89,7 @@ import Simplex.Chat.Controller
 import Simplex.Chat.Devices.Groups
 import Simplex.Chat.Devices.Store
 import Simplex.Chat.Devices.Types
-import Simplex.Chat.Library.Internal (NewSndChatItemData (..), deleteAgentConnectionAsync, deleteAgentConnectionAsync', dummyFileDescr, getRcvFilePath, receiveFileEvt', parseFileDescription, setFileToEncrypt, splitFileDescr, createChatItem, startProximateTimedItemThread, deleteDirectCIs, markDirectCIsDeleted, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
+import Simplex.Chat.Library.Internal (NewSndChatItemData (..), deleteGroupCIs, markGroupCIsDeleted, deleteAgentConnectionAsync, deleteAgentConnectionAsync', dummyFileDescr, getRcvFilePath, receiveFileEvt', parseFileDescription, setFileToEncrypt, splitFileDescr, createChatItem, startProximateTimedItemThread, deleteDirectCIs, markDirectCIsDeleted, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
 import Simplex.Chat.Messages
 import Simplex.Chat.Messages.CIContent
 import Simplex.Chat.Protocol (ChatMsgEvent (..), ConnectionEntity (..), MsgContent (..), MsgPriority (..), MsgReaction, mcSimple, msgContentText)
@@ -97,7 +101,7 @@ import Control.Monad.Except (ExceptT)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Simplex.Chat.Store.Messages (setDirectChatItemsDeleteAt, setGroupChatItemsDeleteAt, updateDirectChatItemsReadList, updateGroupChatItemsReadList, getChatItemByFileId, getDirectCIReactions, getDirectChat, getDirectChatItem, getDirectChatItemBySharedMsgId, updateDirectChatItem', updateDirectChatItemStatus)
 import Simplex.Chat.Store.NoteFolders (createNoteFolder, getNoteFolder, getUserNoteFolderId)
-import Simplex.Chat.Store.Messages (getLocalChat, getGroupChatItem, getGroupChatItemBySharedMsgId, updateGroupChatItemStatus)
+import Simplex.Chat.Store.Messages (getGroupCIReactions, getGroupMemberCIBySharedMsgId, updateGroupChatItem, getLocalChat, getGroupChatItem, getGroupChatItemBySharedMsgId, updateGroupChatItemStatus)
 import Simplex.Chat.Store.Files (createRcvGroupFileTransfer, updateCIFileStatus, updateRcvFileAgentId, updateRcvFileStatus, appendRcvFD, createRcvFileTransfer, getRcvFileDescrByRcvFileId, getRcvFileTransfer)
 import Simplex.Chat.Store.Profiles (getUser, updateUserProfile)
 import Simplex.Chat.Types
@@ -738,6 +742,84 @@ receiveDeviceFile user@User {userId} DeviceFile {fileConnId, fileGroup, fileMemb
       CIRcvMsgContent MCVoice {} -> True
       _ -> False
 
+mirrorGroupChange :: User -> GroupInfo -> Maybe MemberId -> MemberId -> SharedMsgId -> (DeviceGroupChange -> DeviceGroupChange) -> CM ()
+mirrorGroupChange user gInfo gcItemMemberId gcByMemberId gcMsgId change =
+  unless (incognitoMembership gInfo) $ (`catchAllErrors` eToView) $ do
+    devices <- withStore' (`getActiveUserDevices` user)
+    unless (null devices) $ do
+      gcTime <- liftIO getCurrentTime
+      let ch = change DeviceGroupChange {gcGroup = groupDeviceKey gInfo, gcMsgId, gcItemMemberId, gcByMemberId, gcContent = Nothing, gcDelete = Nothing, gcModerated = False, gcReaction = Nothing, gcReactionAdd = False, gcTime, gcRcvd = Nothing, gcRcvdAll = False}
+      forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId (DCMGroupChange ch) `catchAllErrors` eToView
+
+-- | The member (or the user) edited the own message of the group.
+mirrorGroupItemUpdate :: User -> GroupInfo -> MemberId -> SharedMsgId -> MsgContent -> CM ()
+mirrorGroupItemUpdate user gInfo memberId msgId mc = mirrorGroupChange user gInfo (Just memberId) memberId msgId $ \ch -> ch {gcContent = Just mc}
+
+-- | After a deletion of the message of the member in the group by another member, by a moderator or by the user:
+-- gives what this device did with the message (it is not here any more, or it is marked as deleted).
+mirrorGroupItemDeleted :: User -> GroupInfo -> MemberId -> SharedMsgId -> MemberId -> CM ()
+mirrorGroupItemDeleted user gInfo itemMemberId msgId byMemberId =
+  withStore' (\db -> runExceptT $ getGroupMemberCIBySharedMsgId db user gInfo itemMemberId msgId) >>= \case
+    Left _ -> deleted True False
+    Right (CChatItem _ ChatItem {meta = CIMeta {itemDeleted = Just d}}) -> deleted False $ case d of CIModerated {} -> True; _ -> False
+    Right _ -> pure ()
+  where
+    deleted full moderated = mirrorGroupChange user gInfo (Just itemMemberId) byMemberId msgId $ \ch -> ch {gcDelete = Just full, gcModerated = moderated}
+
+mirrorGroupReaction :: User -> GroupInfo -> MemberId -> Maybe MemberId -> SharedMsgId -> MsgReaction -> Bool -> CM ()
+mirrorGroupReaction user gInfo byMemberId itemMemberId msgId reaction add =
+  mirrorGroupChange user gInfo itemMemberId byMemberId msgId $ \ch -> ch {gcReaction = Just reaction, gcReactionAdd = add}
+
+-- | The receipts of the members for the messages that the user sent to the group, as this device counts them.
+mirrorGroupReceipts :: User -> GroupInfo -> [AChatItem] -> CM ()
+mirrorGroupReceipts user gInfo@GroupInfo {membership = GroupMember {memberId}} acis =
+  forM_ acis $ \case
+    AChatItem SCTGroup SMDSnd (GroupChat _ Nothing) ChatItem {meta = CIMeta {itemSharedMsgId = Just msgId, itemStatus = CISSndRcvd st progress}} ->
+      mirrorGroupChange user gInfo (Just memberId) memberId msgId $ \ch -> ch {gcRcvd = Just (st == MROk), gcRcvdAll = progress == SSPComplete}
+    _ -> pure ()
+
+-- A change of a message of a group that another device of the user gives. A message that this device does not have is skipped.
+receiveDeviceGroupChange :: User -> DeviceGroupChange -> CM ()
+receiveDeviceGroupChange user DeviceGroupChange {gcGroup, gcMsgId, gcItemMemberId, gcByMemberId, gcContent, gcDelete, gcModerated, gcReaction, gcReactionAdd, gcTime, gcRcvd, gcRcvdAll} = do
+  cxt <- asks storeCxt
+  withStore' (\db -> localGroupId db user gcGroup) >>= mapM_ (\groupId -> do
+    gInfo@GroupInfo {membership} <- withStore $ \db -> getGroupInfo db cxt user groupId
+    let byUser = sameMemberId gcByMemberId membership
+        cInfo = GroupChat gInfo Nothing
+    byMember <- if byUser then pure membership else withStore $ \db -> getGroupMemberByMemberId db cxt user gInfo gcByMemberId
+    cci_ <- withStore' $ \db -> runExceptT $ case gcItemMemberId of
+      Just mId -> getGroupMemberCIBySharedMsgId db user gInfo mId gcMsgId
+      Nothing -> getGroupChatItemBySharedMsgId db user gInfo Nothing gcMsgId
+    forM_ cci_ $ \cci@(CChatItem md ci) -> do
+      forM_ gcRcvd $ \ok -> case (md, ci) of
+        (SMDSnd, ChatItem {meta = CIMeta {itemStatus = CISSndRcvd _ SSPComplete}}) -> pure ()
+        (SMDSnd, _) -> do
+          ci' <- withStore $ \db -> updateGroupChatItemStatus db user gInfo (chatItemId' ci) (CISSndRcvd (if ok then MROk else MRBadMsgHash) (if gcRcvdAll then SSPComplete else SSPPartial))
+          toView $ CEvtChatItemsStatusesUpdated user [AChatItem SCTGroup SMDSnd cInfo ci']
+        _ -> pure ()
+      -- only the member that sent the message edits it
+      forM_ gcContent $ \mc -> when (gcItemMemberId == Just gcByMemberId) $ case (md, ci) of
+        (SMDSnd, ChatItem {content = CISndMsgContent _}) -> do
+          ci' <- withStore' $ \db -> updateGroupChatItem db user groupId ci (CISndMsgContent mc) True False Nothing
+          toView $ CEvtChatItemUpdated user (AChatItemUpdate SCTGroup SMDSnd cInfo ci' ci)
+        (SMDRcv, ChatItem {content = CIRcvMsgContent _}) -> do
+          ci' <- withStore' $ \db -> updateGroupChatItem db user groupId ci (CIRcvMsgContent mc) True False Nothing
+          toView $ CEvtChatItemUpdated user (AChatItemUpdate SCTGroup SMDRcv cInfo ci' ci)
+        _ -> pure ()
+      forM_ gcDelete $ \full -> do
+        let moderator = if gcModerated then Just byMember else Nothing
+        deletions <- if full then deleteGroupCIs user gInfo Nothing [cci] moderator gcTime else markGroupCIsDeleted user gInfo Nothing [cci] moderator gcTime
+        toView $ CEvtChatItemsDeleted user deletions byUser False
+      forM_ gcReaction $ \reaction -> do
+        reactions <- withStore' $ \db -> do
+          setDeviceGroupReaction db groupId (groupMemberId' byMember) gcItemMemberId gcMsgId byUser reaction gcReactionAdd gcTime
+          getGroupCIReactions db gInfo gcItemMemberId gcMsgId
+        let cci' = CChatItem md ci {reactions}
+            r
+              | byUser = ACIReaction SCTGroup SMDSnd cInfo $ CIReaction CIGroupSnd cci' gcTime reaction
+              | otherwise = ACIReaction SCTGroup SMDRcv cInfo $ CIReaction (CIGroupRcv byMember) cci' gcTime reaction
+        toView $ CEvtChatItemReaction user gcReactionAdd r)
+
 -- | Gives the lists of chats of the profile to the other devices of the user, when the user changed them.
 syncDeviceTags :: User -> CM ()
 syncDeviceTags user = (`catchAllErrors` eToView) $ do
@@ -1029,6 +1111,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
       Right (DCMNote n) -> whenActive $ receiveDeviceNote user n
       Right (DCMFile f) -> whenActive $ receiveDeviceFile user f
       Right (DCMRead r) -> whenActive $ receiveDeviceRead user r
+      Right (DCMGroupChange c) -> whenActive $ receiveDeviceGroupChange user c
       Right (DCMTags ts) -> whenActive $ do
         tags <- withStore' $ \db -> importDeviceTags db user ts >> getUserChatTags db user
         toView $ CEvtDeviceTags user tags

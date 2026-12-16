@@ -908,6 +908,7 @@ processChatCommand cxt nm = \case
                             _ -> throwChatError CEInvalidChatItemUpdate
                         Nothing -> pure ci'
                       startUpdatedTimedItemThread user (ChatRef CTGroup groupId scope) ci ci''
+                      when (changed && isNothing scope && not showGroupAsSender) $ mirrorGroupItemUpdate user gInfo (memberId' membership) itemSharedMId mc
                       pure $ CRChatItemUpdated user (AChatItem SCTGroup SMDSnd cInfo ci'')
                     else pure $ CRChatItemNotChanged user (AChatItem SCTGroup SMDSnd (GroupChat gInfo chatScopeInfo) ci)
                 _ -> throwChatError CEInvalidChatItemUpdate
@@ -966,7 +967,11 @@ processChatCommand cxt nm = \case
           assertUserGroupRole gInfo GRObserver -- can still delete messages sent earlier
           let signedEvents = L.nonEmpty $ mapMaybe (delEventSigned g chatScopeInfo False) items
           mapM_ (sendGroupSignedMessages user g Nothing False recipients) signedEvents
-          delGroupChatItems user gInfo chatScopeInfo items False
+          deletions <- delGroupChatItems user gInfo chatScopeInfo items False
+          -- the other devices of the user delete the messages as this device did
+          let userMemberId = memberId' (membership gInfo)
+          when (isNothing scope) $ forM_ (itemsMsgIds items) $ \msgId -> mirrorGroupItemDeleted user gInfo userMemberId msgId userMemberId
+          pure deletions
         CIDMHistory -> do
           unless (publicGroupEditor gInfo (membership gInfo)) $ throwChatError CEInvalidChatItemDelete
           recipients <- getGroupRecipients cxt user gInfo chatScopeInfo groupKnockingVersion
@@ -1075,6 +1080,7 @@ processChatCommand cxt nm = \case
             reactions <- withFastStore' $ \db -> do
               setGroupReaction db g membership itemMemberId itemSharedMId True reaction add msgId createdAt
               liftIO $ getGroupCIReactions db g itemMemberId itemSharedMId
+            when (isNothing scope) $ mirrorGroupReaction user g (memberId' membership) itemMemberId itemSharedMId reaction add
             let ci' = CChatItem md ci {reactions}
                 r = ACIReaction SCTGroup SMDSnd (GroupChat g chatScopeInfo) $ CIReaction CIGroupSnd ci' createdAt reaction
             pure $ CRChatItemReaction user add r

@@ -25,6 +25,7 @@ module Simplex.Chat.Devices.Store
     getConnHeld,
     createPendingSend,
     addDeviceReaction,
+    setDeviceGroupReaction,
     removeDeviceReaction,
     getPendingSends,
     deletePendingSend,
@@ -65,11 +66,11 @@ import Data.Text (Text)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Simplex.Chat.Devices.Types
 import Simplex.Chat.Store.Profiles (getUser)
-import Control.Monad (forM_, join)
+import Control.Monad (forM_, join, when)
 import Simplex.Chat.Store.Direct (createDirectContact, getContact, updateContactUserPreferences)
 import Simplex.Chat.Store.Shared (StoreError (..), createConnection_, insertedRowId)
 import Simplex.Chat.Protocol (MsgReaction)
-import Simplex.Chat.Types (AgentConnId (..), ConnStatus (..), ConnType (..), Connection (..), Contact (..), SharedMsgId, StoreCxt, User (..))
+import Simplex.Chat.Types (MemberId, AgentConnId (..), ConnStatus (..), ConnType (..), Connection (..), Contact (..), SharedMsgId, StoreCxt, User (..))
 import Simplex.Messaging.Protocol (SubscriptionMode (..))
 import Simplex.Messaging.Agent.Protocol (UserId)
 import Simplex.Messaging.Agent.Store.AgentStore (firstRow, maybeFirstRow)
@@ -349,6 +350,13 @@ addDeviceReaction :: DB.Connection -> Int64 -> SharedMsgId -> Bool -> MsgReactio
 addDeviceReaction db contactId sharedMsgId sent reaction ts = do
   DB.execute db "DELETE FROM chat_item_reactions WHERE contact_id = ? AND shared_msg_id = ? AND reaction_sent = ? AND reaction = ?" (contactId, sharedMsgId, BI sent, reaction)
   DB.execute db "INSERT INTO chat_item_reactions (contact_id, shared_msg_id, reaction_sent, reaction, reaction_ts) VALUES (?,?,?,?,?)" (contactId, sharedMsgId, BI sent, reaction, ts)
+
+-- | The reaction of the user (sent) or of a member to a message of a group, without the message that made it.
+setDeviceGroupReaction :: DB.Connection -> Int64 -> Int64 -> Maybe MemberId -> SharedMsgId -> Bool -> MsgReaction -> Bool -> UTCTime -> IO ()
+setDeviceGroupReaction db groupId groupMemberId itemMemberId sharedMsgId sent reaction add ts = do
+  DB.execute db "DELETE FROM chat_item_reactions WHERE group_id = ? AND group_member_id = ? AND shared_msg_id = ? AND item_member_id IS NOT DISTINCT FROM ? AND reaction_sent = ? AND reaction = ?" (groupId, groupMemberId, sharedMsgId, itemMemberId, BI sent, reaction)
+  when add $
+    DB.execute db "INSERT INTO chat_item_reactions (group_id, group_member_id, item_member_id, shared_msg_id, reaction_sent, reaction, reaction_ts) VALUES (?,?,?,?,?,?,?)" (groupId, groupMemberId, itemMemberId, sharedMsgId, BI sent, reaction, ts)
 
 removeDeviceReaction :: DB.Connection -> Int64 -> SharedMsgId -> Bool -> MsgReaction -> IO ()
 removeDeviceReaction db contactId sharedMsgId sent reaction =
