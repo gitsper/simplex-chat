@@ -27,6 +27,7 @@ module Simplex.Chat.Devices
     contactLeaseChanged,
     contactSubscriptionEnded,
     connStillHeld,
+    forgetUserDevices,
     mirrorSndItems,
     mirrorRcvItem,
     mirrorItemUpdate,
@@ -459,7 +460,7 @@ contactLeaseChanged user ct@Contact {activeConn} held = do
 -- that this device gave the conversation to, there is nothing to tell the user.
 contactSubscriptionEnded :: User -> Contact -> CM ()
 contactSubscriptionEnded user ct@Contact {activeConn} =
-  whenM (maybe (pure True) (\Connection {agentConnId} -> connStillHeld agentConnId) activeConn) $
+  whenM (maybe (pure True) (\Connection {agentConnId} -> connStillHeld user agentConnId) activeConn) $
     toView $ CEvtContactAnotherClient user ct
 
 -- | This device has the connection, also a moment after the end of its subscription: the event of the agent that
@@ -467,10 +468,11 @@ contactSubscriptionEnded user ct@Contact {activeConn} =
 -- The end of the subscription that this device had before it gave the connection can also come when it takes
 -- the connection again: an end in the 10 seconds after the connection moved is not reported.
 -- TODO check in the agent that this is the end of the old subscription, and do not send the event for it.
-connStillHeld :: AgentConnId -> CM Bool
-connStillHeld acId =
+connStillHeld :: User -> AgentConnId -> CM Bool
+connStillHeld user acId =
   ifM (not <$> held) (pure False) $
-    ifM (null <$> withStore' getDevices) (pure True) $ do
+    -- a profile without devices is not delayed by the devices of another profile
+    ifM (if devicesSupported then null <$> withStore' (`getDevices` user) else pure True) (pure True) $ do
       liftIO $ threadDelay 1500000
       ts <- liftIO getCurrentTime
       moved <- M.lookup acId <$> liftIO (readTVarIO deviceLeaseTimes)
@@ -570,7 +572,11 @@ receiveDeviceItem user DeviceItem {itemConnId, itemSent, itemMsgId, itemContent,
 listDevices :: User -> CM ChatResponse
 listDevices user = do
   checkDevicesSupported
-  CRDevices user <$> withStore' getDevices
+  CRDevices user <$> withStore' (`getDevices` user)
+
+-- | The device records of a profile that is deleted.
+forgetUserDevices :: User -> CM ()
+forgetUserDevices user = when devicesSupported $ withStore' (`deleteUserDevices` user)
 
 deviceCode :: ConnId -> CM Text
 deviceCode acId = verificationCode . codeAD <$> withAgent (`getConnectionVerifyCodes` acId)

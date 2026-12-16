@@ -4634,6 +4634,8 @@ processChatCommand cxt nm = \case
         `catchAllErrors` \case
           e@(ChatErrorAgent NO_USER _ _) -> eToView e
           e -> throwError e
+      -- the device records of the profile (before its connections are deleted with it)
+      forgetUserDevices user `catchAllErrors` eToView
       withFastStore' (`deleteUserRecord` user)
       when (activeUser user) $ chatWriteVar currentUser Nothing
       ok_

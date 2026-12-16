@@ -472,7 +472,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
       RcvDirectMsgConnection _ (Just ct) -> contactSubscriptionEnded user ct
       -- the connection of a member that this device gave to another device of the user
       RcvGroupMsgConnection Connection {agentConnId = acId} _ _ ->
-        whenM (connStillHeld acId) $ toView $ CEvtSubscriptionEnd user entity
+        whenM (connStillHeld user acId) $ toView $ CEvtSubscriptionEnd user entity
       _ -> toView $ CEvtSubscriptionEnd user entity
     MSGNTF msgId msgTs_ -> toView $ CEvtNtfMessage user entity $ ntfMsgAckInfo msgId msgTs_
     _ -> case entity of

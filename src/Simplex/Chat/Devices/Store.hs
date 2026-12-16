@@ -36,6 +36,7 @@ module Simplex.Chat.Devices.Store
     getGroupConnsNotHeld,
     getDevice,
     getDevices,
+    deleteUserDevices,
     getDeviceUser,
     getUserDevice,
     updateDeviceStatus,
@@ -177,10 +178,18 @@ getDevice db User {userId} dId =
   ExceptT . firstRow toDevice (SEInternalError $ "device " <> show dId <> " not found") $
     DB.query db (deviceQuery <> " WHERE user_id = ? AND device_id = ?") (userId, dId)
 
--- | The devices of all profiles: the commands name a device by its ID, whichever profile is active.
--- TODO the devices of the hidden profiles should not be listed
-getDevices :: DB.Connection -> IO [Device]
-getDevices db = map toDevice <$> DB.query_ db (deviceQuery <> " ORDER BY device_id")
+-- | The devices of this profile. The devices are per profile: a profile does not show or use the devices
+-- of another profile of the app.
+getDevices :: DB.Connection -> User -> IO [Device]
+getDevices db User {userId} = map toDevice <$> DB.query db (deviceQuery <> " WHERE user_id = ? ORDER BY device_id") (Only userId)
+
+-- | Removes the device records of a profile that is deleted (the tables have no foreign keys to users).
+deleteUserDevices :: DB.Connection -> User -> IO ()
+deleteUserDevices db User {userId} = do
+  DB.execute db "DELETE FROM device_leases WHERE agent_conn_id IN (SELECT agent_conn_id FROM connections WHERE user_id = ?)" (Only userId)
+  DB.execute db "DELETE FROM device_pending_sends WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_profiles WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM devices WHERE user_id = ?" (Only userId)
 
 -- | The device and the profile that it belongs to.
 getDeviceUser :: DB.Connection -> Int64 -> ExceptT StoreError IO (User, Device)

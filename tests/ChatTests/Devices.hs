@@ -82,12 +82,15 @@ testPairDevices =
     d1 ##> "/devices"
     devices1 <- getTermLine d1
     devices1 `shouldContain` ": active"
+    -- the devices are per profile: the own profile of the second device has none
     d2 ##> "/devices"
-    devices2 <- getTermLine d2
-    devices2 `shouldContain` ": active"
+    d2 <##~ "no other devices"
     -- the second device has the profile of alice with her contact, next to its own profile
     d2 ##> "/user alice"
     showActiveUser d2 "alice (Alice)"
+    d2 ##> "/devices"
+    devices2 <- getTermLine d2
+    devices2 `shouldContain` ": active"
     d2 ##> "/contacts"
     contacts2 <- getTermLine d2
     contacts2 `shouldContain` "cath (Catherine)"
