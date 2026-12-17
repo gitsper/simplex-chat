@@ -37,6 +37,12 @@ module Simplex.Chat.Devices.Store
     getDeviceActions,
     deleteDeviceAction,
     getItemSharedMsgIds,
+    getActionTime,
+    setActionTime,
+    getNoteRefs,
+    getNoteIds,
+    getChatItemIdsUpTo,
+    chatHasItemsAfter,
     getItemIdsBySharedMsgIds,
     getContactIdByConn,
     setContactConnVerified,
@@ -129,6 +135,10 @@ deviceMigrations_ =
     -- the main device of the profile: NULL is this device, a device_id is a device of this profile, -1 is a
     -- device that this device is not connected to. The name is after all the names above (see deviceMigrations).
     Migration {name = "d20261218_device_main", up = "ALTER TABLE device_profiles ADD COLUMN main_device_id INTEGER;", down = Just "ALTER TABLE device_profiles DROP COLUMN main_device_id;"},
+    -- When the user last did an action of a kind with a conversation (or with the profile, the key is empty),
+    -- on any device: of two actions of one kind the later one stays, on all devices. For "clear" it is the time
+    -- up to which the messages of the conversation are removed.
+    Migration {name = "d20261219_device_action_times", up = "CREATE TABLE device_action_times(user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE, chat_key TEXT NOT NULL, kind TEXT NOT NULL, action_ts TEXT NOT NULL, PRIMARY KEY (user_id, chat_key, kind));", down = Just "DROP TABLE device_action_times;"},
     Migration {name = "d20261217_device_pending_composed", up = "ALTER TABLE device_pending_sends ADD COLUMN composed_msg TEXT;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN composed_msg;"}
   ]
 
@@ -414,6 +424,39 @@ getDeviceActions db User {userId} = DB.query db "SELECT device_action_id, action
 
 deleteDeviceAction :: DB.Connection -> Int64 -> IO ()
 deleteDeviceAction db actionId = DB.execute db "DELETE FROM device_actions WHERE device_action_id = ?" (Only actionId)
+
+getActionTime :: DB.Connection -> User -> Text -> Text -> IO (Maybe UTCTime)
+getActionTime db User {userId} chatKey kind =
+  maybeFirstRow fromOnly $ DB.query db "SELECT action_ts FROM device_action_times WHERE user_id = ? AND chat_key = ? AND kind = ?" (userId, chatKey, kind)
+
+-- | Records the time unless a later one is recorded.
+setActionTime :: DB.Connection -> User -> Text -> Text -> UTCTime -> IO ()
+setActionTime db user@User {userId} chatKey kind ts =
+  getActionTime db user chatKey kind >>= \case
+    Just ts' | ts' >= ts -> pure ()
+    _ -> DB.execute db "INSERT INTO device_action_times (user_id, chat_key, kind, action_ts) VALUES (?,?,?,?) ON CONFLICT (user_id, chat_key, kind) DO UPDATE SET action_ts = EXCLUDED.action_ts" (userId, chatKey, kind, ts)
+
+-- | The time and the text of private notes: the devices know a note by them.
+getNoteRefs :: DB.Connection -> User -> [Int64] -> IO [(UTCTime, Text)]
+getNoteRefs db User {userId} itemIds =
+  concat <$> mapM (\itemId -> DB.query db "SELECT item_ts, item_text FROM chat_items WHERE user_id = ? AND chat_item_id = ? AND note_folder_id IS NOT NULL" (userId, itemId)) itemIds
+
+getNoteIds :: DB.Connection -> User -> [(UTCTime, Text)] -> IO [Int64]
+getNoteIds db User {userId} refs =
+  fmap concat . forM refs $ \(ts, text) -> map fromOnly <$> DB.query db "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND note_folder_id IS NOT NULL AND item_ts = ? AND item_text = ?" (userId, ts, text)
+
+-- | The items of the conversation of the contact (Left) or of the group (Right) up to the time.
+getChatItemIdsUpTo :: DB.Connection -> User -> Either Int64 Int64 -> UTCTime -> IO [Int64]
+getChatItemIdsUpTo db User {userId} chat ts =
+  map fromOnly <$> case chat of
+    Left contactId -> DB.query db "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_ts <= ?" (userId, contactId, ts)
+    Right groupId -> DB.query db "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND group_id = ? AND item_ts <= ?" (userId, groupId, ts)
+
+chatHasItemsAfter :: DB.Connection -> User -> Either Int64 Int64 -> UTCTime -> IO Bool
+chatHasItemsAfter db User {userId} chat ts =
+  fromOnly . head <$> case chat of
+    Left contactId -> DB.query db "SELECT EXISTS (SELECT 1 FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_ts > ?)" (userId, contactId, ts)
+    Right groupId -> DB.query db "SELECT EXISTS (SELECT 1 FROM chat_items WHERE user_id = ? AND group_id = ? AND item_ts > ?)" (userId, groupId, ts)
 
 -- | The ids that the messages have on all devices (a record of the conversation that is not a message has none).
 getItemSharedMsgIds :: DB.Connection -> User -> [Int64] -> IO [SharedMsgId]

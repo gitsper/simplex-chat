@@ -692,14 +692,48 @@ testMainDevice =
     d1 `send` "/device main 1"
     expect d1 "device 1 is the main device of the profile"
     mainOf d2 `shouldEventuallyReturn` [Only Nothing]
-    d1 `send` "/device give"
-    expect d1 "1 connection(s) given to the main device"
     held d2 `shouldEventuallyReturn` [Only 1]
-    -- and takes the role back on the second device ("this device")
+    held d1 `shouldReturn` [Only 0]
+    mapM_ drain [d1, d2, cath]
+    d1 `send` "/device give"
+    expect d1 "0 connection(s) given to the main device"
+    -- and takes the role back on the second device ("this device"): the second device gives the conversations
     mapM_ drain [d1, d2, cath]
     d1 `send` "/device main 0"
     expect d1 "this device is the main device of the profile"
     mainOf d2 `shouldEventuallyReturn` [Only (Just 1)]
+    held d1 `shouldEventuallyReturn` [Only 1]
+    mapM_ drain [d1, d2, cath]
+    -- a private note, its edit and its deletion are on the other device too
+    createCCNoteFolder d1
+    d1 `send` "/* a note"
+    notes d2 "a note" `shouldEventuallyReturn` [Only 1]
+    [Only noteId] <- withCCTransaction d1 (\db -> DB.query_ db "SELECT chat_item_id FROM chat_items WHERE item_text = 'a note' AND note_folder_id IS NOT NULL") :: IO [Only Int]
+    d1 `send` ("/_update item *1 " <> show noteId <> " text a better note")
+    notes d2 "a better note" `shouldEventuallyReturn` [Only 1]
+    notes d2 "a note" `shouldReturn` [Only 0]
+    d1 `send` ("/_delete item *1 " <> show noteId <> " internal")
+    notes d2 "a better note" `shouldEventuallyReturn` [Only 0]
+    mapM_ drain [d1, d2, cath]
+    -- The second device takes the conversation, and the user deletes the profile there with its queues at the
+    -- routers: the conversation goes to the first device before that, and it works there.
+    d2 `send` "@cath before leaving"
+    held d2 `shouldEventuallyReturn` [Only 1]
+    received cath "before leaving"
+    threadDelay 1000000
+    mapM_ drain [d1, d2, cath]
+    d2 `send` "/user bob"
+    d2 `send` "/_delete user 2 del_smp=on"
+    expect d2 "ok"
+    held d1 `shouldEventuallyReturn` [Only 1]
+    withCCTransaction d1 (\db -> DB.query_ db "SELECT COUNT(1) FROM devices") `shouldEventuallyReturn` [Only (0 :: Int)]
+    threadDelay 2000000
+    mapM_ drain [d1, d2, cath]
+    d1 `send` "@cath after the other device left"
+    received cath "after the other device left"
+    cath `send` "@alice still here"
+    received d1 "still here"
+    threadDelay 1000000
     mapM_ drain [d1, d2, cath]
     where
       drain :: TestCC -> IO ()
@@ -712,6 +746,8 @@ testMainDevice =
       expect cc line = getTermLine cc >>= \l -> if l == line then pure () else expect cc line
       held :: TestCC -> IO [Only Int]
       held cc = withCCTransaction cc (\db -> DB.query_ db "SELECT COALESCE((SELECT l.held FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath'), 1)")
+      notes :: TestCC -> String -> IO [Only Int]
+      notes cc text = withCCTransaction cc (\db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE note_folder_id IS NOT NULL AND item_text = ?" (Only text))
       mainOf :: TestCC -> IO [Only (Maybe Int)]
       mainOf cc = withCCTransaction cc (\db -> DB.query_ db "SELECT p.main_device_id FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'")
       received cc text =

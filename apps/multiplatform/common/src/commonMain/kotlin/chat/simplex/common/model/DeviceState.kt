@@ -44,6 +44,12 @@ object DeviceState {
       }
       return null to null
     }
+    // the sentence of the core for an error of a command, without the names of its types
+    if (r is API.Error) {
+      val e = r.err
+      val t = (e as? ChatError.ChatErrorChat)?.errorType
+      return null to ((t as? ChatErrorType.CommandError)?.message ?: e.string)
+    }
     return null to r.details
   }
 
@@ -72,6 +78,15 @@ object DeviceState {
     mainDeviceId.value = null
     elsewhere.value = emptySet()
     waiting.value = emptySet()
+  }
+
+  // A profile that other devices have was not deleted: what happened and what to do, or null for another error.
+  fun profileNotDeletedText(err: String): String? = when {
+    "could not give to your other device" in err ->
+      "This device still has chats of this profile that it could not hand over to your other device.\n\nOpen SimpleX on the other device, keep both devices online and try again. If the other device is lost, remove it first in Your devices."
+    "not sent to it yet" in err ->
+      "The chats were handed over, but this device is offline and they have not reached your other device yet.\n\nTry again when this device is online."
+    else -> null
   }
 
   fun onEvent(r: CR) {

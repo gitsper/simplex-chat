@@ -326,7 +326,10 @@ data DeviceAction = DeviceAction
   { actConnId :: Maybe AgentConnId,
     actGroup :: Maybe Text,
     actKind :: Text,
-    actParams :: J.Value
+    actParams :: J.Value,
+    -- | when the user did it (the clock of the device where they did): of two actions of one kind with a
+    -- conversation the later one stays on all devices. A device with an earlier version sends none.
+    actTime :: Maybe UTCTime
   }
   deriving (Eq, Show)
 

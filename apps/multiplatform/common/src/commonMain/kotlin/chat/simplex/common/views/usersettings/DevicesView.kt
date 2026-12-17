@@ -89,8 +89,68 @@ private suspend fun loadDevices(userId: Long): DevicesInfo? {
   )
 }
 
+// What the user reads when a command did not work: what happened and what to do, in plain words.
+private fun humanError(err: String): String = when {
+  "did not give them" in err ->
+    "Your other device still has some chats of this profile and did not hand them over.\n\nOpen SimpleX on that device, keep both devices online and try again."
+  "could not give to your other device" in err ->
+    "This device still has chats that it could not hand over to your other device.\n\nOpen SimpleX on the other device, keep both devices online and try again. Nothing was deleted."
+  "not sent to it yet" in err ->
+    "The chats were handed over, but this device is offline and they have not reached your other device yet.\n\nNothing was deleted. Try again when this device is online."
+  "has to be a device of this profile that you confirmed" in err ->
+    "Only a device that you confirmed with the pictures can be the main device."
+  "devices are not supported" in err ->
+    "Other devices are not available with this database."
+  "differentActiveUser" in err || "different active user" in err ->
+    "Switch to this profile first, then try again."
+  "timeout" in err.lowercase() ->
+    "It took too long. Check that this device is online and try again."
+  else -> {
+    // the sentence of the core, as a sentence
+    val s = err.removePrefix("error ").trim()
+    if (s.isEmpty()) "Something went wrong. Try again." else s.replaceFirstChar { it.uppercase() } + if (s.endsWith(".")) "" else "."
+  }
+}
+
 private fun showError(err: String) {
-  AlertManager.shared.showAlertMsg(title = "It did not work", text = err)
+  AlertManager.shared.showAlertMsg(title = "That didn't work", text = humanError(err))
+}
+
+// What a longer action is doing now: shown on the screens of the devices while it runs.
+private val deviceProgress = mutableStateOf<String?>(null)
+
+private suspend fun <T> withProgress(text: String, action: suspend () -> T): T {
+  deviceProgress.value = text
+  try {
+    return action()
+  } finally {
+    deviceProgress.value = null
+  }
+}
+
+@Composable
+private fun ProgressSection() {
+  val text = deviceProgress.value
+  if (text != null) {
+    SectionView {
+      Row(Modifier.fillMaxWidth().padding(horizontal = DEFAULT_PADDING, vertical = DEFAULT_PADDING_HALF), verticalAlignment = Alignment.CenterVertically) {
+        CircularProgressIndicator(Modifier.size(18.dp), color = MaterialTheme.colors.secondary, strokeWidth = 2.dp)
+        Spacer(Modifier.width(DEFAULT_PADDING_HALF))
+        Text(text, fontSize = 14.sp, color = MaterialTheme.colors.secondary)
+      }
+    }
+  }
+}
+
+// After the main device changed: shows how many chats still have to move, until they moved or for 20 seconds.
+private suspend fun followMove(userId: Long, toThisDevice: Boolean, name: String) {
+  for (n in 1..20) {
+    val i = loadDevices(userId) ?: break
+    val left = if (toThisDevice) i.chatsElsewhere else (i.chatCount - i.chatsElsewhere).coerceAtLeast(0)
+    if (left == 0) break
+    deviceProgress.value = if (toThisDevice) "Waiting for your other devices to hand over their chats: $left left" else "Moving chats to $name: $left left"
+    delay(1000)
+  }
 }
 
 @Composable
@@ -112,6 +172,7 @@ fun DevicesView() {
 
   ColumnWithScrollBar {
     AppBarTitle("Your devices")
+    ProgressSection()
     if (userId == null) return@ColumnWithScrollBar
     val i = info.value
     val others = i.activeDevices
@@ -187,7 +248,7 @@ fun DevicesView() {
       if (others.isNotEmpty() && !i.thisIsMain) {
         SettingsActionItem(painterResource(MR.images.ic_restart_alt), "Give the chats back to ${i.mainName} now", click = {
           withBGApi {
-            val (res, err) = DeviceState.cmd("/_device give $userId")
+            val (res, err) = withProgress("Handing the chats over to ${i.mainName}…") { DeviceState.cmd("/_device give $userId") }
             if (err != null) showError(err) else {
               val n = res?.int("given") ?: 0
               showToast(if (n > 0) "The chats were given to ${i.mainName}." else "This device has no chats to give.")
@@ -286,6 +347,7 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
   val isMain = i.mainDeviceId == d.id
   ColumnWithScrollBar {
     AppBarTitle(d.title)
+    ProgressSection()
     SectionView {
       StateRow(painterResource(MR.images.ic_desktop), "State", if (d.active) "Connected" else if (d.needsCode) "Not confirmed" else "Connecting")
       if (d.active) StateRow(painterResource(MR.images.ic_star), "Main device", if (isMain) "Yes" else "No")
@@ -301,7 +363,11 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
               confirmText = "Make main",
               onConfirm = {
                 withBGApi {
-                  val (_, err) = DeviceState.cmd("/_device main $userId ${d.id}")
+                  val (_, err) = withProgress("Making ${d.title} the main device…") {
+                    val r = DeviceState.cmd("/_device main $userId ${d.id}")
+                    if (r.second == null) followMove(userId, toThisDevice = false, name = d.title)
+                    r
+                  }
                   if (err != null) showError(err)
                   onChange()
                   DeviceState.refresh()
@@ -318,7 +384,11 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
               confirmText = "Make main",
               onConfirm = {
                 withBGApi {
-                  val (_, err) = DeviceState.cmd("/_device main $userId 0")
+                  val (_, err) = withProgress("Making this device the main device…") {
+                    val r = DeviceState.cmd("/_device main $userId 0")
+                    if (r.second == null) followMove(userId, toThisDevice = true, name = "")
+                    r
+                  }
                   if (err != null) showError(err)
                   onChange()
                   DeviceState.refresh()
@@ -341,11 +411,33 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
           destructive = true,
           onConfirm = {
             withBGApi {
-              val (_, err) = DeviceState.cmd("/_device remove $userId ${d.id}")
-              if (err != null) showError(err) else showToast("${d.title} was removed.")
-              onChange()
-              DeviceState.refresh()
-              close()
+              val (_, err) = withProgress("Asking ${d.title} for its chats… This can take up to a minute.") { DeviceState.cmd("/_device remove $userId ${d.id}") }
+              if (err == null) {
+                showToast("${d.title} was removed.")
+                onChange()
+                DeviceState.refresh()
+                close()
+              } else if ("did not give them" in err) {
+                // the device is lost, or does not have the profile any more: the user can remove it without its chats
+                AlertManager.shared.showAlertDialog(
+                  title = "${d.title} did not answer",
+                  text = "${d.title} still has some chats of this profile and did not hand them over. If you can, open SimpleX on it and try again.\n\n" +
+                    "If that device is lost or no longer has this profile, you can remove it anyway. The chats that were on it will stop working on this device; your other chats are not changed.",
+                  confirmText = "Remove anyway",
+                  destructive = true,
+                  onConfirm = {
+                    withBGApi {
+                      val (_, err2) = withProgress("Removing ${d.title}…") { DeviceState.cmd("/_device forget $userId ${d.id}") }
+                      if (err2 != null) showError(err2) else showToast("${d.title} was removed.")
+                      onChange()
+                      DeviceState.refresh()
+                      close()
+                    }
+                  }
+                )
+              } else {
+                showError(err)
+              }
             }
           }
         )

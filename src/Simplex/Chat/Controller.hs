@@ -707,6 +707,8 @@ data ChatCommand
   | GiveDeviceChats
   | APIRemoveDevice {userId :: UserId, deviceId :: Int64}
   | RemoveDevice Int64
+  | APIForgetDevice {userId :: UserId, deviceId :: Int64}
+  | ForgetDevice Int64
   | APISetDeviceTakeWait Int
   | APITakeContact {contactId :: ContactId}
   | APISetDeviceMode {userId :: UserId, enable :: Bool}
@@ -804,6 +806,8 @@ allowRemoteCommand = \case
   GiveDeviceChats -> False
   APIRemoveDevice {} -> False
   RemoveDevice _ -> False
+  APIForgetDevice {} -> False
+  ForgetDevice _ -> False
   APITakeContact {} -> False
   APISetDeviceTakeWait _ -> False
   APISetDeviceMode {} -> False

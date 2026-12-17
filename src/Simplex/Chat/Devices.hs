@@ -3,6 +3,7 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms #-}
@@ -30,6 +31,8 @@ module Simplex.Chat.Devices
     contactSubscriptionEnded,
     connStillHeld,
     forgetUserDevices,
+    leaveUserDevices,
+    forgetDevice,
     mirrorSndItems,
     mirrorRcvItem,
     mirrorItemUpdate,
@@ -83,7 +86,8 @@ import Data.Functor (($>))
 import Data.Either (isRight, rights)
 import qualified Data.List.NonEmpty as L
 import qualified Data.Map.Strict as M
-import Data.Maybe (isNothing)
+import Data.List (find)
+import Data.Maybe (fromMaybe, isNothing)
 import System.IO.Unsafe (unsafePerformIO)
 import UnliftIO.Concurrent (forkIO)
 import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime)
@@ -372,6 +376,17 @@ prepareDeviceAction :: ChatCommand -> CM (Maybe (User, DeviceAction))
 prepareDeviceAction cmd
   | not devicesSupported = pure Nothing
   | otherwise = (`catchAllErrors` \_ -> pure Nothing) $ case cmd of
+      -- private notes: the devices know a note by its time and text
+      APIClearChat (ChatRef CTLocal _ _) -> activeUser >>= \user -> localOf user "noteClear" J.Null
+      APIDeleteChatItem (ChatRef CTLocal _ _) itemIds _ -> do
+        user <- activeUser
+        refs <- withStore' $ \db -> getNoteRefs db user (L.toList itemIds)
+        if null refs then pure Nothing else localOf user "noteDelete" (J.toJSON refs)
+      APIUpdateChatItem (ChatRef CTLocal _ _) itemId _ _ UpdatedMessage {msgContent} -> do
+        user <- activeUser
+        withStore' (\db -> getNoteRefs db user [itemId]) >>= \case
+          ref : _ -> localOf user "noteEdit" (J.object ["note" J..= ref, "content" J..= msgContent])
+          [] -> pure Nothing
       APIClearChat ref -> chat ref "clear" J.Null
       APIDeleteChat ref mode _ -> case mode of
         CDMFull notify -> chat ref "delete" (J.String $ if notify then "fullNotify" else "full")
@@ -392,9 +407,12 @@ prepareDeviceAction cmd
       APISetChatItemTTL uId ttl -> do
         user <- userById uId
         devices <- withStore' (`getActiveUserDevices` user)
-        pure $ if null devices then Nothing else Just (user, DeviceAction {actConnId = Nothing, actGroup = Nothing, actKind = "itemTTL", actParams = J.toJSON ttl})
+        pure $ if null devices then Nothing else Just (user, DeviceAction {actConnId = Nothing, actGroup = Nothing, actKind = "itemTTL", actParams = J.toJSON ttl, actTime = Nothing})
       _ -> pure Nothing
   where
+    localOf user kind params = do
+      devices <- withStore' (`getActiveUserDevices` user)
+      pure $ if null devices then Nothing else Just (user, DeviceAction {actConnId = Nothing, actGroup = Nothing, actKind = kind, actParams = params, actTime = Nothing})
     userById uId = withStore (`getUser` uId)
     activeUser = chatReadVar currentUser >>= maybe (throwChatError CENoActiveUser) pure
     chat ref kind params = activeUser >>= \user -> chatOf user ref kind params
@@ -411,17 +429,21 @@ prepareDeviceAction cmd
           CTDirect -> do
             Contact {activeConn} <- withStore $ \db -> getContact db cxt user chatId
             pure $ case activeConn of
-              Just Connection {agentConnId} -> Just (user, DeviceAction {actConnId = Just agentConnId, actGroup = Nothing, actKind = kind, actParams = params})
+              Just Connection {agentConnId} -> Just (user, DeviceAction {actConnId = Just agentConnId, actGroup = Nothing, actKind = kind, actParams = params, actTime = Nothing})
               _ -> Nothing
           CTGroup -> do
             gInfo <- withStore $ \db -> getGroupInfo db cxt user chatId
-            pure $ Just (user, DeviceAction {actConnId = Nothing, actGroup = Just $ groupDeviceKey gInfo, actKind = kind, actParams = params})
+            pure $ Just (user, DeviceAction {actConnId = Nothing, actGroup = Just $ groupDeviceKey gInfo, actKind = kind, actParams = params, actTime = Nothing})
           _ -> pure Nothing
     chatOf _ _ _ _ = pure Nothing
 
 -- | After the command was done on this device: the other devices of the profile do the same.
 sendDeviceAction :: (User, DeviceAction) -> ChatResponse -> CM ()
-sendDeviceAction (user, action@DeviceAction {actKind, actParams}) r = forM_ action_ $ \action' -> (`catchAllErrors` eToView) $ do
+sendDeviceAction (user, action@DeviceAction {actKind, actParams}) r = forM_ action_ $ \action0 -> (`catchAllErrors` eToView) $ do
+  -- the time of the action: of two actions of one kind with a conversation the later one stays on all devices
+  ts <- liftIO getCurrentTime
+  let action' = action0 {actTime = Just ts}
+  when (actKind `elem` timedActionKinds) $ withStore' $ \db -> setActionTime db user (actionChatKey action') actKind ts
   devices <- withStore' (`getActiveUserDevices` user)
   forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId (DCMAction action') `catchAllErrors` eToView
   where
@@ -433,6 +455,17 @@ sendDeviceAction (user, action@DeviceAction {actKind, actParams}) r = forM_ acti
         | otherwise -> Nothing
       ("verify", _) -> Nothing
       _ -> Just action
+
+-- The kinds of actions that set a value or a time for a conversation or the profile: the later action wins.
+-- "clear" records the time up to which the messages of the conversation are removed.
+timedActionKinds :: [Text]
+timedActionKinds = ["settings", "themes", "ttl", "alias", "unread", "itemTTL", "clear"]
+
+actionChatKey :: DeviceAction -> Text
+actionChatKey DeviceAction {actConnId, actGroup} = case (actConnId, actGroup) of
+  (Just (AgentConnId acId), _) -> "@" <> safeDecodeUtf8 acId
+  (_, Just key) -> "#" <> key
+  _ -> ""
 
 -- What the user did on another device. It is done with the commands of the user, and they work in the active profile:
 -- for another profile of this device it waits until the profile is active.
@@ -461,9 +494,20 @@ applyDeviceActions user@User {userId} = whenM active $ withActionLock $ do
     active = maybe False (\User {userId = activeId} -> activeId == userId) <$> chatReadVar currentUser
 
 applyDeviceAction :: User -> DeviceAction -> CM ()
-applyDeviceAction user@User {userId} DeviceAction {actConnId, actGroup, actKind, actParams} =
+applyDeviceAction user@User {userId} action@DeviceAction {actConnId, actGroup, actKind, actParams, actTime} = unlessM earlier $
   liftIO (readTVarIO deviceCommand) >>= mapM_ (\run -> case (actKind, actConnId, actGroup) of
     ("itemTTL", _, _) -> param $ \ttl -> void $ run $ APISetChatItemTTL userId ttl
+    ("noteClear", _, _) -> noteFolder $ \nfId -> void $ run $ APIClearChat (ChatRef CTLocal nfId Nothing)
+    ("noteDelete", _, _) -> param $ \(refs :: [(UTCTime, Text)]) -> noteFolder $ \nfId -> do
+      itemIds <- withStore' $ \db -> getNoteIds db user refs
+      forM_ (L.nonEmpty itemIds) $ \itemIds' -> void $ run $ APIDeleteChatItem (ChatRef CTLocal nfId Nothing) itemIds' CIDMInternal
+    ("noteEdit", _, _) -> case actParams of
+      J.Object o
+        | Just (J.Success (ref :: (UTCTime, Text))) <- J.fromJSON <$> JM.lookup "note" o, Just (J.Success mc) <- J.fromJSON <$> JM.lookup "content" o ->
+            noteFolder $ \nfId -> withStore' (\db -> getNoteIds db user [ref]) >>= \case
+              itemId : _ -> void $ run $ APIUpdateChatItem (ChatRef CTLocal nfId Nothing) itemId False False (UpdatedMessage mc M.empty MPNormal)
+              [] -> pure ()
+      _ -> pure ()
     (_, Just acId, _) -> withStore' (\db -> getContactIdByConn db user acId) >>= mapM_ (\contactId -> do
       let ref = ChatRef CTDirect contactId Nothing
       case actKind of
@@ -472,22 +516,42 @@ applyDeviceAction user@User {userId} DeviceAction {actConnId, actGroup, actKind,
         "deleteItems" -> deleteItems run ref (Left contactId)
         -- the device that has the conversation tells the contact, when the user chose that
         "delete" -> withStore' (`getConnHeld` acId) >>= deleteChat run ref
-        _ -> chatAction run ref)
+        _ -> chatAction run ref (Left contactId))
     (_, _, Just key) -> withStore' (\db -> localGroupId db user key) >>= mapM_ (\groupId -> do
       let ref = ChatRef CTGroup groupId Nothing
       case actKind of
         "alias" -> param $ \alias -> void $ run $ APISetGroupAlias groupId alias
         "deleteItems" -> deleteItems run ref (Right groupId)
         "delete" -> withStore' (\db -> setUserMembershipDeleted db user groupId) >> deleteChat run ref False
-        _ -> chatAction run ref)
+        _ -> chatAction run ref (Right groupId))
     _ -> pure ())
   where
     param :: J.FromJSON a => (a -> CM ()) -> CM ()
     param f = case J.fromJSON actParams of
       J.Success v -> f v
       J.Error _ -> pure ()
-    chatAction run ref = case actKind of
-      "clear" -> void $ run $ APIClearChat ref
+    -- An action of this kind that the user did later (on this device, or on another one) stays: this one is not
+    -- done. The other device does the later one when it gets it, so the devices end the same.
+    earlier = case actTime of
+      Just ts | actKind `elem` timedActionKinds -> do
+        let key = actionChatKey action
+        last_ <- withStore' $ \db -> getActionTime db user key actKind
+        if maybe False (> ts) last_
+          then pure True
+          else False <$ withStore' (\db -> setActionTime db user key actKind ts)
+      _ -> pure False
+    noteFolder :: (Int64 -> CM ()) -> CM ()
+    noteFolder f = withStore' (\db -> runExceptT $ getUserNoteFolderId db user) >>= either (\(_ :: StoreError) -> pure ()) f
+    chatAction run ref chat = case actKind of
+      -- The messages up to the time when the user cleared the conversation are removed: a message that came
+      -- after that stays, as on the device where the user cleared.
+      "clear" -> case actTime of
+        Just ts ->
+          ifM
+            (withStore' $ \db -> chatHasItemsAfter db user chat ts)
+            (withStore' (\db -> getChatItemIdsUpTo db user chat ts) >>= mapM_ (\itemIds -> void $ run $ APIDeleteChatItem ref itemIds CIDMInternal) . L.nonEmpty)
+            (void $ run $ APIClearChat ref)
+        Nothing -> void $ run $ APIClearChat ref
       "settings" -> param $ \settings -> void $ run $ APISetChatSettings ref settings
       "themes" -> param $ \themes -> void $ run $ APISetChatUIThemes ref themes
       "ttl" -> param $ \ttl -> void $ run $ APISetChatTTL userId ref ttl
@@ -617,6 +681,10 @@ syncDeviceGroupState user GroupInfo {groupId} memberIds =
           forM_ ms $ \m@DeviceGroupMember {memberRow} ->
             when (any (\(MemberId mId) -> M.lookup "member_id" memberRow == Just (RVBlob mId)) memberIds) $ sendDeviceChatMsg acId (DCMGroupMember m)
 
+-- Whether the user cleared the conversation at this time or later (on any device).
+clearedAt :: User -> Text -> UTCTime -> CM Bool
+clearedAt user chatKey ts = maybe False (>= ts) <$> withStore' (\db -> getActionTime db user chatKey "clear")
+
 -- | Gives the new private notes (text) to the other devices of the user.
 mirrorNotes :: User -> [ChatItem 'CTLocal 'MDSnd] -> CM ()
 mirrorNotes user cis = do
@@ -664,7 +732,8 @@ receiveDeviceGroupItem user DeviceGroupItem {itemGroupKey, itemMemberId, groupIt
     m_ <- forM itemMemberId $ \mId -> withStore $ \db -> getGroupMemberByMemberId db cxt user gInfo mId
     let gmId_ = (\GroupMember {groupMemberId} -> groupMemberId) <$> m_
     exists <- maybe (pure False) (\smId -> isRight <$> withStore' (\db -> runExceptT $ getGroupChatItemBySharedMsgId db user gInfo gmId_ smId)) groupItemMsgId
-    unless exists $ do
+    cleared <- clearedAt user ("#" <> itemGroupKey) groupItemTime
+    unless (exists || cleared) $ do
       ci <- case m_ of
         Nothing -> do
           AChatItem _ _ _ ci0 <- createChatItem user (CDGroupSnd gInfo Nothing) False (CISndMsgContent groupItemContent) groupItemMsgId Nothing (Just groupItemTime)
@@ -1167,7 +1236,9 @@ receiveDeviceItem user DeviceItem {itemConnId, itemSent, itemMsgId, itemContent,
   withStore (\db -> getConnectionEntity db cxt user itemConnId) >>= \case
     RcvDirectMsgConnection _ (Just ct@Contact {contactId}) -> do
       exists <- maybe (pure False) (\smId -> isRight <$> withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId smId)) itemMsgId
-      unless exists $ do
+      -- the user cleared the conversation after this message: it was on its way between the devices
+      cleared <- clearedAt user ("@" <> safeDecodeUtf8 (let AgentConnId acId = itemConnId in acId)) itemTime
+      unless (exists || cleared) $ do
         ci <-
           if itemSent
             then do
@@ -1221,6 +1292,19 @@ removeDevice dId = do
             [] -> pure True
             conns -> when (n `mod` 30 == 0) (request user conns) >> go user (n - 1)
 
+-- | The user removes a device that is lost or does not have the profile any more: it is not asked for the
+-- conversations that it has. Those conversations cannot be used on this device after that (taking a conversation
+-- from a device that does not give it is not built); the others are not changed.
+forgetDevice :: Int64 -> CM ChatResponse
+forgetDevice dId = do
+  checkDevicesSupported
+  (user, device@Device {agentConnId = AgentConnId acId}) <- withStore $ \db -> getDeviceUser db dId
+  sendDeviceChatMsg acId DCMRemoved `catchAllErrors` \_ -> pure ()
+  -- the connection is deleted when the message is delivered, or after the time for it
+  deleteAgentConnectionAsync' acId True
+  withStore' $ \db -> deleteDevice db device
+  pure $ CRDeviceRemoved user device
+
 listDevices :: User -> CM ChatResponse
 listDevices user = do
   checkDevicesSupported
@@ -1250,6 +1334,17 @@ deviceChats user = do
 -- The device where the user chooses tells the other devices; a choice on two devices at once is not resolved here.
 setProfileMainDevice :: User -> Int64 -> CM ChatResponse
 setProfileMainDevice user dId = do
+  r <- setProfileMainDevice_ user dId
+  -- the conversations that this device has go to the new main device now, so that what the user sees
+  -- (the main device and where the conversations are) agrees; a conversation comes back when the user writes in it
+  when (dId /= 0) $ giveChatsToMainAsync user
+  pure r
+
+giveChatsToMainAsync :: User -> CM ()
+giveChatsToMainAsync user = void . forkIO $ void (giveChatsToMain user) `catchAllErrors` eToView
+
+setProfileMainDevice_ :: User -> Int64 -> CM ChatResponse
+setProfileMainDevice_ user dId = do
   checkDevicesSupported
   devices <- withStore' (`getActiveUserDevices` user)
   mainId <-
@@ -1273,6 +1368,8 @@ receiveMainDevice user Device {deviceId} m = do
         _ -> if current == Just deviceId || isNothing current then Just (-1) else current
   withStore' $ \db -> setMainDevice db user mainId
   toView $ CEvtDeviceMain user mainId
+  -- the user made the other device the main device: the conversations that this device has go to it
+  when (m == "me") $ giveChatsToMainAsync user
 
 -- | This device stops being used (the app goes to the background, is suspended or closed): it gives the
 -- conversations of the profile that it has to the main device, when the main device is another device
@@ -1308,6 +1405,46 @@ giveAllChatsToMain
   | otherwise = do
       users <- withStore' getUsers
       sum <$> forM users (\u -> giveChatsToMain u `catchAllErrors` \e -> eToView e $> 0)
+
+-- | The user deletes the profile on this device, and other devices have it: before the profile is deleted here,
+-- this device gives the conversations that it has to another device of the profile (the main device, or the
+-- first one), makes that device the main device if this one was, and waits until the grants are sent to the
+-- router of that device. The profile is not deleted when a conversation could not be given or a grant is not
+-- sent: the conversation would be lost for the other devices too.
+leaveUserDevices :: User -> CM ()
+leaveUserDevices user = when devicesSupported $ do
+  devices <- withStore' (`getActiveUserDevices` user)
+  mainId <- withStore' (`getMainDevice` user)
+  case devices of
+    [] -> pure ()
+    d0 : _ -> do
+      let Device {deviceId = targetId, agentConnId = AgentConnId targetConn} = fromMaybe d0 $ find (\Device {deviceId} -> Just deviceId == mainId) devices
+          deviceConns = [acId | Device {agentConnId = AgentConnId acId} <- devices]
+      when (mainId /= Just targetId) $ void $ setProfileMainDevice_ user targetId
+      left <- give targetConn (15 :: Int)
+      unless (null left) $
+        throwCmdError "this device has conversations of the profile that it could not give to your other device: both devices have to be online. The profile was not deleted, try again later"
+      unlessM (waitSent deviceConns (300 :: Int)) $
+        throwCmdError "the conversations were given to your other device, but they are not sent to it yet. The profile was not deleted, try again when this device is online"
+      -- the other devices forget this device; the profile is deleted here also when they do not get it
+      forM_ deviceConns $ \acId -> sendDeviceChatMsg acId DCMRemoved `catchAllErrors` eToView
+      void $ waitSent deviceConns (100 :: Int)
+  where
+    give targetConn tries = do
+      connIds <- withStore' (`getUserConnsHeld` user)
+      if null connIds
+        then pure []
+        else do
+          given <- withAgent $ \a -> releaseConnections a targetConn [cId | AgentConnId cId <- connIds]
+          withStore' $ \db -> forM_ given $ \cId -> setConnHeld db (AgentConnId cId) False
+          if length given < length connIds
+            then if tries > 1 then liftIO (threadDelay 700000) >> give targetConn (tries - 1) else withStore' (`getUserConnsHeld` user)
+            else pure []
+    waitSent deviceConns n = do
+      work <- or <$> mapM (\acId -> withAgent (`connectionHasWork` acId) `catchAllErrors` \_ -> pure True) deviceConns
+      if not work
+        then pure True
+        else if n <= 0 then pure False else liftIO (threadDelay 100000) >> waitSent deviceConns (n - 1)
 
 -- | The device records of a profile that is deleted.
 forgetUserDevices :: User -> CM ()

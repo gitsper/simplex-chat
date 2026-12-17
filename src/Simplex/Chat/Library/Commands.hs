@@ -630,6 +630,8 @@ processChatCommand_ cxt nm = \case
     user' <- privateGetUser userId'
     validateUserPassword user user' viewPwd_
     checkDeleteChatUser user'
+    -- a profile that other devices of the user have: its conversations go to another device first
+    leaveUserDevices user'
     withChatLock "deleteUser" $ deleteChatUser user' delSMPQueues
   DeleteUser uName delSMPQueues viewPwd_ -> withUserName uName $ \userId -> APIDeleteUser userId delSMPQueues viewPwd_
   StartChat {mainApp, enableSndFiles, serviceRequests} -> withUser' $ \_ ->
@@ -3865,6 +3867,8 @@ processChatCommand_ cxt nm = \case
   APIListDevices userId -> withUserId userId listDevices
   APIRemoveDevice userId deviceId -> withUserId userId $ \user -> checkUserDevice user deviceId >> removeDevice deviceId
   RemoveDevice deviceId -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIRemoveDevice userId deviceId
+  APIForgetDevice userId deviceId -> withUserId userId $ \user -> checkUserDevice user deviceId >> forgetDevice deviceId
+  ForgetDevice deviceId -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIForgetDevice userId deviceId
   APISetDeviceMode userId enable -> withUserId userId $ \user -> setProfileDeviceMode user enable
   SetDeviceMode enable -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetDeviceMode userId enable
   APISetDeviceTakeWait n -> setDeviceTakeWait n >> ok_
@@ -7369,6 +7373,8 @@ chatCommandP =
       "/device give" $> GiveDeviceChats,
       "/_device remove " *> (APIRemoveDevice <$> A.decimal <* A.space <*> A.decimal),
       "/device remove " *> (RemoveDevice <$> A.decimal),
+      "/_device forget " *> (APIForgetDevice <$> A.decimal <* A.space <*> A.decimal),
+      "/device forget " *> (ForgetDevice <$> A.decimal),
       "/device add" $> AddDevice,
       "/device connect " *> (ConnectDevice <$> strP),
       "/_device take @" *> (APITakeContact <$> A.decimal),
