@@ -35,7 +35,7 @@ import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy.Char8 as LB
 import Data.Char (isDigit)
 import Data.Containers.ListUtils (nubOrd)
-import Data.Either (partitionEithers, rights)
+import Data.Either (lefts, partitionEithers, rights)
 import Data.Fixed (div')
 import Data.Foldable (foldr')
 import Data.Functor (($>))
@@ -1841,12 +1841,14 @@ deleteTimedItem user (ChatRef cType chatId scope, itemId) deleteAt = do
       (ct, ci) <- withStore $ \db -> (,) <$> getContact db cxt user chatId <*> getDirectChatItem db user chatId itemId
       deletions <- deleteDirectCIs user ct [ci]
       toView $ CEvtChatItemsDeleted user deletions True True
+      sendSndFileCancels user (DirectChat ct) (sndFileInProgressMsgIds [ci])
     CTGroup -> do
       (gInfo, ci) <- withStore $ \db -> getGroupInfo db cxt user chatId >>= \g -> (g,) <$> getGroupChatItem db user g itemId
       deletedTs <- liftIO getCurrentTime
       chatScopeInfo <- mapM (getChatScopeInfo cxt user) scope
       deletions <- deleteGroupCIs user gInfo chatScopeInfo [ci] Nothing deletedTs
       toView $ CEvtChatItemsDeleted user deletions True True
+      sendSndFileCancels user (GroupChat gInfo chatScopeInfo) (sndFileInProgressMsgIds [ci])
     _ -> eToView $ ChatError $ CEInternalError "bad deleteTimedItem cType"
 
 startUpdatedTimedItemThread :: User -> ChatRef -> ChatItem c d -> ChatItem c d -> CM ()
@@ -2177,6 +2179,36 @@ cancelSndFileTransfer user@User {userId} ft@SndFileTransfer {fileId, connId, fil
           (sharedMsgId, conn) <- withStore $ \db -> (,) <$> getSharedMsgIdByFileId db userId fileId <*> getConnectionById db cxt user connId
           void $ sendDirectMessage_ conn (BFileChunk sharedMsgId FileChunkCancel) (ConnectionId connId)
         _ -> throwChatError $ CEException "cancelSndFileTransfer: cancelling file via a separate connection is deprecated"
+
+-- deleting these items cancels their uploads, and the files are removed from XFTP servers
+sndFileInProgressMsgIds :: [CChatItem c] -> [SharedMsgId]
+sndFileInProgressMsgIds = mapMaybe sndFileMsgId
+  where
+    sndFileMsgId :: CChatItem c' -> Maybe SharedMsgId
+    sndFileMsgId = \case
+      CChatItem SMDSnd ChatItem {meta = CIMeta {itemSharedMsgId}, file = Just CIFile {fileProtocol = FPXFTP, fileStatus}}
+        | not (ciFileEnded fileStatus) -> itemSharedMsgId
+      _ -> Nothing
+
+-- without it, recipients of a file whose upload failed or was cancelled before they got its description wait for it forever
+sendSndFileCancels :: User -> ChatInfo c -> [SharedMsgId] -> CM ()
+sendSndFileCancels user cInfo sharedMsgIds_ =
+  forM_ (L.nonEmpty sharedMsgIds_) $ \sharedMsgIds ->
+    sendCancels (L.map XFileCancel sharedMsgIds) `catchAllErrors` eToView
+  where
+    sendCancels :: NonEmpty (ChatMsgEvent 'Json) -> CM ()
+    sendCancels events = do
+      errs <- sendEvents events
+      unless (null errs) $ toView $ CEvtChatErrors errs
+    sendEvents :: NonEmpty (ChatMsgEvent 'Json) -> CM [ChatError]
+    sendEvents events = case cInfo of
+      DirectChat ct -> lefts <$> sendDirectContactMessages user ct events
+      GroupChat GroupInfo {groupId} scopeInfo -> do
+        cxt <- chatStoreCxt
+        g@(GIK gInfo _) <- withStore $ \db -> getGroupInfoKeys db cxt user groupId
+        recipients <- getGroupRecipients cxt user gInfo scopeInfo groupKnockingVersion
+        lefts . L.toList . fst <$> sendGroupMessages user g (toChatScope <$> scopeInfo) False recipients False events
+      _ -> pure []
 
 closeFileHandle :: Int64 -> (ChatController -> TVar (Map Int64 Handle)) -> CM' ()
 closeFileHandle fileId files = do
