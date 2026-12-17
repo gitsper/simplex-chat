@@ -373,6 +373,7 @@ fun IncomingCallLockScreenAlertLayout(
 ) {
   Column(
     Modifier
+      .systemBarsPadding()
       .padding(30.dp)
       .fillMaxSize(),
     horizontalAlignment = Alignment.CenterHorizontally
