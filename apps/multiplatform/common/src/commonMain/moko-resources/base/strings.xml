@@ -630,6 +630,8 @@
   <string name="emoji_category_symbols">Symbols</string>
   <string name="emoji_category_flags">Flags</string>
   <string name="no_emoji_found">No emoji found</string>
+  <string name="emoji_category_recent">Recently used</string>
+  <string name="emoji_skin_tone">Skin tone</string>
   <string name="icon_descr_context">Context icon</string>
   <string name="icon_descr_cancel_image_preview">Cancel image preview</string>
   <string name="icon_descr_cancel_file_preview">Cancel file preview</string>
