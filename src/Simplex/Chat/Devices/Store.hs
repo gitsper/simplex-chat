@@ -70,6 +70,7 @@ where
 
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.IO.Class (liftIO)
+import Data.List (sortOn)
 import Data.Int (Int64)
 import Data.Text (Text)
 import Data.Time.Clock (UTCTime, getCurrentTime)
@@ -103,9 +104,15 @@ devicesSupported = False
 #else
 devicesSupported = True
 
--- | The list of device migrations in ascending order by date
+-- | The list of device migrations in ascending order by name, as the migrations of the chat are: the database
+-- gives the migrations it has in the order of their names, and a different order is an error that stops the app
+-- (three migrations of one day were not in this order: the app stopped at its second start, 2026-12-16).
+-- A new migration gets a name that is after all the names here.
 deviceMigrations :: [Migration]
-deviceMigrations =
+deviceMigrations = sortOn (\Migration {name} -> name) deviceMigrations_
+
+deviceMigrations_ :: [Migration]
+deviceMigrations_ =
   [ Migration {name = "d20261215_devices", up = d20261215_devices, down = Just down_d20261215_devices},
     Migration {name = "d20261216_device_pending_sends", up = d20261216_device_pending_sends, down = Just "DROP TABLE device_pending_sends;"},
     Migration {name = "d20261217_device_files", up = d20261217_device_files, down = Just "DROP TABLE device_files;"},

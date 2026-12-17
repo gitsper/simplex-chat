@@ -30,6 +30,13 @@ chatDeviceTests :: SpecWith TestParams
 chatDeviceTests = pure ()
 #else
 chatDeviceTests = do
+  describe "migrations" $
+    -- the database gives its migrations in the order of their names: another order in the app stops it at the
+    -- second start (the first start makes the database)
+    it "should start again with the database that the first start made" $ \ps -> do
+      withNewTestChat ps "alice" aliceProfile $ \_ -> pure ()
+      withTestChat ps "alice" $ \_ -> pure ()
+      withTestChat ps "alice" $ \alice -> alice ##> "/device mode on" >> alice <## "other devices are allowed for this profile"
   describe "pairing" $ do
     it "should pair two devices when the user confirms the code on both" testPairDevices
     it "should give the files of messages to the other device" testDeviceFiles
