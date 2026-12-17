@@ -1093,6 +1093,8 @@ data ChatEvent
     CEvtDeviceItemsRead {user :: User, chatInfo :: AChatInfo, itemIds :: [ChatItemId], unread :: Int}
   | -- | the user changed the lists of chats on another device: the lists of this device were replaced
     CEvtDeviceTags {user :: User, userTags :: [ChatTag]}
+  | -- | the user changed, cleared or deleted conversations of the profile on another device: the apps read the chats again
+    CEvtDeviceChatsChanged {user :: User}
   | CEvtDeviceProfileCopied {user :: User, device :: Device, contactCount :: Int, sent :: Bool}
   | CEvtConnectionsDiff {userIds :: DatabaseDiff AgentUserId, connIds :: DatabaseDiff AgentConnId}
   | CEvtSubscriptionEnd {user :: User, connectionEntity :: ConnectionEntity}

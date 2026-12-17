@@ -26,6 +26,14 @@ module Simplex.Chat.Devices.Store
     createPendingSend,
     addDeviceReaction,
     setDeviceGroupReaction,
+    createDeviceAction,
+    getDeviceActions,
+    deleteDeviceAction,
+    getItemSharedMsgIds,
+    getItemIdsBySharedMsgIds,
+    getContactIdByConn,
+    setContactConnVerified,
+    setUserMembershipDeleted,
     removeDeviceReaction,
     getPendingSends,
     deletePendingSend,
@@ -66,7 +74,7 @@ import Data.Text (Text)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Simplex.Chat.Devices.Types
 import Simplex.Chat.Store.Profiles (getUser)
-import Control.Monad (forM_, join, when)
+import Control.Monad (forM, forM_, join, when)
 import Simplex.Chat.Store.Direct (createDirectContact, getContact, updateContactUserPreferences)
 import Simplex.Chat.Store.Shared (StoreError (..), createConnection_, insertedRowId)
 import Simplex.Chat.Protocol (MsgReaction)
@@ -101,6 +109,9 @@ deviceMigrations =
     Migration {name = "d20261216_device_pending_sends", up = d20261216_device_pending_sends, down = Just "DROP TABLE device_pending_sends;"},
     Migration {name = "d20261217_device_files", up = d20261217_device_files, down = Just "DROP TABLE device_files;"},
     -- the whole message that waits (with its file and the message it answers), as the command to send it has it
+    -- what the user did on another device with a conversation of a profile that is not active here: it is done
+    -- when the profile becomes active
+    Migration {name = "d20261217_device_actions", up = "CREATE TABLE device_actions(device_action_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE, action TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now')));\nCREATE INDEX idx_device_actions_user_id ON device_actions(user_id);", down = Just "DROP INDEX idx_device_actions_user_id;\nDROP TABLE device_actions;"},
     Migration {name = "d20261217_device_pending_composed", up = "ALTER TABLE device_pending_sends ADD COLUMN composed_msg TEXT;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN composed_msg;"}
   ]
 
@@ -373,6 +384,43 @@ getPendingSends db User {userId} contactId =
   DB.query db "SELECT pending_id, chat_item_id, msg_text, composed_msg FROM device_pending_sends WHERE user_id = ? AND contact_id = ? ORDER BY pending_id" (userId, contactId)
 
 -- | The connections of the profile that another device of the user has.
+createDeviceAction :: DB.Connection -> User -> Text -> IO ()
+createDeviceAction db User {userId} action = DB.execute db "INSERT INTO device_actions (user_id, action) VALUES (?,?)" (userId, action)
+
+getDeviceActions :: DB.Connection -> User -> IO [(Int64, Text)]
+getDeviceActions db User {userId} = DB.query db "SELECT device_action_id, action FROM device_actions WHERE user_id = ? ORDER BY device_action_id" (Only userId)
+
+deleteDeviceAction :: DB.Connection -> Int64 -> IO ()
+deleteDeviceAction db actionId = DB.execute db "DELETE FROM device_actions WHERE device_action_id = ?" (Only actionId)
+
+-- | The ids that the messages have on all devices (a record of the conversation that is not a message has none).
+getItemSharedMsgIds :: DB.Connection -> User -> [Int64] -> IO [SharedMsgId]
+getItemSharedMsgIds db User {userId} itemIds =
+  concat <$> mapM (\itemId -> map fromOnly <$> DB.query db "SELECT shared_msg_id FROM chat_items WHERE user_id = ? AND chat_item_id = ? AND shared_msg_id IS NOT NULL" (userId, itemId)) itemIds
+
+-- | The messages of the conversation of the contact (Left) or of the group (Right) with these ids.
+getItemIdsBySharedMsgIds :: DB.Connection -> User -> Either Int64 Int64 -> [SharedMsgId] -> IO [Int64]
+getItemIdsBySharedMsgIds db User {userId} chat msgIds =
+  fmap concat . forM msgIds $ \msgId -> map fromOnly <$> case chat of
+    Left contactId -> DB.query db "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id = ?" (userId, contactId, msgId)
+    Right groupId -> DB.query db "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND group_id = ? AND shared_msg_id = ?" (userId, groupId, msgId)
+
+getContactIdByConn :: DB.Connection -> User -> AgentConnId -> IO (Maybe Int64)
+getContactIdByConn db User {userId} acId =
+  maybeFirstRow fromOnly $ DB.query db "SELECT contact_id FROM connections WHERE user_id = ? AND agent_conn_id = ? AND contact_id IS NOT NULL" (userId, acId)
+
+-- | The security code that the user verified on another device, or its removal.
+setContactConnVerified :: DB.Connection -> User -> AgentConnId -> Maybe Text -> IO ()
+setContactConnVerified db User {userId} acId code = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE connections SET security_code = ?, security_code_verified_at = ?, updated_at = ? WHERE user_id = ? AND agent_conn_id = ?" (code, code $> ts, ts, userId, acId)
+
+-- | Before the group is deleted on this device because the user deleted it on another device:
+-- this device does not tell the members.
+setUserMembershipDeleted :: DB.Connection -> User -> Int64 -> IO ()
+setUserMembershipDeleted db User {userId} groupId =
+  DB.execute db "UPDATE group_members SET member_status = 'deleted' WHERE user_id = ? AND group_id = ? AND member_category = 'user'" (userId, groupId)
+
 -- The connection of a member that left or was removed is not counted: the device that had it deleted it.
 getUserConnsNotHeld :: DB.Connection -> User -> IO [AgentConnId]
 getUserConnsNotHeld db User {userId} =

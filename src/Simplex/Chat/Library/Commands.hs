@@ -252,7 +252,7 @@ videoFilePrefix = "video_"
 startChatController :: Bool -> Bool -> Bool -> CM' (Async ())
 startChatController mainApp enableSndFiles serviceRequests = do
   -- the messages that waited for a conversation from another device of the user are sent with the command of the user
-  liftIO $ setDeviceCommand $ \cmd -> chatStoreCxt >>= \cxt -> processChatCommand cxt NRMBackground cmd
+  liftIO $ setDeviceCommand $ \cmd -> chatStoreCxt >>= \cxt -> processChatCommand_ cxt NRMBackground cmd
   asks smpAgent >>= liftIO . resumeAgentClient
   chatWriteVar' processServiceRequests serviceRequests
   unless mainApp $ chatWriteVar' subscriptionMode SMOnlyCreate
@@ -477,8 +477,18 @@ parseChatCommand :: ByteString -> Either String ChatCommand
 parseChatCommand = A.parseOnly chatCommandP . B.dropWhileEnd isSpace
 
 -- | Chat API commands interpreted in context of a local zone
+-- What the user does with a conversation is done on the other devices of the profile too: the command that does it
+-- can be inside a command with the name of the conversation. A command that came from another device is processed
+-- with processChatCommand_: it is not sent back.
 processChatCommand :: StoreCxt -> NetworkRequestMode -> ChatCommand -> CM ChatResponse
-processChatCommand cxt nm = \case
+processChatCommand cxt nm cmd = do
+  action_ <- prepareDeviceAction cmd
+  r <- processChatCommand_ cxt nm cmd
+  forM_ action_ $ \action -> sendDeviceAction action r `catchAllErrors` \_ -> pure ()
+  pure r
+
+processChatCommand_ :: StoreCxt -> NetworkRequestMode -> ChatCommand -> CM ChatResponse
+processChatCommand_ cxt nm = \case
   ShowActiveUser -> withUser' $ pure . CRActiveUser
   CreateActiveUser NewUser {profile, pastTimestamp, userChatRelay, clientService} -> do
     forM_ profile $ \p@Profile {displayName, image} -> do
@@ -542,6 +552,7 @@ processChatCommand cxt nm = \case
     validateUserPassword_ user_ user' viewPwd_
     user'' <- withFastStore' (`setActiveUser` user')
     chatWriteVar currentUser $ Just user''
+    applyDeviceActionsAsync user''
     pure $ CRActiveUser user''
   SetActiveUser uName viewPwd_ -> do
     tryAllErrors (withFastStore (`getUserIdByName` uName)) >>= \case

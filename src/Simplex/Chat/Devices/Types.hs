@@ -125,6 +125,8 @@ data DeviceChatMsg
     DCMRemoved
   | -- | a change of a message of a group: an edit, a deletion, a reaction or a receipt
     DCMGroupChange DeviceGroupChange
+  | -- | what the user did with a conversation or with the profile on another device
+    DCMAction DeviceAction
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -296,6 +298,19 @@ data DeviceGroupChange = DeviceGroupChange
   }
   deriving (Eq, Show)
 
+-- | What the user did on a device with a conversation (of a contact or of a group), or with the profile when
+-- neither is named: the other devices do the same. The kinds: clear, delete (the mode), settings (notifications,
+-- receipts, favorite), themes, ttl (the time to keep the messages), alias, unread, verify (the security code or
+-- null), deleteItems (the ids of the messages, deleted on this device only), itemTTL (of the profile).
+-- A kind that the device does not know is ignored.
+data DeviceAction = DeviceAction
+  { actConnId :: Maybe AgentConnId,
+    actGroup :: Maybe Text,
+    actKind :: Text,
+    actParams :: J.Value
+  }
+  deriving (Eq, Show)
+
 -- | A list of chats that the user made, with the conversations in it: the connections of the contacts and
 -- the ids of the groups that the devices share.
 data DeviceTag = DeviceTag
@@ -340,6 +355,8 @@ $(JQ.deriveJSON defaultJSON ''DeviceRead)
 
 $(JQ.deriveJSON defaultJSON ''DeviceTag)
 
+$(JQ.deriveJSON defaultJSON ''DeviceAction)
+
 $(JQ.deriveJSON defaultJSON ''DeviceGroupChange)
 
 $(JQ.deriveJSON defaultJSON ''DeviceGroup)
@@ -370,6 +387,7 @@ instance FromJSON DeviceChatMsg where
       "read" -> DCMRead <$> o .: "params"
       "tags" -> DCMTags <$> o .: "params"
       "groupChange" -> DCMGroupChange <$> o .: "params"
+      "action" -> DCMAction <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -389,6 +407,7 @@ deviceChatMsgTag = \case
   DCMRead _ -> "read"
   DCMTags _ -> "tags"
   DCMGroupChange _ -> "groupChange"
+  DCMAction _ -> "action"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
@@ -406,6 +425,7 @@ deviceChatMsgParams = \case
   DCMRead r -> Just $ toJSON r
   DCMTags ts -> Just $ toJSON ts
   DCMGroupChange c -> Just $ toJSON c
+  DCMAction a -> Just $ toJSON a
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)

@@ -41,6 +41,9 @@ module Simplex.Chat.Devices
     syncDeviceGroupMember,
     syncDeviceGroupEvent,
     checkUserDevice,
+    prepareDeviceAction,
+    sendDeviceAction,
+    applyDeviceActionsAsync,
     syncDeviceGroupResponse,
     mirrorGroupSndItems,
     mirrorGroupRcvItem,
@@ -80,6 +83,7 @@ import System.IO.Unsafe (unsafePerformIO)
 import UnliftIO.Concurrent (forkIO)
 import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime)
 import qualified Data.Aeson as J
+import qualified Data.Aeson.KeyMap as JM
 import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy.Char8 as LB
 import Simplex.Messaging.Compression (compress1, limitDecompress1)
@@ -118,7 +122,7 @@ import Simplex.Messaging.Agent.Client (AgentClient)
 import Simplex.Messaging.Crypto.Ratchet (PQEncryption, pattern PQEncOn)
 #endif
 import Simplex.Messaging.Protocol (MsgFlags (..))
-import Simplex.Messaging.Util (allFinally, safeDecodeUtf8, catchAllErrors, ifM, unlessM, whenM)
+import Simplex.Messaging.Util (tryAllErrors, allFinally, safeDecodeUtf8, catchAllErrors, ifM, unlessM, whenM)
 
 #if defined(dbPostgres)
 -- The agent has no device connections with a PostgreSQL database: the commands fail in checkDevicesSupported before these.
@@ -307,6 +311,152 @@ withPendingLock :: CM a -> CM a
 withPendingLock a = do
   liftIO $ atomically $ takeTMVar devicePendingLock
   a `allFinally` liftIO (atomically $ putTMVar devicePendingLock ())
+
+-- | Before a command of the user that changes a conversation in a way that the other devices of the profile have to
+-- repeat: what they need for it (the conversation is named while this device still has its records).
+prepareDeviceAction :: ChatCommand -> CM (Maybe (User, DeviceAction))
+prepareDeviceAction cmd
+  | not devicesSupported = pure Nothing
+  | otherwise = (`catchAllErrors` \_ -> pure Nothing) $ case cmd of
+      APIClearChat ref -> chat ref "clear" J.Null
+      APIDeleteChat ref mode _ -> case mode of
+        CDMFull _ -> chat ref "delete" (J.String "full")
+        CDMEntity _ -> chat ref "delete" (J.String "entity")
+        CDMMessages -> chat ref "delete" (J.String "messages")
+        _ -> pure Nothing
+      APISetChatSettings ref settings -> chat ref "settings" (J.toJSON settings)
+      APISetChatUIThemes ref themes -> chat ref "themes" (J.toJSON themes)
+      APISetChatTTL uId ref ttl -> userById uId >>= \user -> chatOf user ref "ttl" (J.toJSON ttl)
+      APISetContactAlias ctId alias -> chat (ChatRef CTDirect ctId Nothing) "alias" (J.toJSON alias)
+      APISetGroupAlias gId alias -> chat (ChatRef CTGroup gId Nothing) "alias" (J.toJSON alias)
+      APIChatUnread ref unread -> chat ref "unread" (J.toJSON unread)
+      APIVerifyContact ctId code -> chat (ChatRef CTDirect ctId Nothing) "verify" (J.toJSON code)
+      APIDeleteChatItem ref itemIds mode -> case mode of
+        CIDMInternal -> deleteItems ref itemIds False
+        CIDMInternalMark -> deleteItems ref itemIds True
+        _ -> pure Nothing
+      APISetChatItemTTL uId ttl -> do
+        user <- userById uId
+        devices <- withStore' (`getActiveUserDevices` user)
+        pure $ if null devices then Nothing else Just (user, DeviceAction {actConnId = Nothing, actGroup = Nothing, actKind = "itemTTL", actParams = J.toJSON ttl})
+      _ -> pure Nothing
+  where
+    userById uId = withStore (`getUser` uId)
+    activeUser = chatReadVar currentUser >>= maybe (throwChatError CENoActiveUser) pure
+    chat ref kind params = activeUser >>= \user -> chatOf user ref kind params
+    deleteItems ref itemIds mark = do
+      user <- activeUser
+      msgIds <- withStore' $ \db -> getItemSharedMsgIds db user (L.toList itemIds)
+      if null msgIds then pure Nothing else chatOf user ref "deleteItems" (J.object ["ids" J..= msgIds, "mark" J..= mark])
+    chatOf user (ChatRef cType chatId Nothing) kind params = do
+      devices <- withStore' (`getActiveUserDevices` user)
+      cxt <- asks storeCxt
+      if null devices
+        then pure Nothing
+        else case cType of
+          CTDirect -> do
+            Contact {activeConn} <- withStore $ \db -> getContact db cxt user chatId
+            pure $ case activeConn of
+              Just Connection {agentConnId, customUserProfileId = Nothing} -> Just (user, DeviceAction {actConnId = Just agentConnId, actGroup = Nothing, actKind = kind, actParams = params})
+              _ -> Nothing
+          CTGroup -> do
+            gInfo <- withStore $ \db -> getGroupInfo db cxt user chatId
+            pure $ if incognitoMembership gInfo then Nothing else Just (user, DeviceAction {actConnId = Nothing, actGroup = Just $ groupDeviceKey gInfo, actKind = kind, actParams = params})
+          _ -> pure Nothing
+    chatOf _ _ _ _ = pure Nothing
+
+-- | After the command was done on this device: the other devices of the profile do the same.
+sendDeviceAction :: (User, DeviceAction) -> ChatResponse -> CM ()
+sendDeviceAction (user, action@DeviceAction {actKind, actParams}) r = forM_ action_ $ \action' -> (`catchAllErrors` eToView) $ do
+  devices <- withStore' (`getActiveUserDevices` user)
+  forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId (DCMAction action') `catchAllErrors` eToView
+  where
+    action_ = case (actKind, r) of
+      -- the code that was verified here, or the removal of the verification
+      ("verify", CRConnectionVerified {verified, expectedCode})
+        | verified -> Just action {actParams = J.toJSON (Just expectedCode)}
+        | actParams == J.Null -> Just action
+        | otherwise -> Nothing
+      ("verify", _) -> Nothing
+      _ -> Just action
+
+-- What the user did on another device. It is done with the commands of the user, and they work in the active profile:
+-- for another profile of this device it waits until the profile is active.
+receiveDeviceAction :: User -> DeviceAction -> CM ()
+receiveDeviceAction user action = do
+  withStore' $ \db -> createDeviceAction db user (safeDecodeUtf8 $ LB.toStrict $ J.encode action)
+  applyDeviceActions user
+
+-- | When the profile becomes active: what the user did with it on the other devices in the meantime is done here.
+applyDeviceActionsAsync :: User -> CM ()
+applyDeviceActionsAsync user = when devicesSupported . void . forkIO $ applyDeviceActions user `catchAllErrors` eToView
+
+applyDeviceActions :: User -> CM ()
+applyDeviceActions user@User {userId} = whenM active $ withActionLock $ do
+  actions <- withStore' (`getDeviceActions` user)
+  forM_ actions $ \(actionId, action) -> do
+    r <- tryAllErrors $ mapM_ (applyDeviceAction user) (J.decodeStrict' $ encodeUtf8 action)
+    stillActive <- active
+    -- an action that failed because the user changed the profile meanwhile stays for the next time
+    when (isRight r || stillActive) $ withStore' (`deleteDeviceAction` actionId)
+    when stillActive $ either eToView pure r
+  unless (null actions) $ toView $ CEvtDeviceChatsChanged user
+  where
+    active = maybe False (\User {userId = activeId} -> activeId == userId) <$> chatReadVar currentUser
+
+applyDeviceAction :: User -> DeviceAction -> CM ()
+applyDeviceAction user@User {userId} DeviceAction {actConnId, actGroup, actKind, actParams} =
+  liftIO (readTVarIO deviceCommand) >>= mapM_ (\run -> case (actKind, actConnId, actGroup) of
+    ("itemTTL", _, _) -> param $ \ttl -> void $ run $ APISetChatItemTTL userId ttl
+    (_, Just acId, _) -> withStore' (\db -> getContactIdByConn db user acId) >>= mapM_ (\contactId -> do
+      let ref = ChatRef CTDirect contactId Nothing
+      case actKind of
+        "alias" -> param $ \alias -> void $ run $ APISetContactAlias contactId alias
+        "verify" -> param $ \code -> withStore' $ \db -> setContactConnVerified db user acId code
+        "deleteItems" -> deleteItems run ref (Left contactId)
+        "delete" -> deleteChat run ref
+        _ -> chatAction run ref)
+    (_, _, Just key) -> withStore' (\db -> localGroupId db user key) >>= mapM_ (\groupId -> do
+      let ref = ChatRef CTGroup groupId Nothing
+      case actKind of
+        "alias" -> param $ \alias -> void $ run $ APISetGroupAlias groupId alias
+        "deleteItems" -> deleteItems run ref (Right groupId)
+        "delete" -> withStore' (\db -> setUserMembershipDeleted db user groupId) >> deleteChat run ref
+        _ -> chatAction run ref)
+    _ -> pure ())
+  where
+    param :: J.FromJSON a => (a -> CM ()) -> CM ()
+    param f = case J.fromJSON actParams of
+      J.Success v -> f v
+      J.Error _ -> pure ()
+    chatAction run ref = case actKind of
+      "clear" -> void $ run $ APIClearChat ref
+      "settings" -> param $ \settings -> void $ run $ APISetChatSettings ref settings
+      "themes" -> param $ \themes -> void $ run $ APISetChatUIThemes ref themes
+      "ttl" -> param $ \ttl -> void $ run $ APISetChatTTL userId ref ttl
+      "unread" -> param $ \unread -> void $ run $ APIChatUnread ref unread
+      _ -> pure ()
+    -- the contact is not told by this device: the device where the user deleted it did that, if it could
+    deleteChat run ref = case actParams of
+      J.String "full" -> void $ run $ APIDeleteChat ref (CDMFull False) Nothing
+      J.String "entity" -> void $ run $ APIDeleteChat ref (CDMEntity False) Nothing
+      J.String "messages" -> void $ run $ APIDeleteChat ref CDMMessages Nothing
+      _ -> pure ()
+    deleteItems run ref chat = case actParams of
+      J.Object o
+        | Just (J.Success msgIds) <- J.fromJSON <$> JM.lookup "ids" o, Just (J.Bool mark) <- JM.lookup "mark" o -> do
+            itemIds <- withStore' $ \db -> getItemIdsBySharedMsgIds db user chat msgIds
+            forM_ (L.nonEmpty itemIds) $ \itemIds' -> void $ run $ APIDeleteChatItem ref itemIds' (if mark then CIDMInternalMark else CIDMInternal)
+      _ -> pure ()
+
+deviceActionLock :: TMVar ()
+deviceActionLock = unsafePerformIO $ newTMVarIO ()
+{-# NOINLINE deviceActionLock #-}
+
+withActionLock :: CM a -> CM a
+withActionLock a = do
+  liftIO $ atomically $ takeTMVar deviceActionLock
+  a `allFinally` liftIO (atomically $ putTMVar deviceActionLock ())
 
 -- | The processing of commands (set when the chat starts): this module cannot import it.
 deviceCommand :: TVar (Maybe (ChatCommand -> CM ChatResponse))
@@ -1158,6 +1308,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
       Right (DCMNote n) -> whenActive $ receiveDeviceNote user n
       Right (DCMFile f) -> whenActive $ receiveDeviceFile user f
       Right (DCMRead r) -> whenActive $ receiveDeviceRead user r
+      Right (DCMAction a) -> whenActive $ receiveDeviceAction user a
       Right (DCMGroupChange c) -> whenActive $ receiveDeviceGroupChange user c
       Right (DCMTags ts) -> whenActive $ do
         tags <- withStore' $ \db -> importDeviceTags db user ts >> getUserChatTags db user

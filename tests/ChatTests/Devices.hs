@@ -34,6 +34,7 @@ chatDeviceTests = do
     it "should pair two devices when the user confirms the code on both" testPairDevices
     it "should give the files of messages to the other device" testDeviceFiles
     it "should keep the devices of two profiles apart" testTwoProfiles
+    it "should do what the user does with a conversation on the other device" testDeviceChatActions
 
 -- alice has a contact; bob's client is her second device: it gets its own profile for alice there.
 testPairDevices :: HasCallStack => TestParams -> IO ()
@@ -223,16 +224,21 @@ testPairDevices =
     d1 <#~ "cath> hey"
     d2 <#~ "cath> hey"
     -- the messages that the user reads on one device are read on the other device
-    -- (the client of the test reads a message when it shows it, unless the contact is muted: the second device
-    -- has the contact muted here, so only the first device reads the message)
+    -- (the client of the test reads a message when it shows it, unless the contact is muted: the contact is muted
+    -- on the second device and with that on the first device, and the user reads the message on the first device)
     d2 ##> "/mute @cath"
     d2 <##~ "ok"
+    d1 <##~ "the chats changed on another device"
     cath #> "@alice read it"
-    d1 <#~ "cath> read it"
+    d1 <#~ "cath> read it <muted>"
     d2 <#~ "cath> read it <muted>"
+    readDirect d2 "read it" `shouldReturn` [Only ("rcv_new" :: String)]
+    d1 ##> "/_read chat @2"
+    d1 <##~ "ok"
     readDirect d2 "read it" `shouldEventuallyReturn` [Only ("rcv_read" :: String)]
     d2 ##> "/unmute @cath"
     d2 <##~ "ok"
+    d1 <##~ "the chats changed on another device"
     -- an answer to a message is shown as an answer on the second device
     d1 `send` "> @cath (hey) hey to you"
     d1 <#~ "@cath > hey"
@@ -436,6 +442,101 @@ testTwoProfiles =
     still <- skipSubscribed d2
     still `shouldContain` "@cath still two"
     quiet d1 >> quiet d2 >> quiet d3
+  where
+    cmd cc s = cc `send` s >> (cc <##~ s)
+    until' cc text = getTermLine cc >>= \l -> if text `isInfixOf` l then pure () else until' cc text
+    quiet cc = timeout 1500000 (getTermLine cc) >>= mapM_ (\_ -> quiet cc)
+    collect cc = timeout 1500000 (getTermLine cc) >>= maybe (pure []) (\l -> (l :) <$> collect cc)
+    -- no line in two seconds, but the lines about subscriptions
+    none cc = filter (not . isInfixOf "subscribed ") <$> collect cc >>= (`shouldBe` [])
+    codeOf cc = until' cc "compare this code with the code on the other device:" >> getTermLine cc
+    pair from to idFrom idTo = do
+      cmd from "/device mode on"
+      from <##~ "other devices are allowed for this profile"
+      cmd from "/device add"
+      from <##~ "open this invitation link on your other device:"
+      from <##~ ""
+      link <- getTermLine from
+      cmd to ("/device connect " <> link)
+      (code1, code2) <- concurrently (codeOf from) (codeOf to)
+      code1 `shouldBe` code2
+      from `send` ("/device verify " <> idFrom <> " " <> code1)
+      until' from "confirmed on this device"
+      to `send` ("/device verify " <> idTo <> " " <> code2)
+      until' from "contact(s) sent to the device"
+      until' to "contact(s) received from the device"
+
+-- What the user does with a conversation on one device is done on the other device: the security code, the alias,
+-- the time to keep the messages, a message deleted on the device, the conversation cleared, the contact deleted.
+-- When the profile is not active on the other device, it is done when the profile becomes active.
+testDeviceChatActions :: HasCallStack => TestParams -> IO ()
+testDeviceChatActions =
+  testChat3 aliceProfile bobProfile cathProfile $ \d1 d2 cath -> do
+    connectUsers d1 cath
+    d1 <##> cath
+    pair d1 d2 "1" "1"
+    quiet d1 >> quiet d2
+    cmd d2 "/user alice"
+    showActiveUser d2 "alice (Alice)"
+    let changed2 = until' d2 "the chats changed on another device"
+        contact2 q = withCCTransaction d2 (\db -> DB.query_ db q)
+    -- the security code
+    cmd d1 "/code cath"
+    code <- getTermLine d1
+    cmd d1 ("/verify cath " <> code)
+    d1 <##~ "connection verified"
+    changed2
+    contact2 "SELECT COUNT(*) FROM connections WHERE contact_id IS NOT NULL AND security_code IS NOT NULL" `shouldReturn` [Only (1 :: Int)]
+    -- the alias
+    cmd d1 "/_set alias @2 friend"
+    _ <- getTermLine d1
+    changed2
+    contact2 "SELECT p.local_alias FROM contacts c JOIN contact_profiles p ON p.contact_profile_id = c.contact_profile_id WHERE c.local_display_name = 'cath'" `shouldReturn` [Only ("friend" :: String)]
+    -- the time to keep the messages of the conversation
+    cmd d1 "/ttl @cath day"
+    _ <- getTermLine d1
+    changed2
+    contact2 "SELECT chat_item_ttl FROM contacts WHERE local_display_name = 'cath'" `shouldReturn` [Only (Just 86400 :: Maybe Int)]
+    -- notifications and receipts of the conversation
+    cmd d1 "/mute @cath"
+    d1 <##~ "ok"
+    changed2
+    contact2 "SELECT enable_ntfs FROM contacts WHERE local_display_name = 'cath'" `shouldReturn` [Only (Just 0 :: Maybe Int)]
+    cmd d1 "/unmute @cath"
+    d1 <##~ "ok"
+    changed2
+    -- a message that the user deletes on the device only
+    d1 #>~ "@cath to delete"
+    cath <# "alice> to delete"
+    d2 <#~ "@cath to delete"
+    itemId' <- lastItemId d1
+    cmd d1 ("/_delete item @2 " <> itemId' <> " internal")
+    d1 <##~ "message deleted"
+    changed2
+    contact2 "SELECT COUNT(*) FROM chat_items WHERE item_text = 'to delete'" `shouldReturn` [Only (0 :: Int)]
+    -- the conversation cleared
+    cmd d1 "/clear cath"
+    d1 <##~ "cath: all messages are removed locally ONLY"
+    changed2
+    contact2 "SELECT COUNT(*) FROM chat_items WHERE contact_id IS NOT NULL" `shouldReturn` [Only (0 :: Int)]
+    -- while another profile is active on the second device, the change waits there
+    cmd d2 "/user bob"
+    showActiveUser d2 "bob (Bob)"
+    cmd d1 "/_set alias @2 pal"
+    _ <- getTermLine d1
+    threadDelay 2000000
+    contact2 "SELECT p.local_alias FROM contacts c JOIN contact_profiles p ON p.contact_profile_id = c.contact_profile_id WHERE c.local_display_name = 'cath'" `shouldReturn` [Only ("friend" :: String)]
+    cmd d2 "/user alice"
+    showActiveUser d2 "alice (Alice)"
+    changed2
+    contact2 "SELECT p.local_alias FROM contacts c JOIN contact_profiles p ON p.contact_profile_id = c.contact_profile_id WHERE c.local_display_name = 'cath'" `shouldReturn` [Only ("pal" :: String)]
+    -- the contact deleted
+    cmd d1 "/d cath"
+    d1 <##~ "cath: contact is deleted"
+    cath <## "alice (Alice) deleted contact with you"
+    changed2
+    contact2 "SELECT COUNT(*) FROM contacts WHERE local_display_name = 'cath'" `shouldReturn` [Only (0 :: Int)]
+    quiet d1 >> quiet d2
   where
     cmd cc s = cc `send` s >> (cc <##~ s)
     until' cc text = getTermLine cc >>= \l -> if text `isInfixOf` l then pure () else until' cc text

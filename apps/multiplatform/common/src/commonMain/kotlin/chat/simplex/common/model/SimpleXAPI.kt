@@ -35,6 +35,7 @@ import chat.simplex.common.views.chat.item.openBrowserAlert
 import chat.simplex.common.views.chat.item.showContentBlockedAlert
 import chat.simplex.common.views.chat.item.showQuotedItemDoesNotExistAlert
 import chat.simplex.common.views.chatlist.openGroupChat
+import chat.simplex.common.views.chatlist.openChat
 import chat.simplex.common.views.database.deleteDatabaseBackups
 import chat.simplex.common.views.migration.MigrationFileLinkData
 import chat.simplex.common.views.newchat.LinkNoticeTarget
@@ -3048,6 +3049,22 @@ object ChatController {
         if (active(r.user)) {
           withContext(Dispatchers.Main) {
             chatModel.chatsContext.updateContact(rhId, r.contact)
+          }
+        }
+      }
+      is CR.DeviceChatsChanged -> {
+        // the user changed, cleared or deleted conversations on another device: the chats are read again,
+        // and the conversation that is open is read again or closed
+        if (active(r.user)) {
+          val openId = chatModel.chatId.value
+          getUserChatData(rhId, openId)
+          if (openId != null) {
+            val chat = chatModel.getChat(openId)
+            if (chat == null) {
+              withContext(Dispatchers.Main) { chatModel.chatId.value = null }
+            } else {
+              openChat(secondaryChatsCtx = null, rhId, chat.chatInfo)
+            }
           }
         }
       }
@@ -7000,6 +7017,7 @@ sealed class CR {
   @Serializable @SerialName("userContactLinkDeleted") class UserContactLinkDeleted(val user: User): CR()
   @Serializable @SerialName("deviceContact") class DeviceContact(val user: UserRef, val contact: Contact): CR()
   @Serializable @SerialName("deviceTags") class DeviceTags(val user: UserRef, val userTags: List<ChatTag>): CR()
+  @Serializable @SerialName("deviceChatsChanged") class DeviceChatsChanged(val user: UserRef): CR()
   @Serializable @SerialName("deviceItemsRead") class DeviceItemsRead(val user: UserRef, val chatInfo: ChatInfo, val itemIds: List<Long>, val unread: Int): CR()
   @Serializable @SerialName("contactConnected") class ContactConnected(val user: UserRef, val contact: Contact, val userCustomProfile: Profile? = null): CR()
   @Serializable @SerialName("contactConnecting") class ContactConnecting(val user: UserRef, val contact: Contact): CR()
@@ -7212,6 +7230,7 @@ sealed class CR {
     is DeviceContact -> "deviceContact"
     is DeviceItemsRead -> "deviceItemsRead"
     is DeviceTags -> "deviceTags"
+    is DeviceChatsChanged -> "deviceChatsChanged"
     is ContactConnecting -> "contactConnecting"
     is ContactSndReady -> "contactSndReady"
     is ReceivedContactRequest -> "receivedContactRequest"
@@ -7411,6 +7430,7 @@ sealed class CR {
     is ContactConnected -> withUser(user, json.encodeToString(contact))
     is DeviceContact -> withUser(user, json.encodeToString(contact))
     is DeviceTags -> withUser(user, json.encodeToString(userTags))
+    is DeviceChatsChanged -> withUser(user, noDetails())
     is DeviceItemsRead -> withUser(user, "chat: ${chatInfo.id}\nitemIds: $itemIds")
     is ContactConnecting -> withUser(user, json.encodeToString(contact))
     is ContactSndReady -> withUser(user, json.encodeToString(contact))

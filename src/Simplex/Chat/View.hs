@@ -533,6 +533,7 @@ chatEventToView hu ChatConfig {logLevel, showReactions, showReceipts, testView} 
     ttyUser u [ttyContact' ct <> (if held then ": this device has the conversation now" else ": another device of yours has the conversation now")]
   CEvtDeviceContact u ct -> ttyUser u $ viewContactConnected ct Nothing testView
   CEvtDeviceItemsRead {} -> []
+  CEvtDeviceChatsChanged u -> ttyUser u ["the chats changed on another device"]
   CEvtDeviceTags u tags -> ttyUser u [plain $ "the lists of chats changed on another device: " <> T.unpack (T.intercalate ", " [t | ChatTag {chatTagText = t} <- tags])]
   CEvtGroupLease u g held ->
     ttyUser u [ttyGroup' g <> (if held then ": this device has the group now" else ": another device of yours has the group now")]
