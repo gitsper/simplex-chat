@@ -44,6 +44,10 @@ module Simplex.Chat.Devices
     prepareDeviceAction,
     sendDeviceAction,
     applyDeviceActionsAsync,
+    deviceChats,
+    setProfileMainDevice,
+    giveChatsToMain,
+    giveAllChatsToMain,
     mirrorGroupEventItem,
     syncDeviceGroupResponse,
     mirrorGroupSndItems,
@@ -111,7 +115,7 @@ import Simplex.Chat.Store.Messages (setDirectChatItemsDeleteAt, setGroupChatItem
 import Simplex.Chat.Store.NoteFolders (createNoteFolder, getNoteFolder, getUserNoteFolderId)
 import Simplex.Chat.Store.Messages (getGroupCIReactions, getGroupMemberCIBySharedMsgId, updateGroupChatItem, getLocalChat, getGroupChatItem, getGroupChatItemBySharedMsgId, updateGroupChatItemStatus)
 import Simplex.Chat.Store.Files (createRcvGroupFileTransfer, updateCIFileStatus, updateRcvFileAgentId, updateRcvFileStatus, appendRcvFD, createRcvFileTransfer, getRcvFileDescrByRcvFileId, getRcvFileTransfer)
-import Simplex.Chat.Store.Profiles (getUser, updateUserProfile)
+import Simplex.Chat.Store.Profiles (getUser, getUsers, updateUserProfile)
 import Simplex.Chat.Types
 import Simplex.FileTransfer.Description (FileDigest)
 import Simplex.Messaging.Agent
@@ -1220,7 +1224,88 @@ removeDevice dId = do
 listDevices :: User -> CM ChatResponse
 listDevices user = do
   checkDevicesSupported
-  CRDevices user <$> withStore' (`getDevices` user)
+  withStore' $ \db -> do
+    ds <- getDevices db user
+    mainId <- getMainDevice db user
+    n <- countUserChats db user
+    (cts, gs) <- getChatsElsewhere db user
+    pure $ CRDevices user ds mainId n (length cts + length gs)
+
+-- | The conversations of the profile that another device has, and those with messages that wait: for the marks in
+-- the list of chats. The names are the names of chats in the commands ("@1", "#2").
+deviceChats :: User -> CM ChatResponse
+deviceChats user = do
+  checkDevicesSupported
+  withStore' $ \db -> do
+    mainId <- getMainDevice db user
+    (cts, gs) <- getChatsElsewhere db user
+    waiting <- getChatsWaiting db user
+    let ref c i = T.pack $ c : show i
+    pure $ CRDeviceChats user mainId (map (ref '@') cts <> map (ref '#') gs) (map (ref '@') waiting)
+
+-- | The main device of the profile has its conversations while the user does not use another device: the other
+-- devices give them to it when they stop (R-HOME). 0 is this device.
+-- The device where the user chooses tells the other devices; a choice on two devices at once is not resolved here.
+setProfileMainDevice :: User -> Int64 -> CM ChatResponse
+setProfileMainDevice user dId = do
+  checkDevicesSupported
+  devices <- withStore' (`getActiveUserDevices` user)
+  mainId <-
+    if dId == 0
+      then pure Nothing
+      else do
+        unless (any (\Device {deviceId} -> deviceId == dId) devices) $ throwCmdError "the main device has to be a device of this profile that you confirmed"
+        pure $ Just dId
+  withStore' $ \db -> setMainDevice db user mainId
+  forM_ devices $ \Device {deviceId, agentConnId = AgentConnId acId} ->
+    sendDeviceChatMsg acId (DCMMain $ if dId == 0 then "me" else if deviceId == dId then "you" else "other") `catchAllErrors` eToView
+  pure $ CRDeviceMain user mainId
+
+receiveMainDevice :: User -> Device -> Text -> CM ()
+receiveMainDevice user Device {deviceId} m = do
+  current <- withStore' (`getMainDevice` user)
+  let mainId = case m of
+        "you" -> Nothing
+        "me" -> Just deviceId
+        -- a third device: this device knows it only when it is the device that was the main device before
+        _ -> if current == Just deviceId || isNothing current then Just (-1) else current
+  withStore' $ \db -> setMainDevice db user mainId
+  toView $ CEvtDeviceMain user mainId
+
+-- | This device stops being used (the app goes to the background, is suspended or closed): it gives the
+-- conversations of the profile that it has to the main device, when the main device is another device
+-- (R-SLEEP, R-BG, R-QUIT). A conversation with messages to deliver stays; the user gets it back when they send.
+-- Returns the number of connections given.
+giveChatsToMain :: User -> CM Int
+giveChatsToMain user
+  | not devicesSupported = pure 0
+  | otherwise =
+      withStore' (`getMainDevice` user) >>= \case
+        Just dId | dId > 0 -> do
+          devices <- withStore' (`getActiveUserDevices` user)
+          case filter (\Device {deviceId} -> deviceId == dId) devices of
+            Device {agentConnId = AgentConnId acId} : _ -> give acId (2 :: Int) 0
+            [] -> pure 0
+        _ -> pure 0
+  where
+    -- a connection can stay because a message of the other device was not acknowledged yet: one more try
+    give acId tries n = do
+      connIds <- withStore' (`getUserConnsHeld` user)
+      given <- if null connIds then pure [] else withAgent $ \a -> releaseConnections a acId [cId | AgentConnId cId <- connIds]
+      -- the chat learns of it from the events of the agent too: recorded here so that the next try does not repeat
+      withStore' $ \db -> forM_ given $ \cId -> setConnHeld db (AgentConnId cId) False
+      let n' = n + length given
+      if tries > 1 && length given < length connIds
+        then liftIO (threadDelay 700000) >> give acId (tries - 1) n'
+        else pure n'
+
+-- | All profiles of the app. Errors are shown, they do not stop the app from stopping.
+giveAllChatsToMain :: CM Int
+giveAllChatsToMain
+  | not devicesSupported = pure 0
+  | otherwise = do
+      users <- withStore' getUsers
+      sum <$> forM users (\u -> giveChatsToMain u `catchAllErrors` \e -> eToView e $> 0)
 
 -- | The device records of a profile that is deleted.
 forgetUserDevices :: User -> CM ()
@@ -1261,15 +1346,23 @@ ownDeviceInfo = do
 -- then reads the device again here, so the later of the two sees both.
 activateDevice :: User -> Int64 -> CM Device
 activateDevice user dId = do
-  device@Device {agentConnId = AgentConnId acId, deviceStatus = status, localVerified, peerVerified} <- withStore $ \db -> getDevice db user dId
-  if status == DSConnected && localVerified && peerVerified
-    then do
-      withAgent (`setDeviceConnection` acId)
-      device'@Device {initiator} <- withStore' $ \db -> updateDeviceStatus db device DSActive
-      toView $ CEvtDeviceActive user device'
-      when initiator $ sendProfileCopy user device' `catchAllErrors` eToView
-      pure device'
-    else pure device
+  -- read and changed in one transaction: only one of the two threads makes the device active (both did, at times:
+  -- the profile was copied twice)
+  (device, activated) <- withStore $ \db -> do
+    device@Device {deviceStatus = status, localVerified, peerVerified, initiator} <- getDevice db user dId
+    if status == DSConnected && localVerified && peerVerified
+      then liftIO $ do
+        device' <- updateDeviceStatus db device DSActive
+        -- the device that has the profile is its main device until the user chooses another
+        unless initiator $ setMainDevice db user (Just dId)
+        pure (device', True)
+      else pure (device, False)
+  when activated $ do
+    let Device {agentConnId = AgentConnId acId, initiator} = device
+    withAgent (`setDeviceConnection` acId)
+    toView $ CEvtDeviceActive user device
+    when initiator $ sendProfileCopy user device `catchAllErrors` eToView
+  pure device
 
 -- The copy of the profile for the device that the user confirmed: the profile and the contacts with a ready
 -- connection. Not copied yet: addresses, settings.
@@ -1374,6 +1467,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
       Right (DCMRead r) -> whenActive $ receiveDeviceRead user r
       Right (DCMAction a) -> whenActive $ receiveDeviceAction user a
       Right (DCMGroupEvent e) -> whenActive $ receiveDeviceGroupEvent user e
+      Right (DCMMain m) -> whenActive $ receiveMainDevice user device m
       Right (DCMGroupChange c) -> whenActive $ receiveDeviceGroupChange user c
       Right (DCMTags ts) -> whenActive $ do
         tags <- withStore' $ \db -> importDeviceTags db user ts >> getUserChatTags db user

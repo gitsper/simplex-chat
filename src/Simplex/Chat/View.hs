@@ -302,7 +302,11 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
     | verified -> ttyUser u [viewDeviceName d <> ": confirmed on this device" <> deviceConfirmHint d]
     | otherwise -> ttyUser u [viewDeviceName d <> ": not confirmed, the code on this device:", plain code]
   CRDeviceMode u enabled -> ttyUser u ["other devices are " <> (if enabled then "allowed" else "not allowed") <> " for this profile"]
-  CRDevices u ds -> ttyUser u $ if null ds then ["no other devices"] else map viewDevice ds
+  -- the main device and the numbers of conversations are for the apps (the lines of the terminal did not change)
+  CRDevices u ds _ _ _ -> ttyUser u $ if null ds then ["no other devices"] else map viewDevice ds
+  CRDeviceChats u _ elsewhere waiting -> ttyUser u [plain $ "on other devices: " <> T.unpack (T.unwords elsewhere), plain $ "messages wait: " <> T.unpack (T.unwords waiting)]
+  CRDeviceMain u mainId -> ttyUser u [viewMainDevice mainId]
+  CRDeviceChatsGiven u n -> ttyUser u [plain $ show n <> " connection(s) given to the main device"]
   CRDeviceRemoved u d -> ttyUser u [viewDeviceName d <> ": removed, this device has all conversations of the profile"]
   CRRemoteHostList hs -> viewRemoteHosts hs
   CRRemoteHostStarted {remoteHost_, invitation, localAddrs = RCCtrlAddress {address} :| addrs, ctrlPort} ->
@@ -528,6 +532,7 @@ chatEventToView hu ChatConfig {logLevel, showReactions, showReceipts, testView} 
   CEvtDeviceConnected u d@Device {deviceId = dId} code ->
     ttyUser u [viewDeviceName d <> ": connected, compare this code with the code on the other device:", plain code, "if they are the same, confirm on both devices: " <> highlight' ("/device verify " <> show dId <> " <code>")]
   CEvtDeviceActive u d -> ttyUser u [viewDeviceName d <> ": confirmed on both devices"]
+  CEvtDeviceMain u mainId -> ttyUser u [viewMainDevice mainId]
   CEvtDeviceRemoved u d -> ttyUser u [viewDeviceName d <> ": the other device removed this device from the profile. The conversations are on the other device: this device cannot send or receive in this profile"]
   CEvtContactLease u ct held ->
     ttyUser u [ttyContact' ct <> (if held then ": this device has the conversation now" else ": another device of yours has the conversation now")]
@@ -1099,6 +1104,13 @@ viewDeviceName Device {deviceId, deviceName} = plain $ "device " <> tshow device
 
 deviceConfirmHint :: Device -> StyledString
 deviceConfirmHint Device {deviceStatus} = if deviceStatus == DSActive then "" else ", confirm it on the other device too"
+
+viewMainDevice :: Maybe Int64 -> StyledString
+viewMainDevice = \case
+  Nothing -> "this device is the main device of the profile"
+  Just dId
+    | dId > 0 -> plain $ "device " <> show dId <> " is the main device of the profile"
+    | otherwise -> "another device is the main device of the profile"
 
 viewDevice :: Device -> StyledString
 viewDevice d@Device {deviceStatus, localVerified, peerVerified} = viewDeviceName d <> ": " <> plain (textEncode deviceStatus <> verified)

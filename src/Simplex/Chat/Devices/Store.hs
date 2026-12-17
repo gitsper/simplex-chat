@@ -27,6 +27,12 @@ module Simplex.Chat.Devices.Store
     addDeviceReaction,
     setDeviceGroupReaction,
     createDeviceAction,
+    getMainDevice,
+    setMainDevice,
+    getUserConnsHeld,
+    getChatsElsewhere,
+    getChatsWaiting,
+    countUserChats,
     getPendingSendContactIds,
     getDeviceActions,
     deleteDeviceAction,
@@ -120,6 +126,9 @@ deviceMigrations_ =
     -- what the user did on another device with a conversation of a profile that is not active here: it is done
     -- when the profile becomes active
     Migration {name = "d20261217_device_actions", up = "CREATE TABLE device_actions(device_action_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE, action TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now')));\nCREATE INDEX idx_device_actions_user_id ON device_actions(user_id);", down = Just "DROP INDEX idx_device_actions_user_id;\nDROP TABLE device_actions;"},
+    -- the main device of the profile: NULL is this device, a device_id is a device of this profile, -1 is a
+    -- device that this device is not connected to. The name is after all the names above (see deviceMigrations).
+    Migration {name = "d20261218_device_main", up = "ALTER TABLE device_profiles ADD COLUMN main_device_id INTEGER;", down = Just "ALTER TABLE device_profiles DROP COLUMN main_device_id;"},
     Migration {name = "d20261217_device_pending_composed", up = "ALTER TABLE device_pending_sends ADD COLUMN composed_msg TEXT;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN composed_msg;"}
   ]
 
@@ -439,8 +448,47 @@ getUserConnsNotHeld :: DB.Connection -> User -> IO [AgentConnId]
 getUserConnsNotHeld db User {userId} =
   map fromOnly <$> DB.query db "SELECT l.agent_conn_id FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id LEFT JOIN group_members m ON m.group_member_id = c.group_member_id WHERE c.user_id = ? AND l.held = 0 AND c.conn_status != 'deleted' AND (m.group_member_id IS NULL OR m.member_status NOT IN ('left', 'removed', 'deleted', 'rejected'))" (Only userId)
 
+-- Without its main device the profile has this device as the main device.
 deleteDevice :: DB.Connection -> Device -> IO ()
-deleteDevice db Device {deviceId} = DB.execute db "DELETE FROM devices WHERE device_id = ?" (Only deviceId)
+deleteDevice db Device {deviceId} = do
+  DB.execute db "UPDATE device_profiles SET main_device_id = NULL WHERE main_device_id = ?" (Only deviceId)
+  DB.execute db "DELETE FROM devices WHERE device_id = ?" (Only deviceId)
+
+-- | The main device of the profile: Nothing is this device.
+getMainDevice :: DB.Connection -> User -> IO (Maybe Int64)
+getMainDevice db User {userId} =
+  (>>= fromOnly) <$> maybeFirstRow id (DB.query db "SELECT main_device_id FROM device_profiles WHERE user_id = ?" (Only userId))
+
+setMainDevice :: DB.Connection -> User -> Maybe Int64 -> IO ()
+setMainDevice db User {userId} mainId =
+  DB.execute db "INSERT INTO device_profiles (user_id, enabled, main_device_id) VALUES (?,0,?) ON CONFLICT (user_id) DO UPDATE SET main_device_id = EXCLUDED.main_device_id" (userId, mainId)
+
+-- | The connections of the conversations of the profile that this device has.
+getUserConnsHeld :: DB.Connection -> User -> IO [AgentConnId]
+getUserConnsHeld db User {userId} =
+  map fromOnly
+    <$> DB.query
+      db
+      "SELECT c.agent_conn_id FROM connections c LEFT JOIN device_leases l ON l.agent_conn_id = c.agent_conn_id LEFT JOIN group_members m ON m.group_member_id = c.group_member_id WHERE c.user_id = ? AND (c.contact_id IS NOT NULL OR c.group_member_id IS NOT NULL) AND c.conn_status IN ('ready', 'snd-ready') AND (l.held IS NULL OR l.held = 1) AND (m.group_member_id IS NULL OR m.member_status NOT IN ('left', 'removed', 'deleted', 'rejected'))"
+      (Only userId)
+
+-- | The contacts and the groups of the profile that another device has (a group: any of its member connections).
+getChatsElsewhere :: DB.Connection -> User -> IO ([Int64], [Int64])
+getChatsElsewhere db User {userId} = do
+  cts <- DB.query db "SELECT DISTINCT c.contact_id FROM connections c JOIN device_leases l ON l.agent_conn_id = c.agent_conn_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE c.user_id = ? AND l.held = 0 AND c.conn_status != 'deleted' AND ct.deleted = 0" (Only userId)
+  gs <- DB.query db "SELECT DISTINCT m.group_id FROM connections c JOIN device_leases l ON l.agent_conn_id = c.agent_conn_id JOIN group_members m ON m.group_member_id = c.group_member_id WHERE c.user_id = ? AND l.held = 0 AND c.conn_status != 'deleted' AND m.member_status NOT IN ('left', 'removed', 'deleted', 'rejected')" (Only userId)
+  pure (map fromOnly cts, map fromOnly gs)
+
+-- | The contacts of the profile with messages that wait for the conversation.
+getChatsWaiting :: DB.Connection -> User -> IO [Int64]
+getChatsWaiting db User {userId} = map fromOnly <$> DB.query db "SELECT DISTINCT contact_id FROM device_pending_sends WHERE user_id = ?" (Only userId)
+
+-- | The number of the conversations of the profile: contacts with a connection, and groups.
+countUserChats :: DB.Connection -> User -> IO Int
+countUserChats db User {userId} = do
+  [Only cts] <- DB.query db "SELECT COUNT(DISTINCT c.contact_id) FROM connections c JOIN contacts ct ON ct.contact_id = c.contact_id WHERE c.user_id = ? AND c.conn_status IN ('ready', 'snd-ready') AND ct.deleted = 0 AND ct.contact_id != (SELECT contact_id FROM users WHERE user_id = ?)" (userId, userId)
+  [Only gs] <- DB.query db "SELECT COUNT(*) FROM groups WHERE user_id = ?" (Only userId)
+  pure $ cts + gs
 
 -- | The time of the newest received message of the conversation that the user read.
 getReadTime :: DB.Connection -> User -> Either Int64 Int64 -> IO (Maybe UTCTime)

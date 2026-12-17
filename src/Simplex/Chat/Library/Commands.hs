@@ -638,6 +638,9 @@ processChatCommand_ cxt nm = \case
       _ -> checkStoreNotChanged . lift $ startChatController mainApp enableSndFiles serviceRequests $> CRChatStarted
   CheckChatRunning -> maybe CRChatStopped (const CRChatRunning) <$> chatReadVar agentAsync
   APIStopChat -> do
+    -- the conversations go to the main devices of their profiles; the grants need a moment to be sent
+    given <- giveAllChatsToMain `catchAllErrors` \_ -> pure 0
+    when (given > 0) $ liftIO $ threadDelay 2000000
     ask >>= liftIO . stopChatController
     pure CRChatStopped
   APIActivateChat restoreChat -> withUser $ \_ -> do
@@ -654,6 +657,8 @@ processChatCommand_ cxt nm = \case
       mapM_ startStoreReceiptWork users
     ok_
   APISuspendChat t -> do
+    -- the conversations go to the main devices of their profiles: the agent delivers the grants while it suspends
+    void giveAllChatsToMain `catchAllErrors` \_ -> pure ()
     chatWriteVar chatActivated False
     lift $ setAllExpireCIFlags False
     stopRemoteCtrl
@@ -3868,6 +3873,11 @@ processChatCommand_ cxt nm = \case
     requestContactConnection user ct >> ok_
   TakeContact cName -> withContactName cName APITakeContact
   ListDevices -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIListDevices userId
+  APIDeviceChats userId -> withUserId userId deviceChats
+  APISetMainDevice userId deviceId -> withUserId userId $ \user -> setProfileMainDevice user deviceId
+  SetMainDevice deviceId -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetMainDevice userId deviceId
+  APIGiveDeviceChats userId -> withUserId userId $ \user -> CRDeviceChatsGiven user <$> giveChatsToMain user
+  GiveDeviceChats -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIGiveDeviceChats userId
   SetGroupTimedMessages gName ttl_ -> do
     let pref = uncurry TimedMessagesGroupPreference $ maybe (FEOff, Just 86400) (\ttl -> (FEOn, Just ttl)) ttl_
     updateGroupProfileByName gName $ \p ->
@@ -7352,6 +7362,11 @@ chatCommandP =
       "/_device connect " *> (APIConnectDevice <$> A.decimal <* A.space <*> strP),
       "/_device verify " *> (APIVerifyDevice <$> A.decimal <* A.space <*> A.decimal <*> optional (A.space *> textP)),
       "/_devices " *> (APIListDevices <$> A.decimal),
+      "/_device chats " *> (APIDeviceChats <$> A.decimal),
+      "/_device main " *> (APISetMainDevice <$> A.decimal <* A.space <*> A.decimal),
+      "/device main " *> (SetMainDevice <$> A.decimal),
+      "/_device give " *> (APIGiveDeviceChats <$> A.decimal),
+      "/device give" $> GiveDeviceChats,
       "/_device remove " *> (APIRemoveDevice <$> A.decimal <* A.space <*> A.decimal),
       "/device remove " *> (RemoveDevice <$> A.decimal),
       "/device add" $> AddDevice,

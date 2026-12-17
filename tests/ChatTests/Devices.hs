@@ -43,6 +43,7 @@ chatDeviceTests = do
     it "should keep the devices of two profiles apart" testTwoProfiles
     it "should do what the user does with a conversation on the other device" testDeviceChatActions
     it "should give incognito conversations to the other device" testDeviceIncognito
+    it "should give the conversations to the main device when a device stops" testMainDevice
 
 -- alice has a contact; bob's client is her second device: it gets its own profile for alice there.
 testPairDevices :: HasCallStack => TestParams -> IO ()
@@ -642,6 +643,80 @@ testDeviceFiles =
         [(path, key, nonce)] <- withCCTransaction cc (\db -> DB.query db ("SELECT f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = ?" <> inChat) (Only sent))
         r <- runExceptT $ CF.readFile $ CryptoFile ("./tests/tmp/d2_files" </> path) (CFArgs <$> (key :: Maybe C.SbKey) <*> (nonce :: Maybe C.CbNonce))
         either (\e -> error $ show e) (pure . LB.toStrict) r
+
+-- The device that has the profile is the main device. Another device gives its conversations to the main device
+-- when the user says so and when the app is suspended; the user can make another device the main device.
+testMainDevice :: HasCallStack => TestParams -> IO ()
+testMainDevice =
+  testChat3 aliceProfile bobProfile cathProfile $ \d1 d2 cath -> do
+    connectUsers d1 cath
+    d1 `send` "/device mode on"
+    d1 `send` "/device add"
+    link <- linkOf d1
+    d2 `send` ("/device connect " <> link)
+    (code1, code2) <- concurrently (codeOf d1) (codeOf d2)
+    code1 `shouldBe` code2
+    d1 `send` ("/device verify 1 " <> code1)
+    d2 `send` ("/device verify 1 " <> code2)
+    held d2 `shouldEventuallyReturn` [Only 0]
+    mainOf d1 `shouldReturn` [Only Nothing]
+    mainOf d2 `shouldEventuallyReturn` [Only (Just 1)]
+    threadDelay 2000000
+    d2 `send` "/user alice"
+    -- the second device takes the conversation when it sends
+    d2 `send` "@cath from the second"
+    held d2 `shouldEventuallyReturn` [Only 1]
+    held d1 `shouldEventuallyReturn` [Only 0]
+    received cath "from the second"
+    -- and gives it back to the main device when the user says so
+    threadDelay 1000000
+    mapM_ drain [d1, d2, cath]
+    d2 `send` "/device give"
+    expect d2 "1 connection(s) given to the main device"
+    held d1 `shouldEventuallyReturn` [Only 1]
+    held d2 `shouldReturn` [Only 0]
+    -- the main device has nothing to give
+    d1 `send` "/device give"
+    expect d1 "0 connection(s) given to the main device"
+    -- the same when the app of the second device is suspended
+    d2 `send` "@cath again"
+    held d2 `shouldEventuallyReturn` [Only 1]
+    received cath "again"
+    threadDelay 1000000
+    d2 `send` "/_app suspend 5000000"
+    held d1 `shouldEventuallyReturn` [Only 1]
+    d2 `send` "/_app activate"
+    threadDelay 1000000
+    mapM_ drain [d1, d2, cath]
+    -- the user makes the second device the main device: the first device gives its conversations to it
+    d1 `send` "/device main 1"
+    expect d1 "device 1 is the main device of the profile"
+    mainOf d2 `shouldEventuallyReturn` [Only Nothing]
+    d1 `send` "/device give"
+    expect d1 "1 connection(s) given to the main device"
+    held d2 `shouldEventuallyReturn` [Only 1]
+    -- and takes the role back on the second device ("this device")
+    mapM_ drain [d1, d2, cath]
+    d1 `send` "/device main 0"
+    expect d1 "this device is the main device of the profile"
+    mainOf d2 `shouldEventuallyReturn` [Only (Just 1)]
+    mapM_ drain [d1, d2, cath]
+    where
+      drain :: TestCC -> IO ()
+      drain cc = timeout 2000000 (getTermLine cc) >>= mapM_ (\_ -> drain cc)
+      linkOf d = getTermLine d >>= \l -> if "simplex:" `isInfixOf` l || "https://" `isInfixOf` l then pure l else linkOf d
+      codeOf d = do
+        line <- getTermLine d
+        if "compare this code with the code on the other device:" `isInfixOf` line then getTermLine d else codeOf d
+      -- the line comes after the line of the command and the lines of what happened before
+      expect cc line = getTermLine cc >>= \l -> if l == line then pure () else expect cc line
+      held :: TestCC -> IO [Only Int]
+      held cc = withCCTransaction cc (\db -> DB.query_ db "SELECT COALESCE((SELECT l.held FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath'), 1)")
+      mainOf :: TestCC -> IO [Only (Maybe Int)]
+      mainOf cc = withCCTransaction cc (\db -> DB.query_ db "SELECT p.main_device_id FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'")
+      received cc text =
+        withCCTransaction cc (\db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text = ? AND item_sent = 0" (Only (text :: String)))
+          `shouldEventuallyReturn` [Only (1 :: Int)]
 
 -- An incognito contact and an incognito group are on the other device too, with the incognito profile of the user.
 testDeviceIncognito :: HasCallStack => TestParams -> IO ()

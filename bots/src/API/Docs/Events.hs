@@ -210,6 +210,7 @@ undocumentedEvents =
     "CEvtContactSwitch",
     "CEvtCustomChatEvent",
     "CEvtDeviceActive",
+    "CEvtDeviceMain",
     "CEvtDeviceRemoved",
     "CEvtDeviceConnected",
     "CEvtDeviceProfileCopied",

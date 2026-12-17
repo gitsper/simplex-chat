@@ -129,6 +129,9 @@ data DeviceChatMsg
     DCMAction DeviceAction
   | -- | the record of an event of a group (a member left, a role changed, the group was changed)
     DCMGroupEvent DeviceGroupEvent
+  | -- | the main device of the profile changed: "you" (the device that gets the message), "me" (the device that
+    -- sends it) or "other" (a third device)
+    DCMMain Text
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -407,6 +410,7 @@ instance FromJSON DeviceChatMsg where
       "groupChange" -> DCMGroupChange <$> o .: "params"
       "action" -> DCMAction <$> o .: "params"
       "groupEvent" -> DCMGroupEvent <$> o .: "params"
+      "main" -> DCMMain <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -428,6 +432,7 @@ deviceChatMsgTag = \case
   DCMGroupChange _ -> "groupChange"
   DCMAction _ -> "action"
   DCMGroupEvent _ -> "groupEvent"
+  DCMMain _ -> "main"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
@@ -447,6 +452,7 @@ deviceChatMsgParams = \case
   DCMGroupChange c -> Just $ toJSON c
   DCMAction a -> Just $ toJSON a
   DCMGroupEvent e -> Just $ toJSON e
+  DCMMain m -> Just $ toJSON m
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)

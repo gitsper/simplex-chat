@@ -700,6 +700,11 @@ data ChatCommand
   | APIVerifyDevice {userId :: UserId, deviceId :: Int64, connectionCode :: Maybe Text}
   | VerifyDevice Int64 (Maybe Text)
   | APIListDevices {userId :: UserId}
+  | APIDeviceChats {userId :: UserId}
+  | APISetMainDevice {userId :: UserId, deviceId :: Int64}
+  | SetMainDevice Int64
+  | APIGiveDeviceChats {userId :: UserId}
+  | GiveDeviceChats
   | APIRemoveDevice {userId :: UserId, deviceId :: Int64}
   | RemoveDevice Int64
   | APISetDeviceTakeWait Int
@@ -792,6 +797,11 @@ allowRemoteCommand = \case
   APIVerifyDevice {} -> False
   VerifyDevice {} -> False
   APIListDevices {} -> False
+  APIDeviceChats {} -> False
+  APISetMainDevice {} -> False
+  SetMainDevice _ -> False
+  APIGiveDeviceChats {} -> False
+  GiveDeviceChats -> False
   APIRemoveDevice {} -> False
   RemoveDevice _ -> False
   APITakeContact {} -> False
@@ -938,7 +948,10 @@ data ChatResponse
   | CRDeviceInvitation {user :: User, device :: Device, connReqInvitation :: ConnReqInvitation}
   | CRDeviceConnecting {user :: User, device :: Device}
   | CRDeviceVerified {user :: User, device :: Device, verified :: Bool, expectedCode :: Text}
-  | CRDevices {user :: User, devices :: [Device]}
+  | CRDevices {user :: User, devices :: [Device], mainDeviceId :: Maybe Int64, chatCount :: Int, chatsElsewhere :: Int}
+  | CRDeviceChats {user :: User, mainDeviceId :: Maybe Int64, elsewhere :: [Text], waiting :: [Text]}
+  | CRDeviceMain {user :: User, mainDeviceId :: Maybe Int64}
+  | CRDeviceChatsGiven {user :: User, given :: Int}
   | CRDeviceRemoved {user :: User, device :: Device}
   | CRDeviceMode {user :: User, enabled :: Bool}
   | CRConnectionIncognitoUpdated {user :: User, toConnection :: PendingContactConnection, customUserProfile :: Maybe Profile}
@@ -1083,6 +1096,7 @@ data ChatEvent
   | CEvtContactAnotherClient {user :: User, contact :: Contact}
   | CEvtDeviceConnected {user :: User, device :: Device, connectionCode :: Text}
   | CEvtDeviceActive {user :: User, device :: Device}
+  | CEvtDeviceMain {user :: User, mainDeviceId :: Maybe Int64}
   | -- | another device of the user removed this device from the profile
     CEvtDeviceRemoved {user :: User, device :: Device}
   | CEvtContactLease {user :: User, contact :: Contact, held :: Bool}
