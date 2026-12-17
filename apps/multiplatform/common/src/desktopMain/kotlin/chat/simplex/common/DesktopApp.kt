@@ -85,6 +85,15 @@ fun showApp() {
     }
     if (!closedByError.value) break
   }
+  // experimental (simplex-protocol E9): the app is closed, the chats that this device has go to the main devices
+  // of their profiles; the grants need a moment to be sent
+  kotlin.runCatching {
+    runBlocking {
+      withTimeoutOrNull(6000) {
+        if (DeviceState.giveAllToMain() > 0) delay(2000)
+      }
+    }
+  }
   exitProcess(0)
 }
 

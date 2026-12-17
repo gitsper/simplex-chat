@@ -948,8 +948,8 @@ data ChatResponse
   | CRDeviceInvitation {user :: User, device :: Device, connReqInvitation :: ConnReqInvitation}
   | CRDeviceConnecting {user :: User, device :: Device}
   | CRDeviceVerified {user :: User, device :: Device, verified :: Bool, expectedCode :: Text}
-  | CRDevices {user :: User, devices :: [Device], mainDeviceId :: Maybe Int64, chatCount :: Int, chatsElsewhere :: Int}
-  | CRDeviceChats {user :: User, mainDeviceId :: Maybe Int64, elsewhere :: [Text], waiting :: [Text]}
+  | CRDevices {user :: User, devices :: [Device], enabled :: Bool, mainDeviceId :: Maybe Int64, chatCount :: Int, chatsElsewhere :: Int}
+  | CRDeviceChats {user :: User, activeDevices :: Int, mainDeviceId :: Maybe Int64, elsewhere :: [Text], waiting :: [Text]}
   | CRDeviceMain {user :: User, mainDeviceId :: Maybe Int64}
   | CRDeviceChatsGiven {user :: User, given :: Int}
   | CRDeviceRemoved {user :: User, device :: Device}

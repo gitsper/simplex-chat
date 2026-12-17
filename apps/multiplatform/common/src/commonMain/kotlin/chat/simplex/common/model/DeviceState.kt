@@ -1,0 +1,104 @@
+package chat.simplex.common.model
+
+import androidx.compose.runtime.mutableStateOf
+import chat.simplex.common.platform.*
+import chat.simplex.common.views.helpers.withBGApi
+import kotlinx.serialization.json.*
+
+// Experimental (simplex-protocol E9): what the app knows about the other devices of the active profile.
+// The core is asked with console commands and the JSON of the responses is read here,
+// so that the prototype does not need its own response types in the app.
+
+enum class DeviceMark { Waiting, Elsewhere, Here }
+
+object DeviceState {
+  // the active profile has other devices that the user confirmed
+  val activeDevices = mutableStateOf(0)
+  // null: this device is the main device of the active profile
+  val mainDeviceId = mutableStateOf<Long?>(null)
+  // the chats ("@1", "#2") of the active profile that another device has, and those with messages that wait
+  val elsewhere = mutableStateOf<Set<String>>(emptySet())
+  val waiting = mutableStateOf<Set<String>>(emptySet())
+
+  val thisIsMain: Boolean get() = mainDeviceId.value == null
+
+  // the events of the core after which the state is read again
+  private val eventTypes = setOf(
+    "contactLease", "groupLease", "deviceMain", "deviceActive", "deviceRemoved", "deviceProfileCopied", "deviceConnected"
+  )
+
+  suspend fun cmd(c: String): Pair<JsonObject?, String?> {
+    val r = try {
+      chatModel.controller.sendCmd(null, CC.Console(c), log = false)
+    } catch (e: Exception) {
+      return null to (e.message ?: "error")
+    }
+    if (r is API.Result) {
+      val res = r.res
+      if (res is CR.Response) {
+        return try {
+          Json.parseToJsonElement(res.json).jsonObject to null
+        } catch (e: Exception) {
+          null to "bad response"
+        }
+      }
+      return null to null
+    }
+    return null to r.details
+  }
+
+  private fun JsonObject.strings(key: String): Set<String> =
+    (this[key] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }?.toSet() ?: emptySet()
+
+  suspend fun refresh() {
+    val userId = chatModel.currentUser.value?.userId
+    if (userId == null || chatModel.remoteHostId() != null || chatModel.chatRunning.value != true) {
+      clear()
+      return
+    }
+    val (res, _) = cmd("/_device chats $userId")
+    if (res == null || chatModel.currentUser.value?.userId != userId) {
+      if (res == null) clear()
+      return
+    }
+    activeDevices.value = (res["activeDevices"] as? JsonPrimitive)?.intOrNull ?: 0
+    mainDeviceId.value = (res["mainDeviceId"] as? JsonPrimitive)?.longOrNull
+    elsewhere.value = res.strings("elsewhere")
+    waiting.value = res.strings("waiting")
+  }
+
+  private fun clear() {
+    activeDevices.value = 0
+    mainDeviceId.value = null
+    elsewhere.value = emptySet()
+    waiting.value = emptySet()
+  }
+
+  fun onEvent(r: CR) {
+    if (r is CR.Response && r.type in eventTypes) withBGApi { refresh() }
+  }
+
+  // The mark of a chat in the list. Only the chats that are away from the main device are marked, so that
+  // the list stays quiet: on the main device the chats that another device has, on another device the chats
+  // that it has. A chat with messages that wait for the other device is marked on any device.
+  fun mark(chatId: String): DeviceMark? = when {
+    activeDevices.value == 0 -> null
+    !(chatId.startsWith("@") || chatId.startsWith("#")) -> null
+    chatId in waiting.value -> DeviceMark.Waiting
+    thisIsMain -> if (chatId in elsewhere.value) DeviceMark.Elsewhere else null
+    else -> if (chatId in elsewhere.value) null else DeviceMark.Here
+  }
+
+  // This device stops being used: the chats of all profiles go to their main devices.
+  // Returns the number of connections given.
+  suspend fun giveAllToMain(): Int {
+    if (chatModel.chatRunning.value != true || chatModel.remoteHostId() != null) return 0
+    var given = 0
+    for (u in chatModel.users.toList()) {
+      val (res, _) = cmd("/_device give ${u.user.userId}")
+      given += (res?.get("given") as? JsonPrimitive)?.intOrNull ?: 0
+    }
+    if (given > 0) refresh()
+    return given
+  }
+}

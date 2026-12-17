@@ -138,6 +138,16 @@ class SimplexApp: Application(), LifecycleEventObserver {
             SimplexService.start()
           }
         }
+        Lifecycle.Event.ON_STOP -> {
+          isAppOnForeground = false
+          // experimental (simplex-protocol E9): the user left the app, the chats that this device has go to the
+          // main devices of their profiles. After a moment, not exactly timed: a short visit to another app does
+          // not move them, and the time of the move does not tell an observer when the user left.
+          delay(4000L + (0L..4000L).random())
+          if (!isAppOnForeground) {
+            kotlin.runCatching { DeviceState.giveAllToMain() }
+          }
+        }
         else -> isAppOnForeground = false
       }
     }

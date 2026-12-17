@@ -3017,6 +3017,7 @@ object ChatController {
     fun active(user: UserLike): Boolean = activeUser(rhId, user)
     chatModel.addTerminalItem(TerminalItem.resp(rhId, msg))
     val r = msg.result
+    if (rhId == null && r != null) DeviceState.onEvent(r)
     when (r) {
       is CR.ContactDeletedByContact -> {
         if (active(r.user) && r.contact.directOrUsed) {

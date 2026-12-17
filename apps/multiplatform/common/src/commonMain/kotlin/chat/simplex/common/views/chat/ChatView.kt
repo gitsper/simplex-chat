@@ -317,6 +317,15 @@ fun ChatView(
                       color = MaterialTheme.colors.secondary
                     )
                   }
+                  // experimental (simplex-protocol E9): a message waits for the other device of the user
+                  if (chatRh == null && chatInfo.id in DeviceState.waiting.value && DeviceState.activeDevices.value > 0) {
+                    Text(
+                      "Waiting for your other device. Your message will be sent when it is online.",
+                      Modifier.padding(top = 4.dp, start = DEFAULT_PADDING, end = DEFAULT_PADDING),
+                      fontSize = 13.sp,
+                      color = MaterialTheme.colors.secondary
+                    )
+                  }
                   ComposeView(
                     rhId = remoteHostId.value, chatModel, chatsCtx, Chat(remoteHostId = chatRh, chatInfo = chatInfo, chatItems = emptyList()), composeState, showCommandsMenu, attachmentOption,
                     showChooseAttachment = { scope.launch { attachmentBottomSheetState.show() } },

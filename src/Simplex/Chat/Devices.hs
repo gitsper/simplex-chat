@@ -1226,10 +1226,11 @@ listDevices user = do
   checkDevicesSupported
   withStore' $ \db -> do
     ds <- getDevices db user
+    enabled <- getDeviceMode db user
     mainId <- getMainDevice db user
     n <- countUserChats db user
     (cts, gs) <- getChatsElsewhere db user
-    pure $ CRDevices user ds mainId n (length cts + length gs)
+    pure $ CRDevices user ds enabled mainId n (length cts + length gs)
 
 -- | The conversations of the profile that another device has, and those with messages that wait: for the marks in
 -- the list of chats. The names are the names of chats in the commands ("@1", "#2").
@@ -1237,11 +1238,12 @@ deviceChats :: User -> CM ChatResponse
 deviceChats user = do
   checkDevicesSupported
   withStore' $ \db -> do
+    devices <- getActiveUserDevices db user
     mainId <- getMainDevice db user
     (cts, gs) <- getChatsElsewhere db user
     waiting <- getChatsWaiting db user
     let ref c i = T.pack $ c : show i
-    pure $ CRDeviceChats user mainId (map (ref '@') cts <> map (ref '#') gs) (map (ref '@') waiting)
+    pure $ CRDeviceChats user (length devices) mainId (map (ref '@') cts <> map (ref '#') gs) (map (ref '@') waiting)
 
 -- | The main device of the profile has its conversations while the user does not use another device: the other
 -- devices give them to it when they stop (R-HOME). 0 is this device.

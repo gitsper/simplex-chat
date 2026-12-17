@@ -1,230 +1,504 @@
 package chat.simplex.common.views.usersettings
 
-import InfoRow
 import SectionBottomSpacer
 import SectionDividerSpaced
 import SectionItemView
 import SectionTextFooter
 import SectionView
+import TextIconSpaced
 import androidx.compose.foundation.layout.*
-import androidx.compose.material.MaterialTheme
-import androidx.compose.material.Text
+import androidx.compose.material.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import chat.simplex.common.model.*
 import chat.simplex.common.platform.*
-import chat.simplex.common.ui.theme.DEFAULT_PADDING
+import chat.simplex.common.ui.theme.*
 import chat.simplex.common.views.helpers.*
 import chat.simplex.common.views.newchat.QRCodeScanner
 import chat.simplex.common.views.newchat.SimpleXLinkQRCode
+import chat.simplex.res.*
+import dev.icerock.moko.resources.compose.painterResource
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.*
 
 // Experimental (simplex-protocol E9): the other devices of the user for the active profile.
-// The screen talks to the core with console commands and reads the JSON of the responses,
+// The screen talks to the core with console commands and reads the JSON of the responses (DeviceState.cmd),
 // so that the prototype does not need its own response types in the app.
+//
+// The screen has the state first (where the profile is, which device is the main device, where the chats are),
+// then the devices, then what the user can do, then the one setting. Adding a device and connecting this device
+// are screens of their own, each with its steps, and the pictures to compare are shown where the user is.
 
-private data class DeviceRow(val id: Long, val name: String, val status: String, val localVerified: Boolean, val peerVerified: Boolean)
+private data class DeviceRow(val id: Long, val name: String, val status: String, val localVerified: Boolean, val peerVerified: Boolean) {
+  val title: String get() = name.ifEmpty { "Device $id" }
+  val active: Boolean get() = status == "active"
+  val needsCode: Boolean get() = status == "connected"
+}
 
-private suspend fun deviceCmd(cmd: String): Pair<JsonObject?, String?> {
-  val r = try {
-    chatModel.controller.sendCmd(null, CC.Console(cmd))
-  } catch (e: Exception) {
-    return null to (e.message ?: "error")
-  }
-  if (r is API.Result) {
-    val res = r.res
-    if (res is CR.Response) {
-      return try {
-        Json.parseToJsonElement(res.json).jsonObject to null
-      } catch (e: Exception) {
-        null to "bad response"
-      }
+private data class DevicesInfo(
+  val devices: List<DeviceRow> = emptyList(),
+  val enabled: Boolean = false,
+  val mainDeviceId: Long? = null,
+  val chatCount: Int = 0,
+  val chatsElsewhere: Int = 0,
+  val loaded: Boolean = false
+) {
+  val activeDevices: List<DeviceRow> get() = devices.filter { it.active }
+  val thisIsMain: Boolean get() = mainDeviceId == null
+  val mainName: String
+    get() = when (val m = mainDeviceId) {
+      null -> "This device"
+      else -> devices.firstOrNull { it.id == m }?.title ?: "Another device"
     }
-    return null to null
-  }
-  return null to r.details
 }
 
 private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
 
 private fun JsonObject.bool(key: String): Boolean = (this[key] as? JsonPrimitive)?.booleanOrNull ?: false
 
-private suspend fun loadDevices(userId: Long): List<DeviceRow> {
-  val (res, _) = deviceCmd("/_devices $userId")
-  val arr = res?.get("devices") as? JsonArray ?: return emptyList()
-  return arr.mapNotNull { el ->
-    val o = el as? JsonObject ?: return@mapNotNull null
-    val id = (o["deviceId"] as? JsonPrimitive)?.longOrNull ?: return@mapNotNull null
-    DeviceRow(id, o.str("deviceName") ?: "", o.str("deviceStatus") ?: "", o.bool("localVerified"), o.bool("peerVerified"))
-  }
+private fun JsonObject.int(key: String): Int = (this[key] as? JsonPrimitive)?.intOrNull ?: 0
+
+private fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
+
+private fun deviceRow(el: JsonElement?): DeviceRow? {
+  val o = el as? JsonObject ?: return null
+  val id = o.long("deviceId") ?: return null
+  return DeviceRow(id, o.str("deviceName") ?: "", o.str("deviceStatus") ?: "", o.bool("localVerified"), o.bool("peerVerified"))
+}
+
+private suspend fun loadDevices(userId: Long): DevicesInfo? {
+  val (res, _) = DeviceState.cmd("/_devices $userId")
+  if (res == null) return null
+  val arr = res["devices"] as? JsonArray ?: return null
+  return DevicesInfo(
+    devices = arr.mapNotNull { deviceRow(it) },
+    enabled = res.bool("enabled"),
+    mainDeviceId = res.long("mainDeviceId"),
+    chatCount = res.int("chatCount"),
+    chatsElsewhere = res.int("chatsElsewhere"),
+    loaded = true
+  )
+}
+
+private fun showError(err: String) {
+  AlertManager.shared.showAlertMsg(title = "It did not work", text = err)
 }
 
 @Composable
 fun DevicesView() {
   val userId = remember { chatModel.currentUser.value?.userId }
   val profileName = remember { chatModel.currentUser.value?.displayName ?: "" }
-  val devices = remember { mutableStateOf<List<DeviceRow>>(emptyList()) }
-  val message = remember { mutableStateOf("") }
-  val invitation = remember { mutableStateOf("") }
-  val pastedLink = remember { mutableStateOf("") }
-  val codes = remember { mutableStateMapOf<Long, String>() }
-  val showScanner = remember { mutableStateOf(false) }
-  val clipboard = LocalClipboardManager.current
+  val info = remember { mutableStateOf(DevicesInfo()) }
 
-  fun report(err: String?, ok: String) {
-    message.value = err ?: ok
-  }
-
-  fun connect(link: String) {
-    if (userId == null || link.isBlank()) return
-    withBGApi {
-      val (_, err) = deviceCmd("/_device connect $userId ${link.trim()}")
-      report(err, "Connecting. This device got a new profile for it: it will have your name when both devices confirm the code.")
-      if (err == null) {
-        pastedLink.value = ""
-        try {
-          val users = chatModel.controller.listUsers(null)
-          chatModel.users.clear()
-          chatModel.users.addAll(users)
-        } catch (e: Exception) {
-          Log.e(TAG, "DevicesView listUsers: ${e.message}")
-        }
-      }
-    }
+  suspend fun reload() {
+    if (userId != null) loadDevices(userId)?.let { info.value = it }
   }
 
   LaunchedEffect(Unit) {
     while (true) {
-      if (userId != null) devices.value = loadDevices(userId)
+      reload()
       delay(3000)
     }
   }
 
   ColumnWithScrollBar {
-    AppBarTitle("Devices of $profileName")
-    SectionView("EXPERIMENTAL") {
-      SectionItemView({
-        if (userId != null) withBGApi {
-          val (_, err) = deviceCmd("/_device mode $userId on")
-          report(err, "Other devices are allowed for the profile $profileName.")
-        }
-      }) { Text("Allow other devices for the profile $profileName", color = MaterialTheme.colors.primary) }
-      SectionItemView({
-        if (userId != null) withBGApi {
-          val (_, err) = deviceCmd("/_device mode $userId off")
-          report(err, "Other devices are not allowed for the profile $profileName. The devices it has stay.")
-        }
-      }) { Text("Do not allow other devices for $profileName", color = MaterialTheme.colors.primary) }
-    }
-    SectionTextFooter("A prototype: use it with a profile that you can lose. A conversation is on one device at a time and moves to the device that sends. When the other device is offline, text messages wait until it gives the conversation. This screen is for the profile $profileName only: your other profiles are not changed.")
-    if (message.value.isNotEmpty()) {
-      SectionTextFooter(message.value, color = MaterialTheme.colors.onBackground)
-    }
+    AppBarTitle("Your devices")
+    if (userId == null) return@ColumnWithScrollBar
+    val i = info.value
+    val others = i.activeDevices
 
-    SectionDividerSpaced()
-    SectionView("ADD A DEVICE TO THIS PROFILE") {
-      SectionItemView({
-        if (userId != null) withBGApi {
-          val (res, err) = deviceCmd("/_device add $userId")
-          val link = res?.str("connReqInvitation")
-          if (link != null) invitation.value = link
-          report(err, if (link != null) "Open the link on the other device: Your devices, Connect." else "No link in the response.")
+    // 1. the state
+    SectionView {
+      SectionItemView {
+        Column(Modifier.padding(vertical = DEFAULT_PADDING_HALF)) {
+          Text(profileName, fontWeight = FontWeight.Medium, fontSize = 18.sp)
+          Text(
+            when {
+              !i.loaded -> ""
+              others.isEmpty() -> "Only on this device"
+              others.size == 1 -> "On this device and ${others[0].title}"
+              else -> "On this device and ${others.size} other devices"
+            },
+            color = MaterialTheme.colors.secondary,
+            fontSize = 14.sp
+          )
         }
-      }) { Text("Create a link for another device", color = MaterialTheme.colors.primary) }
-      if (invitation.value.isNotEmpty()) {
-        SimpleXLinkQRCode(invitation.value)
-        SectionItemView({
-          clipboard.setText(AnnotatedString(invitation.value))
-          message.value = "The link is copied."
-        }) { Text("Copy the link", color = MaterialTheme.colors.primary) }
+      }
+      if (others.isNotEmpty()) {
+        StateRow(painterResource(MR.images.ic_star), "Main device", i.mainName)
+        StateRow(painterResource(MR.images.ic_smartphone), "Chats on this device", "${(i.chatCount - i.chatsElsewhere).coerceAtLeast(0)} of ${i.chatCount}")
       }
     }
-    SectionTextFooter("The link can be used once, in 10 minutes. Then both devices show 12 pictures: compare them and confirm on both.")
+    if (others.isNotEmpty()) {
+      SectionTextFooter(
+        if (i.thisIsMain) "The main device keeps your chats while you do not use the other devices. A chat moves to the device where you write."
+        else "A chat moves to this device when you write in it. This device gives its chats back to ${i.mainName} when you leave the app."
+      )
+    }
 
+    // 2. a device that waits for the pictures to be compared
+    i.devices.filter { it.needsCode }.forEach { d ->
+      SectionDividerSpaced()
+      ConfirmDeviceSection(userId, d) { withBGApi { reload() } }
+    }
+
+    // 3. the devices
     SectionDividerSpaced()
-    SectionView("CONNECT THIS DEVICE TO A PROFILE ON ANOTHER DEVICE") {
-      TextEditor(pastedLink, Modifier.height(100.dp), placeholder = "Paste the link from the other device")
-      SectionItemView({
-        val text = clipboard.getText()?.text
-        if (text != null) pastedLink.value = text
-      }) { Text("Paste", color = MaterialTheme.colors.primary) }
-      SectionItemView({ connect(pastedLink.value) }) { Text("Connect", color = MaterialTheme.colors.primary) }
-      if (appPlatform.isAndroid) {
-        SectionItemView({ showScanner.value = !showScanner.value }) {
-          Text(if (showScanner.value) "Hide the scanner" else "Scan the QR code", color = MaterialTheme.colors.primary)
+    SectionView("DEVICES") {
+      DeviceItem(painterResource(if (appPlatform.isDesktop) MR.images.ic_desktop else MR.images.ic_smartphone), "This device", if (others.isEmpty()) "" else if (i.thisIsMain) "Main device" else "", null)
+      i.devices.forEach { d ->
+        val status = when {
+          d.active && i.mainDeviceId == d.id -> "Main device"
+          d.active -> "Connected"
+          d.needsCode && d.localVerified -> "Confirm the pictures on the other device too"
+          d.needsCode -> "Compare the pictures to finish"
+          d.status == "invited" -> "The link was not used yet"
+          d.status == "joined" -> "Connecting…"
+          else -> d.status
         }
-        if (showScanner.value) {
-          QRCodeScanner(showScanner) { text ->
-            showScanner.value = false
-            connect(text)
-            true
+        DeviceItem(painterResource(MR.images.ic_desktop), d.title, status) {
+          ModalManager.start.showModalCloseable { close ->
+            DeviceDetailsView(userId, d, i, close) { withBGApi { reload() } }
           }
         }
       }
     }
 
+    // 4. what the user can do
     SectionDividerSpaced()
-    SectionView("DEVICES") {
-      if (devices.value.isEmpty()) {
-        SectionItemView { Text("No other devices", color = MaterialTheme.colors.secondary) }
+    SectionView {
+      if (i.enabled) {
+        SettingsActionItem(painterResource(MR.images.ic_add), "Add a device", click = {
+          ModalManager.start.showModalCloseable { close -> AddDeviceView(userId, close) }
+        }, textColor = MaterialTheme.colors.primary, iconColor = MaterialTheme.colors.primary)
       }
-      devices.value.forEach { d ->
-        val title = "Device ${d.id}" + if (d.name.isNotEmpty()) " (${d.name})" else ""
-        val status = when {
-          d.status == "connected" && d.localVerified -> "confirmed here, confirm on the other device"
-          d.status == "connected" && d.peerVerified -> "confirmed on the other device, confirm here"
-          d.status == "connected" -> "connected, not confirmed"
-          else -> d.status
+      SettingsActionItem(painterResource(MR.images.ic_qr_code_scanner), "Use a profile from another device here", click = {
+        ModalManager.start.showModalCloseable { close -> ConnectDeviceView(userId, close) }
+      }, textColor = MaterialTheme.colors.primary, iconColor = MaterialTheme.colors.primary)
+      if (others.isNotEmpty() && !i.thisIsMain) {
+        SettingsActionItem(painterResource(MR.images.ic_restart_alt), "Give the chats back to ${i.mainName} now", click = {
+          withBGApi {
+            val (res, err) = DeviceState.cmd("/_device give $userId")
+            if (err != null) showError(err) else {
+              val n = res?.int("given") ?: 0
+              showToast(if (n > 0) "The chats were given to ${i.mainName}." else "This device has no chats to give.")
+            }
+            reload()
+            DeviceState.refresh()
+          }
+        }, textColor = MaterialTheme.colors.primary, iconColor = MaterialTheme.colors.primary)
+      }
+    }
+    if (!i.enabled && i.loaded) {
+      SectionTextFooter("To add a device to $profileName, allow other devices below.")
+    }
+
+    // 5. the setting
+    SectionDividerSpaced()
+    SectionView("EXPERIMENTAL") {
+      PreferenceToggle("Allow other devices for $profileName", checked = i.enabled, disabled = !i.loaded) { on ->
+        withBGApi {
+          val (_, err) = DeviceState.cmd("/_device mode $userId ${if (on) "on" else "off"}")
+          if (err != null) showError(err)
+          reload()
         }
-        InfoRow(title, status)
-        if (userId != null) {
+      }
+    }
+    SectionTextFooter("A prototype: use it with a profile that you can lose. Turning it off keeps the devices that the profile has.")
+    SectionBottomSpacer()
+  }
+}
+
+@Composable
+private fun StateRow(icon: Painter, title: String, value: String) {
+  SectionItemView {
+    Icon(icon, null, tint = MaterialTheme.colors.secondary)
+    TextIconSpaced()
+    Text(title, Modifier.weight(1f))
+    Text(value, color = MaterialTheme.colors.secondary)
+  }
+}
+
+@Composable
+private fun DeviceItem(icon: Painter, title: String, status: String, click: (() -> Unit)?) {
+  SectionItemView(click) {
+    Icon(icon, null, tint = MaterialTheme.colors.secondary)
+    TextIconSpaced()
+    Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+      Text(title)
+      if (status.isNotEmpty()) {
+        Text(status, color = if (status == "Main device") MaterialTheme.colors.primary else MaterialTheme.colors.secondary, fontSize = 13.sp)
+      }
+    }
+    if (click != null) {
+      Icon(painterResource(MR.images.ic_chevron_right), null, tint = MaterialTheme.colors.secondary)
+    }
+  }
+}
+
+// The 12 pictures of the device, and the confirmation. Used on the screen of the devices, and on the screen
+// where this device connects to a profile (the device is of another profile of the app there).
+@Composable
+private fun ConfirmDeviceSection(userId: Long, d: DeviceRow, onChange: () -> Unit) {
+  val code = remember(d.id) { mutableStateOf<String?>(null) }
+  LaunchedEffect(d.id) {
+    val (res, _) = DeviceState.cmd("/_device verify $userId ${d.id}")
+    code.value = res?.str("expectedCode")
+  }
+  SectionView("COMPARE THE PICTURES") {
+    SectionItemView {
+      Text(
+        code.value ?: "…",
+        Modifier.fillMaxWidth().padding(vertical = DEFAULT_PADDING),
+        fontSize = 30.sp,
+        lineHeight = 44.sp,
+        textAlign = TextAlign.Center
+      )
+    }
+    val c = code.value
+    if (c != null && !d.localVerified) {
+      SectionItemView({
+        withBGApi {
+          val (res, err) = DeviceState.cmd("/_device verify $userId ${d.id} $c")
+          if (err != null) showError(err) else if (res?.bool("verified") != true) showError("The pictures were not confirmed.")
+          onChange()
+        }
+      }) { Text("${d.title} shows the same pictures", color = MaterialTheme.colors.primary) }
+    }
+  }
+  SectionTextFooter(
+    if (d.localVerified) "Confirmed here. Confirm the same pictures on ${d.title} to finish."
+    else "${d.title} shows 12 pictures too. Confirm on both devices only if they are the same, in the same order."
+  )
+}
+
+@Composable
+private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close: () -> Unit, onChange: () -> Unit) {
+  val isMain = i.mainDeviceId == d.id
+  ColumnWithScrollBar {
+    AppBarTitle(d.title)
+    SectionView {
+      StateRow(painterResource(MR.images.ic_desktop), "State", if (d.active) "Connected" else if (d.needsCode) "Not confirmed" else "Connecting")
+      if (d.active) StateRow(painterResource(MR.images.ic_star), "Main device", if (isMain) "Yes" else "No")
+    }
+    if (d.active) {
+      SectionDividerSpaced()
+      SectionView {
+        if (!isMain) {
           SectionItemView({
             AlertManager.shared.showAlertDialog(
-              title = "Remove the device?",
-              text = "This device takes all conversations of the profile first, so the other device has to be online. The other device keeps its copy of the messages, and cannot send or receive in this profile.",
-              confirmText = "Remove",
-              destructive = true,
+              title = "Make ${d.title} the main device?",
+              text = "It will keep your chats while you do not use the other devices, and the other devices will give their chats back to it. Choose a device that is on most of the time: when the main device is off, the other devices wait for it.",
+              confirmText = "Make main",
               onConfirm = {
                 withBGApi {
-                  val (_, err) = deviceCmd("/_device remove $userId ${d.id}")
-                  report(err, "The device was removed.")
-                  devices.value = loadDevices(userId)
+                  val (_, err) = DeviceState.cmd("/_device main $userId ${d.id}")
+                  if (err != null) showError(err)
+                  onChange()
+                  DeviceState.refresh()
+                  close()
                 }
               }
             )
-          }) { Text("Remove the device", color = MaterialTheme.colors.error) }
-        }
-        if (d.status == "connected" && userId != null) {
-          val code = codes[d.id]
-          if (code == null) {
-            SectionItemView({
-              withBGApi {
-                val (res, err) = deviceCmd("/_device verify $userId ${d.id}")
-                val c = res?.str("expectedCode")
-                if (c != null) codes[d.id] = c
-                report(err, "Compare the pictures with the pictures on the other device.")
-              }
-            }) { Text("Show the code", color = MaterialTheme.colors.primary) }
-          } else {
-            SectionItemView { Text(code, Modifier.padding(vertical = DEFAULT_PADDING), fontSize = 30.sp, lineHeight = 44.sp) }
-            if (!d.localVerified) {
-              SectionItemView({
+          }) { Text("Make it the main device", color = MaterialTheme.colors.primary) }
+        } else {
+          SectionItemView({
+            AlertManager.shared.showAlertDialog(
+              title = "Make this device the main device?",
+              text = "This device will keep your chats while you do not use the other devices. Choose it if this device is on most of the time.",
+              confirmText = "Make main",
+              onConfirm = {
                 withBGApi {
-                  val (res, err) = deviceCmd("/_device verify $userId ${d.id} $code")
-                  val verified = res?.bool("verified") ?: false
-                  report(err, if (verified) "Confirmed on this device." else "Not confirmed.")
-                  devices.value = loadDevices(userId)
+                  val (_, err) = DeviceState.cmd("/_device main $userId 0")
+                  if (err != null) showError(err)
+                  onChange()
+                  DeviceState.refresh()
+                  close()
                 }
-              }) { Text("The other device shows the same pictures", color = MaterialTheme.colors.primary) }
-            }
-          }
+              }
+            )
+          }) { Text("Make this device the main device", color = MaterialTheme.colors.primary) }
         }
       }
+      SectionTextFooter(if (isMain) "${d.title} keeps your chats while you do not use the other devices." else "The main device keeps your chats while you do not use the other devices.")
+    }
+    SectionDividerSpaced()
+    SectionView {
+      SectionItemView({
+        AlertManager.shared.showAlertDialog(
+          title = "Remove ${d.title}?",
+          text = "This device takes all chats of the profile first, so ${d.title} has to be online. It keeps its copy of the messages, and cannot send or receive in this profile.",
+          confirmText = "Remove",
+          destructive = true,
+          onConfirm = {
+            withBGApi {
+              val (_, err) = DeviceState.cmd("/_device remove $userId ${d.id}")
+              if (err != null) showError(err) else showToast("${d.title} was removed.")
+              onChange()
+              DeviceState.refresh()
+              close()
+            }
+          }
+        )
+      }) { Text("Remove the device", color = MaterialTheme.colors.error) }
+    }
+    SectionBottomSpacer()
+  }
+}
+
+@Composable
+private fun StepText(n: Int, text: String) {
+  Row(Modifier.padding(horizontal = DEFAULT_PADDING, vertical = 4.dp)) {
+    Text("$n.", Modifier.width(24.dp), color = MaterialTheme.colors.secondary)
+    Text(text)
+  }
+}
+
+// This device has the profile: it shows a link for the other device, once.
+@Composable
+private fun AddDeviceView(userId: Long, close: () -> Unit) {
+  val invitation = remember { mutableStateOf<String?>(null) }
+  val error = remember { mutableStateOf<String?>(null) }
+  val clipboard = LocalClipboardManager.current
+  LaunchedEffect(Unit) {
+    val (res, err) = DeviceState.cmd("/_device add $userId")
+    invitation.value = res?.str("connReqInvitation")
+    error.value = err ?: if (invitation.value == null) "No link in the response." else null
+    // when the other device used the link, the pictures are on the screen of the devices
+    val newId = deviceRow(res?.get("device"))?.id
+    while (newId != null) {
+      delay(2000)
+      val d = loadDevices(userId)?.devices?.firstOrNull { it.id == newId }
+      if (d != null && (d.needsCode || d.active)) {
+        close()
+        break
+      }
+    }
+  }
+  ColumnWithScrollBar {
+    AppBarTitle("Add a device")
+    StepText(1, "On the other device open SimpleX: your profile picture, then Your devices.")
+    StepText(2, "Choose \"Use a profile from another device here\" and scan this code, or paste the link.")
+    StepText(3, "Both devices then show 12 pictures. Compare them and confirm on both.")
+    val link = invitation.value
+    val err = error.value
+    if (link != null) {
+      SimpleXLinkQRCode(link)
+      SectionView {
+        SectionItemView({
+          clipboard.setText(AnnotatedString(link))
+          showToast("The link is copied.")
+        }) {
+          Icon(painterResource(MR.images.ic_content_paste), null, tint = MaterialTheme.colors.primary)
+          TextIconSpaced()
+          Text("Copy the link", color = MaterialTheme.colors.primary)
+        }
+      }
+      SectionTextFooter("The link works once, for 10 minutes. This screen closes when the other device has used it.")
+    } else if (err != null) {
+      SectionTextFooter(err, color = MaterialTheme.colors.error)
+    } else {
+      SectionTextFooter("Making the link…")
+    }
+    SectionBottomSpacer()
+  }
+}
+
+// This device gets a profile that another device has. The app makes a profile for it here, and the device of that
+// profile is confirmed on this screen, so that the user does not have to find the new profile first.
+@Composable
+private fun ConnectDeviceView(userId: Long, close: () -> Unit) {
+  val pastedLink = remember { mutableStateOf("") }
+  val showScanner = remember { mutableStateOf(appPlatform.isAndroid) }
+  val connecting = remember { mutableStateOf(false) }
+  // the profile that the app made for the other device, and the device in it
+  val newUserId = remember { mutableStateOf<Long?>(null) }
+  val device = remember { mutableStateOf<DeviceRow?>(null) }
+  val clipboard = LocalClipboardManager.current
+
+  fun connect(link: String) {
+    if (link.isBlank() || connecting.value) return
+    connecting.value = true
+    withBGApi {
+      val (res, err) = DeviceState.cmd("/_device connect $userId ${link.trim()}")
+      val uId = (res?.get("user") as? JsonObject)?.long("userId")
+      val d = deviceRow(res?.get("device"))
+      if (err != null || uId == null || d == null) {
+        connecting.value = false
+        showError(err ?: "The link was not accepted.")
+      } else {
+        newUserId.value = uId
+        device.value = d
+        try {
+          val users = chatModel.controller.listUsers(null)
+          chatModel.users.clear()
+          chatModel.users.addAll(users)
+        } catch (e: Exception) {
+          Log.e(TAG, "ConnectDeviceView listUsers: ${e.message}")
+        }
+      }
+    }
+  }
+
+  val uId = newUserId.value
+  LaunchedEffect(uId) {
+    while (uId != null) {
+      delay(1500)
+      val d = loadDevices(uId)?.devices?.firstOrNull { it.id == device.value?.id }
+      if (d != null) device.value = d
+      if (d?.active == true) {
+        // the profile of the other device is here: the app shows it
+        delay(1500)
+        kotlin.runCatching { chatModel.controller.changeActiveUser(null, uId, null) }
+        showToast("This device has the profile now.")
+        ModalManager.closeAllModalsEverywhere()
+        break
+      }
+    }
+  }
+
+  ColumnWithScrollBar {
+    AppBarTitle("Use a profile from another device")
+    val d = device.value
+    if (uId == null || d == null) {
+      StepText(1, "On the device that has the profile open Your devices, then Add a device.")
+      StepText(2, "Scan its code here, or paste its link.")
+      if (appPlatform.isAndroid && showScanner.value && !connecting.value) {
+        QRCodeScanner(showScanner) { text ->
+          connect(text)
+          true
+        }
+      }
+      SectionView {
+        TextEditor(pastedLink, Modifier.height(90.dp), placeholder = "Paste the link from the other device")
+        SectionItemView({
+          val text = clipboard.getText()?.text
+          if (text != null) pastedLink.value = text
+        }) {
+          Icon(painterResource(MR.images.ic_content_paste), null, tint = MaterialTheme.colors.primary)
+          TextIconSpaced()
+          Text("Paste", color = MaterialTheme.colors.primary)
+        }
+        SectionItemView({ connect(pastedLink.value) }, disabled = pastedLink.value.isBlank() || connecting.value) {
+          Text(if (connecting.value) "Connecting…" else "Connect", color = if (pastedLink.value.isBlank() || connecting.value) MaterialTheme.colors.secondary else MaterialTheme.colors.primary)
+        }
+      }
+      SectionTextFooter("The profile, its contacts and groups and the last messages are copied to this device. The profiles that this device has stay as they are.")
+    } else if (d.needsCode) {
+      ConfirmDeviceSection(uId, d) {}
+    } else if (d.active) {
+      SectionTextFooter("Confirmed on both devices. Copying the profile…")
+    } else {
+      SectionTextFooter("Connecting to the other device… Keep both devices open.")
     }
     SectionBottomSpacer()
   }

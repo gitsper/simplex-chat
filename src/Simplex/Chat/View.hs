@@ -303,8 +303,8 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
     | otherwise -> ttyUser u [viewDeviceName d <> ": not confirmed, the code on this device:", plain code]
   CRDeviceMode u enabled -> ttyUser u ["other devices are " <> (if enabled then "allowed" else "not allowed") <> " for this profile"]
   -- the main device and the numbers of conversations are for the apps (the lines of the terminal did not change)
-  CRDevices u ds _ _ _ -> ttyUser u $ if null ds then ["no other devices"] else map viewDevice ds
-  CRDeviceChats u _ elsewhere waiting -> ttyUser u [plain $ "on other devices: " <> T.unpack (T.unwords elsewhere), plain $ "messages wait: " <> T.unpack (T.unwords waiting)]
+  CRDevices u ds _ _ _ _ -> ttyUser u $ if null ds then ["no other devices"] else map viewDevice ds
+  CRDeviceChats u _ _ elsewhere waiting -> ttyUser u [plain $ "on other devices: " <> T.unpack (T.unwords elsewhere), plain $ "messages wait: " <> T.unpack (T.unwords waiting)]
   CRDeviceMain u mainId -> ttyUser u [viewMainDevice mainId]
   CRDeviceChatsGiven u n -> ttyUser u [plain $ show n <> " connection(s) given to the main device"]
   CRDeviceRemoved u d -> ttyUser u [viewDeviceName d <> ": removed, this device has all conversations of the profile"]
