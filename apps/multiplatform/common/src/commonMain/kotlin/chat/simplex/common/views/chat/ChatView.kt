@@ -157,6 +157,14 @@ fun ChatView(
         }
       )
     }
+    // experimental (simplex-protocol E9, R-TYPE): the chat is on another device of the user and the user starts to
+    // write: this device asks for the chat now, so that it is here when the message is sent
+    val typing = composeState.value.message.text.isNotEmpty()
+    LaunchedEffect(chatInfo.id, typing) {
+      if (typing && chatRh == null && chatInfo is ChatInfo.Direct && DeviceState.activeDevices.value > 0 && chatInfo.id in DeviceState.elsewhere.value) {
+        DeviceState.cmd("/_device take @${chatInfo.apiId}")
+      }
+    }
     val attachmentOption = rememberSaveable { mutableStateOf<AttachmentOption?>(null) }
     val attachmentBottomSheetState = rememberModalBottomSheetState(initialValue = ModalBottomSheetValue.Hidden, skipHalfExpanded = true)
     val scope = rememberCoroutineScope()
@@ -320,8 +328,17 @@ fun ChatView(
                   // experimental (simplex-protocol E9): a message waits for the other device of the user
                   if (chatRh == null && chatInfo.id in DeviceState.waiting.value && DeviceState.activeDevices.value > 0) {
                     Text(
-                      "Waiting for your other device. Your message will be sent when it is online.",
-                      Modifier.padding(top = 4.dp, start = DEFAULT_PADDING, end = DEFAULT_PADDING),
+                      "Waiting for your other device. Tap for details.",
+                      Modifier
+                        .clickable {
+                          AlertManager.shared.showAlertMsg(
+                            "Waiting for your other device",
+                            "This chat is active on another device of yours, which seems to be asleep or offline.\n\n" +
+                              "Open SimpleX on that device for a moment: it will hand this chat over by itself, and your message will be sent.\n\n" +
+                              "You can keep writing. The messages are sent in order when the chat is here."
+                          )
+                        }
+                        .padding(top = 4.dp, start = DEFAULT_PADDING, end = DEFAULT_PADDING),
                       fontSize = 13.sp,
                       color = MaterialTheme.colors.secondary
                     )

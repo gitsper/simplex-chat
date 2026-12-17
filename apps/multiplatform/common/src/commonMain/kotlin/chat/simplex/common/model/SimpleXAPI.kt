@@ -3087,7 +3087,18 @@ object ChatController {
               if (chat != null) chatModel.chatsContext.updateChatStats(rhId, r.chatInfo.id, chat.chatStats.copy(unreadCount = r.unread))
             }
           }
-          ntfManager.cancelNotificationsForChat(r.chatInfo.id)
+        }
+        // The notification goes also for a profile that is not active. When the user reads on the other device as the
+        // message comes, the message and "read" come one after the other, and the notification of the message can
+        // be shown after it was cancelled here: it is cancelled once more a moment later, if nothing new came.
+        val readChatId = r.chatInfo.id
+        ntfManager.cancelNotificationsForChat(readChatId)
+        if (r.unread == 0) {
+          withBGApi {
+            delay(2000)
+            val unread = chatModel.getChat(readChatId)?.chatStats?.unreadCount ?: 0
+            if (!active(r.user) || unread == 0) ntfManager.cancelNotificationsForChat(readChatId)
+          }
         }
       }
       is CR.ContactConnecting -> {

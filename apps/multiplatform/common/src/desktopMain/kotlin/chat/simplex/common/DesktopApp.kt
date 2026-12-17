@@ -11,6 +11,7 @@ import androidx.compose.ui.awt.ComposeWindow
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.*
 import chat.simplex.common.model.*
@@ -141,6 +142,16 @@ private fun ApplicationScope.AppWindow(closedByError: MutableState<Boolean>) {
     }, title = "SimpleX") {
 //      val hardwareAccelerationDisabled = remember { listOf(GraphicsApi.SOFTWARE_FAST, GraphicsApi.SOFTWARE_COMPAT, GraphicsApi.UNKNOWN).contains(window.renderApi) }
       simplexWindowState.window = window
+      // experimental (simplex-protocol E9, R-IDLE): the window is not used for some minutes (another window has the
+      // focus, or the app is in the tray): the chats that this device has go to the main devices of their profiles.
+      // The time is not exact, so that the move does not tell an observer when the user left.
+      val windowUsed = LocalWindowInfo.current.isWindowFocused && simplexWindowState.windowVisible.value
+      LaunchedEffect(windowUsed) {
+        if (!windowUsed) {
+          delay(5 * 60_000L + (0L..60_000L).random())
+          kotlin.runCatching { DeviceState.giveAllToMain() }
+        }
+      }
       val parentUriHandler = LocalUriHandler.current
       CompositionLocalProvider(LocalUriHandler provides remember { desktopUriHandler(desktopPlatform, thisInstallation(), parentUriHandler, ::runProcess, ::startProcess, ::windowsSchemeHasApp, ::windowsShellOpen) }) {
         AppScreen()
