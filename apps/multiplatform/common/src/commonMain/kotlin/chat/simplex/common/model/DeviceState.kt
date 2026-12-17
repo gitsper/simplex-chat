@@ -75,7 +75,14 @@ object DeviceState {
   }
 
   fun onEvent(r: CR) {
-    if (r is CR.Response && r.type in eventTypes) withBGApi { refresh() }
+    if (r is CR.Response && r.type in eventTypes) withBGApi {
+      // the profile of the other device was copied to this device: the name and the chats of the profile changed
+      if (r.type == "deviceProfileCopied") {
+        val uId = chatModel.currentUser.value?.userId
+        if (uId != null) kotlin.runCatching { chatModel.controller.changeActiveUser_(null, uId, null) }
+      }
+      refresh()
+    }
   }
 
   // The mark of a chat in the list. Only the chats that are away from the main device are marked, so that

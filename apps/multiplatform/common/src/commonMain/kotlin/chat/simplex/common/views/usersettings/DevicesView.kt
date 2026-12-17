@@ -135,7 +135,7 @@ fun DevicesView() {
       }
       if (others.isNotEmpty()) {
         StateRow(painterResource(MR.images.ic_star), "Main device", i.mainName)
-        StateRow(painterResource(MR.images.ic_smartphone), "Chats on this device", "${(i.chatCount - i.chatsElsewhere).coerceAtLeast(0)} of ${i.chatCount}")
+        StateRow(painterResource(if (appPlatform.isDesktop) MR.images.ic_desktop else MR.images.ic_smartphone), "Chats on this device", "${(i.chatCount - i.chatsElsewhere).coerceAtLeast(0)} of ${i.chatCount}")
       }
     }
     if (others.isNotEmpty()) {
@@ -436,15 +436,12 @@ private fun ConnectDeviceView(userId: Long, close: () -> Unit) {
         connecting.value = false
         showError(err ?: "The link was not accepted.")
       } else {
-        newUserId.value = uId
+        // The app made a profile for the profile of the other device. The commands of the devices work for the
+        // active profile only: the app makes it active now, and this screen stays open to compare the pictures.
+        kotlin.runCatching { chatModel.controller.changeActiveUser_(null, uId, null) }
+          .onFailure { Log.e(TAG, "ConnectDeviceView changeActiveUser: ${it.message}") }
         device.value = d
-        try {
-          val users = chatModel.controller.listUsers(null)
-          chatModel.users.clear()
-          chatModel.users.addAll(users)
-        } catch (e: Exception) {
-          Log.e(TAG, "ConnectDeviceView listUsers: ${e.message}")
-        }
+        newUserId.value = uId
       }
     }
   }
@@ -471,7 +468,7 @@ private fun ConnectDeviceView(userId: Long, close: () -> Unit) {
     val d = device.value
     if (uId == null || d == null) {
       StepText(1, "On the device that has the profile open Your devices, then Add a device.")
-      StepText(2, "Scan its code here, or paste its link.")
+      StepText(2, if (appPlatform.isAndroid) "Scan its code here, or paste its link." else "Paste its link here.")
       if (appPlatform.isAndroid && showScanner.value && !connecting.value) {
         QRCodeScanner(showScanner) { text ->
           connect(text)
