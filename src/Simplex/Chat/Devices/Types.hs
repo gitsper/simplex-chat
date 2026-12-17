@@ -127,6 +127,8 @@ data DeviceChatMsg
     DCMGroupChange DeviceGroupChange
   | -- | what the user did with a conversation or with the profile on another device
     DCMAction DeviceAction
+  | -- | the record of an event of a group (a member left, a role changed, the group was changed)
+    DCMGroupEvent DeviceGroupEvent
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -144,7 +146,9 @@ data DeviceContact = DeviceContact
     -- | the contact is in the list of chats (a contact that was not used is not), and its conversation was deleted:
     -- the other device shows the contact in the same places
     contactShown :: Maybe Bool,
-    contactChatDeleted :: Maybe Bool
+    contactChatDeleted :: Maybe Bool,
+    -- | the profile that the contact sees, when the user connected incognito
+    contactIncognito :: Maybe Profile
   }
   deriving (Eq, Show)
 
@@ -216,7 +220,9 @@ data DeviceGroup = DeviceGroup
   { groupKey :: Text,
     groupRow :: Row,
     groupProfileRow :: Row,
-    membershipRow :: Row
+    membershipRow :: Row,
+    -- | the profile that the members see, when the user is in the group incognito
+    membershipProfileRow :: Maybe Row
   }
   deriving (Eq, Show)
 
@@ -298,6 +304,16 @@ data DeviceGroupChange = DeviceGroupChange
   }
   deriving (Eq, Show)
 
+-- | The record of an event of a group as the device that has the group shows it: the content of the item,
+-- of the member that made it (or of the user, without the member).
+data DeviceGroupEvent = DeviceGroupEvent
+  { geGroup :: Text,
+    geMemberId :: Maybe MemberId,
+    geContent :: J.Value,
+    geTime :: UTCTime
+  }
+  deriving (Eq, Show)
+
 -- | What the user did on a device with a conversation (of a contact or of a group), or with the profile when
 -- neither is named: the other devices do the same. The kinds: clear, delete (the mode), settings (notifications,
 -- receipts, favorite), themes, ttl (the time to keep the messages), alias, unread, verify (the security code or
@@ -357,6 +373,8 @@ $(JQ.deriveJSON defaultJSON ''DeviceTag)
 
 $(JQ.deriveJSON defaultJSON ''DeviceAction)
 
+$(JQ.deriveJSON defaultJSON ''DeviceGroupEvent)
+
 $(JQ.deriveJSON defaultJSON ''DeviceGroupChange)
 
 $(JQ.deriveJSON defaultJSON ''DeviceGroup)
@@ -388,6 +406,7 @@ instance FromJSON DeviceChatMsg where
       "tags" -> DCMTags <$> o .: "params"
       "groupChange" -> DCMGroupChange <$> o .: "params"
       "action" -> DCMAction <$> o .: "params"
+      "groupEvent" -> DCMGroupEvent <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -408,6 +427,7 @@ deviceChatMsgTag = \case
   DCMTags _ -> "tags"
   DCMGroupChange _ -> "groupChange"
   DCMAction _ -> "action"
+  DCMGroupEvent _ -> "groupEvent"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
@@ -426,6 +446,7 @@ deviceChatMsgParams = \case
   DCMTags ts -> Just $ toJSON ts
   DCMGroupChange c -> Just $ toJSON c
   DCMAction a -> Just $ toJSON a
+  DCMGroupEvent e -> Just $ toJSON e
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)

@@ -44,6 +44,7 @@ module Simplex.Chat.Devices
     prepareDeviceAction,
     sendDeviceAction,
     applyDeviceActionsAsync,
+    mirrorGroupEventItem,
     syncDeviceGroupResponse,
     mirrorGroupSndItems,
     mirrorGroupRcvItem,
@@ -96,14 +97,14 @@ import Simplex.Chat.Controller
 import Simplex.Chat.Devices.Groups
 import Simplex.Chat.Devices.Store
 import Simplex.Chat.Devices.Types
-import Simplex.Chat.Library.Internal (NewSndChatItemData (..), deleteGroupCIs, markGroupCIsDeleted, deleteAgentConnectionAsync, deleteAgentConnectionAsync', dummyFileDescr, getRcvFilePath, receiveFileEvt', parseFileDescription, setFileToEncrypt, splitFileDescr, createChatItem, startProximateTimedItemThread, deleteDirectCIs, markDirectCIsDeleted, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
+import Simplex.Chat.Library.Internal (createInternalChatItem_, NewSndChatItemData (..), deleteGroupCIs, markGroupCIsDeleted, deleteAgentConnectionAsync, deleteAgentConnectionAsync', dummyFileDescr, getRcvFilePath, receiveFileEvt', parseFileDescription, setFileToEncrypt, splitFileDescr, createChatItem, startProximateTimedItemThread, deleteDirectCIs, markDirectCIsDeleted, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
 import Simplex.Chat.Messages
 import Simplex.Chat.Messages.CIContent
 import Simplex.Chat.Protocol (ChatMsgEvent (..), GrpMemDel (..), ConnectionEntity (..), MsgContent (..), MsgPriority (..), MsgReaction, mcSimple, msgContentText)
 import Simplex.Chat.Store.Connections (getConnectionEntity)
 import Simplex.Chat.Store.Direct (getContact, getUserContacts)
 import Simplex.Chat.Store.Groups (getGroupMemberByMemberId)
-import Simplex.Chat.Store.Shared (StoreError, getGroupInfo, getUserChatTags)
+import Simplex.Chat.Store.Shared (StoreError, getGroupInfo, getProfileById, getUserChatTags)
 import Control.Monad.Except (ExceptT)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Simplex.Chat.Store.Messages (setDirectChatItemsDeleteAt, setGroupChatItemsDeleteAt, updateDirectChatItemsReadList, updateGroupChatItemsReadList, getChatItemByFileId, getDirectCIReactions, getDirectChat, getDirectChatItem, getDirectChatItemBySharedMsgId, updateDirectChatItem', updateDirectChatItemStatus)
@@ -273,7 +274,7 @@ queueContactSends cxt user contactId = \case
 -- | Sends the messages that waited for the conversation, in their order, and replaces the items that showed them.
 -- A message whose item the user deleted is not sent.
 sendPendingMessages :: User -> Contact -> CM ()
-sendPendingMessages user ct@Contact {contactId} = withPendingLock $ do
+sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = whenM activeProfile $ withPendingLock $ do
   pending <- withStore' $ \db -> getPendingSends db user contactId
   forM_ pending $ \(pendingId, itemId, text, composed_) ->
     withStore' (\db -> runExceptT $ getDirectChatItem db user contactId itemId) >>= \case
@@ -302,6 +303,55 @@ sendPendingMessages user ct@Contact {contactId} = withPendingLock $ do
             toView $ CEvtNewChatItems user $ map (AChatItem SCTDirect SMDSnd (DirectChat ct)) cis
             mirrorSndItems user ct cis
 
+  where
+    -- the command that sends works in the active profile: for another profile the messages wait until it is active
+    activeProfile = maybe False (\User {userId} -> userId == pendingUserId) <$> chatReadVar currentUser
+
+-- The messages of the profile that waited while another profile was active: sent for the conversations that
+-- this device has.
+sendUserPendingMessages :: User -> CM ()
+sendUserPendingMessages user = do
+  cxt <- asks storeCxt
+  contactIds <- withStore' (`getPendingSendContactIds` user)
+  forM_ contactIds $ \contactId -> (`catchAllErrors` eToView) $ do
+    ct@Contact {activeConn} <- withStore $ \db -> getContact db cxt user contactId
+    held <- maybe (pure False) (\Connection {agentConnId} -> withStore' (`getConnHeld` agentConnId)) activeConn
+    when held $ sendPendingMessages user ct
+
+-- | The record of an event of a group that this device made is given to the other devices of the user.
+mirrorGroupEventItem :: User -> AChatItem -> CM ()
+mirrorGroupEventItem user = \case
+  AChatItem SCTGroup _ (GroupChat gInfo Nothing) ChatItem {chatDir, content, meta = CIMeta {itemTs}}
+    | devicesSupported && groupEventContent content -> (`catchAllErrors` eToView) $ do
+        devices <- withStore' (`getActiveUserDevices` user)
+        let geMemberId = case chatDir of
+              CIGroupRcv m -> Just $ memberId' m
+              _ -> Nothing
+            evt = DeviceGroupEvent {geGroup = groupDeviceKey gInfo, geMemberId, geContent = J.toJSON content, geTime = itemTs}
+        forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId (DCMGroupEvent evt) `catchAllErrors` eToView
+  _ -> pure ()
+
+groupEventContent :: CIContent d -> Bool
+groupEventContent = \case
+  CIRcvGroupEvent _ -> True
+  CISndGroupEvent _ -> True
+  CIRcvGroupFeature {} -> True
+  CISndGroupFeature {} -> True
+  _ -> False
+
+receiveDeviceGroupEvent :: User -> DeviceGroupEvent -> CM ()
+receiveDeviceGroupEvent user DeviceGroupEvent {geGroup, geMemberId, geContent, geTime} = do
+  cxt <- asks storeCxt
+  withStore' (\db -> localGroupId db user geGroup) >>= mapM_ (\groupId -> do
+    gInfo <- withStore $ \db -> getGroupInfo db cxt user groupId
+    case J.fromJSON geContent of
+      J.Success (ACIContent SMDRcv content) | groupEventContent content -> forM_ geMemberId $ \memberId -> do
+        m <- withStore $ \db -> getGroupMemberByMemberId db cxt user gInfo memberId
+        void $ createInternalChatItem_ user (CDGroupRcv gInfo Nothing m) content (Just geTime)
+      J.Success (ACIContent SMDSnd content) | groupEventContent content ->
+        void $ createInternalChatItem_ user (CDGroupSnd gInfo Nothing) content (Just geTime)
+      _ -> pure ())
+
 -- The messages that wait are sent by one thread at a time: the conversation can come while a repeated request runs.
 devicePendingLock :: TMVar ()
 devicePendingLock = unsafePerformIO $ newTMVarIO ()
@@ -320,8 +370,8 @@ prepareDeviceAction cmd
   | otherwise = (`catchAllErrors` \_ -> pure Nothing) $ case cmd of
       APIClearChat ref -> chat ref "clear" J.Null
       APIDeleteChat ref mode _ -> case mode of
-        CDMFull _ -> chat ref "delete" (J.String "full")
-        CDMEntity _ -> chat ref "delete" (J.String "entity")
+        CDMFull notify -> chat ref "delete" (J.String $ if notify then "fullNotify" else "full")
+        CDMEntity notify -> chat ref "delete" (J.String $ if notify then "entityNotify" else "entity")
         CDMMessages -> chat ref "delete" (J.String "messages")
         _ -> pure Nothing
       APISetChatSettings ref settings -> chat ref "settings" (J.toJSON settings)
@@ -357,11 +407,11 @@ prepareDeviceAction cmd
           CTDirect -> do
             Contact {activeConn} <- withStore $ \db -> getContact db cxt user chatId
             pure $ case activeConn of
-              Just Connection {agentConnId, customUserProfileId = Nothing} -> Just (user, DeviceAction {actConnId = Just agentConnId, actGroup = Nothing, actKind = kind, actParams = params})
+              Just Connection {agentConnId} -> Just (user, DeviceAction {actConnId = Just agentConnId, actGroup = Nothing, actKind = kind, actParams = params})
               _ -> Nothing
           CTGroup -> do
             gInfo <- withStore $ \db -> getGroupInfo db cxt user chatId
-            pure $ if incognitoMembership gInfo then Nothing else Just (user, DeviceAction {actConnId = Nothing, actGroup = Just $ groupDeviceKey gInfo, actKind = kind, actParams = params})
+            pure $ Just (user, DeviceAction {actConnId = Nothing, actGroup = Just $ groupDeviceKey gInfo, actKind = kind, actParams = params})
           _ -> pure Nothing
     chatOf _ _ _ _ = pure Nothing
 
@@ -389,7 +439,9 @@ receiveDeviceAction user action = do
 
 -- | When the profile becomes active: what the user did with it on the other devices in the meantime is done here.
 applyDeviceActionsAsync :: User -> CM ()
-applyDeviceActionsAsync user = when devicesSupported . void . forkIO $ applyDeviceActions user `catchAllErrors` eToView
+applyDeviceActionsAsync user = when devicesSupported . void . forkIO $ do
+  applyDeviceActions user `catchAllErrors` eToView
+  sendUserPendingMessages user `catchAllErrors` eToView
 
 applyDeviceActions :: User -> CM ()
 applyDeviceActions user@User {userId} = whenM active $ withActionLock $ do
@@ -414,14 +466,15 @@ applyDeviceAction user@User {userId} DeviceAction {actConnId, actGroup, actKind,
         "alias" -> param $ \alias -> void $ run $ APISetContactAlias contactId alias
         "verify" -> param $ \code -> withStore' $ \db -> setContactConnVerified db user acId code
         "deleteItems" -> deleteItems run ref (Left contactId)
-        "delete" -> deleteChat run ref
+        -- the device that has the conversation tells the contact, when the user chose that
+        "delete" -> withStore' (`getConnHeld` acId) >>= deleteChat run ref
         _ -> chatAction run ref)
     (_, _, Just key) -> withStore' (\db -> localGroupId db user key) >>= mapM_ (\groupId -> do
       let ref = ChatRef CTGroup groupId Nothing
       case actKind of
         "alias" -> param $ \alias -> void $ run $ APISetGroupAlias groupId alias
         "deleteItems" -> deleteItems run ref (Right groupId)
-        "delete" -> withStore' (\db -> setUserMembershipDeleted db user groupId) >> deleteChat run ref
+        "delete" -> withStore' (\db -> setUserMembershipDeleted db user groupId) >> deleteChat run ref False
         _ -> chatAction run ref)
     _ -> pure ())
   where
@@ -436,10 +489,11 @@ applyDeviceAction user@User {userId} DeviceAction {actConnId, actGroup, actKind,
       "ttl" -> param $ \ttl -> void $ run $ APISetChatTTL userId ref ttl
       "unread" -> param $ \unread -> void $ run $ APIChatUnread ref unread
       _ -> pure ()
-    -- the contact is not told by this device: the device where the user deleted it did that, if it could
-    deleteChat run ref = case actParams of
+    deleteChat run ref held = case actParams of
       J.String "full" -> void $ run $ APIDeleteChat ref (CDMFull False) Nothing
+      J.String "fullNotify" -> void $ run $ APIDeleteChat ref (CDMFull held) Nothing
       J.String "entity" -> void $ run $ APIDeleteChat ref (CDMEntity False) Nothing
+      J.String "entityNotify" -> void $ run $ APIDeleteChat ref (CDMEntity held) Nothing
       J.String "messages" -> void $ run $ APIDeleteChat ref CDMMessages Nothing
       _ -> pure ()
     deleteItems run ref chat = case actParams of
@@ -588,10 +642,10 @@ mirrorGroupSndItems user gInfo cis = mirrorGroupItems user gInfo [(Nothing, item
 mirrorGroupRcvItem :: User -> GroupInfo -> GroupMember -> ChatItem 'CTGroup 'MDRcv -> CM ()
 mirrorGroupRcvItem user gInfo GroupMember {memberId} ci = mirrorGroupItems user gInfo [(Just memberId, itemSharedMsgId, mc, itemTs, groupQuote <$> quotedItem, itemTimed) | ChatItem {meta = CIMeta {itemSharedMsgId, itemTs, itemTimed}, content = CIRcvMsgContent mc, quotedItem} <- [ci]]
 
--- As for a contact: the text of the message; a group with an incognito membership is not given.
+-- As for a contact: the text of the message.
 mirrorGroupItems :: User -> GroupInfo -> [(Maybe MemberId, Maybe SharedMsgId, MsgContent, UTCTime, Maybe DeviceQuote, Maybe CITimed)] -> CM ()
 mirrorGroupItems user gInfo items =
-  when (not (incognitoMembership gInfo) && not (null items)) $ do
+  unless (null items) $ do
     devices <- withStore' (`getActiveUserDevices` user)
     forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
       forM_ items $ \(itemMemberId, groupItemMsgId, groupItemContent, groupItemTime, groupItemQuote, timed) ->
@@ -627,8 +681,8 @@ receiveDeviceGroupItem user DeviceGroupItem {itemGroupKey, itemMemberId, groupIt
 
 -- | Gives a change of a message to the other devices of the user.
 mirrorChange :: User -> Contact -> [SharedMsgId] -> (DeviceItemChange -> DeviceItemChange) -> CM ()
-mirrorChange user Contact {activeConn} msgIds change = forM_ activeConn $ \Connection {agentConnId = changeConnId, customUserProfileId} ->
-  when (isNothing customUserProfileId && not (null msgIds)) $ do
+mirrorChange user Contact {activeConn} msgIds change = forM_ activeConn $ \Connection {agentConnId = changeConnId} ->
+  unless (null msgIds) $ do
     devices <- withStore' (`getActiveUserDevices` user)
     unless (null devices) $ do
       changeTime <- liftIO getCurrentTime
@@ -762,8 +816,8 @@ mirrorRcvItem user ct ci = mirrorItems user ct [(False, itemSharedMsgId, mc, ite
 -- Not given yet: files, delivery statuses, timed messages.
 -- A message that does not fit a device message is not given (the error is shown).
 mirrorItems :: User -> Contact -> [(Bool, Maybe SharedMsgId, MsgContent, UTCTime, Maybe DeviceQuote, Maybe CITimed)] -> CM ()
-mirrorItems user Contact {activeConn} items = forM_ activeConn $ \Connection {agentConnId = itemConnId, customUserProfileId} ->
-  when (isNothing customUserProfileId && not (null items)) $ do
+mirrorItems user Contact {activeConn} items = forM_ activeConn $ \Connection {agentConnId = itemConnId} ->
+  unless (null items) $ do
     devices <- withStore' (`getActiveUserDevices` user)
     forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
       forM_ items $ \(itemSent, itemMsgId, itemContent, itemTime, itemQuote, timed) ->
@@ -771,9 +825,9 @@ mirrorItems user Contact {activeConn} items = forM_ activeConn $ \Connection {ag
 
 -- | Gives the new contact of the profile to the other devices of the user.
 syncDeviceContact :: User -> Contact -> CM ()
-syncDeviceContact user ct = forM_ (deviceContact ct) $ \c -> do
+syncDeviceContact user ct = deviceContactOf user ct >>= mapM_ (\c -> do
   devices <- withStore' (`getActiveUserDevices` user)
-  forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId (DCMContact c) `catchAllErrors` eToView
+  forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId (DCMContact c) `catchAllErrors` eToView)
 
 sendDeviceChatMsg :: ConnId -> DeviceChatMsg -> CM ()
 sendDeviceChatMsg acId msg = void $ withAgent $ \a -> sendDeviceMessage a acId MsgFlags {notification = False} $ encodeDeviceMsg msg
@@ -834,8 +888,8 @@ deviceFileDescrCount user = length <$> withStore' (`getActiveUserDevices` user)
 
 mirrorFile :: User -> Either Contact (GroupInfo, Maybe MemberId) -> Bool -> SharedMsgId -> String -> Integer -> Maybe FileDigest -> [Text] -> CM [Text]
 mirrorFile user chat fileSent fileMsgId fileName fileSize fileDigest descrs = case chat of
-  Left Contact {activeConn = Just Connection {agentConnId, customUserProfileId = Nothing}} -> give (Just agentConnId) Nothing Nothing
-  Right (g, fileMemberId) | not (incognitoMembership g) -> give Nothing (Just $ groupDeviceKey g) fileMemberId
+  Left Contact {activeConn = Just Connection {agentConnId}} -> give (Just agentConnId) Nothing Nothing
+  Right (g, fileMemberId) -> give Nothing (Just $ groupDeviceKey g) fileMemberId
   _ -> pure descrs
   where
     give fileConnId fileGroup fileMemberId = do
@@ -935,7 +989,7 @@ receiveDeviceFile user@User {userId} DeviceFile {fileConnId, fileGroup, fileMemb
 
 mirrorGroupChange :: User -> GroupInfo -> Maybe MemberId -> MemberId -> SharedMsgId -> (DeviceGroupChange -> DeviceGroupChange) -> CM ()
 mirrorGroupChange user gInfo gcItemMemberId gcByMemberId gcMsgId change =
-  unless (incognitoMembership gInfo) $ (`catchAllErrors` eToView) $ do
+  (`catchAllErrors` eToView) $ do
     devices <- withStore' (`getActiveUserDevices` user)
     unless (null devices) $ do
       gcTime <- liftIO getCurrentTime
@@ -1022,7 +1076,7 @@ syncDeviceTags user = (`catchAllErrors` eToView) $ do
 -- | Tells the other devices of the user that the user read the messages of the contact on this device.
 mirrorContactRead :: User -> Contact -> CM ()
 mirrorContactRead user Contact {contactId, activeConn} = case activeConn of
-  Just Connection {agentConnId, customUserProfileId = Nothing} -> mirrorRead user (Left contactId) (Just agentConnId) Nothing
+  Just Connection {agentConnId} -> mirrorRead user (Left contactId) (Just agentConnId) Nothing
   _ -> pure ()
 
 -- | The same for the messages of the group.
@@ -1086,11 +1140,20 @@ deviceFileReceived user fileId =
       toView $ CEvtChatItemUpdated user (itemUpdate aci)
       pure True
 
+-- The contact as the other devices get it; with the incognito profile of the user, when there is one.
+deviceContactOf :: User -> Contact -> CM (Maybe DeviceContact)
+deviceContactOf User {userId} ct@Contact {activeConn} = forM (deviceContact ct) $ \c ->
+  case activeConn >>= \Connection {customUserProfileId} -> customUserProfileId of
+    Nothing -> pure c
+    Just pId -> do
+      p <- withStore $ \db -> getProfileById db userId pId
+      pure (c :: DeviceContact) {contactIncognito = Just $ fromLocalProfile p}
+
 deviceContact :: Contact -> Maybe DeviceContact
 deviceContact Contact {profile = ctProfile@LocalProfile {localAlias}, activeConn, userPreferences, contactUsed, chatDeleted} = case activeConn of
-  Just Connection {agentConnId, connStatus, connChatVersion, peerChatVRange, pqSupport, customUserProfileId = Nothing}
+  Just Connection {agentConnId, connStatus, connChatVersion, peerChatVRange, pqSupport}
     | connStatus == ConnReady || connStatus == ConnSndReady ->
-        Just DeviceContact {contactConnId = agentConnId, contactProfile = fromLocalProfile ctProfile, contactAlias = localAlias, chatVersion = connChatVersion, peerVRange = peerChatVRange, contactPQSupport = pqSupport, contactUserPrefs = Just userPreferences, contactShown = Just contactUsed, contactChatDeleted = Just chatDeleted}
+        Just DeviceContact {contactConnId = agentConnId, contactProfile = fromLocalProfile ctProfile, contactAlias = localAlias, chatVersion = connChatVersion, peerVRange = peerChatVRange, contactPQSupport = pqSupport, contactUserPrefs = Just userPreferences, contactShown = Just contactUsed, contactChatDeleted = Just chatDeleted, contactIncognito = Nothing}
   _ -> Nothing
 
 -- The message of another device: it is shown in the conversation unless this device has it already.
@@ -1209,13 +1272,14 @@ activateDevice user dId = do
     else pure device
 
 -- The copy of the profile for the device that the user confirmed: the profile and the contacts with a ready
--- connection. Not copied yet: incognito contacts, groups, addresses, messages, files, settings.
+-- connection. Not copied yet: addresses, settings.
 sendProfileCopy :: User -> Device -> CM ()
 sendProfileCopy user@User {profile = userProfile} device@Device {agentConnId = AgentConnId acId} = do
   cxt <- asks storeCxt
   contacts <- withStore' $ \db -> getUserContacts db cxt user
   send $ DCMProfile $ fromLocalProfile userProfile
-  sent <- forM [(ct, c) | ct <- contacts, Just c <- [deviceContact ct]] $ \(ct, c) ->
+  cts <- forM contacts $ \ct -> (,) ct <$> (deviceContactOf user ct `catchAllErrors` \_ -> pure Nothing)
+  sent <- forM [(ct, c) | (ct, Just c) <- cts] $ \(ct, c) ->
     (send (DCMContact c) >> sendHistory cxt ct c $> True) `catchAllErrors` \e -> eToView e $> False
   let n = length $ filter id sent
   -- the last private notes (text)
@@ -1309,6 +1373,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
       Right (DCMFile f) -> whenActive $ receiveDeviceFile user f
       Right (DCMRead r) -> whenActive $ receiveDeviceRead user r
       Right (DCMAction a) -> whenActive $ receiveDeviceAction user a
+      Right (DCMGroupEvent e) -> whenActive $ receiveDeviceGroupEvent user e
       Right (DCMGroupChange c) -> whenActive $ receiveDeviceGroupChange user c
       Right (DCMTags ts) -> whenActive $ do
         tags <- withStore' $ \db -> importDeviceTags db user ts >> getUserChatTags db user

@@ -253,6 +253,7 @@ startChatController :: Bool -> Bool -> Bool -> CM' (Async ())
 startChatController mainApp enableSndFiles serviceRequests = do
   -- the messages that waited for a conversation from another device of the user are sent with the command of the user
   liftIO $ setDeviceCommand $ \cmd -> chatStoreCxt >>= \cxt -> processChatCommand_ cxt NRMBackground cmd
+  atomically $ writeTVar deviceItemHook $ Just mirrorGroupEventItem
   asks smpAgent >>= liftIO . resumeAgentClient
   chatWriteVar' processServiceRequests serviceRequests
   unless mainApp $ chatWriteVar' subscriptionMode SMOnlyCreate

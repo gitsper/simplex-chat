@@ -35,6 +35,7 @@ chatDeviceTests = do
     it "should give the files of messages to the other device" testDeviceFiles
     it "should keep the devices of two profiles apart" testTwoProfiles
     it "should do what the user does with a conversation on the other device" testDeviceChatActions
+    it "should give incognito conversations to the other device" testDeviceIncognito
 
 -- alice has a contact; bob's client is her second device: it gets its own profile for alice there.
 testPairDevices :: HasCallStack => TestParams -> IO ()
@@ -213,6 +214,9 @@ testPairDevices =
     left1 `shouldContain` "#club: cath left the group"
     withCCTransaction d2 (\db -> DB.query_ db "SELECT m.member_status FROM group_members m JOIN groups g ON g.group_id = m.group_id WHERE g.local_display_name = 'club' AND m.local_display_name = 'cath'")
       `shouldEventuallyReturn` [Only ("left" :: String)]
+    -- with the record of it in the conversation
+    withCCTransaction d2 (\db -> DB.query_ db "SELECT COUNT(*) > 0 FROM chat_items i JOIN groups g ON g.group_id = i.group_id WHERE g.local_display_name = 'club' AND i.item_content_tag = 'rcvGroupEvent'")
+      `shouldEventuallyReturn` [Only (1 :: Int)]
     -- the second device sees what the first device sends and receives
     d1 #>~ "@cath hi"
     cath <# "alice> hi"
@@ -530,12 +534,12 @@ testDeviceChatActions =
     showActiveUser d2 "alice (Alice)"
     changed2
     contact2 "SELECT p.local_alias FROM contacts c JOIN contact_profiles p ON p.contact_profile_id = c.contact_profile_id WHERE c.local_display_name = 'cath'" `shouldReturn` [Only ("pal" :: String)]
-    -- the contact deleted
-    cmd d1 "/d cath"
-    d1 <##~ "cath: contact is deleted"
+    -- the contact deleted on the device that does not have the conversation: the device that has it tells the contact
+    cmd d2 "/d cath"
+    d2 <##~ "cath: contact is deleted"
+    until' d1 "the chats changed on another device"
     cath <## "alice (Alice) deleted contact with you"
-    changed2
-    contact2 "SELECT COUNT(*) FROM contacts WHERE local_display_name = 'cath'" `shouldReturn` [Only (0 :: Int)]
+    withCCTransaction d1 (\db -> DB.query_ db "SELECT COUNT(*) FROM contacts WHERE local_display_name = 'cath'") `shouldReturn` [Only (0 :: Int)]
     quiet d1 >> quiet d2
   where
     cmd cc s = cc `send` s >> (cc <##~ s)
@@ -631,6 +635,68 @@ testDeviceFiles =
         [(path, key, nonce)] <- withCCTransaction cc (\db -> DB.query db ("SELECT f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = ?" <> inChat) (Only sent))
         r <- runExceptT $ CF.readFile $ CryptoFile ("./tests/tmp/d2_files" </> path) (CFArgs <$> (key :: Maybe C.SbKey) <*> (nonce :: Maybe C.CbNonce))
         either (\e -> error $ show e) (pure . LB.toStrict) r
+
+-- An incognito contact and an incognito group are on the other device too, with the incognito profile of the user.
+testDeviceIncognito :: HasCallStack => TestParams -> IO ()
+testDeviceIncognito =
+  testChat3 aliceProfile bobProfile cathProfile $ \d1 d2 cath -> do
+    d1 ##> "/connect incognito"
+    inv <- getInvitation d1
+    cath `send` ("/c " <> inv)
+    withCCTransaction cath (\db -> DB.query_ db "SELECT COUNT(1) FROM connections WHERE contact_id IS NOT NULL AND conn_status = 'ready'")
+      `shouldEventuallyReturn` [Only (1 :: Int)]
+    threadDelay 1000000
+    [Only incognitoName] <- withCCTransaction d1 (\db -> DB.query_ db "SELECT display_name FROM contact_profiles WHERE incognito = 1") :: IO [Only String]
+    cath `send` "/g team"
+    threadDelay 500000
+    cath `send` ("/a team " <> incognitoName)
+    threadDelay 1000000
+    d1 `send` "/j team"
+    withCCTransaction d1 (\db -> DB.query_ db "SELECT COUNT(1) FROM group_members WHERE member_category != 'user' AND member_status = 'connected'")
+      `shouldEventuallyReturn` [Only (1 :: Int)]
+    mapM_ drain [d1, d2, cath]
+    d1 `send` "/device mode on"
+    d1 `send` "/device add"
+    link <- linkOf d1
+    d2 `send` ("/device connect " <> link)
+    (code1, code2) <- concurrently (codeOf d1) (codeOf d2)
+    code1 `shouldBe` code2
+    d1 `send` ("/device verify 1 " <> code1)
+    d2 `send` ("/device verify 1 " <> code2)
+    -- the contact and the group are copied with the incognito profile
+    let d2q :: Query -> IO [Only Int]
+        d2q q = withCCTransaction d2 (\db -> DB.query_ db q)
+        d2s :: Query -> IO [Only String]
+        d2s q = withCCTransaction d2 (\db -> DB.query_ db q)
+    d2s "SELECT p.display_name FROM connections c JOIN contact_profiles p ON p.contact_profile_id = c.custom_user_profile_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath' AND p.incognito = 1"
+      `shouldEventuallyReturn` [Only incognitoName]
+    d2s "SELECT p.display_name FROM group_members m JOIN contact_profiles p ON p.contact_profile_id = m.member_profile_id JOIN groups g ON g.group_id = m.group_id WHERE g.local_display_name = 'team' AND m.member_category = 'user' AND p.incognito = 1"
+      `shouldEventuallyReturn` [Only incognitoName]
+    threadDelay 2000000
+    -- the messages of both are on the other device
+    d1 `send` "@cath psst"
+    d2q "SELECT COUNT(1) FROM chat_items WHERE item_text = 'psst' AND item_sent = 1 AND contact_id IS NOT NULL" `shouldEventuallyReturn` [Only 1]
+    cath `send` ("@" <> incognitoName <> " who is it")
+    d2q "SELECT COUNT(1) FROM chat_items WHERE item_text = 'who is it' AND item_sent = 0" `shouldEventuallyReturn` [Only 1]
+    d1 `send` "#team hello"
+    d2q "SELECT COUNT(1) FROM chat_items WHERE item_text = 'hello' AND item_sent = 1 AND group_id IS NOT NULL" `shouldEventuallyReturn` [Only 1]
+    cath `send` "#team hi there"
+    d2q "SELECT COUNT(1) FROM chat_items WHERE item_text = 'hi there' AND item_sent = 0" `shouldEventuallyReturn` [Only 1]
+    -- the second device sends in the incognito conversation: the contact sees the incognito name, not the profile
+    d2 `send` "/user alice"
+    threadDelay 500000
+    d2 `send` "@cath from the second"
+    withCCTransaction cath (\db -> DB.query_ db "SELECT COUNT(1) FROM chat_items WHERE item_text = 'from the second' AND item_sent = 0")
+      `shouldEventuallyReturn` [Only (1 :: Int)]
+    withCCTransaction cath (\db -> DB.query_ db "SELECT COUNT(1) FROM contact_profiles WHERE display_name = 'alice'") `shouldReturn` [Only (0 :: Int)]
+    mapM_ drain [d1, d2, cath]
+    where
+      drain :: TestCC -> IO ()
+      drain cc = timeout 2000000 (getTermLine cc) >>= mapM_ (\_ -> drain cc)
+      linkOf d = getTermLine d >>= \l -> if "simplex:" `isInfixOf` l || "https://" `isInfixOf` l then pure l else linkOf d
+      codeOf d = do
+        line <- getTermLine d
+        if "compare this code with the code on the other device:" `isInfixOf` line then getTermLine d else codeOf d
 
 -- Waits a moment for a line about subscriptions and takes it; any other line fails the test.
 drainSubscribed :: HasCallStack => TestCC -> IO ()

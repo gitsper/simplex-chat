@@ -124,12 +124,12 @@ updateRow db table idCol rowId except row = do
   unless (null kvs) $
     DB.execute db (Query $ "UPDATE " <> table <> " SET " <> T.intercalate ", " (map ((<> " = ?") . fst) kvs) <> " WHERE " <> idCol <> " = ?") (map snd kvs <> [SQLInteger rowId])
 
--- A picture that was too large for the message is not in the row: the picture that this device has stays.
--- (So the removal of a picture is not given to the other devices.)
+-- A picture that was too large for the message is not in the row (it is marked so): the picture that this
+-- device has stays. A row without a picture and without the mark removes the picture.
 withoutNoImage :: Row -> Row
-withoutNoImage row = case M.lookup "image" row of
-  Just RVNull -> M.delete "image" row
-  _ -> row
+withoutNoImage row = case M.lookup "image_omitted" row of
+  Just _ -> M.delete "image" row
+  Nothing -> row
 
 -- | Inserts the columns of the row that this table has; the other columns of the table get their defaults.
 insertRow :: DB.Connection -> Text -> Row -> IO Int64
@@ -160,7 +160,7 @@ nulls ks row = foldr (`M.insert` RVNull) row ks
 -- A profile picture that would not fit a message between the devices is not given.
 withoutLargeImage :: Row -> Row
 withoutLargeImage row = case M.lookup "image" row of
-  Just (RVText img) | T.length img > 6000 -> M.insert "image" RVNull row
+  Just (RVText img) | T.length img > 6000 -> M.insert "image_omitted" (RVInt 1) $ M.insert "image" RVNull row
   _ -> row
 
 -- | The groups of the profile where the user is a member with the main profile, each with its members.
@@ -176,8 +176,9 @@ exportDeviceGroups db User {userId} groupId_ = do
       members <- selectRows db "group_members" "group_id = ? ORDER BY group_member_id" [SQLInteger gId]
       let (own, others) = span' (\m -> text m "member_category" == "user") members
       case (profiles, own) of
-        -- an incognito membership has a profile of its own: such a group is not given
-        (p : _, [membership@(M.lookup "member_id" -> Just (RVBlob memberId))]) | M.lookup "member_profile_id" membership `elem` [Nothing, Just RVNull] -> do
+        (p : _, [membership@(M.lookup "member_id" -> Just (RVBlob memberId))]) -> do
+          -- an incognito membership has a profile of its own
+          incognitoProfiles <- maybe (pure []) (\ipId -> selectRows db "contact_profiles" "contact_profile_id = ?" [SQLInteger ipId]) $ int membership "member_profile_id"
           let groupKey = decodeLatin1 $ B64.encode memberId
           ms <- forM others $ \m -> do
             mProfiles <- maybe (pure []) (\mpId -> selectRows db "contact_profiles" "contact_profile_id = ?" [SQLInteger mpId]) $ int m "contact_profile_id"
@@ -185,7 +186,7 @@ exportDeviceGroups db User {userId} groupId_ = do
             ctConns <- maybe (pure []) (\ctId -> DB.query db "SELECT agent_conn_id FROM connections WHERE contact_id = ? AND conn_type = 'contact' ORDER BY connection_id DESC LIMIT 1" (Only ctId)) $ int m "contact_id" :: IO [Only SQLData]
             let memberContactConn = toVal . fromOnly <$> listToMaybe ctConns
             pure [DeviceGroupMember {memberGroupKey = groupKey, memberRow = m, memberProfileRow = withoutLargeImage mp, memberConnRow = listToMaybe conns, memberContactConn} | mp <- take 1 mProfiles]
-          pure [(DeviceGroup {groupKey, groupRow = g, groupProfileRow = withoutLargeImage p, membershipRow = membership}, concat ms)]
+          pure [(DeviceGroup {groupKey, groupRow = g, groupProfileRow = withoutLargeImage p, membershipRow = membership, membershipProfileRow = listToMaybe incognitoProfiles}, concat ms)]
         _ -> pure []
     _ -> pure []
   where
@@ -200,7 +201,7 @@ localGroupId db User {userId} groupKey = case B64.decode $ encodeUtf8 groupKey o
 
 -- | Creates the group that another device of the user gives, unless this device has it. The members come after it.
 importDeviceGroup :: DB.Connection -> User -> DeviceGroup -> IO (Maybe GroupId)
-importDeviceGroup db user@User {userId, userContactId, localDisplayName = userName, profile = LocalProfile {profileId}} DeviceGroup {groupKey, groupRow, groupProfileRow, membershipRow} =
+importDeviceGroup db user@User {userId, userContactId, localDisplayName = userName, profile = LocalProfile {profileId}} DeviceGroup {groupKey, groupRow, groupProfileRow, membershipRow, membershipProfileRow} =
   localGroupId db user groupKey >>= \case
     -- the group that this device has: its profile, and the role and the status of the user in it
     Just gId -> do
@@ -216,11 +217,14 @@ importDeviceGroup db user@User {userId, userContactId, localDisplayName = userNa
             set "user_id" (RVInt userId) . set "local_display_name" (RVText ldn) . set "group_profile_id" (RVInt pId) $
               nulls ["chat_item_id", "roster_sending_owner_gm_id"] $
                 M.delete "group_id" groupRow
+        incognitoId <- forM membershipProfileRow $ \ip ->
+          insertRow db "contact_profiles" $ set "user_id" (RVInt userId) . set "incognito" (RVInt 1) $ M.delete "contact_profile_id" ip
         void . insertRow db "group_members" $
           set "group_id" (RVInt gId) . set "user_id" (RVInt userId) . set "local_display_name" (RVText userName) $
             set "contact_profile_id" (RVInt profileId) . set "contact_id" (RVInt userContactId) $
-              nulls memberLocalRefs $
-                M.delete "group_member_id" membershipRow
+              maybe id (set "member_profile_id" . RVInt) incognitoId $
+                nulls memberLocalRefs $
+                  M.delete "group_member_id" membershipRow
         pure $ Right gId
       pure $ either (const Nothing) Just r
 
@@ -282,10 +286,15 @@ importDeviceGroupMember db user@User {userId} DeviceGroupMember {memberGroupKey,
       Just (RVBlob acId) -> do
         exists <- fromOnly . head <$> DB.query db "SELECT EXISTS (SELECT 1 FROM connections WHERE agent_conn_id = ?)" (Only $ SQLBlob acId) :: IO Bool
         unless exists $ do
+          -- a connection made incognito has the incognito profile of the user in this group
+          incognitoId <- case M.lookup "custom_user_profile_id" c of
+            Just (RVInt _) -> (>>= fromOnly) . listToMaybe <$> DB.query db "SELECT m.member_profile_id FROM group_members m JOIN group_members o ON o.group_id = m.group_id WHERE o.group_member_id = ? AND m.member_category = 'user'" (Only mId) :: IO (Maybe Int64)
+            _ -> pure Nothing
           void . insertRow db "connections" $
             set "group_member_id" (RVInt mId) . set "user_id" (RVInt userId) $
-              nulls connLocalRefs $
-                M.delete "connection_id" c
+              maybe id (set "custom_user_profile_id" . RVInt) incognitoId $
+                nulls connLocalRefs $
+                  M.delete "connection_id" c
           setConnHeld db (AgentConnId acId) False
       _ -> pure ()
 #endif

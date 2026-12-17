@@ -27,6 +27,7 @@ module Simplex.Chat.Devices.Store
     addDeviceReaction,
     setDeviceGroupReaction,
     createDeviceAction,
+    getPendingSendContactIds,
     getDeviceActions,
     deleteDeviceAction,
     getItemSharedMsgIds,
@@ -76,7 +77,7 @@ import Simplex.Chat.Devices.Types
 import Simplex.Chat.Store.Profiles (getUser)
 import Control.Monad (forM, forM_, join, when)
 import Simplex.Chat.Store.Direct (createDirectContact, getContact, updateContactUserPreferences)
-import Simplex.Chat.Store.Shared (StoreError (..), createConnection_, insertedRowId)
+import Simplex.Chat.Store.Shared (StoreError (..), createConnection_, createIncognitoProfile_, insertedRowId)
 import Simplex.Chat.Protocol (MsgReaction)
 import Simplex.Chat.Types (MemberId, AgentConnId (..), ConnStatus (..), ConnType (..), Connection (..), Contact (..), SharedMsgId, StoreCxt, User (..))
 import Simplex.Messaging.Protocol (SubscriptionMode (..))
@@ -258,7 +259,7 @@ getUserDevice db acId =
 -- | Creates the contact that another device of the user sent, unless there is one for this connection.
 -- The connection is ready for the chat; the agent gets it from the device that holds it.
 createDeviceContact :: DB.Connection -> StoreCxt -> User -> DeviceContact -> ExceptT StoreError IO (Maybe Contact)
-createDeviceContact db cxt user@User {userId} DeviceContact {contactConnId = AgentConnId acId, contactProfile, contactAlias, chatVersion, peerVRange, contactPQSupport, contactUserPrefs, contactShown, contactChatDeleted} = do
+createDeviceContact db cxt user@User {userId} DeviceContact {contactConnId = AgentConnId acId, contactProfile, contactAlias, chatVersion, peerVRange, contactPQSupport, contactUserPrefs, contactShown, contactChatDeleted, contactIncognito} = do
   existing <- liftIO $ DB.query db "SELECT contact_id FROM connections WHERE agent_conn_id = ?" (Only (AgentConnId acId)) :: ExceptT StoreError IO [Only (Maybe Int64)]
   case existing of
     -- the contact that this device has gets what the user set for it on the other device
@@ -269,7 +270,8 @@ createDeviceContact db cxt user@User {userId} DeviceContact {contactConnId = Age
     _ : _ -> pure Nothing
     [] -> do
       ts <- liftIO getCurrentTime
-      conn <- liftIO $ createConnection_ db userId ConnContact Nothing acId ConnReady chatVersion peerVRange Nothing Nothing Nothing 0 ts SMSubscribe contactPQSupport
+      incognitoId <- liftIO $ forM contactIncognito $ createIncognitoProfile_ db userId ts
+      conn <- liftIO $ createConnection_ db userId ConnContact Nothing acId ConnReady chatVersion peerVRange Nothing Nothing incognitoId 0 ts SMSubscribe contactPQSupport
       liftIO $ setConnHeld db (AgentConnId acId) False
       ct@Contact {contactId} <- createDirectContact db cxt user (conn :: Connection) {localAlias = contactAlias} Nothing contactProfile
       forM_ contactUserPrefs $ liftIO . updateContactUserPreferences db user ct
@@ -384,6 +386,10 @@ getPendingSends db User {userId} contactId =
   DB.query db "SELECT pending_id, chat_item_id, msg_text, composed_msg FROM device_pending_sends WHERE user_id = ? AND contact_id = ? ORDER BY pending_id" (userId, contactId)
 
 -- | The connections of the profile that another device of the user has.
+-- | The contacts of the profile with messages that wait for their conversations.
+getPendingSendContactIds :: DB.Connection -> User -> IO [Int64]
+getPendingSendContactIds db User {userId} = map fromOnly <$> DB.query db "SELECT DISTINCT contact_id FROM device_pending_sends WHERE user_id = ?" (Only userId)
+
 createDeviceAction :: DB.Connection -> User -> Text -> IO ()
 createDeviceAction db User {userId} action = DB.execute db "INSERT INTO device_actions (user_id, action) VALUES (?,?)" (userId, action)
 

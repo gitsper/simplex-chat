@@ -115,6 +115,7 @@ import UnliftIO.Concurrent (forkFinally, mkWeakThreadId)
 import UnliftIO.Directory
 import UnliftIO.IO (hClose, openFile)
 import UnliftIO.STM
+import System.IO.Unsafe (unsafePerformIO)
 
 maxMsgReactions :: Int
 maxMsgReactions = 3
@@ -3083,7 +3084,10 @@ saveSndChatItems user cd showGroupAsSender itemsData itemTimed live = do
   cxt <- chatStoreCxt
   when (contactChatDeleted cd || any (\NewSndChatItemData {content} -> ciRequiresAttention content) (rights itemsData)) $
     void (withStore' $ \db -> updateChatTsStats db cxt user cd createdAt Nothing)
-  lift $ withStoreBatch (\db -> map (bindRight $ createItem db createdAt) itemsData)
+  cis <- lift $ withStoreBatch (\db -> map (bindRight $ createItem db createdAt) itemsData)
+  -- the other devices of the user get the records of the events of a group (the messages go another way)
+  forM_ (rights cis) $ \ci -> deviceItemSaved user $ AChatItem chatTypeI SMDSnd (toChatInfo cd) ci
+  pure cis
   where
     createItem :: DB.Connection -> UTCTime -> NewSndChatItemData c -> IO (Either ChatError (ChatItem c 'MDSnd))
     createItem db createdAt NewSndChatItemData {msg = msg@SndMessage {sharedMsgId, signedMsg_}, content, itemTexts = itemTexts@(_, ParsedMarkdown ft_ _), itemMentions, ciFile, quotedItem, itemForwarded, priority} = do
@@ -3104,7 +3108,14 @@ asNewItemTs :: ChatItemTs -> UTCTime -> Maybe ChatItemTs
 asNewItemTs itemTs = mfilter (> itemTs) . Just . addUTCTime 0.999 . roundDownToSecond
 
 saveRcvChatItemNoParse :: (ChatTypeI c, ChatTypeQuotable c) => User -> ChatDirection c 'MDRcv -> RcvMessage -> UTCTime -> CIContent 'MDRcv -> CM (ChatItem c 'MDRcv, ChatInfo c)
-saveRcvChatItemNoParse user cd msg brokerTs = saveRcvChatItem user cd msg brokerTs . ciContentNoParse
+saveRcvChatItemNoParse user cd msg brokerTs content = do
+  r@(ci, cInfo) <- saveRcvChatItem user cd msg brokerTs $ ciContentNoParse content
+  -- the other devices of the user get the records of the events of a group
+  deviceItemSaved user $ AChatItem chatTypeI SMDRcv cInfo ci
+  pure r
+
+deviceItemSaved :: User -> AChatItem -> CM ()
+deviceItemSaved user ci = readTVarIO deviceItemHook >>= mapM_ (\hook -> hook user ci `catchAllErrors` \_ -> pure ())
 
 saveRcvChatItem :: (ChatTypeI c, ChatTypeQuotable c) => User -> ChatDirection c 'MDRcv -> RcvMessage -> UTCTime -> (CIContent 'MDRcv, (Text, ParsedMarkdown)) -> CM (ChatItem c 'MDRcv, ChatInfo c)
 saveRcvChatItem user cd msg@RcvMessage {sharedMsgId_} brokerTs content =
@@ -3428,8 +3439,21 @@ createGroupFeatureItems_ user cd showGroupAsSender ciContent g@GroupInfo {fullGr
 
 createInternalChatItem :: (ChatTypeI c, MsgDirectionI d) => User -> ChatDirection c d -> CIContent d -> Maybe UTCTime -> CM ()
 createInternalChatItem user cd content itemTs_ = do
+  ci <- createInternalChatItem_ user cd content itemTs_
+  -- the other devices of the user get the records of the events of a group
+  deviceItemSaved user ci
+
+-- | The record is made on this device only (it came from another device of the user).
+createInternalChatItem_ :: (ChatTypeI c, MsgDirectionI d) => User -> ChatDirection c d -> CIContent d -> Maybe UTCTime -> CM AChatItem
+createInternalChatItem_ user cd content itemTs_ = do
   ci <- createChatItem user cd False content Nothing Nothing itemTs_
   toView $ CEvtNewChatItems user [ci]
+  pure ci
+
+-- | Set when the chat starts (the module of the devices imports this module).
+deviceItemHook :: TVar (Maybe (User -> AChatItem -> CM ()))
+deviceItemHook = unsafePerformIO $ newTVarIO Nothing
+{-# NOINLINE deviceItemHook #-}
 
 createChatItem :: (ChatTypeI c, MsgDirectionI d) => User -> ChatDirection c d -> ShowGroupAsSender -> CIContent d -> Maybe SharedMsgId -> Maybe MsgSigStatus -> Maybe UTCTime -> CM AChatItem
 createChatItem user cd showGroupAsSender content sharedMsgId msgSigned itemTs_ =
