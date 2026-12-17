@@ -704,6 +704,23 @@ testMainDevice =
     mainOf d2 `shouldEventuallyReturn` [Only (Just 1)]
     held d1 `shouldEventuallyReturn` [Only 1]
     mapM_ drain [d1, d2, cath]
+    -- the reaction of the user to a message of the contact, made on the second device, is on the first device too
+    cath `send` "@alice react to this"
+    received d1 "react to this"
+    received d2 "react to this"
+    threadDelay 1000000
+    mapM_ drain [d1, d2, cath]
+    react d2 "🚀"
+    reactions d2 True `shouldEventuallyReturn` [Only 1]
+    reactions cath False `shouldEventuallyReturn` [Only 1]
+    reactions d1 True `shouldEventuallyReturn` [Only 1]
+    -- and the reaction made on the first device is on the second
+    react d1 "✅"
+    reactions cath False `shouldEventuallyReturn` [Only 2]
+    reactions d1 True `shouldEventuallyReturn` [Only 2]
+    reactions d2 True `shouldEventuallyReturn` [Only 2]
+    threadDelay 1000000
+    mapM_ drain [d1, d2, cath]
     -- a private note, its edit and its deletion are on the other device too
     createCCNoteFolder d1
     d1 `send` "/* a note"
@@ -746,6 +763,13 @@ testMainDevice =
       expect cc line = getTermLine cc >>= \l -> if l == line then pure () else expect cc line
       held :: TestCC -> IO [Only Int]
       held cc = withCCTransaction cc (\db -> DB.query_ db "SELECT COALESCE((SELECT l.held FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath'), 1)")
+      -- as the app does it: the conversation and the message by their ids on this device
+      react :: TestCC -> String -> IO ()
+      react cc emoji = do
+        [(ctId, ciId)] <- withCCTransaction cc (\db -> DB.query_ db "SELECT contact_id, chat_item_id FROM chat_items WHERE item_text = 'react to this' AND item_sent = 0") :: IO [(Int, Int)]
+        cc `send` ("/_reaction @" <> show ctId <> " " <> show ciId <> " on {\"type\":\"emoji\",\"emoji\":\"" <> emoji <> "\"}")
+      reactions :: TestCC -> Bool -> IO [Only Int]
+      reactions cc sent = withCCTransaction cc (\db -> DB.query db "SELECT COUNT(1) FROM chat_item_reactions WHERE reaction_sent = ?" (Only ((if sent then 1 else 0) :: Int)))
       notes :: TestCC -> String -> IO [Only Int]
       notes cc text = withCCTransaction cc (\db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE note_folder_id IS NOT NULL AND item_text = ?" (Only text))
       mainOf :: TestCC -> IO [Only (Maybe Int)]
