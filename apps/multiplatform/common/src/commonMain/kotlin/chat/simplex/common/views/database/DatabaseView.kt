@@ -264,6 +264,12 @@ fun DatabaseManagementView() {
           disabled = operationsDisabled
         )
         SettingsActionItem(
+          painterResource(MR.images.ic_backup),
+          stringResource(MR.strings.auto_backup),
+          click = { ModalManager.start.showModal(cardScreen = true) { AutoBackupView() } },
+          disabled = operationsDisabled
+        )
+        SettingsActionItem(
           painterResource(MR.images.ic_download),
           stringResource(MR.strings.import_database),
           { withLongRunningApi { importArchiveLauncher.launch("application/zip") } },
@@ -634,13 +640,14 @@ private suspend fun exportArchive(
 suspend fun exportChatArchive(
   m: ChatModel,
   storagePath: File?,
-  chatArchiveFile: MutableState<String?>
+  chatArchiveFile: MutableState<String?>,
+  disableCompression: Boolean? = null
 ): Pair<String, List<ArchiveError>> {
   val archiveTime = Clock.System.now()
   val ts = SimpleDateFormat("yyyy-MM-dd'T'HHmmss", Locale.US).format(Date.from(archiveTime.toJavaInstant()))
   val archiveName = "simplex-chat.$ts.zip"
   val archivePath = "${(storagePath ?: databaseExportDir).absolutePath}${File.separator}$archiveName"
-  val config = ArchiveConfig(archivePath, parentTempDirectory = databaseExportDir.toString())
+  val config = ArchiveConfig(archivePath, disableCompression = disableCompression, parentTempDirectory = databaseExportDir.toString())
   // Settings should be saved before changing a passphrase, otherwise the database needs to be migrated first
   if (!m.chatDbChanged.value) {
     controller.apiSaveAppSettings(AppSettings.current.prepareForExport())

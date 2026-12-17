@@ -159,6 +159,12 @@ class AppPreferences {
   val chatArchiveTime = mkDatePreference(SHARED_PREFS_CHAT_ARCHIVE_TIME, null)
   val chatLastStart = mkDatePreference(SHARED_PREFS_CHAT_LAST_START, null)
   val chatStopped = mkBoolPreference(SHARED_PREFS_CHAT_STOPPED, false)
+  val autoBackupEnabled = mkBoolPreference(SHARED_PREFS_AUTO_BACKUP_ENABLED, false)
+  val autoBackupFolder = mkStrPreference(SHARED_PREFS_AUTO_BACKUP_FOLDER, null)
+  val autoBackupLastFile = mkStrPreference(SHARED_PREFS_AUTO_BACKUP_LAST_FILE, null)
+  val autoBackupLastTime = mkDatePreference(SHARED_PREFS_AUTO_BACKUP_LAST_TIME, null)
+  val autoBackupLastAttempt = mkDatePreference(SHARED_PREFS_AUTO_BACKUP_LAST_ATTEMPT, null)
+  val autoBackupLastError = mkStrPreference(SHARED_PREFS_AUTO_BACKUP_LAST_ERROR, null)
   val developerTools = mkBoolPreference(SHARED_PREFS_DEVELOPER_TOOLS, false)
   val logLevel = mkEnumPreference(SHARED_PREFS_LOG_LEVEL, LogLevel.WARNING) { LogLevel.entries.firstOrNull { it.name == this } }
   val showInternalErrors = mkBoolPreference(SHARED_PREFS_SHOW_INTERNAL_ERRORS, false)
@@ -452,6 +458,12 @@ class AppPreferences {
     private const val SHARED_PREFS_MARKDOWN_FILE_TEXT_VIEW = "MarkdownFileTextView"
     private const val SHARED_PREFS_CHAT_ARCHIVE_NAME = "ChatArchiveName"
     private const val SHARED_PREFS_CHAT_ARCHIVE_TIME = "ChatArchiveTime"
+    private const val SHARED_PREFS_AUTO_BACKUP_ENABLED = "AutoBackupEnabled"
+    private const val SHARED_PREFS_AUTO_BACKUP_FOLDER = "AutoBackupFolder"
+    private const val SHARED_PREFS_AUTO_BACKUP_LAST_FILE = "AutoBackupLastFile"
+    private const val SHARED_PREFS_AUTO_BACKUP_LAST_TIME = "AutoBackupLastTime"
+    private const val SHARED_PREFS_AUTO_BACKUP_LAST_ATTEMPT = "AutoBackupLastAttempt"
+    private const val SHARED_PREFS_AUTO_BACKUP_LAST_ERROR = "AutoBackupLastError"
     private const val SHARED_PREFS_APP_LANGUAGE = "AppLanguage"
     private const val SHARED_PREFS_APP_UPDATE_CHANNEL = "AppUpdateChannel"
     private const val SHARED_PREFS_APP_SKIPPED_UPDATE = "AppSkippedUpdate"
