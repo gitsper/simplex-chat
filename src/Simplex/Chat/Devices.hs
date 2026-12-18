@@ -265,18 +265,18 @@ takeContactForSend cxt user contactId = do
       ifM (held agentConnId) (pure True) $ do
         requestContactConnection user ct
         wait <- liftIO $ readTVarIO deviceTakeWait
-        waitHeld ct agentConnId wait
+        waitHeld ct agentConnId wait wait
   where
     held acId = withFastStore' (`getConnHeld` acId)
-    waitHeld ct' acId n
+    waitHeld ct' acId wait n
       | n <= 0 = pure False
       | otherwise = do
           liftIO $ threadDelay 100000
-          -- the holder does not answer a request that it cannot grant yet (it has messages to deliver or to
-          -- acknowledge, or its fence is closed), so the request is repeated: 4 more times in the 15 seconds.
+          -- A holder that cannot grant the request yet (it has messages to deliver or to acknowledge, or its fence
+          -- is closed) tries again itself for 10 seconds: the request is repeated once, after 11 seconds.
           -- Not more often: a request that comes late, after the conversation went back, takes it again.
-          when (n `mod` 30 == 0) $ requestContactConnection user ct'
-          ifM (held acId) (pure True) (waitHeld ct' acId (n - 1))
+          when (n < wait && (wait - n) `mod` 110 == 0) $ requestContactConnection user ct'
+          ifM (held acId) (pure True) (waitHeld ct' acId wait (n - 1))
 
 -- How long a send waits for the conversation, in tenths of a second. A variable for the tests only
 -- (`/_device wait`): with 0 every send on a device without the conversation goes to the pending messages.
@@ -708,15 +708,15 @@ takeGroupNow user groupId = do
     waitHeld :: Int -> CM Bool
     waitHeld wait = notHeld >>= \case
       [] -> pure True
-      conns -> request conns >> go wait
-    go n
+      conns -> request conns >> go wait wait
+    go wait n
       | n <= 0 = pure False
       | otherwise = do
           liftIO $ threadDelay 100000
           notHeld >>= \case
             [] -> pure True
-            -- as for a contact: the holder does not answer a request that it cannot grant yet
-            conns -> when (n `mod` 30 == 0) (request conns) >> go (n - 1)
+            -- as for a contact: the holder tries for 10 seconds to grant a request that it cannot grant yet
+            conns -> when (n < wait && (wait - n) `mod` 110 == 0) (request conns) >> go wait (n - 1)
 
 -- | This device got the connection of a member from another device of the user, or gave it.
 -- When it gives the first connection of the group, it gives the members that the group has now too:

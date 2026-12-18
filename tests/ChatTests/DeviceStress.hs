@@ -183,8 +183,11 @@ testDeviceGroupTraffic n rounds k = withDevicesX n id [cathProfile, danProfile] 
       putStrLn $ "DIAG round " <> show r <> ", sender " <> show (i + 1)
       forM_ (zip [1 :: Int ..] ds) $ \(j, d) -> do
         notHeld <- query_' d "SELECT COUNT(1) FROM device_leases WHERE held = 0"
-        ls <- filter (\l -> "error" `isInfixOf` l) <$> allLines d
+        ls <- filter (\l -> any (`isInfixOf` l) ["error", "HELD", "another device of yours has this group"]) <$> allLines d
         putStrLn $ "DIAG device " <> show j <> ": connections not held " <> show notHeld <> ", error lines " <> show (take 8 ls)
+      forM_ [("cath", cath), ("dan", dan)] $ \(name, c) -> do
+        got <- withCCTransaction c (`DB.query_` "SELECT item_text FROM chat_items WHERE item_text LIKE 'g_-%' AND item_sent = 0 ORDER BY chat_item_id DESC LIMIT 12") :: IO [Only String]
+        putStrLn $ "DIAG " <> name <> ": the last messages of the devices " <> show (map fromOnly got)
   let total = rounds * k
   putStrLn $ "group traffic: " <> show n <> " devices, " <> show total <> " messages of the devices, " <> show (2 * total) <> " of the members"
   forM_ ds $ \d -> do

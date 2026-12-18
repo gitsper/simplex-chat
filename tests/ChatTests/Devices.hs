@@ -359,6 +359,10 @@ testPairDevices =
     d2 <##~ "no other devices"
     d2 #>~ "@cath alone"
     cath <# "alice> alone"
+    -- the message disappears as the user set it above: before the other profile is used, its line can come later
+    threadDelay 3000000
+    d2 <##~ "timed message deleted: alone"
+    cath <## "timed message deleted: alone"
     d2 ##> "/user bob"
     showActiveUser d2 "bob (Bob)"
     -- the profile that the second device got is deleted there (the data of this device only):
