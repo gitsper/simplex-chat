@@ -18,6 +18,7 @@ import Data.List (isInfixOf, isPrefixOf)
 import qualified Data.Text as T
 import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
+import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Types (Profile)
 import System.Timeout (timeout)
 import Test.Hspec hiding (it)
@@ -31,8 +32,12 @@ chatDeviceStressTests = do
   describe "several devices" $ do
     it "should connect three devices of a profile to each other" $ testDeviceMesh 3
     it "should connect five devices of a profile to each other" $ testDeviceMesh 5
+  describe "actions" $ do
+    longIt 600 "should do what the user does on any device on all devices: 3 devices" $ testDeviceSync 3
+    longIt 900 "should do what the user does on any device on all devices: 6 devices" $ testDeviceSync 6
   describe "traffic" $ do
     longIt 600 "should keep all messages, once and in order: 3 devices, about 170 messages" $ testDeviceTraffic 3 15 5
+    longIt 3600 "should keep all messages, once and in order: 5 devices, short rounds, about 500 messages" $ testDeviceTraffic 5 60 3
     longIt 3600 "should keep all messages, once and in order: 5 devices, about 2300 messages" $ testDeviceTraffic 5 100 10
     longIt 10800 "should keep all messages, once and in order: 9 devices, about 5200 messages" $ testDeviceTraffic 9 150 15
 
@@ -45,8 +50,10 @@ deviceProfiles :: Int -> [Profile]
 deviceProfiles n = aliceProfile : [mkProfile (T.pack $ "dev" <> show i) (T.pack $ "Device " <> show i) Nothing | i <- [2 .. n]]
 
 -- | n devices with the profile of alice, and cath, a contact of alice.
+-- The clients do not mark the messages as read when they show them (the terminal does it by default, on every
+-- device at once, which no user does): a test reads the messages where it says so.
 withDevices :: HasCallStack => Int -> (HasCallStack => [TestCC] -> TestCC -> IO ()) -> TestParams -> IO ()
-withDevices n test = testChatN testCfg testOpts (deviceProfiles n <> [cathProfile]) $ \ccs -> do
+withDevices n test = testChatN testCfg testOpts {markRead = False} (deviceProfiles n <> [cathProfile]) $ \ccs -> do
   let ds = take n ccs
       cath = ccs !! n
       d1 = head ds
@@ -81,6 +88,94 @@ testDeviceMesh n = withDevices n $ \ds cath -> do
     forM_ ds $ \d' -> sent d' t `shouldEventuallyReturn` [Only 1]
     -- and one device has the conversation
     (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
+
+-- | What the user does with the conversation on any device is on all devices: read, alias, notifications, time to keep,
+-- reactions, an edit and a deletion of a message that another device sent, the conversation cleared.
+-- When all devices set the alias (or the notifications) at the same moment, all devices end with the same one.
+testDeviceSync :: HasCallStack => Int -> TestParams -> IO ()
+testDeviceSync n = withDevices n $ \ds cath -> do
+  forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only (n - 1)]
+  let ctId d = do
+        [Only i] <- query_' d "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
+        pure (show i)
+      itemOf d t = do
+        [Only i] <- withCCTransaction d (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only (t :: String))) :: IO [Only Int]
+        pure (show i)
+      everywhere :: (HasCallStack, Eq a, Show a) => (TestCC -> IO a) -> a -> IO ()
+      everywhere get v = forM_ ds $ \d -> get d `shouldEventuallyReturn` v
+      same :: (HasCallStack, Eq a, Show a) => String -> (TestCC -> IO a) -> IO a
+      same what get = do
+        let settle left = do
+              vs <- mapM get ds
+              if all (== head vs) vs
+                then pure (head vs)
+                else if left <= (0 :: Int) then expectationFailure (what <> " differs between the devices: " <> show vs) >> pure (head vs) else threadDelay 500000 >> settle (left - 1)
+        settle 60
+      alias d = withCCTransaction d (\db -> DB.query_ db "SELECT p.local_alias FROM contacts c JOIN contact_profiles p ON p.contact_profile_id = c.contact_profile_id WHERE c.local_display_name = 'cath'") :: IO [Only String]
+      ntfs d = withCCTransaction d (\db -> DB.query_ db "SELECT enable_ntfs FROM contacts WHERE local_display_name = 'cath'") :: IO [Only (Maybe Int)]
+      ttl d = withCCTransaction d (\db -> DB.query_ db "SELECT chat_item_ttl FROM contacts WHERE local_display_name = 'cath'") :: IO [Only (Maybe Int)]
+      unread d = query_' d "SELECT COUNT(1) FROM chat_items WHERE item_status = 'rcv_new' AND item_text LIKE 'u-%'"
+      visible t d = withCCTransaction d (\db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text = ? AND item_deleted = 0" (Only (t :: String))) :: IO [Only Int]
+      dLast = last ds
+  -- read
+  forM_ [1 :: Int .. 5] $ \m -> cath `send` ("@alice u-" <> show m)
+  everywhere unread [Only 5]
+  c <- ctId dLast
+  dLast `send` ("/_read chat @" <> c)
+  everywhere unread [Only 0]
+  -- the alias, set on each device in turn
+  forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
+    c' <- ctId d
+    d `send` ("/_set alias @" <> c' <> " a" <> show i)
+    everywhere alias [Only ("a" <> show i)]
+  -- and on all devices at the same moment: one of them stays, the same on all devices
+  mapConcurrently_ (\(i, d) -> ctId d >>= \c' -> d `send` ("/_set alias @" <> c' <> " c" <> show i)) (zip [1 :: Int ..] ds)
+  threadDelay 3000000
+  [Only a] <- same "the alias" alias
+  a `shouldSatisfy` (`elem` ["c" <> show i | i <- [1 .. n]])
+  -- notifications: in turn, then at the same moment
+  head ds `send` "/mute @cath"
+  everywhere ntfs [Only (Just 0)]
+  mapConcurrently_ (\(i, d) -> d `send` (if even i then "/mute @cath" else "/unmute @cath")) (zip [1 :: Int ..] ds)
+  threadDelay 3000000
+  void $ same "the notifications" ntfs
+  -- the time to keep the messages
+  dLast `send` "/ttl @cath day"
+  everywhere ttl [Only (Just 86400)]
+  -- the reactions of the user, made on three devices, to a message of the contact
+  forM_ (zip ["👍", "🚀", "✅"] ds) $ \(e, d) -> do
+    c' <- ctId d
+    i <- itemOf d "u-1"
+    d `send` ("/_reaction @" <> c' <> " " <> i <> " on {\"type\":\"emoji\",\"emoji\":\"" <> e <> "\"}")
+    threadDelay 500000
+  let reactions isSent d = withCCTransaction d (\db -> DB.query db "SELECT COUNT(1) FROM chat_item_reactions WHERE reaction_sent = ?" (Only (if isSent then 1 else 0 :: Int))) :: IO [Only Int]
+      nr = min 3 n
+  reactions False cath `shouldEventuallyReturn` [Only nr]
+  everywhere (reactions True) [Only nr]
+  -- a message that the first device sent is edited on the second device and deleted for the contact on the last
+  head ds `send` "@cath to edit"
+  everywhere (visible "to edit") [Only 1]
+  visible "to edit" cath `shouldEventuallyReturn` [Only 1]
+  let d2 = ds !! 1
+  c2 <- ctId d2
+  i2 <- itemOf d2 "to edit"
+  d2 `send` ("/_update item @" <> c2 <> " " <> i2 <> " text edited")
+  visible "edited" cath `shouldEventuallyReturn` [Only 1]
+  everywhere (visible "edited") [Only 1]
+  everywhere (visible "to edit") [Only 0]
+  cL <- ctId dLast
+  iL <- itemOf dLast "edited"
+  dLast `send` ("/_delete item @" <> cL <> " " <> iL <> " broadcast")
+  visible "edited" cath `shouldEventuallyReturn` [Only 0]
+  everywhere (visible "edited") [Only 0]
+  -- the conversation cleared on one device
+  head ds `send` "/clear cath"
+  everywhere (\d -> query_' d "SELECT COUNT(1) FROM chat_items WHERE contact_id IS NOT NULL AND item_text LIKE 'u-%'") [Only 0]
+  -- one device has the conversation, and no client showed an error
+  (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
+  forM_ (zip [1 :: Int ..] (ds <> [cath])) $ \(i, cc) -> do
+    errs <- filter (\l -> "error" `isInfixOf` l) <$> allLines cc
+    unless (null errs) $ expectationFailure $ "client " <> show i <> " showed errors: " <> show (take 10 errs) <> " (" <> show (length errs) <> ")"
 
 -- | The devices send to the contact in turns and at the same time, the contact sends all the time, so the
 -- conversation moves between the devices while messages are sent and received. `rounds` rounds; in a round one
@@ -121,6 +216,13 @@ testDeviceTraffic n rounds k = withDevices n $ \ds cath -> do
                 waiting <- withCCTransaction d (\db -> DB.query_ db "SELECT COUNT(1) FROM device_pending_sends") :: IO [Only Int]
                 rows <- forM missing $ \t -> withCCTransaction d (\db -> DB.query db "SELECT item_text, item_sent, item_status, shared_msg_id IS NOT NULL FROM chat_items WHERE item_text = ?" (Only t)) :: IO [(String, Int, String, Bool)]
                 putStrLn $ "DIAG device " <> show i <> ": held " <> show h <> ", pending sends " <> show waiting <> ", items " <> show (concat rows)
+              forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
+                leases <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT holds, epoch_n FROM conn_leases") :: IO [(Int, Int)]
+                logs <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT log_ts, log_event, epoch_n FROM lease_log ORDER BY lease_log_id DESC LIMIT 5") :: IO [(String, String, Int)]
+                dels <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT conn_id IN (SELECT conn_id FROM device_conns), COUNT(1) FROM snd_message_deliveries WHERE failed = 0 GROUP BY 1") :: IO [(Int, Int)]
+                cmds <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT conn_id IN (SELECT conn_id FROM device_conns), CAST(command_tag AS TEXT), COUNT(1) FROM commands WHERE failed = 0 GROUP BY 1, 2") :: IO [(Int, String, Int)]
+                grants <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT COUNT(1) FROM lease_grants") :: IO [Only Int]
+                putStrLn $ "DIAG device " <> show i <> " agent: leases (holds, epoch) " <> show leases <> ", deliveries waiting (to a device, count) " <> show dels <> ", commands waiting " <> show cmds <> ", grants waiting " <> show grants <> ", log " <> show logs
               forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
                 ls <- lastLines d
                 putStrLn $ "DIAG device " <> show i <> " last lines: " <> show ls

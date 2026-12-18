@@ -35,6 +35,7 @@ module Simplex.Chat.Devices
     forgetDevice,
     mirrorSndItems,
     mirrorRcvItem,
+    deviceItemExists,
     mirrorItemUpdate,
     mirrorItemsDelete,
     mirrorReaction,
@@ -882,6 +883,17 @@ groupQuote CIQuote {chatDir, sharedMsgId, sentAt, content} =
         CIQGroupSnd -> (True, Nothing)
         CIQGroupRcv m -> (False, (\GroupMember {memberId} -> memberId) <$> m)
    in DeviceQuote {quoteMsgId = sharedMsgId, quoteSentAt = sentAt, quoteContent = content, quoteSent, quoteMemberId}
+
+-- | The message of the contact is on this device already: another device of the user received it and gave it,
+-- and did not acknowledge it to the router before this device got the conversation.
+deviceItemExists :: User -> Contact -> Maybe SharedMsgId -> CM Bool
+deviceItemExists user Contact {contactId} = \case
+  Nothing -> pure False
+  Just smId -> do
+    devices <- withStore' (`getActiveUserDevices` user)
+    if null devices
+      then pure False
+      else isRight <$> withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId smId)
 
 -- | Gives the message that this device received from the contact to the other devices of the user.
 mirrorRcvItem :: User -> Contact -> ChatItem 'CTDirect 'MDRcv -> CM ()
