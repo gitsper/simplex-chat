@@ -802,12 +802,23 @@ processChatCommand_ cxt nm = \case
     SRDirect chatId -> do
       mapM_ assertNoMentions cms
       -- when another device of the user has the conversation, this device asks for it and waits (outside the lock)
-      held <- takeContactForSend cxt user chatId
-      if held
-        then
-          withContactLock "sendMessage" chatId $
-            sendContactContentMessages user chatId live itemTTL (L.map composedMessageReq cms)
-        else queueContactSends cxt user chatId $ if live || isJust itemTTL then Nothing else Just (L.toList cms)
+      -- Another device can take the conversation after this device got it and before the message is with the agent
+      -- (two devices send at the same time): the agent refuses the message then, and this device takes the
+      -- conversation again. After three times the message waits as when the other device did not give the conversation.
+      let queue = queueContactSends cxt user chatId $ if live || isJust itemTTL then Nothing else Just (L.toList cms)
+          sendHeld :: Int -> CM ChatResponse
+          sendHeld n = do
+            held <- takeContactForSend cxt user chatId
+            if held
+              then
+                withContactLock "sendMessage" chatId (sendContactContentMessages user chatId live itemTTL (L.map composedMessageReq cms))
+                  `catchError` \e -> case e of
+                    ChatErrorAgent {agentError = CONN NOT_HELD _}
+                      | n > 0 -> sendHeld (n - 1)
+                      | otherwise -> queue
+                    _ -> throwError e
+              else queue
+      sendHeld (3 :: Int)
     SRGroup chatId gsScope asGroup -> do
       case gsScope of
         Just (GCSMemberSupport _) -> when asGroup $ throwCmdError "cannot send as group in support scope"
