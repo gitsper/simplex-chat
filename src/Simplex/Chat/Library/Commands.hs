@@ -805,6 +805,7 @@ processChatCommand_ cxt nm = \case
       -- Another device can take the conversation after this device got it and before the message is with the agent
       -- (two devices send at the same time): the agent refuses the message then, and this device takes the
       -- conversation again. After three times the message waits as when the other device did not give the conversation.
+      mode <- pendingSendMode user chatId
       let queue = queueContactSends cxt user chatId $ if live || isJust itemTTL then Nothing else Just (L.toList cms)
           sendHeld :: Int -> CM ChatResponse
           sendHeld n = do
@@ -815,10 +816,15 @@ processChatCommand_ cxt nm = \case
                   `catchError` \e -> case e of
                     ChatErrorAgent {agentError = CONN NOT_HELD _}
                       | n > 0 -> sendHeld (n - 1)
-                      | otherwise -> queue
+                      | otherwise -> queue'
                     _ -> throwError e
-              else queue
-      sendHeld (3 :: Int)
+              else queue'
+          -- a waiting message that is sent now stays where it is in the order when it cannot be sent
+          queue' = if mode == PSFlush then throwCmdError "another device of yours has this conversation" else queue
+      -- the messages of the contact that wait are sent first: this message waits after them
+      if mode == PSWait && not (live || isJust itemTTL)
+        then queue <* sendPendingWhenHeld cxt user chatId
+        else sendHeld (3 :: Int)
     SRGroup chatId gsScope asGroup -> do
       case gsScope of
         Just (GCSMemberSupport _) -> when asGroup $ throwCmdError "cannot send as group in support scope"

@@ -25,6 +25,9 @@ module Simplex.Chat.Devices
     setProfileDeviceMode,
     takeContactForSend,
     queueContactSends,
+    PendingSend (..),
+    pendingSendMode,
+    sendPendingWhenHeld,
     setDeviceCommand,
     setDeviceTakeWait,
     contactLeaseChanged,
@@ -76,7 +79,7 @@ module Simplex.Chat.Devices
   )
 where
 
-import Control.Concurrent (threadDelay)
+import Control.Concurrent (ThreadId, myThreadId, threadDelay)
 import Control.Concurrent.STM (TMVar, TVar, modifyTVar', newTMVarIO, newTVarIO, putTMVar, readTVarIO, atomically, takeTMVar, writeTVar)
 import Data.Text.Encoding (encodeUtf8)
 import Control.Monad
@@ -282,39 +285,83 @@ queueContactSends cxt user contactId = \case
           then sendPendingMessages user ct
           else (requestContactConnection user ct `catchAllErrors` eToView) >> repeatRequest ct ds
 
+-- The contact whose waiting messages are being sent now, and the thread that sends them: a command of the user
+-- for the same contact at the same time is not taken for it.
+devicePendingFlush :: TVar (Maybe (ContactId, ThreadId))
+devicePendingFlush = unsafePerformIO $ newTVarIO Nothing
+{-# NOINLINE devicePendingFlush #-}
+
+-- | How the command that sends to the contact goes on, so that the messages stay in the order the user sent them:
+-- PSFlush - it sends a waiting message, and fails when this device does not have the conversation;
+-- PSWait - other messages of the contact wait, this one waits after them; PSSend - it sends.
+data PendingSend = PSFlush | PSWait | PSSend
+  deriving (Eq)
+
+pendingSendMode :: User -> ContactId -> CM PendingSend
+pendingSendMode user contactId = do
+  tId <- liftIO myThreadId
+  flushing <- (== Just (contactId, tId)) <$> liftIO (readTVarIO devicePendingFlush)
+  if flushing
+    then pure PSFlush
+    else do
+      waiting <- withStore' $ \db -> getPendingSends db user contactId
+      pure $ if null waiting then PSSend else PSWait
+
+-- | After a message was put after the waiting messages: they are sent now when this device has the conversation
+-- (when it gets it later, they are sent then).
+sendPendingWhenHeld :: StoreCxt -> User -> ContactId -> CM ()
+sendPendingWhenHeld cxt user contactId = void . forkIO $ (`catchAllErrors` \_ -> pure ()) $ do
+  ct@Contact {activeConn} <- withStore $ \db -> getContact db cxt user contactId
+  held <- maybe (pure False) (\Connection {agentConnId} -> withStore' (`getConnHeld` agentConnId)) activeConn
+  when held $ sendPendingMessages user ct
+
 -- | Sends the messages that waited for the conversation, in their order, and replaces the items that showed them.
 -- A message whose item the user deleted is not sent.
 sendPendingMessages :: User -> Contact -> CM ()
 sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = whenM activeProfile $ withPendingLock $ do
   pending <- withStore' $ \db -> getPendingSends db user contactId
-  forM_ pending $ \(pendingId, itemId, text, composed_) ->
-    withStore' (\db -> runExceptT $ getDirectChatItem db user contactId itemId) >>= \case
-      Left _ -> withStore' (`deletePendingSend` pendingId)
-      Right placeholder -> case composed_ >>= J.decodeStrict' . encodeUtf8 of
-        -- the whole message is sent as the command of the user sends it (the command takes the lock of the contact).
-        -- When this device gave the conversation again in the meantime, the command makes the message wait again.
-        Just cm -> liftIO (readTVarIO deviceCommand) >>= mapM_ (\runCommand ->
-          runCommand (APISendMessages (SRDirect contactId) False Nothing False (cm L.:| [])) >>= \case
-            CRNewChatItems _ cis -> do
-              withStore' (`deletePendingSend` pendingId)
-              deletions <- deleteDirectCIs user ct [placeholder]
-              toView $ CEvtChatItemsDeleted user deletions True False
-              toView $ CEvtNewChatItems user cis
-            _ -> pure ())
-        Nothing -> withContactLock "devicePendingSends" contactId $ do
-          let mc = MCText text
-          msgs_ <- sendDirectContactMessages user ct $ L.singleton $ XMsgNew $ mcSimple mc
-          let itemsData = map (fmap $ \msg -> NewSndChatItemData msg (CISndMsgContent mc) (msgContentTexts mc) M.empty Nothing Nothing Nothing MPNormal) msgs_
-          cis <- rights <$> saveSndChatItems user (CDDirectSnd ct) False itemsData Nothing False
-          -- when it was not sent (this device gave the conversation again), the message stays pending
-          unless (null cis) $ do
-            withStore' (`deletePendingSend` pendingId)
-            deletions <- deleteDirectCIs user ct [placeholder]
-            toView $ CEvtChatItemsDeleted user deletions True False
-            toView $ CEvtNewChatItems user $ map (AChatItem SCTDirect SMDSnd (DirectChat ct)) cis
-            mirrorSndItems user ct cis
-
+  tId <- liftIO myThreadId
+  liftIO $ atomically $ writeTVar devicePendingFlush $ Just (contactId, tId)
+  sendInOrder pending `allFinally` liftIO (atomically $ writeTVar devicePendingFlush Nothing)
   where
+    -- The messages are sent in their order: when one is not sent (this device gave the conversation again), it and
+    -- the messages after it stay, and they are sent when this device has the conversation again.
+    sendInOrder [] = pure ()
+    sendInOrder ((pendingId, itemId, text, composed_) : rest) = do
+      sent <- sendOne pendingId itemId text composed_ `catchAllErrors` \_ -> pure False
+      when sent $ sendInOrder rest
+    sendOne pendingId itemId text composed_ =
+      withStore' (\db -> runExceptT $ getDirectChatItem db user contactId itemId) >>= \case
+        Left _ -> True <$ withStore' (`deletePendingSend` pendingId)
+        Right placeholder -> case composed_ >>= J.decodeStrict' . encodeUtf8 of
+          -- the whole message is sent as the command of the user sends it (the command takes the lock of the contact);
+          -- the command does not make the message wait again while the waiting messages are sent (devicePendingFlush)
+          Just cm -> liftIO (readTVarIO deviceCommand) >>= \case
+            Nothing -> pure False
+            Just runCommand ->
+              runCommand (APISendMessages (SRDirect contactId) False Nothing False (cm L.:| [])) >>= \case
+                CRNewChatItems _ cis -> do
+                  withStore' (`deletePendingSend` pendingId)
+                  deletions <- deleteDirectCIs user ct [placeholder]
+                  toView $ CEvtChatItemsDeleted user deletions True False
+                  toView $ CEvtNewChatItems user cis
+                  pure True
+                _ -> pure False
+          Nothing -> withContactLock "devicePendingSends" contactId $ do
+            let mc = MCText text
+            msgs_ <- sendDirectContactMessages user ct $ L.singleton $ XMsgNew $ mcSimple mc
+            let itemsData = map (fmap $ \msg -> NewSndChatItemData msg (CISndMsgContent mc) (msgContentTexts mc) M.empty Nothing Nothing Nothing MPNormal) msgs_
+            cis <- rights <$> saveSndChatItems user (CDDirectSnd ct) False itemsData Nothing False
+            -- when it was not sent (this device gave the conversation again), the message stays pending
+            if null cis
+              then pure False
+              else do
+                withStore' (`deletePendingSend` pendingId)
+                deletions <- deleteDirectCIs user ct [placeholder]
+                toView $ CEvtChatItemsDeleted user deletions True False
+                toView $ CEvtNewChatItems user $ map (AChatItem SCTDirect SMDSnd (DirectChat ct)) cis
+                mirrorSndItems user ct cis
+                pure True
     -- the command that sends works in the active profile: for another profile the messages wait until it is active
     activeProfile = maybe False (\User {userId} -> userId == pendingUserId) <$> chatReadVar currentUser
 
