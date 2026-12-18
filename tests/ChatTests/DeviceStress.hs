@@ -36,6 +36,7 @@ chatDeviceStressTests = do
   describe "actions" $ do
     longIt 600 "should do what the user does on any device on all devices: 3 devices" $ testDeviceSync 3
     longIt 900 "should do what the user does on any device on all devices: 6 devices" $ testDeviceSync 6
+    longIt 600 "should make a change that comes before its message: 3 devices" testDeviceChangeOrder
   describe "removal" $ do
     longIt 600 "should remove a device on all devices and go on: 3 devices" $ testDeviceRemoval 3
     longIt 900 "should remove a device on all devices and go on: 5 devices" $ testDeviceRemoval 5
@@ -162,6 +163,12 @@ testDeviceSync n = withDevices n $ \ds cath -> do
       h <- if i <= n then held cc else pure []
       ls <- filter (\l -> not ("subscribed" `isInfixOf` l)) <$> allLines cc
       putStrLn $ "DIAG client " <> show i <> ": reactions " <> show rows <> ", held " <> show h <> ", lines " <> show (reverse $ take 14 $ reverse ls)
+      when (i <= n) $ do
+        leases <- withCCAgentTransaction cc (\db -> DB.query_ db "SELECT holds, epoch_n FROM conn_leases") :: IO [(Int, Int)]
+        logs <- withCCAgentTransaction cc (\db -> DB.query_ db "SELECT log_ts, log_event, epoch_n FROM lease_log ORDER BY lease_log_id DESC LIMIT 8") :: IO [(String, String, Int)]
+        dels <- withCCAgentTransaction cc (\db -> DB.query_ db "SELECT conn_id IN (SELECT conn_id FROM device_conns), COUNT(1) FROM snd_message_deliveries WHERE failed = 0 GROUP BY 1") :: IO [(Int, Int)]
+        cmds <- withCCAgentTransaction cc (\db -> DB.query_ db "SELECT conn_id IN (SELECT conn_id FROM device_conns), CAST(command_tag AS TEXT), COUNT(1) FROM commands WHERE failed = 0 GROUP BY 1, 2") :: IO [(Int, String, Int)]
+        putStrLn $ "DIAG device " <> show i <> " agent: leases " <> show leases <> ", deliveries waiting (to a device, count) " <> show dels <> ", commands waiting " <> show cmds <> ", log " <> show logs
   -- a message that the first device sent is edited on the second device and deleted for the contact on the last
   head ds `send` "@cath to edit"
   everywhere (visible "to edit") [Only 1]
@@ -186,6 +193,63 @@ testDeviceSync n = withDevices n $ \ds cath -> do
   forM_ (zip [1 :: Int ..] (ds <> [cath])) $ \(i, cc) -> do
     errs <- filter (\l -> "error" `isInfixOf` l) <$> allLines cc
     unless (null errs) $ expectationFailure $ "client " <> show i <> " showed errors: " <> show (take 10 errs) <> " (" <> show (length errs) <> ")"
+
+-- | A message and its change (a reaction, an edit) come to a device from two devices: the message from the device
+-- that received or sent it, the change from the device where the user made it. They can come in any order.
+-- The third device is suspended while the other two do both, one way and the other way: whichever device it
+-- hears first when it is active again, one of the changes is there before its message.
+testDeviceChangeOrder :: HasCallStack => TestParams -> IO ()
+testDeviceChangeOrder = withDevices 3 $ \ds cath -> do
+  forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only 2]
+  let d1 = head ds
+      d2 = ds !! 1
+      d3 = ds !! 2
+      ctId d = do
+        [Only i] <- query_' d "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
+        pure (show i)
+      itemOf d t = do
+        [Only i] <- withCCTransaction d (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only (t :: String))) :: IO [Only Int]
+        pure (show i)
+      has t d = withCCTransaction d (\db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text = ? AND item_deleted = 0" (Only (t :: String))) :: IO [Only Int]
+      reactions isSent d = withCCTransaction d (\db -> DB.query db "SELECT COUNT(1) FROM chat_item_reactions WHERE reaction_sent = ?" (Only (if isSent then 1 else 0 :: Int))) :: IO [Only Int]
+      react d t e = do
+        c <- ctId d
+        i <- itemOf d t
+        d `send` ("/_reaction @" <> c <> " " <> i <> " on {\"type\":\"emoji\",\"emoji\":\"" <> e <> "\"}")
+  d3 `send` "/_app suspend 5000000"
+  threadDelay 2000000
+  -- the first device receives the message, the second one reacts to it (and has the conversation after that)
+  cath `send` "@alice o-1"
+  has "o-1" d2 `shouldEventuallyReturn` [Only 1]
+  react d2 "o-1" "🚀"
+  reactions False cath `shouldEventuallyReturn` [Only 1]
+  reactions True d1 `shouldEventuallyReturn` [Only 1]
+  -- the second device receives the message, the first one reacts to it
+  cath `send` "@alice o-2"
+  has "o-2" d1 `shouldEventuallyReturn` [Only 1]
+  react d1 "o-2" "👍"
+  reactions False cath `shouldEventuallyReturn` [Only 2]
+  reactions True d2 `shouldEventuallyReturn` [Only 2]
+  -- the first device sends a message, the second one edits it; and the other way
+  d1 `send` "@cath o-3"
+  has "o-3" d2 `shouldEventuallyReturn` [Only 1]
+  c2 <- ctId d2
+  i2 <- itemOf d2 "o-3"
+  d2 `send` ("/_update item @" <> c2 <> " " <> i2 <> " text o-3 edited")
+  has "o-3 edited" cath `shouldEventuallyReturn` [Only 1]
+  d2 `send` "@cath o-4"
+  has "o-4" d1 `shouldEventuallyReturn` [Only 1]
+  c1 <- ctId d1
+  i1 <- itemOf d1 "o-4"
+  d1 `send` ("/_update item @" <> c1 <> " " <> i1 <> " text o-4 edited")
+  has "o-4 edited" cath `shouldEventuallyReturn` [Only 1]
+  threadDelay 2000000
+  -- the third device is active again: it has the messages with their changes
+  d3 `send` "/_app activate"
+  forM_ ["o-1", "o-2", "o-3 edited", "o-4 edited"] $ \t -> labelled 1 (has t d3) [Only 1]
+  labelled 2 (reactions True d3) [Only 2]
+  forM_ ["o-3", "o-4"] $ \t -> labelled 3 (has t d3) [Only 0]
+  (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
 
 -- | The main device chosen on one device is known on all devices; a device removed on one device is removed on all
 -- (and loses all its devices), the removed main device is replaced, the messages go on between the devices that stay;

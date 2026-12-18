@@ -815,7 +815,7 @@ processChatCommand_ cxt nm = \case
                 withContactLock "sendMessage" chatId (sendContactContentMessages user chatId live itemTTL (L.map composedMessageReq cms))
                   `catchError` \e -> case e of
                     ChatErrorAgent {agentError = CONN NOT_HELD _}
-                      | n > 0 -> sendHeld (n - 1)
+                      | n > 0 -> contactNotHeld cxt user chatId >> sendHeld (n - 1)
                       | otherwise -> queue'
                     _ -> throwError e
               else queue'

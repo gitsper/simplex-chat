@@ -30,6 +30,8 @@ module Simplex.Chat.Devices.Store
     setDeviceMode,
     getConnHeld,
     createPendingSend,
+    keepPendingChange,
+    takePendingChanges,
     addDeviceReaction,
     setDeviceGroupReaction,
     createDeviceAction,
@@ -91,7 +93,7 @@ import Control.Monad.IO.Class (liftIO)
 import Data.List (sortOn)
 import Data.Int (Int64)
 import Data.Text (Text)
-import Data.Time.Clock (UTCTime, getCurrentTime)
+import Data.Time.Clock (UTCTime, addUTCTime, getCurrentTime)
 import Simplex.Chat.Devices.Types
 import Simplex.Chat.Store.Profiles (getUser)
 import Control.Monad (forM, forM_, join, when)
@@ -149,6 +151,9 @@ deviceMigrations_ =
     Migration {name = "d20261220_device_introduced", up = "ALTER TABLE devices ADD COLUMN introduced INTEGER NOT NULL DEFAULT 0;", down = Just "ALTER TABLE devices DROP COLUMN introduced;"},
     -- device_uid: see DeviceInfo. In device_profiles it is the uid of this device in the profile.
     Migration {name = "d20261221_device_uid", up = "ALTER TABLE devices ADD COLUMN device_uid TEXT; ALTER TABLE device_profiles ADD COLUMN device_uid TEXT;", down = Just "ALTER TABLE devices DROP COLUMN device_uid; ALTER TABLE device_profiles DROP COLUMN device_uid;"},
+    -- Changes of messages (reactions, edits, deletions, receipts) that came from a device before the message
+    -- itself: the message and its change can come from two devices, in any order. See keepPendingChange.
+    Migration {name = "d20261222_device_pending_changes", up = "CREATE TABLE device_pending_changes(pending_change_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE, shared_msg_id BLOB NOT NULL, change TEXT NOT NULL, created_at TEXT NOT NULL);\nCREATE INDEX idx_device_pending_changes_msg ON device_pending_changes(user_id, shared_msg_id);", down = Just "DROP INDEX idx_device_pending_changes_msg;\nDROP TABLE device_pending_changes;"},
     Migration {name = "d20261217_device_pending_composed", up = "ALTER TABLE device_pending_sends ADD COLUMN composed_msg TEXT;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN composed_msg;"}
   ]
 
@@ -410,6 +415,20 @@ setDeviceGroupReaction db groupId groupMemberId itemMemberId sharedMsgId sent re
 removeDeviceReaction :: DB.Connection -> Int64 -> SharedMsgId -> Bool -> MsgReaction -> IO ()
 removeDeviceReaction db contactId sharedMsgId sent reaction =
   DB.execute db "DELETE FROM chat_item_reactions WHERE contact_id = ? AND shared_msg_id = ? AND reaction_sent = ? AND reaction = ?" (contactId, sharedMsgId, BI sent, reaction)
+
+-- | Keeps a change of a message that this device does not have yet. Changes that waited for a week are removed:
+-- their messages were deleted here, or never came.
+keepPendingChange :: DB.Connection -> User -> SharedMsgId -> Text -> UTCTime -> IO ()
+keepPendingChange db User {userId} sharedMsgId change ts = do
+  DB.execute db "DELETE FROM device_pending_changes WHERE user_id = ? AND created_at < ?" (userId, addUTCTime (-604800) ts)
+  DB.execute db "INSERT INTO device_pending_changes (user_id, shared_msg_id, change, created_at) VALUES (?,?,?,?)" (userId, sharedMsgId, change, ts)
+
+-- | The changes that waited for this message, in the order they came; they do not wait any more.
+takePendingChanges :: DB.Connection -> User -> SharedMsgId -> IO [Text]
+takePendingChanges db User {userId} sharedMsgId = do
+  cs <- map fromOnly <$> DB.query db "SELECT change FROM device_pending_changes WHERE user_id = ? AND shared_msg_id = ? ORDER BY pending_change_id" (userId, sharedMsgId)
+  DB.execute db "DELETE FROM device_pending_changes WHERE user_id = ? AND shared_msg_id = ?" (userId, sharedMsgId)
+  pure cs
 
 createPendingSend :: DB.Connection -> User -> Int64 -> Int64 -> Text -> Text -> IO ()
 createPendingSend db User {userId} contactId itemId msgText composedMsg =

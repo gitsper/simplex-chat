@@ -2250,8 +2250,10 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
       when (featureAllowed SCFReactions forContact ct) $ do
         rs <- withStore' $ \db -> getDirectReactions db ct sharedMsgId False
         when (reactionAllowed add reaction rs) $ do
-          updateChatItemReaction `catchCINotFound` \_ ->
+          updateChatItemReaction `catchCINotFound` \_ -> do
             withStore' $ \db -> setDirectReaction db ct sharedMsgId False reaction add msgId brokerTs
+            -- another device of the user can have the message
+            mirrorReaction user ct False sharedMsgId reaction add
       where
         updateChatItemReaction = do
           cEvt_ <- withStore $ \db -> do
