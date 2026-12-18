@@ -42,6 +42,7 @@ chatDeviceStressTests = do
     longIt 900 "should remove a device on all devices and go on: 5 devices" $ testDeviceRemoval 5
   describe "calls" $ do
     longIt 600 "should make a call from a device that does not have the conversation: 3 devices" $ testDeviceCalls 3
+    longIt 600 "should ring on all devices and answer on any of them: 3 devices" $ testDeviceIncomingCalls 3
   describe "traffic" $ do
     longIt 600 "should keep all messages, once and in order: 3 devices, about 170 messages" $ testDeviceTraffic 3 15 5
     longIt 3600 "should keep all messages, once and in order: 5 devices, short rounds, about 500 messages" $ testDeviceTraffic 5 60 3
@@ -335,6 +336,72 @@ testDeviceCalls n = withDevices n $ \ds cath -> do
   threadDelay 2000000
   callFrom 2 (ds !! 1)
   callFrom 3 (head ds)
+
+-- | A call of the contact rings on all devices of the user. The user answers on a device that does not have the
+-- conversation: it takes the conversation and keeps it until the call ends (a message sent on another device
+-- during the call waits), the other devices stop ringing and show the call as accepted, then as ended.
+-- A call rejected on one device stops ringing on all; a call that the contact ends before an answer is missed on all.
+testDeviceIncomingCalls :: HasCallStack => Int -> TestParams -> IO ()
+testDeviceIncomingCalls n = withDevices n $ \ds cath -> do
+  forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only (n - 1)]
+  let ctId cc name = do
+        [Only i] <- withCCTransaction cc (\db -> DB.query db "SELECT contact_id FROM contacts WHERE local_display_name = ?" (Only (name :: String))) :: IO [Only Int]
+        pure (show i)
+      callItems t cc = withCCTransaction cc (\db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text LIKE ?" (Only (t :: String))) :: IO [Only Int]
+      d1 = head ds
+      d2 = ds !! 1
+      d3 = ds !! 2
+      others d = [d' | (i, d') <- zip [0 :: Int ..] ds, i /= d]
+  ca <- ctId cath "alice"
+  -- the first device has the conversation; the call rings on all devices
+  cath `send` ("/_call invite @" <> ca <> " " <> serialize testCallType)
+  forM_ ds $ \d -> labelled 1 (callItems "incoming call: calling..." d) [Only 1]
+  -- the user answers on the second device
+  c2 <- ctId d2 "cath"
+  d2 `send` ("/_call offer @" <> c2 <> " " <> serialize testWebRTCCallOffer)
+  labelled 2 (callItems "outgoing call: accepted" cath) [Only 1]
+  labelled 3 (held d2) [Only 1]
+  forM_ (others 1) $ \d -> do
+    labelled 4 (callItems "incoming call: calling..." d) [Only 0]
+    labelled 5 (callItems "incoming call: accepted" d) [Only 1]
+  cath `send` ("/_call answer @" <> ca <> " " <> serialize testWebRTCSession)
+  labelled 6 (callItems "incoming call: connecting..." d2) [Only 1]
+  -- a message sent on the first device during the call does not take the conversation from the call
+  d1 `send` "@cath during the call"
+  threadDelay 4000000
+  held d2 `shouldReturn` [Only 1]
+  rcvd cath "during the call" `shouldReturn` [Only 0]
+  -- the contact ends the call: it ends on the second device, the other devices show it as ended, the message is sent
+  cath `send` ("/_call end @" <> ca)
+  labelled 7 (callItems "incoming call: connecting..." d2) [Only 0]
+  forM_ ds $ \d -> labelled 8 (callItems "incoming call: ended%" d) [Only 1]
+  rcvd cath "during the call" `shouldEventuallyReturn` [Only 1]
+  forM_ ds $ \d -> sent d "during the call" `shouldEventuallyReturn` [Only 1]
+  threadDelay 1000000
+  -- the second call is rejected on the third device (it does not have the conversation, and does not take it)
+  cath `send` ("/_call invite @" <> ca <> " " <> serialize testCallType)
+  forM_ ds $ \d -> labelled 9 (callItems "incoming call: calling..." d) [Only 1]
+  c3 <- ctId d3 "cath"
+  h3 <- held d3
+  d3 `send` ("/_call reject @" <> c3)
+  forM_ ds $ \d -> do
+    labelled 10 (callItems "incoming call: calling..." d) [Only 0]
+    labelled 11 (callItems "incoming call: rejected" d) [Only 1]
+  held d3 `shouldReturn` h3
+  cath `send` ("/_call end @" <> ca)
+  threadDelay 1000000
+  -- the third call ends before the user answers: missed on all devices
+  cath `send` ("/_call invite @" <> ca <> " " <> serialize testCallType)
+  forM_ ds $ \d -> labelled 12 (callItems "incoming call: calling..." d) [Only 1]
+  cath `send` ("/_call end @" <> ca)
+  forM_ ds $ \d -> do
+    labelled 13 (callItems "incoming call: calling..." d) [Only 0]
+    labelled 14 (callItems "incoming call: missed" d) [Only 1]
+  -- the conversation works after the calls, from every device
+  forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
+    d `send` ("@cath after calls " <> show i)
+    rcvd cath ("after calls " <> show i) `shouldEventuallyReturn` [Only 1]
+  (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
 
 -- | The devices send to the contact in turns and at the same time, the contact sends all the time, so the
 -- conversation moves between the devices while messages are sent and received. `rounds` rounds; in a round one

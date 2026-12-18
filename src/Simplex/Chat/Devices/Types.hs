@@ -23,6 +23,7 @@ import Data.Map.Strict (Map)
 import Data.Text (Text)
 import Data.Text.Encoding (decodeLatin1, encodeUtf8)
 import Data.Time.Clock (UTCTime)
+import Simplex.Chat.Call (CallId, CallInvitation)
 import Simplex.Chat.Protocol (MsgContent, MsgReaction)
 import Simplex.FileTransfer.Description (FileDigest)
 import Simplex.Chat.Types (FileDescr, MemberId, AgentConnId, LocalAlias, Profile, SharedMsgId, VersionChat, VersionRangeChat)
@@ -136,6 +137,8 @@ data DeviceChatMsg
     DCMMain Text
   | -- | a device of the profile makes two other devices of the profile known to each other (see DeviceIntro)
     DCMIntro DeviceIntro
+  | -- | a call of a contact: it rings on all devices of the user (see DeviceCall)
+    DCMCall DeviceCall
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -293,6 +296,23 @@ data DeviceIntro = DeviceIntro
   }
   deriving (Eq, Show)
 
+-- | A call of a contact, for the other devices of the user. The device that has the conversation receives the
+-- invitation and gives it to the other devices ("inv"): the call rings on all of them, each with its own key for
+-- the call. The device where the user answers takes the conversation, sends the offer and says "taken"; the
+-- device where the user rejects says "rejected"; the device that learns that the call ended says "end" (with the
+-- duration of a call that was made). The other devices stop ringing and show the same in the conversation.
+data DeviceCall = DeviceCall
+  { dcStep :: Text,
+    dcConnId :: AgentConnId,
+    dcCallId :: CallId,
+    dcInvitation :: Maybe CallInvitation,
+    -- | the id of the message with the invitation: the item of the call on every device
+    dcMsgId :: Maybe SharedMsgId,
+    dcTime :: UTCTime,
+    dcDuration :: Maybe Int
+  }
+  deriving (Eq, Show)
+
 -- | The user read the received messages of the conversation up to the time, on the sending device.
 -- The conversation is with a contact (the connection) or a group (the id of the group that the devices share).
 data DeviceRead = DeviceRead
@@ -397,6 +417,8 @@ $(JQ.deriveJSON defaultJSON ''DeviceRead)
 
 $(JQ.deriveJSON defaultJSON ''DeviceIntro)
 
+$(JQ.deriveJSON defaultJSON ''DeviceCall)
+
 $(JQ.deriveJSON defaultJSON ''DeviceTag)
 
 $(JQ.deriveJSON defaultJSON ''DeviceAction)
@@ -437,6 +459,7 @@ instance FromJSON DeviceChatMsg where
       "groupEvent" -> DCMGroupEvent <$> o .: "params"
       "main" -> DCMMain <$> o .: "params"
       "intro" -> DCMIntro <$> o .: "params"
+      "call" -> DCMCall <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -460,11 +483,13 @@ deviceChatMsgTag = \case
   DCMGroupEvent _ -> "groupEvent"
   DCMMain _ -> "main"
   DCMIntro _ -> "intro"
+  DCMCall _ -> "call"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
 deviceChatMsgParams = \case
   DCMIntro i -> Just $ toJSON i
+  DCMCall c -> Just $ toJSON c
   DCMProfile p -> Just $ toJSON p
   DCMContact c -> Just $ toJSON c
   DCMCopyEnd n -> Just $ toJSON n

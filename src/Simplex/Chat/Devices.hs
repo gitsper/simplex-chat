@@ -45,6 +45,9 @@ module Simplex.Chat.Devices
     takeContactNow,
     heldContact,
     contactNotHeld,
+    mirrorCallInvitation,
+    callChanged,
+    keepCallConnection,
     takeGroupNow,
     memberLeaseChanged,
     syncDeviceGroupMember,
@@ -93,7 +96,13 @@ import Data.Either (isLeft, isRight, rights)
 import qualified Data.List.NonEmpty as L
 import qualified Data.Map.Strict as M
 import Data.List (find)
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
+import qualified Data.UUID as UUID
+import qualified Data.UUID.V4 as V4
+import Simplex.Chat.Call
+import qualified Simplex.Messaging.TMap as TM
+import Simplex.Messaging.Version (pattern Compatible, compatibleVersion)
+import Simplex.Chat.Types.Preferences
 import System.IO.Unsafe (unsafePerformIO)
 import UnliftIO.Concurrent (forkIO)
 import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime)
@@ -112,7 +121,7 @@ import Simplex.Chat.Controller
 import Simplex.Chat.Devices.Groups
 import Simplex.Chat.Devices.Store
 import Simplex.Chat.Devices.Types
-import Simplex.Chat.Library.Internal (createInternalChatItem_, NewSndChatItemData (..), deleteGroupCIs, markGroupCIsDeleted, deleteAgentConnectionAsync, deleteAgentConnectionAsync', dummyFileDescr, getRcvFilePath, receiveFileEvt', parseFileDescription, setFileToEncrypt, splitFileDescr, createChatItem, startProximateTimedItemThread, deleteDirectCIs, markDirectCIsDeleted, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
+import Simplex.Chat.Library.Internal (createInternalChatItem_, NewSndChatItemData (..), deleteGroupCIs, markGroupCIsDeleted, deleteAgentConnectionAsync, deleteAgentConnectionAsync', dummyFileDescr, getRcvFilePath, receiveFileEvt', parseFileDescription, setFileToEncrypt, splitFileDescr, createChatItem, updateDirectChatItemView, startProximateTimedItemThread, deleteDirectCIs, markDirectCIsDeleted, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
 import Simplex.Chat.Messages
 import Simplex.Chat.Messages.CIContent
 import Simplex.Chat.Protocol (ChatMsgEvent (..), GrpMemDel (..), ConnectionEntity (..), MsgContent (..), MsgPriority (..), MsgReaction, mcSimple, msgContentText)
@@ -126,7 +135,7 @@ import Simplex.Chat.Store.Messages (setDirectChatItemsDeleteAt, setGroupChatItem
 import Simplex.Chat.Store.NoteFolders (createNoteFolder, getNoteFolder, getUserNoteFolderId)
 import Simplex.Chat.Store.Messages (getGroupCIReactions, getGroupMemberCIBySharedMsgId, updateGroupChatItem, getLocalChat, getGroupChatItem, getGroupChatItemBySharedMsgId, updateGroupChatItemStatus)
 import Simplex.Chat.Store.Files (createRcvGroupFileTransfer, updateCIFileStatus, updateRcvFileAgentId, updateRcvFileStatus, appendRcvFD, createRcvFileTransfer, getRcvFileDescrByRcvFileId, getRcvFileTransfer)
-import Simplex.Chat.Store.Profiles (getUser, getUsers, updateUserProfile)
+import Simplex.Chat.Store.Profiles (createCall, deleteCalls, getUser, getUsers, updateUserProfile)
 import Simplex.Chat.Types
 import Simplex.FileTransfer.Description (FileDigest)
 import Simplex.Messaging.Agent
@@ -907,6 +916,101 @@ applyPendingChanges user = mapM_ $ \msgId -> unless (not devicesSupported) $ (`c
   forM_ changes $ \c -> case J.eitherDecodeStrict' (encodeUtf8 c) of
     Right (DCMChange ch) -> receiveDeviceChange user ch
     Right (DCMGroupChange ch) -> receiveDeviceGroupChange user ch
+    _ -> pure ()
+
+-- | The invitation to a call that this device received from the contact: the call rings on the other devices too.
+mirrorCallInvitation :: User -> Contact -> CallId -> CallInvitation -> Maybe SharedMsgId -> UTCTime -> CM ()
+mirrorCallInvitation user ct callId inv msgId ts = do
+  -- a call that the invitation replaced is not kept
+  keepCallConnection ct False
+  sendDeviceCall user ct $ \connId -> DeviceCall {dcStep = "inv", dcConnId = connId, dcCallId = callId, dcInvitation = Just inv, dcMsgId = msgId, dcTime = ts, dcDuration = Nothing}
+
+sendDeviceCall :: User -> Contact -> (AgentConnId -> DeviceCall) -> CM ()
+sendDeviceCall user Contact {activeConn} call =
+  unless (not devicesSupported) $ forM_ activeConn $ \Connection {agentConnId} -> (`catchAllErrors` eToView) $ do
+    devices <- withStore' (`getActiveUserDevices` user)
+    forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId (DCMCall $ call agentConnId) `catchAllErrors` eToView
+
+-- | After a command of the user (True) or a message of the contact (False) that changed the call or ended it:
+-- the other devices of the user stop ringing when the user answered or rejected here, or when the call ended;
+-- and this device keeps the conversation while it has the call (its signalling has to come to this device).
+callChanged :: User -> Contact -> Bool -> Call -> Maybe Call -> CM ()
+callChanged user ct byUser old new_ = unless (not devicesSupported) $ (`catchAllErrors` eToView) $ do
+  case (callState old, (\Call {callState = st} -> st) <$> new_) of
+    (CallInvitationReceived {}, Just CallOfferSent {}) -> step "taken"
+    (CallInvitationReceived {}, Nothing) -> step $ if byUser then "rejected" else "end"
+    (_, Nothing) -> step "end"
+    _ -> pure ()
+  keepCallConnection ct $ maybe False (not . isRcvInvitation) new_
+  where
+    Contact {contactId} = ct
+    Call {callId, chatItemId} = old
+    step s = do
+      CChatItem _ ChatItem {meta = CIMeta {itemSharedMsgId}, content} <- withStore $ \db -> getDirectChatItem db user contactId chatItemId
+      ts <- liftIO getCurrentTime
+      let duration = case content of
+            CIRcvCall CISCallEnded d -> Just d
+            CISndCall CISCallEnded d -> Just d
+            _ -> Nothing
+      sendDeviceCall user ct $ \connId -> DeviceCall {dcStep = s, dcConnId = connId, dcCallId = callId, dcInvitation = Nothing, dcMsgId = itemSharedMsgId, dcTime = ts, dcDuration = duration}
+
+-- | While this device has a call with the contact, it does not give the conversation to another device of the user.
+keepCallConnection :: Contact -> Bool -> CM ()
+keepCallConnection Contact {activeConn} keep =
+  unless (not devicesSupported) $ forM_ activeConn $ \Connection {agentConnId = AgentConnId acId} ->
+    withAgent (\a -> liftIO $ keepConnection a acId keep) `catchAllErrors` eToView
+
+-- The call of a contact from the device that received its invitation, and what the user did with it on another device.
+receiveDeviceCall :: User -> DeviceCall -> CM ()
+receiveDeviceCall user DeviceCall {dcStep, dcConnId, dcCallId, dcInvitation, dcMsgId, dcTime, dcDuration} = do
+  cxt <- asks storeCxt
+  withStore (\db -> getConnectionEntity db cxt user dcConnId) >>= \case
+    RcvDirectMsgConnection _ (Just ct@Contact {contactId}) -> do
+      calls <- asks currentCalls
+      current <- liftIO . atomically $ TM.lookup contactId calls
+      let ringing = case current of
+            Just call@Call {callId, callState = CallInvitationReceived {}} | callId == dcCallId -> Just call
+            _ -> Nothing
+          stopRinging content Call {chatItemId} = do
+            withStore' $ \db -> deleteCalls db user contactId
+            liftIO . atomically $ TM.delete contactId calls
+            toView $ CEvtCallEnded user ct
+            updateDirectChatItemView user ct chatItemId (ACIContent SMDRcv content) False False Nothing Nothing
+          callItem status = createChatItem user (CDDirectRcv ct) False (CIRcvCall status 0) dcMsgId Nothing (Just dcTime)
+      case (dcStep, dcInvitation) of
+        ("inv", Just CallInvitation {callType, callDhPubKey, callVRange = peerCallVRange}) -> do
+          exists <- maybe (pure False) (\smId -> isRight <$> withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId smId)) dcMsgId
+          ChatConfig {callVRange = callVR} <- asks config
+          now <- liftIO getCurrentTime
+          unless (exists || not (featureAllowed SCFCalls forContact ct)) $
+            case callVR `compatibleVersion` maybe callInitialVRange fromCallVRange peerCallVRange of
+              Just (Compatible callVersion)
+                -- an invitation that waited for this device (it was offline), or this device has a call with the contact
+                | diffUTCTime now dcTime > 60 || isJust current -> callItem CISCallMissed >>= \aci -> toView $ CEvtNewChatItems user [aci]
+                | otherwise -> do
+                    g <- asks random
+                    dhKeyPair <- liftIO . atomically $ if encryptedCall callType then Just <$> C.generateKeyPair g else pure Nothing
+                    aci <- callItem CISCallPending
+                    callUUID <- UUID.toText <$> liftIO V4.nextRandom
+                    let sharedKey = callMediaKey callVersion dcCallId <$> callDhPubKey <*> (snd <$> dhKeyPair)
+                        callState = CallInvitationReceived {peerCallType = callType, localDhPubKey = fst <$> dhKeyPair, sharedKey, callVersion = Just callVersion}
+                        call' = Call {contactId, callId = dcCallId, callUUID, chatItemId = aChatItemId aci, callState, callTs = dcTime}
+                    withStore' $ \db -> createCall db user call' dcTime
+                    liftIO . atomically $ TM.insert contactId call' calls
+                    toView $ CEvtCallInvitation RcvCallInvitation {user, contact = ct, callType, sharedKey, callUUID, callTs = dcTime}
+                    toView $ CEvtNewChatItems user [aci]
+              Nothing -> pure ()
+        ("taken", _) -> forM_ ringing $ stopRinging (CIRcvCall CISCallAccepted 0)
+        ("rejected", _) -> forM_ ringing $ stopRinging (CIRcvCall CISCallRejected 0)
+        ("end", _) -> case ringing of
+          Just call -> stopRinging (CIRcvCall CISCallMissed 0) call
+          -- the call that the user answered on another device ended
+          Nothing -> forM_ dcDuration $ \d -> forM_ dcMsgId $ \smId ->
+            withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId smId) >>= \case
+              Right (CChatItem SMDRcv ChatItem {meta = CIMeta {itemId}, content = CIRcvCall CISCallAccepted _}) ->
+                updateDirectChatItemView user ct itemId (ACIContent SMDRcv $ CIRcvCall CISCallEnded d) False False Nothing Nothing
+              _ -> pure ()
+        _ -> pure ()
     _ -> pure ()
 
 -- | The agent says that this device got the connection of the contact, or gave it.
@@ -1818,6 +1922,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
         toView $ CEvtDeviceTags user tags
       Right (DCMChange ch) -> whenActive $ receiveDeviceChange user ch
       Right (DCMIntro i) -> whenActive $ receiveDeviceIntro user device i
+      Right (DCMCall c) -> whenActive $ receiveDeviceCall user c
       Right (DCMCopyEnd n) -> whenCopyAllowed $ do
         -- the profile was changed
         user' <- withStore $ \db -> getUser db userId

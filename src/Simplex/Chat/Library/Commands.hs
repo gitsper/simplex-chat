@@ -1666,6 +1666,8 @@ processChatCommand_ cxt nm = \case
           let call' = Call {contactId, callId, callUUID, chatItemId = chatItemId' ci, callState, callTs = chatItemTs' ci}
           call_ <- atomically $ TM.lookupInsert contactId call' calls
           forM_ call_ $ \call -> updateCallItemStatus user ct call WCSDisconnected Nothing
+          -- this device keeps the conversation while it has the call
+          keepCallConnection ct True
           toView $ CEvtNewChatItems user [AChatItem SCTDirect SMDSnd (DirectChat ct) ci]
           ok user
       else throwCmdError $ "feature not allowed " <> T.unpack (chatFeatureNameText CFCalls)
@@ -1674,7 +1676,7 @@ processChatCommand_ cxt nm = \case
     processChatCommand cxt nm $ APISendCallInvitation contactId callType
   APIRejectCall contactId ->
     -- party accepting call
-    withCurrentCall contactId $ \user ct Call {chatItemId, callState} -> case callState of
+    withCurrentCall' False contactId $ \user ct Call {chatItemId, callState} -> case callState of
       CallInvitationReceived {} -> do
         let aciContent = ACIContent SMDRcv $ CIRcvCall CISCallRejected 0
         withFastStore' $ \db -> setDirectChatItemRead db user contactId chatItemId
@@ -1741,7 +1743,7 @@ processChatCommand_ cxt nm = \case
         contact <- getContact db cxt user contactId
         pure RcvCallInvitation {user, contact, callType = peerCallType, sharedKey, callUUID, callTs}
   APICallStatus contactId receivedStatus ->
-    withCurrentCall contactId $ \user ct call ->
+    withCurrentCall' False contactId $ \user ct call ->
       updateCallItemStatus user ct call receivedStatus Nothing $> Just call
   APIUpdateProfile userId profile -> withUserProfileLock "updateProfile" $ withUserId userId (`updateProfile` profile)
   APISetUserDomain userId strDomain_ -> withUserProfileLock "setUserDomain" $ withUserId userId $ \user@User {profile = p@LocalProfile {contactLink, contactDomain}} -> do
@@ -4508,7 +4510,10 @@ processChatCommand_ cxt nm = \case
           throwCmdError $ T.unpack (groupFeatureNameText feature) <> " is not available in " <> (if channel then "channels" else "groups")
       runUpdateGroupProfile user gInfo (update p) False
     withCurrentCall :: ContactId -> (User -> Contact -> Call -> CM (Maybe Call)) -> CM ChatResponse
-    withCurrentCall ctId action = do
+    withCurrentCall = withCurrentCall' True
+    -- sends: the command sends to the contact (a call is rejected, and its status is recorded, on this device only)
+    withCurrentCall' :: Bool -> ContactId -> (User -> Contact -> Call -> CM (Maybe Call)) -> CM ChatResponse
+    withCurrentCall' sends ctId action = do
       (user, ct) <- withStore $ \db -> do
         user <- getUserByContactId db ctId
         (user,) <$> getContact db cxt user ctId
@@ -4516,7 +4521,7 @@ processChatCommand_ cxt nm = \case
       -- the signalling of the call is sent by the device that has the call: it takes the conversation when another
       -- device of the user got it in the meantime (only when this device has a call with the contact)
       hasCall <- isJust <$> atomically (TM.lookup ctId calls)
-      (if hasCall then heldContact cxt user ctId else id) . withContactLock "currentCall" ctId $
+      (if hasCall && sends then heldContact cxt user ctId else id) . withContactLock "currentCall" ctId $
         atomically (TM.lookup ctId calls) >>= \case
           Nothing -> throwChatError CENoCurrentCall
           Just call@Call {contactId}
@@ -4529,6 +4534,7 @@ processChatCommand_ cxt nm = \case
                   _ -> do
                     withStore' $ \db -> deleteCalls db user ctId
                     atomically $ TM.delete ctId calls
+                callChanged user ct True call call_
                 ok user
             | otherwise -> throwChatError $ CECallContact contactId
     withServerProtocol :: ProtocolTypeI p => SProtocolType p -> (UserProtocol p => CM a) -> CM a
