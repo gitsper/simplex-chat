@@ -153,8 +153,12 @@ testDeviceSync n = withDevices n $ \ds cath -> do
     threadDelay 500000
   let reactions isSent d = withCCTransaction d (\db -> DB.query db "SELECT COUNT(1) FROM chat_item_reactions WHERE reaction_sent = ?" (Only (if isSent then 1 else 0 :: Int))) :: IO [Only Int]
       nr = min 3 n
-  reactions False cath `shouldEventuallyReturn` [Only nr]
-  everywhere (reactions True) [Only nr]
+  (reactions False cath `shouldEventuallyReturn` [Only nr] >> everywhere (reactions True) [Only nr]) `onException` do
+    forM_ (zip [1 :: Int ..] (ds <> [cath])) $ \(i, cc) -> do
+      rows <- withCCTransaction cc (\db -> DB.query_ db "SELECT reaction, reaction_sent FROM chat_item_reactions") :: IO [(String, Int)]
+      h <- if i <= n then held cc else pure []
+      ls <- filter (\l -> not ("subscribed" `isInfixOf` l)) <$> allLines cc
+      putStrLn $ "DIAG client " <> show i <> ": reactions " <> show rows <> ", held " <> show h <> ", lines " <> show (reverse $ take 14 $ reverse ls)
   -- a message that the first device sent is edited on the second device and deleted for the contact on the last
   head ds `send` "@cath to edit"
   everywhere (visible "to edit") [Only 1]

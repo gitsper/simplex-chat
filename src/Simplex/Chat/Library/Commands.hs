@@ -871,7 +871,7 @@ processChatCommand_ cxt nm = \case
     reportedItemId <- withFastStore $ \db -> getGroupChatItemIdByText db user gId contactName_ reportedMessage
     processChatCommand cxt nm $ APIReportMessage gId reportedItemId reportReason ""
   APIUpdateChatItem (ChatRef cType chatId scope) itemId live asNew (UpdatedMessage mc mentions priority_) -> withUser $ \user -> assertAllowedContent mc >> case cType of
-    CTDirect -> (takeContactNow cxt user chatId >>) . withContactLock "updateChatItem" chatId $ do
+    CTDirect -> heldContact cxt user chatId . withContactLock "updateChatItem" chatId $ do
       unless (null mentions) $ throwCmdError "mentions are not supported in this chat"
       ct@Contact {contactId} <- withFastStore $ \db -> getContact db cxt user chatId
       assertDirectAllowed user MDSnd ct XMsgUpdate_
@@ -1078,7 +1078,7 @@ processChatCommand_ cxt nm = \case
         _ -> False
   APIChatItemReaction (ChatRef cType chatId scope) itemId add reaction -> withUser $ \user -> case cType of
     CTDirect ->
-      (takeContactNow cxt user chatId >>) . withContactLock "chatItemReaction" chatId $
+      heldContact cxt user chatId . withContactLock "chatItemReaction" chatId $
         withFastStore (\db -> (,) <$> getContact db cxt user chatId <*> getDirectChatItem db user chatId itemId) >>= \case
           (ct, CChatItem md ci@ChatItem {meta = CIMeta {itemSharedMsgId = Just itemSharedMId}}) -> do
             unless (featureAllowed SCFReactions forUser ct) $

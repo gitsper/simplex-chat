@@ -43,6 +43,7 @@ module Simplex.Chat.Devices
     mirrorItemsDelete,
     mirrorReaction,
     takeContactNow,
+    heldContact,
     takeGroupNow,
     memberLeaseChanged,
     syncDeviceGroupMember,
@@ -640,6 +641,17 @@ setDeviceCommand = atomically . writeTVar deviceCommand . Just
 
 -- | For a command that sends to the contact at once (an edit, a deletion, a reaction):
 -- this device takes the conversation, or the command fails.
+-- | Takes the conversation and does the command that sends to the contact. Another device can take the
+-- conversation between the two (the devices are used at the same moment): the agent refuses to send then, and
+-- the conversation is taken and the command is done again, three times at most.
+heldContact :: StoreCxt -> User -> ContactId -> CM a -> CM a
+heldContact cxt user contactId action = go (3 :: Int)
+  where
+    go n =
+      (takeContactNow cxt user contactId >> action) `catchError` \e -> case e of
+        ChatErrorAgent {agentError = CONN NOT_HELD _} | n > 0 -> go (n - 1)
+        _ -> throwError e
+
 takeContactNow :: StoreCxt -> User -> ContactId -> CM ()
 takeContactNow cxt user contactId =
   unlessM (takeContactForSend cxt user contactId) $
