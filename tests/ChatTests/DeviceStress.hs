@@ -587,7 +587,10 @@ testDeviceRemoval n = withDevices n $ \ds cath -> do
         forM_ (zip [1 :: Int ..] active) $ \(i, d) -> do
           let t = "out " <> tag <> " " <> show i
           d `send` ("@cath " <> t)
-          labelled 3 (rcvd cath t) [Only 1]
+          labelled 3 (rcvd cath t) [Only 1] `onException` do
+            putStrLn $ "DIAG removal: " <> t <> " did not reach the contact, devices in use " <> show (length active)
+            leaseDiag ds
+            forM_ (zip [1 :: Int ..] ds) $ \(j, d') -> allLines d' >>= \ls -> putStrLn ("DIAG device " <> show j <> " lines: " <> show (drop (length ls - 14) ls))
           forM_ active $ \d' -> labelled 4 (sent d' t) [Only 1]
         threadDelay 1000000
         forM_ gone $ \d -> do
