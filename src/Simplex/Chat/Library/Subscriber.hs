@@ -71,7 +71,7 @@ import Simplex.Chat.Store.Profiles
 import Simplex.Chat.Store.RelayRequests
 import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
-import Simplex.Chat.Devices (mirrorCallInvitation, callChanged, deviceItemExists, syncDeviceGroupEvent, mirrorGroupItemUpdate, mirrorGroupItemDeleted, mirrorGroupReaction, mirrorGroupReceipts, deviceFileReceived, mirrorGroupSndFile, mirrorRcvFile, mirrorRcvFileDescr, mirrorSndFile, mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact)
+import Simplex.Chat.Devices (deviceRcvItemTs, deviceGroupItemExists, mirrorCallInvitation, callChanged, deviceItemExists, syncDeviceGroupEvent, mirrorGroupItemUpdate, mirrorGroupItemDeleted, mirrorGroupReaction, mirrorGroupReceipts, deviceFileReceived, mirrorGroupSndFile, mirrorRcvFile, mirrorRcvFileDescr, mirrorSndFile, mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact)
 import Simplex.Chat.Devices.Store (getUserDevice)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
@@ -2045,7 +2045,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
       where
         brokerTs = metaBrokerTs msgMeta
         newChatItem content ciFile_ timed_ live = do
-          (ci, cInfo) <- saveRcvChatItem' user (CDDirectRcv ct) msg sharedMsgId_ brokerTs content ciFile_ timed_ live M.empty
+          itemTs <- deviceRcvItemTs user msgMeta
+          (ci, cInfo) <- saveRcvChatItem' user (CDDirectRcv ct) msg sharedMsgId_ itemTs content ciFile_ timed_ live M.empty
           mirrorRcvItem user ct ci
           reactions <- maybe (pure []) (\sharedMsgId -> withStore' $ \db -> getDirectCIReactions db ct sharedMsgId) sharedMsgId_
           toView $ CEvtNewChatItems user [AChatItem SCTDirect SMDRcv cInfo ci {reactions}]
@@ -2326,7 +2327,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
     isChannelDir _ = False
 
     newGroupContentMessage :: GroupInfo -> Maybe GroupMember -> MsgContainer -> RcvMessage -> UTCTime -> Bool -> CM (Maybe DeliveryTaskContext)
-    newGroupContentMessage gInfo m_ mc msg@RcvMessage {sharedMsgId_} brokerTs forwarded = case m_ of
+    newGroupContentMessage gInfo m_ mc msg@RcvMessage {sharedMsgId_} brokerTs forwarded = ifM (deviceGroupItemExists user gInfo m_ sharedMsgId_) (pure Nothing) $ case m_ of
       Nothing -> do
         createContentItem gInfo Nothing Nothing
         -- no delivery task - message already forwarded by relay

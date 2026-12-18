@@ -39,6 +39,8 @@ module Simplex.Chat.Devices
     mirrorSndItems,
     mirrorRcvItem,
     deviceItemExists,
+    deviceRcvItemTs,
+    deviceGroupItemExists,
     mirrorItemUpdate,
     mirrorItemsDelete,
     mirrorReaction,
@@ -107,7 +109,7 @@ import Simplex.Messaging.Version (pattern Compatible, compatibleVersion)
 import Simplex.Chat.Types.Preferences
 import System.IO.Unsafe (unsafePerformIO)
 import UnliftIO.Concurrent (forkIO)
-import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime)
+import Data.Time.Clock (UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import qualified Data.Aeson as J
 import qualified Data.Aeson.KeyMap as JM
 import qualified Data.ByteString.Char8 as B
@@ -830,7 +832,8 @@ receiveDeviceGroupItem user DeviceGroupItem {itemGroupKey, itemMemberId, groupIt
     let gmId_ = (\GroupMember {groupMemberId} -> groupMemberId) <$> m_
     exists <- maybe (pure False) (\smId -> isRight <$> withStore' (\db -> runExceptT $ getGroupChatItemBySharedMsgId db user gInfo gmId_ smId)) groupItemMsgId
     cleared <- clearedAt user ("#" <> itemGroupKey) groupItemTime
-    unless (exists || cleared) $ do
+    -- as for a contact: this device can receive the same message from the member at this moment
+    unless (exists || cleared) $ (`catchError` \e -> unlessM (maybe (pure False) (\smId -> isRight <$> withStore' (\db -> runExceptT $ getGroupChatItemBySharedMsgId db user gInfo gmId_ smId)) groupItemMsgId) (throwError e)) $ do
       ci <- case m_ of
         Nothing -> do
           AChatItem _ _ _ ci0 <- createChatItem user (CDGroupSnd gInfo Nothing) False (CISndMsgContent groupItemContent) groupItemMsgId Nothing (Just groupItemTime)
@@ -1093,6 +1096,26 @@ groupQuote CIQuote {chatDir, sharedMsgId, sentAt, content} =
 
 -- | The message of the contact is on this device already: another device of the user received it and gave it,
 -- and did not acknowledge it to the router before this device got the conversation.
+-- | The message of a member is on this device already: another device of the user gave it.
+deviceGroupItemExists :: User -> GroupInfo -> Maybe GroupMember -> Maybe SharedMsgId -> CM Bool
+deviceGroupItemExists user gInfo m_ smId_ = case (m_, smId_) of
+  (Just GroupMember {groupMemberId}, Just smId) -> do
+    devices <- withStore' (`getActiveUserDevices` user)
+    if null devices
+      then pure False
+      else isRight <$> withStore' (\db -> runExceptT $ getGroupChatItemBySharedMsgId db user gInfo (Just groupMemberId) smId)
+  _ -> pure False
+
+-- | The time of a message that the contact sent, for its item. The time of the router is in whole seconds: the
+-- devices of the user get the messages of one second from the contact and from each other, in any order, and
+-- would show them in different orders. With other devices the number of the message in the messages that the
+-- contact sent (of the agent) is the millionths of the second, on the device that receives the message and, with
+-- its copy, on the others. A profile without other devices keeps the time of the router.
+deviceRcvItemTs :: User -> MsgMeta -> CM UTCTime
+deviceRcvItemTs user MsgMeta {broker = (_, brokerTs), sndMsgId} = do
+  devices <- if devicesSupported then withStore' (`getActiveUserDevices` user) else pure []
+  pure $ if null devices then brokerTs else addUTCTime (fromIntegral (sndMsgId `mod` 1000000) / 1000000) brokerTs
+
 deviceItemExists :: User -> Contact -> Maybe SharedMsgId -> CM Bool
 deviceItemExists user Contact {contactId} = \case
   Nothing -> pure False
