@@ -38,9 +38,22 @@ import kotlinx.serialization.json.*
 // then the devices, then what the user can do, then the one setting. Adding a device and connecting this device
 // are screens of their own, each with its steps, and the pictures to compare are shown where the user is.
 
-private data class DeviceRow(val id: Long, val name: String, val status: String, val localVerified: Boolean, val peerVerified: Boolean) {
+private data class DeviceRow(val id: Long, val name: String, val status: String, val localVerified: Boolean, val peerVerified: Boolean, val lastSeen: String? = null) {
   val title: String get() = name.ifEmpty { "Device $id" }
   val active: Boolean get() = status == "active"
+  // the user removed the device here and it did not leave yet (it is offline)
+  val removing: Boolean get() = status == "removing"
+  // when this device last heard from the device, in words; null: never
+  val lastSeenText: String? get() {
+    val ts = lastSeen?.let { runCatching { kotlinx.datetime.Instant.parse(it) }.getOrNull() } ?: return null
+    val secs = (kotlinx.datetime.Clock.System.now() - ts).inWholeSeconds
+    return when {
+      secs < 120 -> "Seen just now"
+      secs < 3600 -> "Seen ${secs / 60} min ago"
+      secs < 2 * 86400 -> "Seen ${secs / 3600} h ago"
+      else -> "Seen ${secs / 86400} days ago"
+    }
+  }
   val needsCode: Boolean get() = status == "connected"
 }
 
@@ -72,7 +85,7 @@ private fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?
 private fun deviceRow(el: JsonElement?): DeviceRow? {
   val o = el as? JsonObject ?: return null
   val id = o.long("deviceId") ?: return null
-  return DeviceRow(id, o.str("deviceName") ?: "", o.str("deviceStatus") ?: "", o.bool("localVerified"), o.bool("peerVerified"))
+  return DeviceRow(id, o.str("deviceName") ?: "", o.str("deviceStatus") ?: "", o.bool("localVerified"), o.bool("peerVerified"), o.str("lastSeen"))
 }
 
 private suspend fun loadDevices(userId: Long): DevicesInfo? {
@@ -139,26 +152,32 @@ private fun showError(err: String) {
 }
 
 // What a longer action is doing now: shown on the screens of the devices while it runs.
-private val deviceProgress = mutableStateOf<String?>(null)
+// Several actions can run at once (two devices that are removed): each has its own line, and the end of one does
+// not hide the other.
+private val deviceProgress = mutableStateOf<List<Pair<Long, String>>>(emptyList())
+private var deviceProgressId = 0L
 
 private suspend fun <T> withProgress(text: String, action: suspend () -> T): T {
-  deviceProgress.value = text
+  val id = ++deviceProgressId
+  deviceProgress.value = deviceProgress.value + (id to text)
   try {
     return action()
   } finally {
-    deviceProgress.value = null
+    deviceProgress.value = deviceProgress.value.filter { it.first != id }
   }
 }
 
 @Composable
 private fun ProgressSection() {
-  val text = deviceProgress.value
-  if (text != null) {
+  val texts = deviceProgress.value
+  if (texts.isNotEmpty()) {
     SectionView {
-      Row(Modifier.fillMaxWidth().padding(horizontal = DEFAULT_PADDING, vertical = DEFAULT_PADDING_HALF), verticalAlignment = Alignment.CenterVertically) {
-        CircularProgressIndicator(Modifier.size(18.dp), color = MaterialTheme.colors.secondary, strokeWidth = 2.dp)
-        Spacer(Modifier.width(DEFAULT_PADDING_HALF))
-        Text(text, fontSize = 14.sp, color = MaterialTheme.colors.secondary)
+      texts.forEach { (_, text) ->
+        Row(Modifier.fillMaxWidth().padding(horizontal = DEFAULT_PADDING, vertical = DEFAULT_PADDING_HALF), verticalAlignment = Alignment.CenterVertically) {
+          CircularProgressIndicator(Modifier.size(18.dp), color = MaterialTheme.colors.secondary, strokeWidth = 2.dp)
+          Spacer(Modifier.width(DEFAULT_PADDING_HALF))
+          Text(text, fontSize = 14.sp, color = MaterialTheme.colors.secondary)
+        }
       }
     }
   }
@@ -170,9 +189,11 @@ private suspend fun followMove(userId: Long, toThisDevice: Boolean, name: String
     val i = loadDevices(userId) ?: break
     val left = if (toThisDevice) i.chatsElsewhere else (i.chatCount - i.chatsElsewhere).coerceAtLeast(0)
     if (left == 0) break
-    deviceProgress.value = if (toThisDevice) "Waiting for your other devices to hand over their chats: $left left" else "Moving chats to $name: $left left"
+    val text = if (toThisDevice) "Waiting for your other devices to hand over their chats: $left left" else "Moving chats to $name: $left left"
+    deviceProgress.value = deviceProgress.value.filter { it.first != -1L } + (-1L to text)
     delay(1000)
   }
+  deviceProgress.value = deviceProgress.value.filter { it.first != -1L }
 }
 
 @Composable
@@ -240,8 +261,9 @@ fun DevicesView() {
       DeviceItem(painterResource(if (appPlatform.isDesktop) MR.images.ic_desktop else MR.images.ic_smartphone), "This device", if (others.isEmpty()) "" else if (i.thisIsMain) "Main device" else "", null)
       i.devices.forEach { d ->
         val status = when {
-          d.active && i.mainDeviceId == d.id -> "Main device"
-          d.active -> "Connected"
+          d.removing -> "Being removed: it leaves when it is online"
+          d.active && i.mainDeviceId == d.id -> listOfNotNull("Main device", d.lastSeenText).joinToString(" · ")
+          d.active -> d.lastSeenText ?: "Connected"
           d.needsCode && d.localVerified -> "Confirm the pictures on the other device too"
           d.needsCode -> "Compare the pictures to finish"
           d.status == "invited" -> "The link was not used yet"
@@ -393,7 +415,8 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
     AppBarTitle(d.title)
     ProgressSection()
     SectionView {
-      StateRow(painterResource(MR.images.ic_desktop), "State", if (d.active) "Connected" else if (d.needsCode) "Not confirmed" else "Connecting")
+      StateRow(painterResource(MR.images.ic_desktop), "State", if (d.active) "Connected" else if (d.removing) "Being removed" else if (d.needsCode) "Not confirmed" else "Connecting")
+      if (d.active || d.removing) StateRow(painterResource(MR.images.ic_schedule), "Last seen", d.lastSeenText?.removePrefix("Seen ") ?: "Not yet")
       if (d.active) StateRow(painterResource(MR.images.ic_star), "Main device", if (isMain) "Yes" else "No")
     }
     if (d.active) {
@@ -454,23 +477,26 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
       SectionItemView({
         AlertManager.shared.showAlertDialog(
           title = "Remove ${d.title}?",
-          text = "This device takes all chats of the profile first, so ${d.title} has to be online. It keeps its copy of the messages, and cannot send or receive in this profile.",
+          text = "${d.title} hands the chats that it has to this device and leaves the profile. It keeps its copy of the messages, and cannot send or receive in this profile.\n\nIf it is offline, it is removed when it comes online.",
           confirmText = "Remove",
           destructive = true,
           onConfirm = {
             withBGApi {
-              val (_, err) = withProgress("Asking ${d.title} for its chats… This can take up to a minute.") { DeviceState.cmd("/_device remove $userId ${d.id}") }
-              if (err == null) {
+              val (res, err) = withProgress("Removing ${d.title}: waiting for it to hand over its chats…") { DeviceState.cmd("/_device remove $userId ${d.id}") }
+              val stillThere = ((res?.get("device") as? JsonObject)?.get("deviceStatus") as? JsonPrimitive)?.contentOrNull == "removing"
+              if (err == null && !stillThere) {
                 showToast("${d.title} was removed.")
                 onChange()
                 DeviceState.refresh()
                 close()
-              } else if ("did not give them" in err) {
-                // the device is lost, or does not have the profile any more: the user can remove it without its chats
+              } else if (err == null) {
+                onChange()
+                DeviceState.refresh()
+                // the device is offline: it leaves when it comes back. If it is lost, the user can remove it without it
                 AlertManager.shared.showAlertDialog(
-                  title = "${d.title} did not answer",
-                  text = "${d.title} still has some chats of this profile and did not hand them over. If you can, open SimpleX on it and try again.\n\n" +
-                    "If that device is lost or no longer has this profile, you can remove it anyway. The chats that were on it will stop working on this device; your other chats are not changed.",
+                  title = "${d.title} is offline",
+                  text = "${d.title} will be removed as soon as it is online: open SimpleX on it. Until then the chats that it has stay with it.\n\n" +
+                    "If that device is lost or no longer has this profile, you can remove it anyway. This device then takes the chats that were on it: those contacts see that the encryption was agreed again, and messages that only that device received are not here. Do not use that device with this profile after that: it would break those chats.",
                   confirmText = "Remove anyway",
                   destructive = true,
                   onConfirm = {

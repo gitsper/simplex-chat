@@ -39,6 +39,7 @@ module Simplex.Chat.Devices.Store
     setMainDevice,
     getUserConnsHeld,
     setConnsHolder,
+    setDeviceSeen,
     getChatHolders,
     getConnsOfHolder,
     getChatsElsewhere,
@@ -159,6 +160,7 @@ deviceMigrations_ =
     Migration {name = "d20261222_device_pending_changes", up = "CREATE TABLE device_pending_changes(pending_change_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE, shared_msg_id BLOB NOT NULL, change TEXT NOT NULL, created_at TEXT NOT NULL);\nCREATE INDEX idx_device_pending_changes_msg ON device_pending_changes(user_id, shared_msg_id);", down = Just "DROP INDEX idx_device_pending_changes_msg;\nDROP TABLE device_pending_changes;"},
     -- The device that has the connection, as it said (see DCMHolds): NULL when this device has it, or does not know.
     Migration {name = "d20261223_device_lease_holder", up = "ALTER TABLE device_leases ADD COLUMN holder_device_id INTEGER;", down = Just "ALTER TABLE device_leases DROP COLUMN holder_device_id;"},
+    Migration {name = "d20261223_device_last_seen", up = "ALTER TABLE devices ADD COLUMN last_seen_at TEXT;", down = Just "ALTER TABLE devices DROP COLUMN last_seen_at;"},
     Migration {name = "d20261217_device_pending_composed", up = "ALTER TABLE device_pending_sends ADD COLUMN composed_msg TEXT;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN composed_msg;"}
   ]
 
@@ -239,14 +241,20 @@ migrateDeviceSchema opts MigrationConfig {confirm} st = do
     Left e -> closeDBStore st $> Left e
 #endif
 
-type DeviceRow = (Int64, AgentConnId, Text, DeviceStatus, BoolInt, BoolInt, BoolInt, UTCTime)
+type DeviceRow = (Int64, AgentConnId, Text, DeviceStatus, BoolInt, BoolInt, BoolInt, UTCTime, Maybe UTCTime)
 
 toDevice :: DeviceRow -> Device
-toDevice (dId, acId, dName, status, BI lv, BI pv, BI ini, ts) =
-  Device {deviceId = dId, agentConnId = acId, deviceName = dName, deviceStatus = status, localVerified = lv, peerVerified = pv, initiator = ini, createdAt = ts}
+toDevice (dId, acId, dName, status, BI lv, BI pv, BI ini, ts, seen) =
+  Device {deviceId = dId, agentConnId = acId, deviceName = dName, deviceStatus = status, localVerified = lv, peerVerified = pv, initiator = ini, createdAt = ts, lastSeen = seen}
+
+-- | A message came from the device. Written once in a minute at most.
+setDeviceSeen :: DB.Connection -> Int64 -> IO ()
+setDeviceSeen db deviceId = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE devices SET last_seen_at = ? WHERE device_id = ? AND (last_seen_at IS NULL OR last_seen_at < ?)" (ts, deviceId, addUTCTime (-60) ts)
 
 deviceQuery :: Query
-deviceQuery = "SELECT device_id, agent_conn_id, device_name, device_status, local_verified, peer_verified, initiator, created_at FROM devices"
+deviceQuery = "SELECT device_id, agent_conn_id, device_name, device_status, local_verified, peer_verified, initiator, created_at, last_seen_at FROM devices"
 
 createDevice :: DB.Connection -> User -> AgentConnId -> DeviceStatus -> IO Device
 createDevice db User {userId} acId status = do
@@ -256,7 +264,7 @@ createDevice db User {userId} acId status = do
     "INSERT INTO devices (user_id, agent_conn_id, device_status, initiator, created_at, updated_at) VALUES (?,?,?,?,?,?)"
     (userId, acId, status, BI ini, ts, ts)
   dId <- insertedRowId db
-  pure $ toDevice (dId, acId, "", status, BI False, BI False, BI ini, ts)
+  pure $ toDevice (dId, acId, "", status, BI False, BI False, BI ini, ts, Nothing)
   where
     -- the device that makes the invitation has the profile
     ini = status == DSInvited
@@ -293,13 +301,13 @@ getUserDevice :: DB.Connection -> AgentConnId -> IO (Maybe (User, Device))
 getUserDevice _ _ = pure Nothing
 #else
 getUserDevice db acId =
-  maybeFirstRow id (DB.query db "SELECT user_id, device_id, device_name, device_status, local_verified, peer_verified, initiator, created_at FROM devices WHERE agent_conn_id = ?" (Only acId)) >>= \case
+  maybeFirstRow id (DB.query db "SELECT user_id, device_id, device_name, device_status, local_verified, peer_verified, initiator, created_at, last_seen_at FROM devices WHERE agent_conn_id = ?" (Only acId)) >>= \case
     Just row -> userDevice row
     Nothing -> pure Nothing
   where
-    userDevice :: (UserId, Int64, Text, DeviceStatus, BoolInt, BoolInt, BoolInt, UTCTime) -> IO (Maybe (User, Device))
-    userDevice (uId, dId, dName, status, lv, pv, ini, ts) =
-      either (const Nothing) (Just . (,toDevice (dId, acId, dName, status, lv, pv, ini, ts))) <$> runExceptT (getUser db uId)
+    userDevice :: (UserId, Int64, Text, DeviceStatus, BoolInt, BoolInt, BoolInt, UTCTime, Maybe UTCTime) -> IO (Maybe (User, Device))
+    userDevice (uId, dId, dName, status, lv, pv, ini, ts, seen) =
+      either (const Nothing) (Just . (,toDevice (dId, acId, dName, status, lv, pv, ini, ts, seen))) <$> runExceptT (getUser db uId)
 #endif
 
 -- | Creates the contact that another device of the user sent, unless there is one for this connection.

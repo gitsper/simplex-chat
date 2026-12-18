@@ -91,7 +91,9 @@ data Device = Device
     peerVerified :: Bool,
     -- | this device made the invitation: it has the profile and sends its copy to the other device
     initiator :: Bool,
-    createdAt :: UTCTime
+    createdAt :: UTCTime,
+    -- | when this device got the last message from the device (to the minute)
+    lastSeen :: Maybe UTCTime
   }
   deriving (Eq, Show)
 

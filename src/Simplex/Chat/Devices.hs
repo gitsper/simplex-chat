@@ -1959,6 +1959,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
       code <- deviceCode acId
       toView $ CEvtDeviceConnected user device' code
   MSG MsgMeta {recipient = (msgId, _)} _msgFlags msgBody -> do
+    withStore' (`setDeviceSeen` dId) `catchAllErrors` \_ -> pure ()
     -- the message is acknowledged also when it fails: the agent does not send to contacts while a device message waits
     (`catchAllErrors` eToView) $ case decodeDeviceMsg msgBody of
       -- the other device took the conversations before this message: this device keeps the records of the profile
