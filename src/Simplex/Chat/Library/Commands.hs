@@ -1652,7 +1652,8 @@ processChatCommand_ cxt nm = \case
     if featureAllowed SCFCalls forUser ct
       then do
         calls <- asks currentCalls
-        withContactLock "sendCallInvitation" contactId $ do
+        -- a call starts on the device that the user calls from: it takes the conversation first
+        heldContact cxt user contactId . withContactLock "sendCallInvitation" contactId $ do
           g <- asks random
           callId <- atomically $ CallId <$> C.randomBytes 16 g
           callUUID <- UUID.toText <$> liftIO V4.nextRandom
@@ -4512,7 +4513,10 @@ processChatCommand_ cxt nm = \case
         user <- getUserByContactId db ctId
         (user,) <$> getContact db cxt user ctId
       calls <- asks currentCalls
-      withContactLock "currentCall" ctId $
+      -- the signalling of the call is sent by the device that has the call: it takes the conversation when another
+      -- device of the user got it in the meantime (only when this device has a call with the contact)
+      hasCall <- isJust <$> atomically (TM.lookup ctId calls)
+      (if hasCall then heldContact cxt user ctId else id) . withContactLock "currentCall" ctId $
         atomically (TM.lookup ctId calls) >>= \case
           Nothing -> throwChatError CENoCurrentCall
           Just call@Call {contactId}

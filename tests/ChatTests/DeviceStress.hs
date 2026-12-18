@@ -9,6 +9,7 @@ module ChatTests.DeviceStress where
 
 import ChatClient
 import ChatTests.DBUtils
+import ChatTests.Direct (serialize, testCallType, testWebRTCCallOffer, testWebRTCSession)
 import ChatTests.Utils
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently, mapConcurrently_)
@@ -38,6 +39,8 @@ chatDeviceStressTests = do
   describe "removal" $ do
     longIt 600 "should remove a device on all devices and go on: 3 devices" $ testDeviceRemoval 3
     longIt 900 "should remove a device on all devices and go on: 5 devices" $ testDeviceRemoval 5
+  describe "calls" $ do
+    longIt 600 "should make a call from a device that does not have the conversation: 3 devices" $ testDeviceCalls 3
   describe "traffic" $ do
     longIt 600 "should keep all messages, once and in order: 3 devices, about 170 messages" $ testDeviceTraffic 3 15 5
     longIt 3600 "should keep all messages, once and in order: 5 devices, short rounds, about 500 messages" $ testDeviceTraffic 5 60 3
@@ -232,6 +235,42 @@ testDeviceRemoval n = withDevices n $ \ds cath -> do
   forM_ (zip [1 :: Int ..] (ds <> [cath])) $ \(i, cc) -> do
     errs <- filter (\l -> "error" `isInfixOf` l) <$> allLines cc
     unless (null errs) $ expectationFailure $ "client " <> show i <> " showed errors: " <> show (take 10 errs) <> " (" <> show (length errs) <> ")"
+
+-- | A call that the user starts on a device that does not have the conversation, whichever device is the main
+-- device: the device takes the conversation, the contact gets the invitation, its offer comes to the calling device,
+-- the call is negotiated and ended from that device. Then the same from another device.
+-- (A call of the contact rings only on the device that has the conversation: not made yet for the other devices.)
+testDeviceCalls :: HasCallStack => Int -> TestParams -> IO ()
+testDeviceCalls n = withDevices n $ \ds cath -> do
+  forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only (n - 1)]
+  let ctId cc name = do
+        [Only i] <- withCCTransaction cc (\db -> DB.query db "SELECT contact_id FROM contacts WHERE local_display_name = ?" (Only (name :: String))) :: IO [Only Int]
+        pure (show i)
+      callItems cc t = withCCTransaction cc (\db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text = ?" (Only (t :: String))) :: IO [Only Int]
+      callFrom k d = do
+        c <- ctId d "cath"
+        ca <- ctId cath "alice"
+        d `send` ("/_call invite @" <> c <> " " <> serialize testCallType)
+        callItems cath "incoming call: calling..." `shouldEventuallyReturn` [Only 1]
+        held d `shouldEventuallyReturn` [Only 1]
+        cath `send` ("/_call offer @" <> ca <> " " <> serialize testWebRTCCallOffer)
+        callItems d "outgoing call: accepted" `shouldEventuallyReturn` [Only 1]
+        d `send` ("/_call answer @" <> c <> " " <> serialize testWebRTCSession)
+        callItems cath "incoming call: connecting..." `shouldEventuallyReturn` [Only 1]
+        d `send` ("/_call end @" <> c)
+        callItems cath "incoming call: connecting..." `shouldEventuallyReturn` [Only 0]
+        callItems d "outgoing call: accepted" `shouldEventuallyReturn` [Only 0]
+        -- a message after the call, from the first device
+        head ds `send` ("@cath after call " <> show (k :: Int))
+        rcvd cath ("after call " <> show k) `shouldEventuallyReturn` [Only 1]
+        threadDelay 1000000
+  -- the first device is the main device and has the conversation: the second device calls
+  callFrom 1 (ds !! 1)
+  -- the last device is made the main device; the second device calls again, then the first
+  last ds `send` "/device main 0"
+  threadDelay 2000000
+  callFrom 2 (ds !! 1)
+  callFrom 3 (head ds)
 
 -- | The devices send to the contact in turns and at the same time, the contact sends all the time, so the
 -- conversation moves between the devices while messages are sent and received. `rounds` rounds; in a round one
