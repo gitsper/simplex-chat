@@ -307,7 +307,7 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
   CRDeviceChats u _ _ elsewhere waiting -> ttyUser u [plain $ "on other devices: " <> T.unpack (T.unwords elsewhere), plain $ "messages wait: " <> T.unpack (T.unwords waiting)]
   CRDeviceMain u mainId -> ttyUser u [viewMainDevice mainId]
   CRDeviceChatsGiven u n -> ttyUser u [plain $ show n <> " connection(s) given to the main device"]
-  CRDeviceRemoved u d -> ttyUser u [viewDeviceName d <> ": removed, this device has all conversations of the profile"]
+  CRDeviceRemoved u d@Device {deviceStatus} -> ttyUser u [viewDeviceName d <> if deviceStatus == DSRemoving then ": it is removed when it is online, the conversations that it has stay with it until then" else ": removed, its conversations are on this device"]
   CRDeviceLink u d stats -> ttyUser u $ (viewDeviceName d <> ": connection between the devices") : viewConnectionStats stats
   CRRemoteHostList hs -> viewRemoteHosts hs
   CRRemoteHostStarted {remoteHost_, invitation, localAddrs = RCCtrlAddress {address} :| addrs, ctrlPort} ->

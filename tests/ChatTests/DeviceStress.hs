@@ -56,6 +56,9 @@ chatDeviceStressTests = do
   describe "calls" $ do
     longIt 600 "should make a call from a device that does not have the conversation: 3 devices" $ testDeviceCalls 3
     longIt 600 "should ring on all devices and answer on any of them: 3 devices" $ testDeviceIncomingCalls 3
+  describe "devices added and removed" $ do
+    it "should tell a device that was offline of a device that was added" testDeviceAddedWhileOffline
+    it "should remove a device while another device, with the conversation, is offline" testDeviceRemovedWhileOtherOffline
   describe "groups, files, restarts" $ do
     longIt 1800 "should keep all messages of a group, once and in order: 3 devices, 2 members, about 540 messages" $ testDeviceGroupTraffic 3 18 10
     longIt 3600 "should keep all messages of a group, once and in order: 5 devices, 2 members, about 1350 messages" $ testDeviceGroupTraffic 5 45 10
@@ -94,16 +97,20 @@ pairDevices :: HasCallStack => [TestCC] -> IO ()
 pairDevices ds = do
   let d1 = head ds
   d1 `send` "/device mode on"
-  forM_ (zip [1 :: Int ..] (tail ds)) $ \(i, d) -> do
-    d1 `send` "/device add"
-    link <- linkOf d1
-    d `send` ("/device connect " <> link)
-    (code1, code2) <- concurrently (codeOf d1) (codeOf d)
-    code1 `shouldBe` code2
-    d1 `send` ("/device verify " <> show i <> " " <> code1)
-    d `send` ("/device verify 1 " <> code2)
-    lineWith d "contact(s) received from the device"
-    d `send` "/user alice"
+  forM_ (zip [1 :: Int ..] (tail ds)) $ \(i, d) -> pairDevice d1 i d
+
+-- the first device adds a device to its profile: its i-th other device
+pairDevice :: HasCallStack => TestCC -> Int -> TestCC -> IO ()
+pairDevice d1 i d = do
+  d1 `send` "/device add"
+  link <- linkOf d1
+  d `send` ("/device connect " <> link)
+  (code1, code2) <- concurrently (codeOf d1) (codeOf d)
+  code1 `shouldBe` code2
+  d1 `send` ("/device verify " <> show i <> " " <> code1)
+  d `send` ("/device verify 1 " <> code2)
+  lineWith d "contact(s) received from the device"
+  d `send` "/user alice"
 
 -- | The devices of a test that stops and starts them: the client of a device (by its number, from 1) is the one
 -- that runs now.
@@ -112,7 +119,11 @@ data Devs = Devs {dev :: Int -> IO TestCC, stopDev :: Int -> IO (), startDev :: 
 -- | As withDevices, with other clients than cath (`others`, after the devices), what the first device does with
 -- them before it gets other devices (`setup`: contacts, groups), and devices that can be stopped and started.
 withDevicesX :: HasCallStack => Int -> (ChatOpts -> ChatOpts) -> [Profile] -> (HasCallStack => TestCC -> [TestCC] -> IO ()) -> (HasCallStack => Devs -> [TestCC] -> IO ()) -> TestParams -> IO ()
-withDevicesX n setOpts others setup test ps =
+withDevicesX n = withDevicesK n n
+
+-- | As withDevicesX, with only the first k of the n devices in the profile at the start: the test adds the others.
+withDevicesK :: HasCallStack => Int -> Int -> (ChatOpts -> ChatOpts) -> [Profile] -> (HasCallStack => TestCC -> [TestCC] -> IO ()) -> (HasCallStack => Devs -> [TestCC] -> IO ()) -> TestParams -> IO ()
+withDevicesK k n setOpts others setup test ps =
   bracket
     (mapM (\(p, i) -> createTestChat ps testCfg opts (show i) False p) (zip (deviceProfiles n <> others) [1 :: Int ..]) >>= newIORef . map Just)
     (\ref -> readIORef ref >>= mapConcurrently_ (mapM_ (stopTestChat ps)))
@@ -126,7 +137,7 @@ withDevicesX n setOpts others setup test ps =
           startDev i = startTestChat ps testCfg opts (show i) >>= setAt i . Just
           devs = take n . catMaybes <$> readIORef ref
       setup (head ds) os
-      pairDevices ds
+      pairDevices (take k ds)
       test Devs {dev, stopDev, startDev, devs} os
       threadDelay 1000000
       readIORef ref >>= mapConcurrently_ drain . catMaybes
@@ -140,6 +151,56 @@ noErrors :: HasCallStack => [TestCC] -> IO ()
 noErrors ccs = forM_ (zip [1 :: Int ..] ccs) $ \(i, cc) -> do
   errs <- filter (\l -> "error" `isInfixOf` l) <$> allLines cc
   unless (null errs) $ expectationFailure $ "client " <> show i <> " showed errors: " <> show (take 10 errs) <> " (" <> show (length errs) <> ")"
+
+-- | A device is added to the profile while another device of the profile is offline: the device that was offline
+-- learns of the new device when it comes back, and connects to it; all three have the conversation after that.
+testDeviceAddedWhileOffline :: HasCallStack => TestParams -> IO ()
+testDeviceAddedWhileOffline = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d3 <- dev 3
+  dev 2 >>= \d2 -> labelled 1 (activeDevices d2) [Only 1]
+  stopDev 2
+  pairDevice d1 2 d3
+  labelled 2 (activeDevices d1) [Only 2]
+  threadDelay 3000000
+  startDev 2
+  d2 <- dev 2
+  (forM_ [d1, d2, d3] $ \d -> labelledFor 90 3 (activeDevices d) [Only 2]) `onException` do
+    forM_ (zip [1 :: Int ..] [d1, d2, d3]) $ \(j, d) -> do
+      rows <- withCCTransaction d (`DB.query_` "SELECT device_id, device_status FROM devices") :: IO [(Int, String)]
+      ls <- allLines d
+      putStrLn $ "DIAG device " <> show j <> ": devices " <> show rows <> ", lines " <> show (drop (length ls - 12) ls)
+  cath `send` "@alice to all three"
+  forM_ [d1, d2, d3] $ \d -> labelledFor 60 4 (rcvd d "to all three") [Only 1]
+  forM_ (zip [1 :: Int ..] [d1, d2, d3]) $ \(i, d) -> do
+    let t = "from device " <> show i
+    d `send` ("@cath " <> t)
+    labelledFor 60 5 (rcvd cath t) [Only 1]
+    forM_ [d1, d2, d3] $ \d' -> labelledFor 60 6 (sent d' t) [Only 1]
+
+-- | A device is removed while a third device, which has the conversation, is offline: the device that is removed
+-- is online and has no conversation, so it is removed; the conversation stays with the device that is offline.
+testDeviceRemovedWhileOtherOffline :: HasCallStack => TestParams -> IO ()
+testDeviceRemovedWhileOtherOffline = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  d3 `send` "@cath on the third"
+  labelled 2 (rcvd cath "on the third") [Only 1]
+  forM_ [d1, d2] $ \d -> labelled 3 (sent d "on the third") [Only 1]
+  stopDev 3
+  d1 `send` "/device remove 1"
+  (labelledFor 90 4 (activeDevices d1) [Only 1] >> labelledFor 30 5 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 0]) `onException` do
+    forM_ (zip [1 :: Int ..] [d1, d2]) $ \(j, d) -> allLines d >>= \ls -> putStrLn ("DIAG device " <> show j <> " lines: " <> show (drop (length ls - 12) ls))
+  startDev 3
+  d3' <- dev 3
+  labelledFor 90 6 (activeDevices d3') [Only 1]
+  d1 `send` "@cath after the removal"
+  labelledFor 60 7 (rcvd cath "after the removal") [Only 1]
+  labelledFor 60 8 (sent d3' "after the removal") [Only 1]
 
 -- the state of the lease in the agents of the devices, for a test that failed
 leaseDiag :: [TestCC] -> IO ()
@@ -843,7 +904,10 @@ textsLike cc pat isSent =
 
 -- as shouldEventuallyReturn, saying which check of the test it is
 labelled :: (HasCallStack, Eq a, Show a) => Int -> IO a -> a -> IO ()
-labelled k action expected = go (200 :: Int)
+labelled = labelledFor 20
+
+labelledFor :: (HasCallStack, Eq a, Show a) => Int -> Int -> IO a -> a -> IO ()
+labelledFor secs k action expected = go (secs * 10)
   where
     go left = do
       r <- action

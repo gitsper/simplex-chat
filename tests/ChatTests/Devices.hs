@@ -349,7 +349,7 @@ testPairDevices =
     quiet d2
     -- the second device removes the first device from the profile: it takes the conversation and the groups first
     d2 ##> "/device remove 1"
-    until' d2 "removed, this device has all conversations of the profile"
+    until' d2 "removed, its conversations are on this device"
     until' d1 "the other device removed this device from the profile"
     quiet d1
     quiet d2
@@ -447,7 +447,7 @@ testTwoProfiles =
     withCCTransaction d3 (\db -> DB.query_ db "SELECT COUNT(*) FROM chat_items WHERE item_text LIKE '%alice%'") `shouldReturn` [Only (0 :: Int)]
     -- the second device removes the third device from the profile of dan: the pairing of the profile of alice stays
     cmd d2 "/device remove 2"
-    until' d2 "removed, this device has all conversations of the profile"
+    until' d2 "removed, its conversations are on this device"
     until' d3 "the other device removed this device from the profile"
     quiet d2 >> quiet d3
     none d1

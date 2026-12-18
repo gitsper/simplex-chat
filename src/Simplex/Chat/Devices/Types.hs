@@ -49,6 +49,9 @@ data DeviceStatus
     DSConnected
   | -- | the user compared the codes on both devices: the device takes part in the leases
     DSActive
+  | -- | the user removed the device on this device: it gives the conversations that it has and leaves
+    -- (when it is online); it is asked for nothing more
+    DSRemoving
   deriving (Eq, Show)
 
 instance TextEncoding DeviceStatus where
@@ -57,12 +60,14 @@ instance TextEncoding DeviceStatus where
     "joined" -> Just DSJoined
     "connected" -> Just DSConnected
     "active" -> Just DSActive
+    "removing" -> Just DSRemoving
     _ -> Nothing
   textEncode = \case
     DSInvited -> "invited"
     DSJoined -> "joined"
     DSConnected -> "connected"
     DSActive -> "active"
+    DSRemoving -> "removing"
 
 instance FromField DeviceStatus where fromField = fromTextField_ textDecode
 

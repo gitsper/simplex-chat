@@ -1509,41 +1509,36 @@ receiveDeviceItem user DeviceItem {itemConnId, itemSent, itemMsgId, itemContent,
         applyPendingChanges user itemMsgId
     _ -> pure ()
 
--- | Removes another device from the profile. This device takes the conversations that the other devices have
--- first, so the device that is removed has to be online: its conversations cannot be taken without it.
--- (Taking them from a device that is lost needs the forced takeover, which is not made yet.)
+-- | Removes another device from the profile. The device that is removed gives the conversations that it has to
+-- this device and leaves (see DCMRemoved): the other devices are not asked for anything, they can be offline.
+-- A device that is offline is removed when it comes back: until then it is shown as being removed, and the
+-- conversations that it has stay with it (the user can forget it: this device takes them without it).
 removeDevice :: Int64 -> CM ChatResponse
 removeDevice dId = do
   checkDevicesSupported
   (user, device@Device {agentConnId = AgentConnId acId, deviceStatus = status}) <- withStore $ \db -> getDeviceUser db dId
-  when (status == DSActive) $ do
-    wait <- liftIO $ (* 3) <$> readTVarIO deviceTakeWait
-    unlessM (waitHeld user wait) $
-      throwCmdError "another device of yours has conversations of this profile and did not give them: it has to be online. The device was not removed, try again later"
-    sendDeviceChatMsg acId DCMRemoved `catchAllErrors` eToView
-  -- the connection is deleted when the message is delivered
-  deleteAgentConnectionAsync' acId True
   removedUid <- withStore' (`getDeviceUid` dId)
   wasMain <- (== Just dId) <$> withStore' (`getMainDevice` user)
-  withStore' $ \db -> deleteDevice db device
-  tellDeviceRemoved user removedUid
-  -- the main device was removed: this device is the main device until the user chooses another
-  when wasMain $ void $ setProfileMainDevice_ user 0
-  pure $ CRDeviceRemoved user device
+  if status == DSActive || status == DSRemoving
+    then do
+      sendDeviceChatMsg acId DCMRemoved `catchAllErrors` eToView
+      device' <- withStore' $ \db -> updateDeviceStatus db device DSRemoving
+      tellDeviceRemoved user removedUid
+      when wasMain $ void $ setProfileMainDevice_ user 0
+      -- the device answers that it left when it gave its conversations: its record is deleted then
+      wait <- liftIO $ (* 2) <$> readTVarIO deviceTakeWait
+      gone <- waitGone wait
+      pure $ CRDeviceRemoved user (if gone then device else device')
+    else do
+      -- a device that the user did not confirm has nothing
+      deleteAgentConnectionAsync' acId True
+      withStore' $ \db -> deleteDevice db device
+      pure $ CRDeviceRemoved user device
   where
-    notHeld user = withStore' (`getUserConnsNotHeld` user)
-    request user = mapM_ $ \(AgentConnId acId) -> withAgent (\a -> requestConnection a (aUserId user) acId) `catchAllErrors` eToView
-    waitHeld :: User -> Int -> CM Bool
-    waitHeld user wait = notHeld user >>= \case
-      [] -> pure True
-      conns -> request user conns >> go user wait
-    go user n
-      | n <= 0 = pure False
-      | otherwise = do
-          liftIO $ threadDelay 100000
-          notHeld user >>= \case
-            [] -> pure True
-            conns -> when (n `mod` 30 == 0) (request user conns) >> go user (n - 1)
+    waitGone :: Int -> CM Bool
+    waitGone n = do
+      gone <- withStore' $ \db -> isLeft <$> runExceptT (getDeviceUser db dId)
+      if gone || n <= 0 then pure gone else liftIO (threadDelay 100000) >> waitGone (n - 1)
 
 -- | The user removes a device that is lost or does not have the profile any more: it is not asked for the
 -- conversations that it has. Those conversations cannot be used on this device after that (taking a conversation
@@ -1910,7 +1905,13 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
       -- the other device took the conversations before this message: this device keeps the records of the profile
       Right DCMRemoved -> whenActive $ do
         withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
-        deleteAgentConnectionAsync acId
+        -- the conversations that this device has go to the device that removes it, before this device leaves:
+        -- a conversation that stays here cannot be used on any device of the profile
+        -- (a connection with a message that is not delivered is tried for 14 seconds; what is not given then can
+        -- be taken only without this device)
+        void $ giveAll (20 :: Int)
+        sendDeviceChatMsg acId (DCMIntro DeviceIntro {introStep = "left", introId = 0, introLink = Nothing}) `catchAllErrors` \_ -> pure ()
+        deleteAgentConnectionAsync' acId True
         withStore' $ \db -> deleteDevice db device
         -- this device is not a device of the profile any more: its connections to the other devices end too
         others <- withStore' (`getDevices` user)
@@ -1920,7 +1921,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
           withStore' $ \db -> deleteDevice db d
         toView $ CEvtDeviceRemoved user device
       -- the sending device was removed from the profile on another device
-      Right (DCMIntro DeviceIntro {introStep = "left"}) -> whenActive $ do
+      Right (DCMIntro DeviceIntro {introStep = "left"}) -> whenActiveOrRemoving $ do
         withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
         deleteAgentConnectionAsync acId
         withStore' $ \db -> deleteDevice db device
@@ -1989,6 +1990,22 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
     whenActive a = do
       Device {deviceStatus = status} <- withStore $ \db -> getDevice db user dId
       when (status == DSActive) a
+    whenActiveOrRemoving :: CM () -> CM ()
+    whenActiveOrRemoving a = do
+      Device {deviceStatus = status} <- withStore $ \db -> getDevice db user dId
+      when (status == DSActive || status == DSRemoving) a
+    -- gives the connections that this device has to the sending device; what it could not give
+    giveAll :: Int -> CM [AgentConnId]
+    giveAll tries = do
+      connIds <- withStore' (`getUserConnsHeld` user)
+      if null connIds
+        then pure []
+        else do
+          given <- withAgent (\a -> releaseConnections a acId [cId | AgentConnId cId <- connIds]) `catchAllErrors` \_ -> pure []
+          withStore' $ \db -> forM_ given $ \cId -> setConnHeld db (AgentConnId cId) False
+          if length given < length connIds
+            then if tries > 1 then liftIO (threadDelay 700000) >> giveAll (tries - 1) else withStore' (`getUserConnsHeld` user)
+            else pure []
     saveDeviceInfo connInfo = case J.eitherDecodeStrict' connInfo of
       Right DeviceInfo {name, uid} -> withStore' $ \db -> do
         void $ setDeviceName db device name
