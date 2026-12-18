@@ -18,6 +18,8 @@ module Simplex.Chat.Devices.Store
     migrateDeviceSchema,
 #endif
     createDevice,
+    setDeviceIntroduced,
+    getDeviceIntroduced,
     createDeviceContact,
     getActiveUserDevices,
     getDeviceMode,
@@ -139,6 +141,8 @@ deviceMigrations_ =
     -- on any device: of two actions of one kind the later one stays, on all devices. For "clear" it is the time
     -- up to which the messages of the conversation are removed.
     Migration {name = "d20261219_device_action_times", up = "CREATE TABLE device_action_times(user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE, chat_key TEXT NOT NULL, kind TEXT NOT NULL, action_ts TEXT NOT NULL, PRIMARY KEY (user_id, chat_key, kind));", down = Just "DROP TABLE device_action_times;"},
+    -- The device was made known by another device of the profile (see DeviceIntro): no code, no copy of the profile.
+    Migration {name = "d20261220_device_introduced", up = "ALTER TABLE devices ADD COLUMN introduced INTEGER NOT NULL DEFAULT 0;", down = Just "ALTER TABLE devices DROP COLUMN introduced;"},
     Migration {name = "d20261217_device_pending_composed", up = "ALTER TABLE device_pending_sends ADD COLUMN composed_msg TEXT;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN composed_msg;"}
   ]
 
@@ -607,6 +611,16 @@ setDeviceLocalVerified db d@Device {deviceId} verified = do
   ts <- getCurrentTime
   DB.execute db "UPDATE devices SET local_verified = ?, updated_at = ? WHERE device_id = ?" (BI verified, ts, deviceId)
   pure (d :: Device) {localVerified = verified}
+
+-- | The device that another device of the profile made known: it is confirmed by that.
+setDeviceIntroduced :: DB.Connection -> Device -> IO ()
+setDeviceIntroduced db Device {deviceId} = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE devices SET introduced = 1, local_verified = 1, peer_verified = 1, updated_at = ? WHERE device_id = ?" (ts, deviceId)
+
+getDeviceIntroduced :: DB.Connection -> Int64 -> IO Bool
+getDeviceIntroduced db dId =
+  maybe False (\(BI b) -> b) <$> maybeFirstRow fromOnly (DB.query db "SELECT introduced FROM devices WHERE device_id = ?" (Only dId))
 
 setDevicePeerVerified :: DB.Connection -> Device -> Bool -> IO Device
 setDevicePeerVerified db d@Device {deviceId} verified = do

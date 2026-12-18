@@ -132,6 +132,8 @@ data DeviceChatMsg
   | -- | the main device of the profile changed: "you" (the device that gets the message), "me" (the device that
     -- sends it) or "other" (a third device)
     DCMMain Text
+  | -- | a device of the profile makes two other devices of the profile known to each other (see DeviceIntro)
+    DCMIntro DeviceIntro
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -273,6 +275,19 @@ data DeviceFile = DeviceFile
   }
   deriving (Eq, Show)
 
+-- | The device that the user added a new device on (the introducer) connects the new device to each other device
+-- of the profile, so that every two devices of the profile have a connection:
+-- "ask" (introducer to an old device): make an invitation for the new device, introId is its id on the introducer;
+-- "link" (the old device to the introducer): the invitation; "join" (introducer to the new device): use it.
+-- The devices do not show a code for this connection: each of them is confirmed with the introducer, and the
+-- invitation goes via the two confirmed connections.
+data DeviceIntro = DeviceIntro
+  { introStep :: Text,
+    introId :: Int64,
+    introLink :: Maybe Text
+  }
+  deriving (Eq, Show)
+
 -- | The user read the received messages of the conversation up to the time, on the sending device.
 -- The conversation is with a contact (the connection) or a group (the id of the group that the devices share).
 data DeviceRead = DeviceRead
@@ -375,6 +390,8 @@ $(JQ.deriveJSON defaultJSON ''DeviceFile)
 
 $(JQ.deriveJSON defaultJSON ''DeviceRead)
 
+$(JQ.deriveJSON defaultJSON ''DeviceIntro)
+
 $(JQ.deriveJSON defaultJSON ''DeviceTag)
 
 $(JQ.deriveJSON defaultJSON ''DeviceAction)
@@ -414,6 +431,7 @@ instance FromJSON DeviceChatMsg where
       "action" -> DCMAction <$> o .: "params"
       "groupEvent" -> DCMGroupEvent <$> o .: "params"
       "main" -> DCMMain <$> o .: "params"
+      "intro" -> DCMIntro <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -436,10 +454,12 @@ deviceChatMsgTag = \case
   DCMAction _ -> "action"
   DCMGroupEvent _ -> "groupEvent"
   DCMMain _ -> "main"
+  DCMIntro _ -> "intro"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
 deviceChatMsgParams = \case
+  DCMIntro i -> Just $ toJSON i
   DCMProfile p -> Just $ toJSON p
   DCMContact c -> Just $ toJSON c
   DCMCopyEnd n -> Just $ toJSON n

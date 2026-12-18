@@ -767,6 +767,7 @@ test-suite simplex-chat-test
       ChatTests.ChatList
       ChatTests.ChatRelays
       ChatTests.Devices
+      ChatTests.DeviceStress
       ChatTests.Direct
       ChatTests.DBUtils
       ChatTests.Files

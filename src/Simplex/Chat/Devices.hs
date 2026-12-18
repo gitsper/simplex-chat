@@ -124,13 +124,14 @@ import Simplex.Chat.Types
 import Simplex.FileTransfer.Description (FileDigest)
 import Simplex.Messaging.Agent
 import Simplex.Messaging.Agent.Protocol
-import Simplex.Messaging.Client (NetworkRequestMode)
+import Simplex.Messaging.Client (NetworkRequestMode (..))
 import Simplex.Messaging.Crypto.Ratchet (pattern IKPQOn, pattern PQSupportOn)
 #if defined(dbPostgres)
 import Simplex.Messaging.Agent.Client (AgentClient)
 import Simplex.Messaging.Crypto.Ratchet (PQEncryption, pattern PQEncOn)
 #endif
 import Simplex.Messaging.Protocol (MsgFlags (..))
+import Simplex.Messaging.Encoding.String (strDecode, strEncode)
 import Simplex.Messaging.Util (tryAllErrors, allFinally, safeDecodeUtf8, catchAllErrors, ifM, unlessM, whenM)
 
 #if defined(dbPostgres)
@@ -1487,21 +1488,59 @@ activateDevice :: User -> Int64 -> CM Device
 activateDevice user dId = do
   -- read and changed in one transaction: only one of the two threads makes the device active (both did, at times:
   -- the profile was copied twice)
-  (device, activated) <- withStore $ \db -> do
+  (device, activated, introduced) <- withStore $ \db -> do
     device@Device {deviceStatus = status, localVerified, peerVerified, initiator} <- getDevice db user dId
+    introduced <- liftIO $ getDeviceIntroduced db dId
     if status == DSConnected && localVerified && peerVerified
       then liftIO $ do
         device' <- updateDeviceStatus db device DSActive
         -- the device that has the profile is its main device until the user chooses another
-        unless initiator $ setMainDevice db user (Just dId)
-        pure (device', True)
-      else pure (device, False)
+        unless (initiator || introduced) $ setMainDevice db user (Just dId)
+        pure (device', True, introduced)
+      else pure (device, False, introduced)
   when activated $ do
     let Device {agentConnId = AgentConnId acId, initiator} = device
     withAgent (`setDeviceConnection` acId)
     toView $ CEvtDeviceActive user device
-    when initiator $ sendProfileCopy user device `catchAllErrors` eToView
+    -- both devices of a connection that another device made have the profile already
+    when (initiator && not introduced) $ do
+      sendProfileCopy user device `catchAllErrors` eToView
+      introduceDevice user device `catchAllErrors` eToView
   pure device
+
+-- | The new device gets a connection to each other device of the profile: this device asks each of them for an
+-- invitation and passes it to the new device. Until then the new device and the other device do not know each other.
+introduceDevice :: User -> Device -> CM ()
+introduceDevice user Device {deviceId = newId} = do
+  others <- filter (\Device {deviceId} -> deviceId /= newId) <$> withStore' (`getActiveUserDevices` user)
+  forM_ others $ \Device {agentConnId = AgentConnId acId} ->
+    sendDeviceChatMsg acId (DCMIntro DeviceIntro {introStep = "ask", introId = newId, introLink = Nothing}) `catchAllErrors` eToView
+
+-- | See DeviceIntro. The device that the message came from is confirmed by the user.
+receiveDeviceIntro :: User -> Device -> DeviceIntro -> CM ()
+receiveDeviceIntro user Device {agentConnId = AgentConnId fromConnId} DeviceIntro {introStep, introId, introLink} = case (introStep, introLink) of
+  ("ask", _) -> do
+    subMode <- chatReadVar subscriptionMode
+    (acId, CCLink cReq _) <- withAgent $ \a -> createConnection a NRMBackground (aUserId user) True False SCMInvitation Nothing Nothing IKPQOn True subMode
+    withAgent (`prepareDeviceConnection` acId)
+    withStore' $ \db -> createDevice db user (AgentConnId acId) DSInvited >>= setDeviceIntroduced db
+    sendDeviceChatMsg fromConnId $ DCMIntro DeviceIntro {introStep = "link", introId, introLink = Just $ safeDecodeUtf8 $ strEncode cReq}
+  ("link", Just _) ->
+    -- the new device can be removed by now
+    withStore' (\db -> runExceptT $ getDevice db user introId) >>= \case
+      Right Device {agentConnId = AgentConnId acId, deviceStatus = DSActive} ->
+        sendDeviceChatMsg acId $ DCMIntro DeviceIntro {introStep = "join", introId, introLink}
+      _ -> pure ()
+  ("join", Just link) -> case strDecode (encodeUtf8 link) of
+    Left e -> throwCmdError $ "bad invitation of another device: " <> e
+    Right (cReq :: ConnReqInvitation) -> do
+      subMode <- chatReadVar subscriptionMode
+      (acId, _) <- withAgent $ \a -> prepareConnectionToJoin a (aUserId user) True cReq PQSupportOn
+      withAgent (`prepareDeviceConnection` acId)
+      withStore' $ \db -> createDevice db user (AgentConnId acId) DSJoined >>= setDeviceIntroduced db
+      info <- ownDeviceInfo
+      void $ withAgent $ \a -> joinConnection a NRMBackground (aUserId user) acId True cReq info PQSupportOn subMode
+  _ -> pure ()
 
 -- The copy of the profile for the device that the user confirmed: the profile and the contacts with a ready
 -- connection. Not copied yet: addresses, settings.
@@ -1565,8 +1604,10 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
   INFO _pqSupport connInfo -> saveDeviceInfo connInfo
   CON _pqEnc -> do
     device' <- withStore' $ \db -> updateDeviceStatus db device DSConnected
-    code <- deviceCode acId
-    toView $ CEvtDeviceConnected user device' code
+    -- a device that another device of the profile made known is confirmed: no code is shown for it
+    ifM (withStore' (`getDeviceIntroduced` dId)) (void $ activateDevice user dId) $ do
+      code <- deviceCode acId
+      toView $ CEvtDeviceConnected user device' code
   MSG MsgMeta {recipient = (msgId, _)} _msgFlags msgBody -> do
     -- the message is acknowledged also when it fails: the agent does not send to contacts while a device message waits
     (`catchAllErrors` eToView) $ case decodeDeviceMsg msgBody of
@@ -1612,6 +1653,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
         tags <- withStore' $ \db -> importDeviceTags db user ts >> getUserChatTags db user
         toView $ CEvtDeviceTags user tags
       Right (DCMChange ch) -> whenActive $ receiveDeviceChange user ch
+      Right (DCMIntro i) -> whenActive $ receiveDeviceIntro user device i
       Right (DCMCopyEnd n) -> whenCopyAllowed $ do
         -- the profile was changed
         user' <- withStore $ \db -> getUser db userId
