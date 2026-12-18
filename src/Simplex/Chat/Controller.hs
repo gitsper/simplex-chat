@@ -708,6 +708,9 @@ data ChatCommand
   | APIRemoveDevice {userId :: UserId, deviceId :: Int64}
   | RemoveDevice Int64
   | APIForgetDevice {userId :: UserId, deviceId :: Int64}
+  | APIDeviceLink {userId :: UserId, deviceId :: Int64}
+  | APISwitchDeviceLink {userId :: UserId, deviceId :: Int64}
+  | APIAbortSwitchDeviceLink {userId :: UserId, deviceId :: Int64}
   | ForgetDevice Int64
   | APISetDeviceTakeWait Int
   | APITakeContact {contactId :: ContactId}
@@ -807,6 +810,9 @@ allowRemoteCommand = \case
   APIRemoveDevice {} -> False
   RemoveDevice _ -> False
   APIForgetDevice {} -> False
+  APIDeviceLink {} -> False
+  APISwitchDeviceLink {} -> False
+  APIAbortSwitchDeviceLink {} -> False
   ForgetDevice _ -> False
   APITakeContact {} -> False
   APISetDeviceTakeWait _ -> False
@@ -957,6 +963,8 @@ data ChatResponse
   | CRDeviceMain {user :: User, mainDeviceId :: Maybe Int64}
   | CRDeviceChatsGiven {user :: User, given :: Int}
   | CRDeviceRemoved {user :: User, device :: Device}
+  | -- | the connection to another device of the user: its routers, and the change of the receiving address
+    CRDeviceLink {user :: User, device :: Device, connectionStats :: ConnectionStats}
   | CRDeviceMode {user :: User, enabled :: Bool}
   | CRConnectionIncognitoUpdated {user :: User, toConnection :: PendingContactConnection, customUserProfile :: Maybe Profile}
   | CRConnectionUserChanged {user :: User, fromConnection :: PendingContactConnection, toConnection :: PendingContactConnection, newUser :: User}
@@ -1103,6 +1111,7 @@ data ChatEvent
   | CEvtDeviceMain {user :: User, mainDeviceId :: Maybe Int64}
   | -- | another device of the user removed this device from the profile
     CEvtDeviceRemoved {user :: User, device :: Device}
+  | CEvtDeviceSwitch {user :: User, device :: Device, switchProgress :: SwitchProgress}
   | CEvtContactLease {user :: User, contact :: Contact, held :: Bool}
   | CEvtGroupLease {user :: User, groupInfo :: GroupInfo, held :: Bool}
   | -- | a contact that another device of the user gave: it is shown, and there is nothing to notify about

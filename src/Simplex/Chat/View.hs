@@ -308,6 +308,7 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
   CRDeviceMain u mainId -> ttyUser u [viewMainDevice mainId]
   CRDeviceChatsGiven u n -> ttyUser u [plain $ show n <> " connection(s) given to the main device"]
   CRDeviceRemoved u d -> ttyUser u [viewDeviceName d <> ": removed, this device has all conversations of the profile"]
+  CRDeviceLink u d stats -> ttyUser u $ (viewDeviceName d <> ": connection between the devices") : viewConnectionStats stats
   CRRemoteHostList hs -> viewRemoteHosts hs
   CRRemoteHostStarted {remoteHost_, invitation, localAddrs = RCCtrlAddress {address} :| addrs, ctrlPort} ->
     [plain $ maybe ("new remote host" <> started) (\RemoteHostInfo {remoteHostId = rhId} -> "remote host " <> show rhId <> started) remoteHost_]
@@ -533,6 +534,7 @@ chatEventToView hu ChatConfig {logLevel, showReactions, showReceipts, testView} 
     ttyUser u [viewDeviceName d <> ": connected, compare this code with the code on the other device:", plain code, "if they are the same, confirm on both devices: " <> highlight' ("/device verify " <> show dId <> " <code>")]
   CEvtDeviceActive u d -> ttyUser u [viewDeviceName d <> ": confirmed on both devices"]
   CEvtDeviceMain u mainId -> ttyUser u [viewMainDevice mainId]
+  CEvtDeviceSwitch u d (SwitchProgress qd phase _) -> ttyUser u [viewDeviceName d <> ": " <> (case qd of QDRcv -> "this device "; QDSnd -> "the other device ") <> viewSwitchPhase phase | phase == SPStarted || phase == SPCompleted]
   CEvtDeviceRemoved u d -> ttyUser u [viewDeviceName d <> ": the other device removed this device from the profile. The conversations are on the other device: this device cannot send or receive in this profile"]
   CEvtContactLease u ct held ->
     ttyUser u [ttyContact' ct <> (if held then ": this device has the conversation now" else ": another device of yours has the conversation now")]

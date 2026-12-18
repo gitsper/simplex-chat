@@ -45,6 +45,8 @@ module Simplex.Chat.Devices
     takeContactNow,
     heldContact,
     contactNotHeld,
+    deviceLink,
+    DeviceLinkAction (..),
     mirrorCallInvitation,
     callChanged,
     keepCallConnection,
@@ -205,6 +207,21 @@ connectDevice nm user cReq = do
 -- | The devices are of one profile: a command of another profile of this device cannot remove the device.
 -- (The confirmation of the code is not checked so: the device that used the invitation confirms it from the profile
 -- that was active, before it has the profile of the other device.)
+data DeviceLinkAction = DLInfo | DLSwitch | DLAbort
+
+-- | The connection between this device and another device of the user is a connection of the agent as any other,
+-- with its own routers in each direction: the routers that it uses now; the change of the address (the queue and,
+-- when the user has more than one router, the router) where this device receives from the other device; and the
+-- end of a change that did not complete. Both devices have to be online for the change to complete.
+deviceLink :: User -> Int64 -> DeviceLinkAction -> CM ChatResponse
+deviceLink user dId action = do
+  device@Device {agentConnId = AgentConnId acId} <- withStore $ \db -> getDevice db user dId
+  stats <- withAgent $ \a -> case action of
+    DLInfo -> getConnectionServers a acId
+    DLSwitch -> switchConnectionAsync a "" acId
+    DLAbort -> abortConnectionSwitch a acId
+  pure $ CRDeviceLink user device stats
+
 checkUserDevice :: User -> Int64 -> CM ()
 checkUserDevice User {userId} dId = do
   (User {userId = deviceUserId}, _) <- withStore $ \db -> getDeviceUser db dId
@@ -1933,6 +1950,8 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
     -- unless the message removed the device, with its connection
     whenM (isRight <$> withStore' (\db -> runExceptT $ getDevice db user dId)) $
       withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
+  -- the receiving address of the connection between the devices is changed, by this device or by the other one
+  SWITCH qd phase cStats -> toView $ CEvtDeviceSwitch user device (SwitchProgress qd phase cStats)
   ERR e -> eToView $ ChatErrorAgent e (AgentConnId acId) Nothing
   _ -> pure ()
   where

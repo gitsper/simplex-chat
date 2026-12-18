@@ -33,6 +33,7 @@ chatDeviceStressTests = do
   describe "several devices" $ do
     it "should connect three devices of a profile to each other" $ testDeviceMesh 3
     it "should connect five devices of a profile to each other" $ testDeviceMesh 5
+    longIt 600 "should change the receiving address of the connections between the devices: 3 devices" testDeviceLinkSwitch
   describe "actions" $ do
     longIt 600 "should do what the user does on any device on all devices: 3 devices" $ testDeviceSync 3
     longIt 900 "should do what the user does on any device on all devices: 6 devices" $ testDeviceSync 6
@@ -96,6 +97,47 @@ testDeviceMesh n = withDevices n $ \ds cath -> do
     forM_ ds $ \d' -> sent d' t `shouldEventuallyReturn` [Only 1]
     -- and one device has the conversation
     (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
+
+-- | The connection between two devices shows its routers, and its receiving address is changed while messages
+-- are sent and received and the conversation moves between the devices; then on the other devices too.
+testDeviceLinkSwitch :: HasCallStack => TestParams -> IO ()
+testDeviceLinkSwitch = withDevices 3 $ \ds cath -> do
+  forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only 2]
+  let d1 = head ds
+      d2 = ds !! 1
+      d3 = ds !! 2
+      traffic k = forM_ [1 :: Int .. 8] $ \i -> do
+        cath `send` ("@alice s" <> k <> "-" <> show i)
+        d2 `send` ("@cath t" <> k <> "-" <> show i)
+        d3 `send` ("@cath v" <> k <> "-" <> show i)
+      complete k = forM_ [1 :: Int .. 8] $ \i -> do
+        forM_ ds $ \d -> do
+          labelled 1 (rcvd d ("s" <> k <> "-" <> show i)) [Only 1]
+          labelled 2 (sent d ("t" <> k <> "-" <> show i)) [Only 1]
+          labelled 3 (sent d ("v" <> k <> "-" <> show i)) [Only 1]
+        labelled 4 (rcvd cath ("t" <> k <> "-" <> show i)) [Only 1]
+        labelled 5 (rcvd cath ("v" <> k <> "-" <> show i)) [Only 1]
+  threadDelay 1000000
+  mapM_ drain ds
+  d1 `send` "/_device link 1 1"
+  lineWith d1 "receiving messages via"
+  -- the first device changes where it receives from the second device
+  d1 `send` "/_device switch 1 1"
+  traffic "a"
+  lineWith d1 "this device changed address"
+  lineWith d2 "the other device changed address"
+  complete "a"
+  -- the second and the third device change where they receive from the first one, and from each other
+  d2 `send` "/_device switch 2 1"
+  d2 `send` "/_device switch 2 2"
+  d3 `send` "/_device switch 2 1"
+  d3 `send` "/_device switch 2 2"
+  traffic "b"
+  complete "b"
+  forM_ [d2, d3] $ \d -> lineWith d "this device changed address" >> lineWith d "this device changed address"
+  traffic "c"
+  complete "c"
+  (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
 
 -- | What the user does with the conversation on any device is on all devices: read, alias, notifications, time to keep,
 -- reactions, an edit and a deletion of a message that another device sent, the conversation cleared.

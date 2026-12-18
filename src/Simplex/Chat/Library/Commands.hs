@@ -3889,6 +3889,9 @@ processChatCommand_ cxt nm = \case
   RemoveDevice deviceId -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIRemoveDevice userId deviceId
   APIForgetDevice userId deviceId -> withUserId userId $ \user -> checkUserDevice user deviceId >> forgetDevice deviceId
   ForgetDevice deviceId -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIForgetDevice userId deviceId
+  APIDeviceLink userId deviceId -> withUserId userId $ \user -> checkUserDevice user deviceId >> deviceLink user deviceId DLInfo
+  APISwitchDeviceLink userId deviceId -> withUserId userId $ \user -> checkUserDevice user deviceId >> deviceLink user deviceId DLSwitch
+  APIAbortSwitchDeviceLink userId deviceId -> withUserId userId $ \user -> checkUserDevice user deviceId >> deviceLink user deviceId DLAbort
   APISetDeviceMode userId enable -> withUserId userId $ \user -> setProfileDeviceMode user enable
   SetDeviceMode enable -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetDeviceMode userId enable
   APISetDeviceTakeWait n -> setDeviceTakeWait n >> ok_
@@ -7401,6 +7404,9 @@ chatCommandP =
       "/_device remove " *> (APIRemoveDevice <$> A.decimal <* A.space <*> A.decimal),
       "/device remove " *> (RemoveDevice <$> A.decimal),
       "/_device forget " *> (APIForgetDevice <$> A.decimal <* A.space <*> A.decimal),
+      "/_device link " *> (APIDeviceLink <$> A.decimal <* A.space <*> A.decimal),
+      "/_device switch " *> (APISwitchDeviceLink <$> A.decimal <* A.space <*> A.decimal),
+      "/_device abort switch " *> (APIAbortSwitchDeviceLink <$> A.decimal <* A.space <*> A.decimal),
       "/device forget " *> (ForgetDevice <$> A.decimal),
       "/device add" $> AddDevice,
       "/device connect " *> (ConnectDevice <$> strP),

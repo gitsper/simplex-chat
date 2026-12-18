@@ -89,6 +89,28 @@ private suspend fun loadDevices(userId: Long): DevicesInfo? {
   )
 }
 
+// The connection between this device and another device of the profile: the routers of each direction,
+// and whether its receiving address is being changed.
+private data class DeviceLink(val receivingVia: List<String>, val sendingVia: List<String>, val changing: Boolean, val canStop: Boolean)
+
+// the host of a router address (smp://key@host1,host2:port): the first host, without the key and the port
+private fun routerHost(addr: String): String = addr.substringAfter('@').substringBefore(',').substringBefore(':')
+
+private fun deviceLinkOf(res: JsonObject?): DeviceLink? {
+  val stats = res?.get("connectionStats") as? JsonObject ?: return null
+  val rcv = (stats["rcvQueuesInfo"] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: emptyList()
+  val snd = (stats["sndQueuesInfo"] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: emptyList()
+  return DeviceLink(
+    receivingVia = rcv.mapNotNull { it.str("rcvServer") }.map(::routerHost).distinct(),
+    sendingVia = snd.mapNotNull { it.str("sndServer") }.map(::routerHost).distinct(),
+    changing = rcv.any { it.str("rcvSwitchStatus") != null },
+    canStop = rcv.any { it.bool("canAbortSwitch") }
+  )
+}
+
+private suspend fun loadDeviceLink(userId: Long, deviceId: Long): DeviceLink? =
+  deviceLinkOf(DeviceState.cmd("/_device link $userId $deviceId").first)
+
 // What the user reads when a command did not work: what happened and what to do, in plain words.
 private fun humanError(err: String): String = when {
   "did not give them" in err ->
@@ -245,6 +267,28 @@ fun DevicesView() {
       SettingsActionItem(painterResource(MR.images.ic_qr_code_scanner), "Use a profile from another device here", click = {
         ModalManager.start.showModalCloseable { close -> ConnectDeviceView(userId, close) }
       }, textColor = MaterialTheme.colors.primary, iconColor = MaterialTheme.colors.primary)
+      if (others.isNotEmpty()) {
+        SettingsActionItem(painterResource(MR.images.ic_restart_alt), "Change receiving addresses for all devices", click = {
+          AlertManager.shared.showAlertDialog(
+            title = "Change the receiving addresses?",
+            text = "This device will receive from each of your other devices at a new address, on another router if you have more than one. The devices have to be online for the change to finish. Your chats are not changed.",
+            confirmText = "Change",
+            onConfirm = {
+              withBGApi {
+                var failed: String? = null
+                withProgress("Changing the receiving addresses…") {
+                  others.forEach { d ->
+                    val (_, err) = DeviceState.cmd("/_device switch $userId ${d.id}")
+                    if (err != null && failed == null) failed = err
+                  }
+                }
+                val e = failed
+                if (e != null) showError(e) else showToast("The addresses are being changed. Open a device to see its routers.")
+              }
+            }
+          )
+        }, textColor = MaterialTheme.colors.primary, iconColor = MaterialTheme.colors.primary)
+      }
       if (others.isNotEmpty() && !i.thisIsMain) {
         SettingsActionItem(painterResource(MR.images.ic_restart_alt), "Give the chats back to ${i.mainName} now", click = {
           withBGApi {
@@ -401,6 +445,10 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
       }
       SectionTextFooter(if (isMain) "${d.title} keeps your chats while you do not use the other devices." else "The main device keeps your chats while you do not use the other devices.")
     }
+    if (d.active) {
+      SectionDividerSpaced()
+      DeviceLinkSection(userId, d)
+    }
     SectionDividerSpaced()
     SectionView {
       SectionItemView({
@@ -445,6 +493,50 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
     }
     SectionBottomSpacer()
   }
+}
+
+// How this device and the other device talk to each other, and the change of the address where this device receives.
+@Composable
+private fun DeviceLinkSection(userId: Long, d: DeviceRow) {
+  val link = remember { mutableStateOf<DeviceLink?>(null) }
+  LaunchedEffect(d.id) {
+    while (true) {
+      loadDeviceLink(userId, d.id)?.let { link.value = it }
+      delay(3000)
+    }
+  }
+  val l = link.value
+  SectionView("CONNECTION TO THIS DEVICE") {
+    if (l == null) {
+      StateRow(painterResource(MR.images.ic_desktop), "Routers", "…")
+    } else {
+      StateRow(painterResource(MR.images.ic_desktop), "Receiving via", l.receivingVia.joinToString(", ").ifEmpty { "—" } + if (l.changing) " (changing…)" else "")
+      StateRow(painterResource(MR.images.ic_desktop), "Sending via", l.sendingVia.joinToString(", ").ifEmpty { "—" })
+      if (!l.changing) {
+        SectionItemView({
+          AlertManager.shared.showAlertDialog(
+            title = "Change the receiving address?",
+            text = "This device will receive from ${d.title} at a new address, on another router if you have more than one. Both devices have to be online for the change to finish. Your chats are not changed.",
+            confirmText = "Change",
+            onConfirm = {
+              withBGApi {
+                val (res, err) = withProgress("Changing the receiving address…") { DeviceState.cmd("/_device switch $userId ${d.id}") }
+                if (err != null) showError(err) else deviceLinkOf(res)?.let { link.value = it }
+              }
+            }
+          )
+        }) { Text("Change receiving address", color = MaterialTheme.colors.primary) }
+      } else if (l.canStop) {
+        SectionItemView({
+          withBGApi {
+            val (res, err) = DeviceState.cmd("/_device abort switch $userId ${d.id}")
+            if (err != null) showError(err) else deviceLinkOf(res)?.let { link.value = it }
+          }
+        }) { Text("Stop changing the address", color = MaterialTheme.colors.primary) }
+      }
+    }
+  }
+  SectionTextFooter("Your devices talk to each other through SimpleX routers, like a chat with a contact: end-to-end encrypted, with a separate address for each direction and each pair of devices.")
 }
 
 @Composable
