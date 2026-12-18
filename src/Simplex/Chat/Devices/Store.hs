@@ -19,6 +19,10 @@ module Simplex.Chat.Devices.Store
 #endif
     createDevice,
     setDeviceIntroduced,
+    getOwnDeviceUid,
+    setDeviceUid,
+    getDeviceUid,
+    getDeviceByUid,
     getDeviceIntroduced,
     createDeviceContact,
     getActiveUserDevices,
@@ -143,6 +147,8 @@ deviceMigrations_ =
     Migration {name = "d20261219_device_action_times", up = "CREATE TABLE device_action_times(user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE, chat_key TEXT NOT NULL, kind TEXT NOT NULL, action_ts TEXT NOT NULL, PRIMARY KEY (user_id, chat_key, kind));", down = Just "DROP TABLE device_action_times;"},
     -- The device was made known by another device of the profile (see DeviceIntro): no code, no copy of the profile.
     Migration {name = "d20261220_device_introduced", up = "ALTER TABLE devices ADD COLUMN introduced INTEGER NOT NULL DEFAULT 0;", down = Just "ALTER TABLE devices DROP COLUMN introduced;"},
+    -- device_uid: see DeviceInfo. In device_profiles it is the uid of this device in the profile.
+    Migration {name = "d20261221_device_uid", up = "ALTER TABLE devices ADD COLUMN device_uid TEXT; ALTER TABLE device_profiles ADD COLUMN device_uid TEXT;", down = Just "ALTER TABLE devices DROP COLUMN device_uid; ALTER TABLE device_profiles DROP COLUMN device_uid;"},
     Migration {name = "d20261217_device_pending_composed", up = "ALTER TABLE device_pending_sends ADD COLUMN composed_msg TEXT;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN composed_msg;"}
   ]
 
@@ -611,6 +617,22 @@ setDeviceLocalVerified db d@Device {deviceId} verified = do
   ts <- getCurrentTime
   DB.execute db "UPDATE devices SET local_verified = ?, updated_at = ? WHERE device_id = ?" (BI verified, ts, deviceId)
   pure (d :: Device) {localVerified = verified}
+
+-- | The uid of this device in the profile: the new one is kept unless the profile has one.
+getOwnDeviceUid :: DB.Connection -> User -> Text -> IO Text
+getOwnDeviceUid db User {userId} newUid = do
+  DB.execute db "INSERT INTO device_profiles (user_id, enabled, device_uid) VALUES (?,0,?) ON CONFLICT (user_id) DO UPDATE SET device_uid = COALESCE(device_profiles.device_uid, EXCLUDED.device_uid)" (userId, newUid)
+  maybe newUid fromOnly <$> maybeFirstRow id (DB.query db "SELECT device_uid FROM device_profiles WHERE user_id = ? AND device_uid IS NOT NULL" (Only userId))
+
+setDeviceUid :: DB.Connection -> Int64 -> Text -> IO ()
+setDeviceUid db dId deviceUid = DB.execute db "UPDATE devices SET device_uid = ? WHERE device_id = ?" (deviceUid, dId)
+
+getDeviceUid :: DB.Connection -> Int64 -> IO (Maybe Text)
+getDeviceUid db dId = (>>= fromOnly) <$> maybeFirstRow id (DB.query db "SELECT device_uid FROM devices WHERE device_id = ?" (Only dId))
+
+getDeviceByUid :: DB.Connection -> User -> Text -> IO (Maybe Device)
+getDeviceByUid db User {userId} deviceUid =
+  maybeFirstRow toDevice $ DB.query db (deviceQuery <> " WHERE user_id = ? AND device_uid = ?") (userId, deviceUid)
 
 -- | The device that another device of the profile made known: it is confirmed by that.
 setDeviceIntroduced :: DB.Connection -> Device -> IO ()

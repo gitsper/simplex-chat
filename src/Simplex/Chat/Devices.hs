@@ -102,6 +102,7 @@ import Data.Int (Int64)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Simplex.Messaging.Crypto as C
+import qualified Data.ByteString.Base64 as B64
 import Simplex.Chat.Controller
 import Simplex.Chat.Devices.Groups
 import Simplex.Chat.Devices.Store
@@ -183,7 +184,7 @@ connectDevice nm user cReq = do
   (acId, _) <- withAgent $ \a -> prepareConnectionToJoin a (aUserId user) True cReq PQSupportOn
   withAgent (`prepareDeviceConnection` acId)
   device <- withStore' $ \db -> createDevice db user (AgentConnId acId) DSJoined
-  info <- ownDeviceInfo
+  info <- ownDeviceInfo user
   void $ withAgent $ \a -> joinConnection a nm (aUserId user) acId True cReq info PQSupportOn subMode
   pure $ CRDeviceConnecting user device
 
@@ -1291,7 +1292,12 @@ removeDevice dId = do
     sendDeviceChatMsg acId DCMRemoved `catchAllErrors` eToView
   -- the connection is deleted when the message is delivered
   deleteAgentConnectionAsync' acId True
+  removedUid <- withStore' (`getDeviceUid` dId)
+  wasMain <- (== Just dId) <$> withStore' (`getMainDevice` user)
   withStore' $ \db -> deleteDevice db device
+  tellDeviceRemoved user removedUid
+  -- the main device was removed: this device is the main device until the user chooses another
+  when wasMain $ void $ setProfileMainDevice_ user 0
   pure $ CRDeviceRemoved user device
   where
     notHeld user = withStore' (`getUserConnsNotHeld` user)
@@ -1318,12 +1324,21 @@ forgetDevice dId = do
   sendDeviceChatMsg acId DCMRemoved `catchAllErrors` \_ -> pure ()
   -- the connection is deleted when the message is delivered, or after the time for it
   deleteAgentConnectionAsync' acId True
+  removedUid <- withStore' (`getDeviceUid` dId)
+  wasMain <- (== Just dId) <$> withStore' (`getMainDevice` user)
   withStore' $ \db -> deleteDevice db device
+  tellDeviceRemoved user removedUid
+  -- the main device was removed: this device is the main device until the user chooses another
+  when wasMain $ void $ setProfileMainDevice_ user 0
   pure $ CRDeviceRemoved user device
 
 listDevices :: User -> CM ChatResponse
 listDevices user = do
   checkDevicesSupported
+  -- the devices that were connected before the devices had uids
+  active <- withStore' (`getActiveUserDevices` user)
+  forM_ active $ \Device {deviceId = dId, agentConnId = AgentConnId acId} ->
+    whenM (isNothing <$> withStore' (`getDeviceUid` dId)) $ sendOwnUid user acId
   withStore' $ \db -> do
     ds <- getDevices db user
     enabled <- getDeviceMode db user
@@ -1370,18 +1385,25 @@ setProfileMainDevice_ user dId = do
         unless (any (\Device {deviceId} -> deviceId == dId) devices) $ throwCmdError "the main device has to be a device of this profile that you confirmed"
         pure $ Just dId
   withStore' $ \db -> setMainDevice db user mainId
+  -- a third device gets the uid of the main device (a device without the uids takes it as "other")
+  mainUid <- if dId == 0 then pure Nothing else withStore' (`getDeviceUid` dId)
   forM_ devices $ \Device {deviceId, agentConnId = AgentConnId acId} ->
-    sendDeviceChatMsg acId (DCMMain $ if dId == 0 then "me" else if deviceId == dId then "you" else "other") `catchAllErrors` eToView
+    sendDeviceChatMsg acId (DCMMain $ if dId == 0 then "me" else if deviceId == dId then "you" else maybe "other" ("uid:" <>) mainUid) `catchAllErrors` eToView
   pure $ CRDeviceMain user mainId
 
 receiveMainDevice :: User -> Device -> Text -> CM ()
 receiveMainDevice user Device {deviceId} m = do
   current <- withStore' (`getMainDevice` user)
+  third <- case T.stripPrefix "uid:" m of
+    Just deviceUid -> fmap (\Device {deviceId = dId} -> dId) <$> withStore' (\db -> getDeviceByUid db user deviceUid)
+    Nothing -> pure Nothing
   let mainId = case m of
         "you" -> Nothing
         "me" -> Just deviceId
-        -- a third device: this device knows it only when it is the device that was the main device before
-        _ -> if current == Just deviceId || isNothing current then Just (-1) else current
+        -- a third device: by its uid, or (without it) this device knows only that it is another device
+        _ -> case third of
+          Just dId -> Just dId
+          Nothing -> if current == Just deviceId || isNothing current then Just (-1) else current
   withStore' $ \db -> setMainDevice db user mainId
   toView $ CEvtDeviceMain user mainId
   -- the user made the other device the main device: the conversations that this device has go to it
@@ -1443,7 +1465,7 @@ leaveUserDevices user = when devicesSupported $ do
       unlessM (waitSent deviceConns (300 :: Int)) $
         throwCmdError "the conversations were given to your other device, but they are not sent to it yet. The profile was not deleted, try again when this device is online"
       -- the other devices forget this device; the profile is deleted here also when they do not get it
-      forM_ deviceConns $ \acId -> sendDeviceChatMsg acId DCMRemoved `catchAllErrors` eToView
+      forM_ deviceConns $ \acId -> sendDeviceChatMsg acId (DCMIntro DeviceIntro {introStep = "left", introId = 0, introLink = Nothing}) `catchAllErrors` eToView
       void $ waitSent deviceConns (100 :: Int)
   where
     give targetConn tries = do
@@ -1491,10 +1513,30 @@ deviceCodeEmoji =
     "🔨", "☎️", "🏁", "🚂", "🚲", "✈️", "🚀", "🏆", "⚽", "🎸", "🎺", "🔔", "⚓", "🎧", "📁", "📌"
   ]
 
-ownDeviceInfo :: CM ConnInfo
-ownDeviceInfo = do
+ownDeviceInfo :: User -> CM ConnInfo
+ownDeviceInfo user = do
   name <- chatReadVar localDeviceName
-  pure $ LB.toStrict $ J.encode DeviceInfo {name}
+  deviceUid <- ownDeviceUid user
+  pure $ LB.toStrict $ J.encode DeviceInfo {name, uid = Just deviceUid}
+
+ownDeviceUid :: User -> CM Text
+ownDeviceUid user = do
+  g <- asks random
+  newUid <- liftIO $ atomically $ safeDecodeUtf8 . B64.encode <$> C.randomBytes 16 g
+  withStore' $ \db -> getOwnDeviceUid db user newUid
+
+-- The devices that were connected before the devices had uids: this device sends its uid to them.
+sendOwnUid :: User -> ConnId -> CM ()
+sendOwnUid user acId = do
+  deviceUid <- ownDeviceUid user
+  sendDeviceChatMsg acId (DCMIntro DeviceIntro {introStep = "uid", introId = 0, introLink = Just deviceUid}) `catchAllErrors` \_ -> pure ()
+
+-- The user removed the device on this device: the other devices of the profile remove it too.
+tellDeviceRemoved :: User -> Maybe Text -> CM ()
+tellDeviceRemoved user = mapM_ $ \removedUid -> do
+  devices <- withStore' (`getActiveUserDevices` user)
+  forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
+    sendDeviceChatMsg acId (DCMIntro DeviceIntro {introStep = "removed", introId = 0, introLink = Just removedUid}) `catchAllErrors` \_ -> pure ()
 
 -- The device takes part in the leases when the user confirmed the code on both devices.
 -- The command and the message of the other device can come at the same time: each records its confirmation and
@@ -1533,7 +1575,7 @@ introduceDevice user Device {deviceId = newId} = do
 
 -- | See DeviceIntro. The device that the message came from is confirmed by the user.
 receiveDeviceIntro :: User -> Device -> DeviceIntro -> CM ()
-receiveDeviceIntro user Device {agentConnId = AgentConnId fromConnId} DeviceIntro {introStep, introId, introLink} = case (introStep, introLink) of
+receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fromConnId} DeviceIntro {introStep, introId, introLink} = case (introStep, introLink) of
   ("ask", _) -> do
     subMode <- chatReadVar subscriptionMode
     (acId, CCLink cReq _) <- withAgent $ \a -> createConnection a NRMBackground (aUserId user) True False SCMInvitation Nothing Nothing IKPQOn True subMode
@@ -1553,8 +1595,16 @@ receiveDeviceIntro user Device {agentConnId = AgentConnId fromConnId} DeviceIntr
       (acId, _) <- withAgent $ \a -> prepareConnectionToJoin a (aUserId user) True cReq PQSupportOn
       withAgent (`prepareDeviceConnection` acId)
       withStore' $ \db -> createDevice db user (AgentConnId acId) DSJoined >>= setDeviceIntroduced db
-      info <- ownDeviceInfo
+      info <- ownDeviceInfo user
       void $ withAgent $ \a -> joinConnection a NRMBackground (aUserId user) acId True cReq info PQSupportOn subMode
+  ("uid", Just deviceUid) -> withStore' $ \db -> setDeviceUid db fromId deviceUid
+  -- the user removed a device on the sending device: it is removed here too, without asking it for anything
+  ("removed", Just deviceUid) ->
+    withStore' (\db -> getDeviceByUid db user deviceUid) >>= mapM_ (\d@Device {agentConnId = AgentConnId acId} -> do
+      sendDeviceChatMsg acId DCMRemoved `catchAllErrors` \_ -> pure ()
+      deleteAgentConnectionAsync' acId True
+      withStore' $ \db -> deleteDevice db d
+      toView $ CEvtDeviceChatsChanged user)
   _ -> pure ()
 
 -- The copy of the profile for the device that the user confirmed: the profile and the contacts with a ready
@@ -1614,7 +1664,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
       then eToView $ ChatError $ CECommandError "the link for another device was used more than 10 minutes after it was created: it is not accepted, create a new link"
       else do
         saveDeviceInfo connInfo
-        info <- ownDeviceInfo
+        info <- ownDeviceInfo user
         withAgent $ \a -> allowConnectionAsync a "" acId confId info
   INFO _pqSupport connInfo -> saveDeviceInfo connInfo
   CON _pqEnc -> do
@@ -1631,7 +1681,19 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
         withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
         deleteAgentConnectionAsync acId
         withStore' $ \db -> deleteDevice db device
+        -- this device is not a device of the profile any more: its connections to the other devices end too
+        others <- withStore' (`getDevices` user)
+        forM_ others $ \d@Device {agentConnId = AgentConnId acId'} -> do
+          sendDeviceChatMsg acId' (DCMIntro DeviceIntro {introStep = "left", introId = 0, introLink = Nothing}) `catchAllErrors` \_ -> pure ()
+          deleteAgentConnectionAsync' acId' True
+          withStore' $ \db -> deleteDevice db d
         toView $ CEvtDeviceRemoved user device
+      -- the sending device was removed from the profile on another device
+      Right (DCMIntro DeviceIntro {introStep = "left"}) -> whenActive $ do
+        withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
+        deleteAgentConnectionAsync acId
+        withStore' $ \db -> deleteDevice db device
+        toView $ CEvtDeviceChatsChanged user
       Right DCMVerified -> do
         void $ withStore' $ \db -> setDevicePeerVerified db device True
         void $ activateDevice user dId
@@ -1694,5 +1756,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
       Device {deviceStatus = status} <- withStore $ \db -> getDevice db user dId
       when (status == DSActive) a
     saveDeviceInfo connInfo = case J.eitherDecodeStrict' connInfo of
-      Right DeviceInfo {name} -> void $ withStore' $ \db -> setDeviceName db device name
+      Right DeviceInfo {name, uid} -> withStore' $ \db -> do
+        void $ setDeviceName db device name
+        forM_ uid $ setDeviceUid db dId
       Left _ -> pure ()

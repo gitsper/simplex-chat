@@ -90,7 +90,9 @@ data Device = Device
   deriving (Eq, Show)
 
 -- | What a device says about itself when the devices connect. It is sent inside the connection, not in the link.
-data DeviceInfo = DeviceInfo {name :: Text}
+-- uid: the random name of the device in this profile, the same for all devices of the profile (a device has
+-- its own number for each other device): to say to a device which other device is the main one or was removed.
+data DeviceInfo = DeviceInfo {name :: Text, uid :: Maybe Text}
   deriving (Eq, Show)
 
 -- | A message of the chat to another device of the user.
@@ -279,6 +281,9 @@ data DeviceFile = DeviceFile
 -- of the profile, so that every two devices of the profile have a connection:
 -- "ask" (introducer to an old device): make an invitation for the new device, introId is its id on the introducer;
 -- "link" (the old device to the introducer): the invitation; "join" (introducer to the new device): use it.
+-- Other steps, with the uid of a device (see DeviceInfo) in introLink: "uid" - the uid of the sending device (for
+-- the devices that were connected before the uids); "removed" - the user removed the device with this uid on the
+-- sending device; "left" - the sending device was removed from the profile.
 -- The devices do not show a code for this connection: each of them is confirmed with the introducer, and the
 -- invitation goes via the two confirmed connections.
 data DeviceIntro = DeviceIntro
