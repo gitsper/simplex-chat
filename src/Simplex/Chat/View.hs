@@ -304,7 +304,7 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
   CRDeviceMode u enabled -> ttyUser u ["other devices are " <> (if enabled then "allowed" else "not allowed") <> " for this profile"]
   -- the main device and the numbers of conversations are for the apps (the lines of the terminal did not change)
   CRDevices u ds _ _ _ _ -> ttyUser u $ if null ds then ["no other devices"] else map viewDevice ds
-  CRDeviceChats u _ _ elsewhere waiting -> ttyUser u [plain $ "on other devices: " <> T.unpack (T.unwords elsewhere), plain $ "messages wait: " <> T.unpack (T.unwords waiting)]
+  CRDeviceChats u _ _ elsewhere waiting holders -> ttyUser u [plain $ "on other devices: " <> T.unpack (T.unwords [c <> maybe "" (\d -> " (" <> d <> ")") (M.lookup c holders) | c <- elsewhere]), plain $ "messages wait: " <> T.unpack (T.unwords waiting)]
   CRDeviceMain u mainId -> ttyUser u [viewMainDevice mainId]
   CRDeviceChatsGiven u n -> ttyUser u [plain $ show n <> " connection(s) given to the main device"]
   CRDeviceRemoved u d@Device {deviceStatus} -> ttyUser u [viewDeviceName d <> if deviceStatus == DSRemoving then ": it is removed when it is online, the conversations that it has stay with it until then" else ": removed, its conversations are on this device"]
@@ -541,6 +541,7 @@ chatEventToView hu ChatConfig {logLevel, showReactions, showReceipts, testView} 
   CEvtDeviceContact u ct -> ttyUser u $ viewContactConnected ct Nothing testView
   CEvtDeviceItemsRead {} -> []
   CEvtDeviceChatsChanged u -> ttyUser u ["the chats changed on another device"]
+  CEvtDeviceHolds _ -> []
   CEvtDeviceTags u tags -> ttyUser u [plain $ "the lists of chats changed on another device: " <> T.unpack (T.intercalate ", " [t | ChatTag {chatTagText = t} <- tags])]
   CEvtGroupLease u g held ->
     ttyUser u [ttyGroup' g <> (if held then ": this device has the group now" else ": another device of yours has the group now")]

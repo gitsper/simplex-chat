@@ -99,6 +99,7 @@ import Data.Functor (($>))
 import Data.Either (isLeft, isRight, rights)
 import qualified Data.List.NonEmpty as L
 import qualified Data.Map.Strict as M
+import qualified Data.Set as S
 import Data.List (find)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.UUID as UUID
@@ -167,6 +168,9 @@ sendDeviceMessage c connId = sendMessage c connId PQEncOn
 
 requestConnection :: AgentClient -> UserId -> ConnId -> AE ()
 requestConnection _ _ _ = pure ()
+
+takeConnectionForced :: AgentClient -> UserId -> ConnId -> AE Bool
+takeConnectionForced _ _ _ = pure False
 #endif
 
 -- | Asks the other devices of the user for the connection of the contact. The device that has it gives it
@@ -258,14 +262,17 @@ setProfileDeviceMode user enabled = do
 -- and waits until this device has it. The other device has to be online to give it.
 takeContactForSend :: StoreCxt -> User -> ContactId -> CM Bool
 takeContactForSend cxt user contactId = do
+  takeForgotten user []
   ct@Contact {activeConn} <- withFastStore $ \db -> getContact db cxt user contactId
   case activeConn of
     Nothing -> pure True
-    Just Connection {agentConnId} ->
-      ifM (held agentConnId) (pure True) $ do
+    Just Connection {agentConnId} -> do
+      r <- ifM (held agentConnId) (pure True) $ do
         requestContactConnection user ct
         wait <- liftIO $ readTVarIO deviceTakeWait
         waitHeld ct agentConnId wait wait
+      when r $ waitForcedSync agentConnId
+      pure r
   where
     held acId = withFastStore' (`getConnHeld` acId)
     waitHeld ct' acId wait n
@@ -698,6 +705,7 @@ takeContactNow cxt user contactId =
 -- device asks for them and waits until it has all of them, or the command fails. The other device has to be online.
 takeGroupNow :: User -> GroupId -> CM ()
 takeGroupNow user groupId = do
+  takeForgotten user []
   -- a group has many connections, and its members write when they want: it gets two times the wait of a contact
   wait <- liftIO $ (* 2) <$> readTVarIO deviceTakeWait
   unlessM (waitHeld wait) $
@@ -725,6 +733,7 @@ memberLeaseChanged :: User -> GroupInfo -> Connection -> Bool -> CM ()
 memberLeaseChanged user gInfo@GroupInfo {groupId} Connection {agentConnId} held = do
   leaseMoved agentConnId
   n <- withStore' $ \db -> setConnHeld db agentConnId held >> length <$> getGroupConnsNotHeld db groupId
+  when held $ tellHolds user [agentConnId]
   when (held && n == 0) $ toView $ CEvtGroupLease user gInfo True
   when (not held && n == 1) $ do
     toView $ CEvtGroupLease user gInfo False
@@ -1033,10 +1042,25 @@ receiveDeviceCall user DeviceCall {dcStep, dcConnId, dcCallId, dcInvitation, dcM
         _ -> pure ()
     _ -> pure ()
 
+-- | Tells the other devices of the profile that this device has the connections (see DCMHolds).
+tellHolds :: User -> [AgentConnId] -> CM ()
+tellHolds user acIds = unless (null acIds) $ do
+  devices <- withStore' (`getActiveUserDevices` user)
+  forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId (DCMHolds acIds) `catchAllErrors` \_ -> pure ()
+
+-- | All that this device has, for the devices that do not know it yet (a device that was added, a device with a
+-- version that did not record it).
+tellAllHolds :: User -> CM ()
+tellAllHolds user = withStore' (`getUserConnsHeld` user) >>= mapM_ (tellHolds user) . chunksOf 200
+  where
+    chunksOf n xs = if null xs then [] else take n xs : chunksOf n (drop n xs)
+
 -- | The agent says that this device got the connection of the contact, or gave it.
 contactLeaseChanged :: User -> Contact -> Bool -> CM ()
 contactLeaseChanged user ct@Contact {activeConn} held = do
-  forM_ activeConn $ \Connection {agentConnId} -> leaseMoved agentConnId >> withStore' (\db -> setConnHeld db agentConnId held)
+  forM_ activeConn $ \Connection {agentConnId} -> do
+    leaseMoved agentConnId >> withStore' (\db -> setConnHeld db agentConnId held)
+    when held $ tellHolds user [agentConnId]
   toView $ CEvtContactLease user ct held
   -- not in the thread that processes the messages from the agent: sending takes the lock of the contact
   when held . void . forkIO $ sendPendingMessages user ct `catchAllErrors` eToView
@@ -1541,12 +1565,14 @@ removeDevice dId = do
       if gone || n <= 0 then pure gone else liftIO (threadDelay 100000) >> waitGone (n - 1)
 
 -- | The user removes a device that is lost or does not have the profile any more: it is not asked for the
--- conversations that it has. Those conversations cannot be used on this device after that (taking a conversation
--- from a device that does not give it is not built); the others are not changed.
+-- conversations that it has. This device takes them without it (see takeConnectionForced of the agent): the
+-- conversations that the device said it has, and, when no other device is left, all that are not on this device.
+-- The contacts see that the encryption was agreed again. If the device is used again, it breaks them.
 forgetDevice :: Int64 -> CM ChatResponse
 forgetDevice dId = do
   checkDevicesSupported
   (user, device@Device {agentConnId = AgentConnId acId}) <- withStore $ \db -> getDeviceUser db dId
+  itsConns <- withStore' $ \db -> getConnsOfHolder db user dId
   sendDeviceChatMsg acId DCMRemoved `catchAllErrors` \_ -> pure ()
   -- the connection is deleted when the message is delivered, or after the time for it
   deleteAgentConnectionAsync' acId True
@@ -1556,7 +1582,36 @@ forgetDevice dId = do
   tellDeviceRemoved user removedUid
   -- the main device was removed: this device is the main device until the user chooses another
   when wasMain $ void $ setProfileMainDevice_ user 0
+  takeForgotten user itsConns
   pure $ CRDeviceRemoved user device
+
+-- The connections that this device took without the device that had them, until their encryption is agreed
+-- again with the peer: the agent refuses to send before that (seconds, when the peer is online).
+deviceForced :: TVar (S.Set AgentConnId)
+deviceForced = unsafePerformIO $ newTVarIO S.empty
+{-# NOINLINE deviceForced #-}
+
+-- | Before a send to a connection that was taken without its device: waits until the encryption is agreed, 30
+-- seconds at most (the send is refused by the agent after that, as for any connection with encryption to fix).
+waitForcedSync :: AgentConnId -> CM ()
+waitForcedSync acId@(AgentConnId cId) = whenM (S.member acId <$> liftIO (readTVarIO deviceForced)) $ go (300 :: Int)
+  where
+    go n = do
+      ok <- (\ConnectionStats {ratchetSyncState} -> ratchetSyncState == RSOk) <$> withAgent (`getConnectionServers` cId)
+      if ok
+        then liftIO $ atomically $ modifyTVar' deviceForced $ S.delete acId
+        else when (n > 0) $ liftIO (threadDelay 100000) >> go (n - 1)
+
+-- | Takes the connections of a device that is not in the profile any more, without it. With no other device in
+-- the profile every connection that this device does not have was on a device that is gone: a profile whose
+-- devices were all removed (also with a version that could not take their conversations) gets them back here.
+takeForgotten :: User -> [AgentConnId] -> CM ()
+takeForgotten user itsConns = when devicesSupported $ do
+  others <- withStore' (`getDevices` user)
+  conns <- if null others then withStore' (`getUserConnsNotHeld` user) else pure itsConns
+  forM_ conns $ \acId@(AgentConnId cId) -> (`catchAllErrors` eToView) $ do
+    taken <- withAgent $ \a -> takeConnectionForced a (aUserId user) cId
+    when taken $ liftIO $ atomically $ modifyTVar' deviceForced $ S.insert acId
 
 listDevices :: User -> CM ChatResponse
 listDevices user = do
@@ -1565,6 +1620,8 @@ listDevices user = do
   active <- withStore' (`getActiveUserDevices` user)
   forM_ active $ \Device {deviceId = dId, agentConnId = AgentConnId acId} ->
     whenM (isNothing <$> withStore' (`getDeviceUid` dId)) $ sendOwnUid user acId
+  -- the user looks at the devices: they learn what this device has (it is said also whenever a connection moves)
+  void . forkIO $ tellAllHolds user `catchAllErrors` \_ -> pure ()
   withStore' $ \db -> do
     ds <- getDevices db user
     enabled <- getDeviceMode db user
@@ -1584,7 +1641,9 @@ deviceChats user = do
     (cts, gs) <- getChatsElsewhere db user
     waiting <- getChatsWaiting db user
     let ref c i = T.pack $ c : show i
-    pure $ CRDeviceChats user (length devices) mainId (map (ref '@') cts <> map (ref '#') gs) (map (ref '@') waiting)
+    (hcts, hgs) <- getChatHolders db user
+    let holders = M.fromList $ [(ref '@' i, d) | (i, d) <- hcts] <> [(ref '#' i, d) | (i, d) <- hgs]
+    pure $ CRDeviceChats user (length devices) mainId (map (ref '@') cts <> map (ref '#') gs) (map (ref '@') waiting) holders
 
 -- | The main device of the profile has its conversations while the user does not use another device: the other
 -- devices give them to it when they stop (R-HOME). 0 is this device.
@@ -1926,6 +1985,9 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
         deleteAgentConnectionAsync acId
         withStore' $ \db -> deleteDevice db device
         toView $ CEvtDeviceChatsChanged user
+      Right (DCMHolds acIds) -> whenActive $ do
+        withStore' $ \db -> setConnsHolder db dId acIds
+        toView $ CEvtDeviceHolds user
       Right DCMVerified -> do
         void $ withStore' $ \db -> setDevicePeerVerified db device True
         void $ activateDevice user dId

@@ -327,13 +327,14 @@ fun ChatView(
                   }
                   // experimental (simplex-protocol E9): a message waits for the other device of the user
                   if (chatRh == null && chatInfo.id in DeviceState.waiting.value && DeviceState.activeDevices.value > 0) {
+                    val holder = DeviceState.holderName(chatInfo.id)
                     Text(
-                      "Waiting for your other device. Tap for details.",
+                      if (holder != null) "Waiting for $holder. Tap for details." else "Waiting for your other device. Tap for details.",
                       Modifier
                         .clickable {
                           AlertManager.shared.showAlertMsg(
-                            "Waiting for your other device",
-                            "This chat is active on another device of yours, which seems to be asleep or offline.\n\n" +
+                            if (holder != null) "Waiting for $holder" else "Waiting for your other device",
+                            (if (holder != null) "This chat is active on $holder, which seems to be asleep or offline.\n\n" else "This chat is active on another device of yours, which seems to be asleep or offline.\n\n") +
                               "Open SimpleX on that device for a moment: it will hand this chat over by itself, and your message will be sent.\n\n" +
                               "You can keep writing. The messages are sent in order when the chat is here."
                           )

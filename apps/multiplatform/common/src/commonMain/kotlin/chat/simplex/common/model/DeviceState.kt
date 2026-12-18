@@ -19,12 +19,17 @@ object DeviceState {
   // the chats ("@1", "#2") of the active profile that another device has, and those with messages that wait
   val elsewhere = mutableStateOf<Set<String>>(emptySet())
   val waiting = mutableStateOf<Set<String>>(emptySet())
+  // the names of the devices that have the chats of `elsewhere`, where this device knows them
+  val holders = mutableStateOf<Map<String, String>>(emptyMap())
+
+  // the name of the device that has the chat, or null: this device has it, or does not know which device has it
+  fun holderName(chatId: String): String? = holders.value[chatId]?.takeIf { it.isNotBlank() }
 
   val thisIsMain: Boolean get() = mainDeviceId.value == null
 
   // the events of the core after which the state is read again
   private val eventTypes = setOf(
-    "contactLease", "groupLease", "deviceMain", "deviceActive", "deviceRemoved", "deviceProfileCopied", "deviceConnected"
+    "contactLease", "groupLease", "deviceHolds", "deviceMain", "deviceActive", "deviceRemoved", "deviceProfileCopied", "deviceConnected"
   )
 
   suspend fun cmd(c: String): Pair<JsonObject?, String?> {
@@ -71,6 +76,7 @@ object DeviceState {
     mainDeviceId.value = (res["mainDeviceId"] as? JsonPrimitive)?.longOrNull
     elsewhere.value = res.strings("elsewhere")
     waiting.value = res.strings("waiting")
+    holders.value = (res["holders"] as? JsonObject)?.mapNotNull { (k, v) -> (v as? JsonPrimitive)?.contentOrNull?.let { k to it } }?.toMap() ?: emptyMap()
   }
 
   private fun clear() {
@@ -78,6 +84,7 @@ object DeviceState {
     mainDeviceId.value = null
     elsewhere.value = emptySet()
     waiting.value = emptySet()
+    holders.value = emptyMap()
   }
 
   // A profile that other devices have was not deleted: what happened and what to do, or null for another error.
@@ -100,15 +107,14 @@ object DeviceState {
     }
   }
 
-  // The mark of a chat in the list. Only the chats that are away from the main device are marked, so that
-  // the list stays quiet: on the main device the chats that another device has, on another device the chats
-  // that it has. A chat with messages that wait for the other device is marked on any device.
+  // The mark of a chat in the list: only a chat with messages that wait for another device is marked.
+  // (The marks of where each chat is, a phone or a desktop, were removed: they did not say which device, and
+  // the user does not need to know it to use a chat. The chat info says where the chat is.)
   fun mark(chatId: String): DeviceMark? = when {
     activeDevices.value == 0 -> null
     !(chatId.startsWith("@") || chatId.startsWith("#")) -> null
     chatId in waiting.value -> DeviceMark.Waiting
-    thisIsMain -> if (chatId in elsewhere.value) DeviceMark.Elsewhere else null
-    else -> if (chatId in elsewhere.value) null else DeviceMark.Here
+    else -> null
   }
 
   // This device stops being used: the chats of all profiles go to their main devices.

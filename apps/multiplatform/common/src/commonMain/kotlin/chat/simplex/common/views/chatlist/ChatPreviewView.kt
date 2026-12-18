@@ -574,7 +574,7 @@ fun DeviceMarkIcon(chatId: String) {
   Icon(
     icon,
     contentDescription = when (mark) {
-      DeviceMark.Waiting -> "A message waits for your other device"
+      DeviceMark.Waiting -> "A message waits for another device of yours"
       DeviceMark.Elsewhere -> "This chat is on another device of yours"
       DeviceMark.Here -> "This chat is on this device"
     },

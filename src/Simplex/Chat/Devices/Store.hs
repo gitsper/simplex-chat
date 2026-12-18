@@ -38,6 +38,9 @@ module Simplex.Chat.Devices.Store
     getMainDevice,
     setMainDevice,
     getUserConnsHeld,
+    setConnsHolder,
+    getChatHolders,
+    getConnsOfHolder,
     getChatsElsewhere,
     getChatsWaiting,
     countUserChats,
@@ -154,6 +157,8 @@ deviceMigrations_ =
     -- Changes of messages (reactions, edits, deletions, receipts) that came from a device before the message
     -- itself: the message and its change can come from two devices, in any order. See keepPendingChange.
     Migration {name = "d20261222_device_pending_changes", up = "CREATE TABLE device_pending_changes(pending_change_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE, shared_msg_id BLOB NOT NULL, change TEXT NOT NULL, created_at TEXT NOT NULL);\nCREATE INDEX idx_device_pending_changes_msg ON device_pending_changes(user_id, shared_msg_id);", down = Just "DROP INDEX idx_device_pending_changes_msg;\nDROP TABLE device_pending_changes;"},
+    -- The device that has the connection, as it said (see DCMHolds): NULL when this device has it, or does not know.
+    Migration {name = "d20261223_device_lease_holder", up = "ALTER TABLE device_leases ADD COLUMN holder_device_id INTEGER;", down = Just "ALTER TABLE device_leases DROP COLUMN holder_device_id;"},
     Migration {name = "d20261217_device_pending_composed", up = "ALTER TABLE device_pending_sends ADD COLUMN composed_msg TEXT;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN composed_msg;"}
   ]
 
@@ -397,7 +402,26 @@ getGroupConnsNotHeld db groupId =
 
 setConnHeld :: DB.Connection -> AgentConnId -> Bool -> IO ()
 setConnHeld db acId held =
-  DB.execute db "INSERT INTO device_leases (agent_conn_id, held) VALUES (?,?) ON CONFLICT (agent_conn_id) DO UPDATE SET held = EXCLUDED.held" (acId, BI held)
+  DB.execute db "INSERT INTO device_leases (agent_conn_id, held) VALUES (?,?) ON CONFLICT (agent_conn_id) DO UPDATE SET held = EXCLUDED.held, holder_device_id = CASE WHEN EXCLUDED.held = 1 THEN NULL ELSE holder_device_id END" (acId, BI held)
+
+-- | Another device said that it has the connections. Not recorded for a connection that this device has: the
+-- agent of this device knows better (the message can be older than the last move of the connection).
+setConnsHolder :: DB.Connection -> Int64 -> [AgentConnId] -> IO ()
+setConnsHolder db deviceId acIds =
+  forM_ acIds $ \acId -> DB.execute db "UPDATE device_leases SET holder_device_id = ? WHERE agent_conn_id = ? AND held = 0" (deviceId, acId)
+
+-- | The names of the devices that have the conversations of the profile that this device does not have, where
+-- this device knows them: by contact and by group (a group with members on two devices has one of the names).
+getChatHolders :: DB.Connection -> User -> IO ([(Int64, Text)], [(Int64, Text)])
+getChatHolders db User {userId} = do
+  cts <- DB.query db "SELECT c.contact_id, MAX(d.device_name) FROM connections c JOIN device_leases l ON l.agent_conn_id = c.agent_conn_id JOIN devices d ON d.device_id = l.holder_device_id WHERE c.user_id = ? AND l.held = 0 AND c.contact_id IS NOT NULL GROUP BY c.contact_id" (Only userId)
+  gs <- DB.query db "SELECT m.group_id, MAX(d.device_name) FROM connections c JOIN device_leases l ON l.agent_conn_id = c.agent_conn_id JOIN devices d ON d.device_id = l.holder_device_id JOIN group_members m ON m.group_member_id = c.group_member_id WHERE c.user_id = ? AND l.held = 0 GROUP BY m.group_id" (Only userId)
+  pure (cts, gs)
+
+-- | The connections of the profile that this device does not have and that the device has, as it said.
+getConnsOfHolder :: DB.Connection -> User -> Int64 -> IO [AgentConnId]
+getConnsOfHolder db User {userId} deviceId =
+  map fromOnly <$> DB.query db "SELECT l.agent_conn_id FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id WHERE c.user_id = ? AND l.held = 0 AND l.holder_device_id = ?" (userId, deviceId)
 
 -- | A reaction that another device of the user gives: there is no message of this device that made it.
 addDeviceReaction :: DB.Connection -> Int64 -> SharedMsgId -> Bool -> MsgReaction -> UTCTime -> IO ()

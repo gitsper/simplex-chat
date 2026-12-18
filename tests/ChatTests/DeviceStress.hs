@@ -59,6 +59,7 @@ chatDeviceStressTests = do
   describe "devices added and removed" $ do
     it "should tell a device that was offline of a device that was added" testDeviceAddedWhileOffline
     it "should remove a device while another device, with the conversation, is offline" testDeviceRemovedWhileOtherOffline
+    it "should take the conversation of a device that the user forgets" testDeviceForget
   describe "groups, files, restarts" $ do
     longIt 1800 "should keep all messages of a group, once and in order: 3 devices, 2 members, about 540 messages" $ testDeviceGroupTraffic 3 18 10
     longIt 3600 "should keep all messages of a group, once and in order: 5 devices, 2 members, about 1350 messages" $ testDeviceGroupTraffic 5 45 10
@@ -201,6 +202,33 @@ testDeviceRemovedWhileOtherOffline = withDevicesX 3 id [cathProfile] withCath $ 
   d1 `send` "@cath after the removal"
   labelledFor 60 7 (rcvd cath "after the removal") [Only 1]
   labelledFor 60 8 (sent d3' "after the removal") [Only 1]
+
+-- | The user forgets a device that has the conversation and is offline (it is lost): the device that stays takes
+-- the conversation without it, and sends and receives. The second profile check: with no device left, a
+-- conversation that is not on this device is taken when the user sends.
+testDeviceForget :: HasCallStack => TestParams -> IO ()
+testDeviceForget = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  d2 `send` "@cath on the second"
+  labelled 2 (rcvd cath "on the second") [Only 1]
+  labelled 3 (sent d1 "on the second") [Only 1]
+  labelled 4 (held d1) [Only 0]
+  stopDev 2
+  d1 `send` "/device forget 1"
+  (do
+    labelledFor 60 5 (held d1) [Only 1]
+    d1 `send` "@cath after the second is gone"
+    labelledFor 60 6 (rcvd cath "after the second is gone") [Only 1]
+    cath `send` "@alice to the first"
+    labelledFor 60 7 (rcvd d1 "to the first") [Only 1]
+    d1 `send` "@cath and again"
+    labelledFor 60 8 (rcvd cath "and again") [Only 1])
+    `onException` do
+      leaseDiag [d1]
+      forM_ [("device 1", d1), ("cath", cath)] $ \(name, c) -> allLines c >>= \ls -> putStrLn ("DIAG " <> name <> " lines: " <> show (drop (length ls - 16) ls))
 
 -- the state of the lease in the agents of the devices, for a test that failed
 leaseDiag :: [TestCC] -> IO ()

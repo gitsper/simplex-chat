@@ -637,7 +637,7 @@ fun ChatInfoLayout(
       val chatId = "@${contact.contactId}"
       val here = chatId !in DeviceState.elsewhere.value
       SectionView(title = "YOUR DEVICES") {
-        InfoRow("Active on", if (here) "This device" else "Another device")
+        InfoRow("Active on", if (here) "This device" else (DeviceState.holderName(chatId) ?: "Another device"))
         if (!here) {
           SectionItemView({
             withBGApi {

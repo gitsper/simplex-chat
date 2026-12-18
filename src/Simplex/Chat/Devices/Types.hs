@@ -129,6 +129,9 @@ data DeviceChatMsg
     DCMRead DeviceRead
   | -- | all the lists of chats of the profile, in their order: they replace the lists of the receiving device
     DCMTags [DeviceTag]
+  | -- | the connections (of contacts and of group members) that the sending device has now: what the other devices
+    -- show as the device that has a conversation, and what they take when the user forgets that device
+    DCMHolds [AgentConnId]
   | -- | the sending device removed the receiving device from the profile
     DCMRemoved
   | -- | a change of a message of a group: an edit, a deletion, a reaction or a receipt
@@ -465,12 +468,14 @@ instance FromJSON DeviceChatMsg where
       "main" -> DCMMain <$> o .: "params"
       "intro" -> DCMIntro <$> o .: "params"
       "call" -> DCMCall <$> o .: "params"
+      "holds" -> DCMHolds <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
 deviceChatMsgTag = \case
   DCMVerified -> "verified"
   DCMRemoved -> "removed"
+  DCMHolds _ -> "holds"
   DCMProfile _ -> "profile"
   DCMContact _ -> "contact"
   DCMCopyEnd _ -> "copyEnd"
@@ -495,6 +500,7 @@ deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
 deviceChatMsgParams = \case
   DCMIntro i -> Just $ toJSON i
   DCMCall c -> Just $ toJSON c
+  DCMHolds cs -> Just $ toJSON cs
   DCMProfile p -> Just $ toJSON p
   DCMContact c -> Just $ toJSON c
   DCMCopyEnd n -> Just $ toJSON n

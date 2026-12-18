@@ -959,7 +959,7 @@ data ChatResponse
   | CRDeviceConnecting {user :: User, device :: Device}
   | CRDeviceVerified {user :: User, device :: Device, verified :: Bool, expectedCode :: Text}
   | CRDevices {user :: User, devices :: [Device], enabled :: Bool, mainDeviceId :: Maybe Int64, chatCount :: Int, chatsElsewhere :: Int}
-  | CRDeviceChats {user :: User, activeDevices :: Int, mainDeviceId :: Maybe Int64, elsewhere :: [Text], waiting :: [Text]}
+  | CRDeviceChats {user :: User, activeDevices :: Int, mainDeviceId :: Maybe Int64, elsewhere :: [Text], waiting :: [Text], holders :: Map Text Text}
   | CRDeviceMain {user :: User, mainDeviceId :: Maybe Int64}
   | CRDeviceChatsGiven {user :: User, given :: Int}
   | CRDeviceRemoved {user :: User, device :: Device}
@@ -1122,6 +1122,8 @@ data ChatEvent
     CEvtDeviceTags {user :: User, userTags :: [ChatTag]}
   | -- | the user changed, cleared or deleted conversations of the profile on another device: the apps read the chats again
     CEvtDeviceChatsChanged {user :: User}
+  | -- | another device said which conversations it has: the apps read where the conversations are again
+    CEvtDeviceHolds {user :: User}
   | CEvtDeviceProfileCopied {user :: User, device :: Device, contactCount :: Int, sent :: Bool}
   | CEvtConnectionsDiff {userIds :: DatabaseDiff AgentUserId, connIds :: DatabaseDiff AgentConnId}
   | CEvtSubscriptionEnd {user :: User, connectionEntity :: ConnectionEntity}
