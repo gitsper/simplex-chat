@@ -1248,7 +1248,7 @@ sendDeviceChatMsg acId msg
             -- without the lock: a thread that gives messages to the agent has it for long, and the number is
             -- given in a transaction of the database
             void $ withStore' $ \db -> outboxAdd db dId (encodeDeviceMsg msg)
-            void . forkIO $ withOutboxLock (giveOutbox dId acId) `catchAllErrors` \_ -> pure ()
+            void . forkIO $ withOutboxLock acId (giveOutbox dId acId) `catchAllErrors` \_ -> pure ()
         _ -> sendNow
   where
     sendNow = void $ withAgent $ \a -> sendDeviceMessage a acId MsgFlags {notification = False} $ encodeDeviceMsg msg
@@ -1282,12 +1282,20 @@ deviceWindow = unsafePerformIO $ newTVarIO 48
 setDeviceWindow :: Int -> CM ()
 setDeviceWindow = liftIO . atomically . writeTVar deviceWindow
 
-deviceOutboxLock :: TMVar ()
-deviceOutboxLock = unsafePerformIO $ newTMVarIO ()
-{-# NOINLINE deviceOutboxLock #-}
+-- A lock for each connection to a device: the messages of one device are given in their order, a device that is
+-- slow (or a client of a test that was stopped: the clients are in one process) is not in the way of the others.
+deviceOutboxLocks :: TVar (M.Map ConnId (TMVar ()))
+deviceOutboxLocks = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceOutboxLocks #-}
 
-withOutboxLock :: CM a -> CM a
-withOutboxLock = withDeviceLock deviceOutboxLock
+withOutboxLock :: ConnId -> CM a -> CM a
+withOutboxLock acId a = do
+  lock <- liftIO $ do
+    new <- newTMVarIO ()
+    atomically $ stateTVar deviceOutboxLocks $ \m -> case M.lookup acId m of
+      Just l -> (l, m)
+      Nothing -> (new, M.insert acId new m)
+  withDeviceLock lock a
 
 -- | The number of a numbered message of a device, and the message.
 deviceMsgSeq :: B.ByteString -> Maybe (Int64, B.ByteString)
@@ -1328,7 +1336,7 @@ helloDevices user = when devicesSupported $ do
   forM_ devices $ \Device {deviceId = dId, agentConnId = AgentConnId acId} -> (`catchAllErrors` \_ -> pure ()) $ do
     n <- withStore' (`getDeviceRcvSeq` dId)
     sendDeviceChatMsg acId $ DCMAck n False
-    withOutboxLock $ giveOutbox dId acId
+    withOutboxLock acId $ giveOutbox dId acId
   syncHeld `catchAllErrors` \_ -> pure ()
   requestWaiting user
   where
@@ -2261,7 +2269,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
   _ -> pure ()
   where
     User {userId} = user
-    giveLater = void . forkIO $ withOutboxLock (giveOutbox dId acId) `catchAllErrors` \_ -> pure ()
+    giveLater = void . forkIO $ withOutboxLock acId (giveOutbox dId acId) `catchAllErrors` \_ -> pure ()
     -- the copy is accepted only by the device that used the invitation, from a device that the user confirmed
     whenCopyAllowed :: CM () -> CM ()
     whenCopyAllowed a = do
