@@ -14,7 +14,7 @@ import ChatTests.DBUtils
 import ChatTests.Direct (serialize, testCallType, testWebRTCCallOffer, testWebRTCSession)
 import ChatTests.Utils
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (concurrently, mapConcurrently_)
+import Control.Concurrent.Async (concurrently, concurrently_, mapConcurrently_)
 import Control.Exception (bracket, finally, onException)
 import Data.Time.Clock (getCurrentTime)
 import Control.Monad
@@ -70,6 +70,8 @@ chatDeviceStressTests = do
     it "should tell a device that was offline of a device that was added" testDeviceAddedWhileOffline
     it "should remove a device while another device, with the conversation, is offline" testDeviceRemovedWhileOtherOffline
     it "should take the conversation of a device that the user forgets" testDeviceForget
+    longIt 300 "should keep the conversation when a forgotten device comes back and writes" testDeviceForgetReturns
+    longIt 600 "should keep the conversation when a device forgets another while it is removed: 3 devices" testDeviceForgetWhileRemoved
     it "should not give the conversation to a device that was removed while it asked for it" testDeviceRemovedWithRequest
     it "should keep what is over the window for a device that is offline, and give it when it is back" testDeviceAwayPastWindow
   describe "groups, files, restarts" $ do
@@ -104,7 +106,8 @@ withDevices n test = testChatN testCfg testOpts {markRead = False} (deviceProfil
   pairDevices ds
   test ds cath
   threadDelay 1000000
-  mapConcurrently_ drain ccs
+  -- a device subscribes to a connection that it got a moment before the end: its line can come seconds later
+  mapConcurrently_ drainQuiet ccs
 
 -- the first device allows other devices and adds the other devices to its profile, one after another
 pairDevices :: HasCallStack => [TestCC] -> IO ()
@@ -271,6 +274,101 @@ testDeviceForget = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDe
     `onException` do
       leaseDiag [d1]
       forM_ [("device 1", d1), ("cath", cath)] $ \(name, c) -> allLines c >>= \ls -> putStrLn ("DIAG " <> name <> " lines: " <> show (drop (length ls - 16) ls))
+
+-- | The user forgets a device that has the conversation and is offline, and the device comes back (it was not lost)
+-- and writes before it knows (E8, the check of e9a30). It must not break the conversation of the device that took
+-- it: the notice of the takeover stops it before it sends, it leaves, and on that device the conversation is gone.
+-- Before 2026-12-20 the device that forgot deleted its queue from the device at once, and took the conversation
+-- without a notice: the device that came back took the conversation back (its grant did not arrive) and wrote on
+-- the old keys.
+testDeviceForgetReturns :: HasCallStack => TestParams -> IO ()
+testDeviceForgetReturns = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  d2 `send` "@cath on the second"
+  labelled 2 (rcvd cath "on the second") [Only 1]
+  labelled 3 (held d1) [Only 0]
+  stopDev 2
+  d1 `send` "/device forget 1"
+  (do
+    labelledFor 90 4 (held d1) [Only 1]
+    d1 `send` "@cath after the forget"
+    labelledFor 60 5 (rcvd cath "after the forget") [Only 1]
+    startDev 2
+    d2' <- dev 2
+    d2' `send` "@cath from the forgotten device"
+    (`onException` (leaseDiag [d2'] >> allLines d2' >>= \ls -> putStrLn ("DIAG device 2 lines: " <> show (drop (length ls - 20) ls)))) $ do
+      -- it left: no devices there, and its record is deleted on the device that forgot it
+      labelledFor 90 6 (query_' d2' "SELECT COUNT(1) FROM devices") [Only 0]
+      labelledFor 60 7 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
+      d2' `send` "@cath again from the forgotten device"
+      threadDelay 5000000
+      d1 `send` "@cath after the return"
+      labelledFor 60 8 (rcvd cath "after the return") [Only 1]
+      cath `send` "@alice to the first after the return"
+      labelledFor 60 9 (rcvd d1 "to the first after the return") [Only 1]
+      -- the contact got nothing on the old keys
+      labelled 10 (query_' cath "SELECT COUNT(1) FROM chat_items WHERE item_content_tag = 'rcvDecryptionError'") [Only 0]
+      labelled 11 (rcvd cath "again from the forgotten device") [Only 0]
+      labelled 12 ((<= [Only 1]) <$> rcvd cath "from the forgotten device") True
+      labelled 13 (held d1) [Only 1]
+      labelled 14 (held d2') [Only 0])
+    `onException` do
+      leaseDiag [d1]
+      forM_ [("device 1", d1), ("cath", cath)] $ \(name, c) -> allLines c >>= \ls -> putStrLn ("DIAG " <> name <> " lines: " <> show (drop (length ls - 16) ls))
+
+-- | Three devices: the user forgets the third device on the second one while the third device, which has the
+-- conversation, still runs, and at the same time removes the second device on the first one (E8, the check of
+-- e9a30: a device that is removed while it takes a conversation by force, and a device that is forgotten while it
+-- has it). The first device ends with the conversation, the contact gets no message on the old keys, and the
+-- message that the third device writes then reaches the contact once at most.
+testDeviceForgetWhileRemoved :: HasCallStack => TestParams -> IO ()
+testDeviceForgetWhileRemoved = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  d3 `send` "@cath on the third"
+  labelled 2 (rcvd cath "on the third") [Only 1]
+  forM_ [d1, d2] $ \d -> labelled 3 (held d) [Only 0]
+  -- the numbers of the devices on the devices that act: by their uids
+  let ownUid d = withCCTransaction d (\db -> DB.query_ db "SELECT p.device_uid FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'") :: IO [Only String]
+      idOn d u = withCCTransaction d (\db -> DB.query db "SELECT device_id FROM devices WHERE device_uid = ?" (Only u)) :: IO [Only Int]
+  [Only u2] <- ownUid d2
+  [Only u3] <- ownUid d3
+  [Only i2] <- idOn d1 u2
+  [Only i3] <- idOn d2 u3
+  concurrently_ (d2 `send` ("/device forget " <> show i3)) (d1 `send` ("/device remove " <> show i2))
+  d3 `send` "@cath from the third during it"
+  -- Two outcomes: the second device forgot the third before it was removed (the first device takes the conversation,
+  -- the third leaves), or it was removed first and the forget did not happen (the third stays with the first and
+  -- keeps the conversation). Either way one device has the conversation, and nothing is lost or sent on old keys.
+  (do
+    labelledFor 120 5 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 0]
+    labelled 51 (held d2) [Only 0]
+    forgotten <- fmap (== [Only 0]) $ do
+      threadDelay 60000000
+      query_' d3 "SELECT COUNT(1) FROM devices"
+    let (holder, other) = if forgotten then (d1, d3) else (d3, d1)
+    putStrLn $ "forget while removed: the third device was " <> (if forgotten then "forgotten" else "kept")
+    labelledFor 240 52 (held holder) [Only 1]
+    labelled 53 (held other) [Only 0]
+    labelledFor 120 7 (query_' d1 "SELECT COUNT(1) FROM devices") [Only (if forgotten then 0 else 1)]
+    holder `send` "@cath after both"
+    labelledFor 60 8 (rcvd cath "after both") [Only 1]
+    cath `send` "@alice to the holder after both"
+    labelledFor 60 9 (rcvd holder "to the holder after both") [Only 1]
+    unless forgotten $ labelledFor 60 91 (rcvd d1 "to the holder after both") [Only 1]
+    threadDelay 5000000
+    labelled 10 (query_' cath "SELECT COUNT(1) FROM chat_items WHERE item_content_tag = 'rcvDecryptionError'") [Only 0]
+    labelled 11 ((<= [Only 1]) <$> rcvd cath "from the third during it") True
+    labelled 12 (held other) [Only 0])
+    `onException` do
+      leaseDiag [d1, d2, d3]
+      forM_ (zip [1 :: Int ..] [d1, d2, d3, cath]) $ \(i, c) -> allLines c >>= \ls -> putStrLn ("DIAG client " <> show i <> " lines: " <> show (drop (length ls - 16) ls))
 
 -- | A device with a message that waits for the conversation is removed while the device that has the conversation
 -- is offline (Kacper, 2026-12-18): the request of the removed device is in the queue of the holder when it comes
@@ -470,6 +568,12 @@ outboxDiag ds = forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
   putStrLn $ "DIAG device " <> show i <> " devices (id, status, flow, sent, acked, received, waiting, given): " <> show devs
 
 -- the state of the lease in the agents of the devices, for a test that failed
+-- | The messages from the devices that the client did not acknowledge: they close the fence of the holder.
+unackedDiag :: Int -> TestCC -> IO ()
+unackedDiag i d = do
+  rows <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT hex(substr(m.conn_id, 1, 4)), m.internal_id, m.internal_ts, r.user_ack, r.receive_attempts, hex(substr(q.rcv_id, 1, 4)) || ':' || hex(substr(r.broker_id, 1, 4)), CAST(m.msg_type AS TEXT) FROM messages m JOIN rcv_messages r ON r.conn_id = m.conn_id AND r.internal_id = m.internal_id LEFT JOIN rcv_queues q ON q.conn_id = r.conn_id AND q.rcv_queue_id = r.rcv_queue_id WHERE m.conn_id IN (SELECT conn_id FROM device_conns) ORDER BY m.internal_ts") :: IO [(String, Int, String, Maybe Int, Int, Maybe String, Maybe String)]
+  putStrLn $ "DIAG device " <> show i <> " unacknowledged from devices (conn, id, received, user ack, attempts, queue:message, type): " <> show rows
+
 leaseDiag :: [TestCC] -> IO ()
 leaseDiag ds = forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
   h <- held d
@@ -482,6 +586,7 @@ leaseDiag ds = forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
   ls <- filter (\l -> "error" `isInfixOf` l) <$> allLines d
   -- the commands that wait, and the receiving queues: why an acknowledgement waits (rotation test)
   cmdRows <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT command_id, conn_id IN (SELECT conn_id FROM device_conns), CAST(command_tag AS TEXT), host, port, created_at FROM commands WHERE failed = 0 ORDER BY command_id") :: IO [(Int, Int, String, Maybe String, Maybe String, String)]
+  unackedDiag i d
   rqs <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT conn_id IN (SELECT conn_id FROM device_conns), rcv_queue_id, rcv_primary, replace_rcv_queue_id, status, switch_status, deleted, port FROM rcv_queues ORDER BY conn_id, rcv_queue_id") :: IO [(Int, Int, Int, Maybe Int, String, Maybe String, Int, String)]
   now <- getCurrentTime
   putStrLn $ "DIAG device " <> show i <> " at " <> show now <> ": commands (id, to a device, tag, host, port, created) " <> show cmdRows <> ", receiving queues (to a device, id, primary, replaces, status, switch, deleted, port) " <> show rqs
@@ -827,6 +932,7 @@ testDeviceSync n = withDevices n $ \ds cath -> do
         logs <- withCCAgentTransaction cc (\db -> DB.query_ db "SELECT log_ts, log_event, epoch_n FROM lease_log ORDER BY lease_log_id DESC LIMIT 20") :: IO [(String, String, Int)]
         dels <- withCCAgentTransaction cc (\db -> DB.query_ db "SELECT conn_id IN (SELECT conn_id FROM device_conns), COUNT(1) FROM snd_message_deliveries WHERE failed = 0 GROUP BY 1") :: IO [(Int, Int)]
         cmds <- withCCAgentTransaction cc (\db -> DB.query_ db "SELECT conn_id IN (SELECT conn_id FROM device_conns), CAST(command_tag AS TEXT), COUNT(1) FROM commands WHERE failed = 0 GROUP BY 1, 2") :: IO [(Int, String, Int)]
+        unackedDiag i cc
         putStrLn $ "DIAG device " <> show i <> " agent: leases " <> show leases <> ", deliveries waiting (to a device, count) " <> show dels <> ", commands waiting " <> show cmds <> ", log " <> show logs
   -- a message that the first device sent is edited on the second device and deleted for the contact on the last
   head ds `send` "@cath to edit"
@@ -1131,6 +1237,7 @@ testDeviceTraffic n rounds k = withDevices n $ \ds cath -> do
                 partRows <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT substr(hex(from_conn_id), 1, 8), epoch_n, COUNT(1) FROM lease_grant_parts GROUP BY 1, 2") :: IO [(String, Int, Int)]
                 devRows <- withCCTransaction d (\db -> DB.query_ db "SELECT device_id, substr(hex(agent_conn_id), 1, 8), device_status FROM devices") :: IO [(Int, String, String)]
                 putStrLn $ "DIAG device " <> show i <> " detail: grants (to, epoch) " <> show grantRows <> ", deliveries (conn, failed, count, first) " <> show delRows <> ", grant parts (from, epoch, count) " <> show partRows <> ", devices " <> show devRows
+                unackedDiag i d
                 putStrLn $ "DIAG device " <> show i <> " agent: leases (holds, epoch) " <> show leases <> ", deliveries waiting (to a device, count) " <> show dels <> ", commands waiting " <> show cmds <> ", grants waiting " <> show grants <> ", log " <> show logs
               forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
                 ls <- filter (\l -> "error" `isInfixOf` l) <$> allLines d
@@ -1238,6 +1345,9 @@ held cc = query_' cc "SELECT COALESCE((SELECT l.held FROM device_leases l JOIN c
 
 query_' :: TestCC -> Query -> IO [Only Int]
 query_' cc q = withCCTransaction cc (`DB.query_` q)
+
+drainQuiet :: TestCC -> IO ()
+drainQuiet cc = timeout 5000000 (getTermLine cc) >>= mapM_ (\_ -> drainQuiet cc)
 
 drain :: TestCC -> IO ()
 drain cc = timeout 2000000 (getTermLine cc) >>= mapM_ (\_ -> drain cc)

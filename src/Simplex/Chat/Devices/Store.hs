@@ -108,6 +108,11 @@ module Simplex.Chat.Devices.Store
     getGroupConnsNotHeld,
     getDevice,
     getDevices,
+    getAllDevices,
+    pendingSentMessage,
+    setPendingItemMessage,
+    setProfileRemoved,
+    getProfileRemoved,
     deleteUserDevices,
     getDeviceUser,
     getUserDevice,
@@ -121,7 +126,7 @@ where
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.List (sortOn)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Int (Int64)
 import Data.Text (Text)
 import Data.ByteString.Char8 (ByteString)
@@ -195,7 +200,12 @@ deviceMigrations_ =
     -- after the message was sent and before its row was deleted finds the sent item after it, and does not send again.
     Migration {name = "d20261225_device_pending_sending", up = "ALTER TABLE device_pending_sends ADD COLUMN sending_after INTEGER;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN sending_after;"},
     Migration {name = "d20261226_device_pending_group_sends", up = d20261226_device_pending_group_sends, down = Just "DROP INDEX idx_device_pending_group_sends_group;\nDROP TABLE device_pending_group_sends;"},
-    Migration {name = "d20261227_device_pending_copies", up = d20261227_device_pending_copies, down = Just down_d20261227_device_pending_copies}
+    Migration {name = "d20261227_device_pending_copies", up = d20261227_device_pending_copies, down = Just down_d20261227_device_pending_copies},
+    -- Another device removed this device from the profile, and it left: it takes no conversation of the profile
+    -- by force any more (see takeForgotten), until it is a device of the profile again.
+    Migration {name = "d20261228_device_removed", up = "ALTER TABLE device_profiles ADD COLUMN removed_at TEXT;", down = Just "ALTER TABLE device_profiles DROP COLUMN removed_at;"},
+    -- The last message (messages.message_id) when this device began to send the waiting message: see pendingSentMessage.
+    Migration {name = "d20261229_device_pending_sending_msg", up = "ALTER TABLE device_pending_sends ADD COLUMN sending_after_msg INTEGER;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN sending_after_msg;"}
   ]
 
 -- pending_uid: the name of a waiting message on all devices of the profile (see DevicePending).
@@ -463,8 +473,24 @@ getDevice db User {userId} dId =
 
 -- | The devices of this profile. The devices are per profile: a profile does not show or use the devices
 -- of another profile of the app.
+-- | The devices of the profile, without the devices that were removed and whose connection stays until they say
+-- that they left (DSForgotten, DSRemoved): for the user and the conversations they are gone.
 getDevices :: DB.Connection -> User -> IO [Device]
-getDevices db User {userId} = map toDevice <$> DB.query db (deviceQuery <> " WHERE user_id = ? ORDER BY device_id") (Only userId)
+getDevices db User {userId} = map toDevice <$> DB.query db (deviceQuery <> " WHERE user_id = ? AND device_status NOT IN (?,?) ORDER BY device_id") (userId, DSForgotten, DSRemoved)
+
+-- | Another device removed this device from the profile (see d20261228_device_removed).
+setProfileRemoved :: DB.Connection -> User -> Bool -> IO ()
+setProfileRemoved db User {userId} removed = do
+  ts <- getCurrentTime
+  DB.execute db "INSERT INTO device_profiles (user_id, enabled, removed_at) VALUES (?,0,?) ON CONFLICT (user_id) DO UPDATE SET removed_at = EXCLUDED.removed_at" (userId, if removed then Just ts else Nothing)
+
+getProfileRemoved :: DB.Connection -> User -> IO Bool
+getProfileRemoved db User {userId} =
+  maybe False (\(Only ts) -> isJust (ts :: Maybe UTCTime)) <$> maybeFirstRow id (DB.query db "SELECT removed_at FROM device_profiles WHERE user_id = ?" (Only userId))
+
+-- | All device records of the profile, also of the removed devices whose connection stays.
+getAllDevices :: DB.Connection -> User -> IO [Device]
+getAllDevices db User {userId} = map toDevice <$> DB.query db (deviceQuery <> " WHERE user_id = ? ORDER BY device_id") (Only userId)
 
 -- | Removes the device records of a profile that is deleted (the tables have no foreign keys to users).
 deleteUserDevices :: DB.Connection -> User -> IO ()
@@ -666,7 +692,7 @@ setPendingSending :: DB.Connection -> User -> Int64 -> Int64 -> IO ()
 setPendingSending db User {userId} contactId pendingId =
   DB.execute
     db
-    "UPDATE device_pending_sends SET sending_after = (SELECT COALESCE(MAX(chat_item_id), 0) FROM chat_items WHERE user_id = ? AND contact_id = ?) WHERE pending_id = ?"
+    "UPDATE device_pending_sends SET sending_after = (SELECT COALESCE(MAX(chat_item_id), 0) FROM chat_items WHERE user_id = ? AND contact_id = ?), sending_after_msg = (SELECT COALESCE(MAX(message_id), 0) FROM messages) WHERE pending_id = ?"
     (userId, contactId, pendingId)
 
 -- | Whether the waiting message was sent when this device tried the last time: a sent item with its text after
@@ -678,6 +704,25 @@ pendingWasSent db User {userId} contactId pendingId =
       db
       "SELECT 1 FROM device_pending_sends p JOIN chat_items i ON i.user_id = p.user_id AND i.contact_id = p.contact_id WHERE p.pending_id = ? AND p.user_id = ? AND p.contact_id = ? AND p.sending_after IS NOT NULL AND i.chat_item_id > p.sending_after AND i.item_sent = 1 AND i.item_text = p.msg_text AND i.chat_item_id != p.chat_item_id LIMIT 1"
       (pendingId, userId, contactId))
+
+-- | The message that this device gave the agent for the waiting message when it tried the last time, without its
+-- item: the chat stopped after the agent took it and before the item was made (a message came to the contact twice
+-- in the random schedules of the tests, runs 116 and 120). A new message to the contact after the mark, that the
+-- agent took (its delivery has the ID of the agent), and that no item has: while the waiting messages are sent no
+-- other new message goes to the contact (the lock of the contact).
+pendingSentMessage :: DB.Connection -> Int64 -> IO (Maybe (Int64, Maybe SharedMsgId))
+pendingSentMessage db pendingId =
+  maybeFirstRow id $
+    DB.query
+      db
+      "SELECT m.message_id, m.shared_msg_id FROM device_pending_sends p JOIN connections c ON c.contact_id = p.contact_id AND c.user_id = p.user_id JOIN msg_deliveries d ON d.connection_id = c.connection_id JOIN messages m ON m.message_id = d.message_id WHERE p.pending_id = ? AND p.sending_after_msg IS NOT NULL AND m.message_id > p.sending_after_msg AND m.msg_sent = 1 AND m.chat_msg_event = 'x.msg.new' AND d.agent_msg_id IS NOT NULL AND m.message_id NOT IN (SELECT message_id FROM chat_item_messages) ORDER BY m.message_id LIMIT 1"
+      (Only pendingId)
+
+-- | The item that waited is the item of the message that was sent (see pendingSentMessage).
+setPendingItemMessage :: DB.Connection -> Int64 -> Int64 -> Maybe SharedMsgId -> IO ()
+setPendingItemMessage db itemId messageId sharedMsgId_ = do
+  DB.execute db "UPDATE chat_items SET shared_msg_id = ? WHERE chat_item_id = ?" (sharedMsgId_, itemId)
+  DB.execute db "INSERT INTO chat_item_messages (chat_item_id, message_id) VALUES (?,?)" (itemId, messageId)
 
 createPendingGroupSend :: DB.Connection -> User -> Int64 -> Int64 -> Text -> Text -> Bool -> Bool -> Text -> IO ()
 createPendingGroupSend db User {userId} groupId itemId msgText composedMsg asGroup sign uid =

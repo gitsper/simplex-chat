@@ -52,6 +52,12 @@ data DeviceStatus
   | -- | the user removed the device on this device: it gives the conversations that it has and leaves
     -- (when it is online); it is asked for nothing more
     DSRemoving
+  | -- | the user forgot the device on this device (it is lost, or does not answer): this device took its conversations
+    -- without it. Its connection stays until it says that it left (it may still run): what it sent before is read, and
+    -- it gets the notices of the takeovers of this device (E8, the check of e9a30). It is not shown.
+    DSForgotten
+  | -- | another device of the profile removed or forgot the device: as DSForgotten, without taking anything
+    DSRemoved
   deriving (Eq, Show)
 
 instance TextEncoding DeviceStatus where
@@ -61,6 +67,8 @@ instance TextEncoding DeviceStatus where
     "connected" -> Just DSConnected
     "active" -> Just DSActive
     "removing" -> Just DSRemoving
+    "forgotten" -> Just DSForgotten
+    "removed" -> Just DSRemoved
     _ -> Nothing
   textEncode = \case
     DSInvited -> "invited"
@@ -68,6 +76,8 @@ instance TextEncoding DeviceStatus where
     DSConnected -> "connected"
     DSActive -> "active"
     DSRemoving -> "removing"
+    DSForgotten -> "forgotten"
+    DSRemoved -> "removed"
 
 instance FromField DeviceStatus where fromField = fromTextField_ textDecode
 
@@ -138,6 +148,9 @@ data DeviceChatMsg
     DCMHolds [AgentConnId]
   | -- | the sending device removed the receiving device from the profile
     DCMRemoved
+  | -- | the sending device leaves the profile and could not give these connections to the receiving device: it does
+    -- not hold them any more, and the receiving device takes them by force
+    DCMAbandoned [AgentConnId]
   | -- | a change of a message of a group: an edit, a deletion, a reaction or a receipt
     DCMGroupChange DeviceGroupChange
   | -- | what the user did with a conversation or with the profile on another device
@@ -504,6 +517,7 @@ instance FromJSON DeviceChatMsg where
       "intro" -> DCMIntro <$> o .: "params"
       "call" -> DCMCall <$> o .: "params"
       "holds" -> DCMHolds <$> o .: "params"
+      "abandoned" -> DCMAbandoned <$> o .: "params"
       "ack" -> uncurry DCMAck <$> o .: "params"
       "pending" -> DCMPending <$> o .: "params"
       "pendingDone" -> DCMPendingDone <$> o .: "params"
@@ -514,6 +528,7 @@ deviceChatMsgTag = \case
   DCMVerified -> "verified"
   DCMRemoved -> "removed"
   DCMHolds _ -> "holds"
+  DCMAbandoned _ -> "abandoned"
   DCMAck _ _ -> "ack"
   DCMProfile _ -> "profile"
   DCMContact _ -> "contact"
@@ -542,6 +557,7 @@ deviceChatMsgParams = \case
   DCMIntro i -> Just $ toJSON i
   DCMCall c -> Just $ toJSON c
   DCMHolds cs -> Just $ toJSON cs
+  DCMAbandoned cs -> Just $ toJSON cs
   DCMAck n resend -> Just $ toJSON (n, resend)
   DCMProfile p -> Just $ toJSON p
   DCMContact c -> Just $ toJSON c

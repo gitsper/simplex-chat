@@ -183,6 +183,12 @@ requestConnection _ _ _ = pure ()
 takeConnectionForced :: AgentClient -> UserId -> ConnId -> AE Bool
 takeConnectionForced _ _ _ = pure False
 
+forgetDeviceConnection :: AgentClient -> ConnId -> AE ()
+forgetDeviceConnection _ _ = pure ()
+
+abandonConnections :: AgentClient -> UserId -> [ConnId] -> AE [ConnId]
+abandonConnections _ _ _ = pure []
+
 connectionLeases :: AgentClient -> UserId -> AE [(ConnId, Bool)]
 connectionLeases _ _ = pure []
 #endif
@@ -282,6 +288,7 @@ takeContactForSend cxt user contactId = do
     Nothing -> pure True
     Just Connection {agentConnId} -> do
       r <- ifM (held agentConnId) (pure True) $ do
+        checkNotRemoved user
         requestContactConnection user ct
         wait <- liftIO $ readTVarIO deviceTakeWait
         waitHeld ct agentConnId wait wait
@@ -391,45 +398,58 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
     sendOne pendingId itemId text composed_ =
       withStore' (\db -> runExceptT $ getDirectChatItem db user contactId itemId) >>= \case
         Left _ -> True <$ pendingSent user False pendingId
-        Right placeholder -> ifM (withStore' $ \db -> pendingWasSent db user contactId pendingId) (sentBefore pendingId placeholder) $ do
-         withStore' $ \db -> setPendingSending db user contactId pendingId
-         case composed_ >>= J.decodeStrict' . encodeUtf8 of
-          -- the whole message is sent as the command of the user sends it (the command takes the lock of the contact);
-          -- the command does not make the message wait again while the waiting messages are sent (devicePendingFlush)
-          Just cm -> liftIO (readTVarIO deviceCommand) >>= \case
-            Nothing -> pure False
-            Just runCommand ->
-              runCommand (APISendMessages (SRDirect contactId) False Nothing False (cm L.:| [])) >>= \case
-                CRNewChatItems _ cis -> do
-                  -- the item first: when the chat stops between the two, the next time finds the row without
-                  -- its item and deletes it (the other way round the item stayed beside the message that was sent)
+        Right placeholder -> ifM (withStore' $ \db -> pendingWasSent db user contactId pendingId) (sentBefore pendingId placeholder) $
+         withStore' (`pendingSentMessage` pendingId) >>= \case
+          Just (messageId, sharedMsgId_) -> sentNotRecorded pendingId itemId messageId sharedMsgId_
+          Nothing -> do
+           withStore' $ \db -> setPendingSending db user contactId pendingId
+           case composed_ >>= J.decodeStrict' . encodeUtf8 of
+            -- the whole message is sent as the command of the user sends it (the command takes the lock of the contact);
+            -- the command does not make the message wait again while the waiting messages are sent (devicePendingFlush)
+            Just cm -> liftIO (readTVarIO deviceCommand) >>= \case
+              Nothing -> pure False
+              Just runCommand ->
+                runCommand (APISendMessages (SRDirect contactId) False Nothing False (cm L.:| [])) >>= \case
+                  CRNewChatItems _ cis -> do
+                    -- the item first: when the chat stops between the two, the next time finds the row without
+                    -- its item and deletes it (the other way round the item stayed beside the message that was sent)
+                    deletions <- deleteDirectCIs user ct [placeholder]
+                    pendingSent user False pendingId
+                    toView $ CEvtChatItemsDeleted user deletions True False
+                    toView $ CEvtNewChatItems user cis
+                    pure True
+                  _ -> pure False
+            Nothing -> withContactLock "devicePendingSends" contactId $ do
+              let mc = MCText text
+              msgs_ <- sendDirectContactMessages user ct $ L.singleton $ XMsgNew $ mcSimple mc
+              let itemsData = map (fmap $ \msg -> NewSndChatItemData msg (CISndMsgContent mc) (msgContentTexts mc) M.empty Nothing Nothing Nothing MPNormal) msgs_
+              cis <- rights <$> saveSndChatItems user (CDDirectSnd ct) False itemsData Nothing False
+              -- when it was not sent (this device gave the conversation again), the message stays pending
+              if null cis
+                then pure False
+                else do
                   deletions <- deleteDirectCIs user ct [placeholder]
                   pendingSent user False pendingId
                   toView $ CEvtChatItemsDeleted user deletions True False
-                  toView $ CEvtNewChatItems user cis
+                  toView $ CEvtNewChatItems user $ map (AChatItem SCTDirect SMDSnd (DirectChat ct)) cis
+                  mirrorSndItems user ct cis
                   pure True
-                _ -> pure False
-          Nothing -> withContactLock "devicePendingSends" contactId $ do
-            let mc = MCText text
-            msgs_ <- sendDirectContactMessages user ct $ L.singleton $ XMsgNew $ mcSimple mc
-            let itemsData = map (fmap $ \msg -> NewSndChatItemData msg (CISndMsgContent mc) (msgContentTexts mc) M.empty Nothing Nothing Nothing MPNormal) msgs_
-            cis <- rights <$> saveSndChatItems user (CDDirectSnd ct) False itemsData Nothing False
-            -- when it was not sent (this device gave the conversation again), the message stays pending
-            if null cis
-              then pure False
-              else do
-                deletions <- deleteDirectCIs user ct [placeholder]
-                pendingSent user False pendingId
-                toView $ CEvtChatItemsDeleted user deletions True False
-                toView $ CEvtNewChatItems user $ map (AChatItem SCTDirect SMDSnd (DirectChat ct)) cis
-                mirrorSndItems user ct cis
-                pure True
     -- The chat stopped after the message was sent and before the item that waited was deleted: it is not sent again
     -- (the schedules of the tests: a message came to the contact twice).
     sentBefore pendingId placeholder = do
       deletions <- deleteDirectCIs user ct [placeholder]
       pendingSent user False pendingId
       toView $ CEvtChatItemsDeleted user deletions True False
+      pure True
+    -- The chat stopped after the agent took the message and before its item was made: the item that waited becomes
+    -- the item of the message, which is not sent again (pendingSentMessage).
+    sentNotRecorded pendingId itemId messageId sharedMsgId_ = do
+      ci <- withStore $ \db -> do
+        liftIO $ setPendingItemMessage db itemId messageId sharedMsgId_
+        updateDirectChatItemStatus db user ct itemId (CISSndSent SSPComplete)
+      pendingSent user False pendingId
+      toView $ CEvtChatItemsStatusesUpdated user [AChatItem SCTDirect SMDSnd (DirectChat ct) ci]
+      mirrorSndItems user ct [ci]
       pure True
     -- the command that sends works in the active profile: for another profile the messages wait until it is active
     activeProfile = maybe False (\User {userId} -> userId == pendingUserId) <$> chatReadVar currentUser
@@ -1033,7 +1053,7 @@ takeGroupForSend user groupId = do
     waitHeld :: Int -> CM Bool
     waitHeld wait = notHeld >>= \case
       [] -> pure True
-      conns -> request conns >> go wait wait
+      conns -> checkNotRemoved user >> request conns >> go wait wait
     go wait n
       | n <= 0 = pure False
       | otherwise = do
@@ -1054,7 +1074,8 @@ memberLeaseChanged user gInfo@GroupInfo {groupId} Connection {agentConnId} held 
   when (held && n == 0) $ do
     toView $ CEvtGroupLease user gInfo True
     -- not in the thread that processes the messages from the agent: sending takes the lock of the group
-    void . forkIO $ sendPendingGroupMessages user gInfo `catchAllErrors` eToView
+    -- a connection taken by force: after the encryption is agreed again (the agent refuses to send before)
+    void . forkIO $ (waitForcedSync agentConnId >> sendPendingGroupMessages user gInfo) `catchAllErrors` eToView
   when (not held && n == 1) $ do
     toView $ CEvtGroupLease user gInfo False
     void . forkIO $ (`catchAllErrors` eToView) $ do
@@ -1382,8 +1403,9 @@ contactLeaseChanged user ct@Contact {activeConn} held = do
     leaseMoved agentConnId >> withStore' (\db -> setConnHeld db agentConnId held)
     when held $ tellHolds user [agentConnId]
   toView $ CEvtContactLease user ct held
-  -- not in the thread that processes the messages from the agent: sending takes the lock of the contact
-  when held . void . forkIO $ sendPendingMessages user ct `catchAllErrors` eToView
+  -- not in the thread that processes the messages from the agent: sending takes the lock of the contact;
+  -- a connection taken by force: after the encryption is agreed again (the agent refuses to send before)
+  when held . void . forkIO $ (mapM_ (\Connection {agentConnId} -> waitForcedSync agentConnId) activeConn >> sendPendingMessages user ct) `catchAllErrors` eToView
 
 -- | Another client subscribed to the connection of the contact. When it is the device of the user
 -- that this device gave the conversation to, there is nothing to tell the user.
@@ -1521,6 +1543,7 @@ sendDeviceChatMsg acId msg
     direct = case msg of
       DCMAck {} -> True
       DCMRemoved -> True
+      DCMAbandoned _ -> True
       DCMVerified -> True
       DCMIntro DeviceIntro {introStep = "left"} -> True
       _ -> False
@@ -2015,24 +2038,27 @@ removeDevice dId = do
 -- | The user removes a device that is lost or does not have the profile any more: it is not asked for the
 -- conversations that it has. This device takes them without it (see takeConnectionForced of the agent): the
 -- conversations that the device said it has, and, when no other device is left, all that are not on this device.
--- The contacts see that the encryption was agreed again. If the device is used again, it breaks them.
+-- The contacts see that the encryption was agreed again.
+-- The device may still run (E8, the check of e9a30): its connection is not deleted until it says that it left
+-- (DSForgotten). Its notices of takeovers that it made are read before that, and the takeovers of this device notify
+-- it too, so it stops before this device sends: the agent holds a forced connection only after its notices aged.
 forgetDevice :: Int64 -> CM ChatResponse
 forgetDevice dId = do
   checkDevicesSupported
   (user, device@Device {agentConnId = AgentConnId acId}) <- withStore $ \db -> getDeviceUser db dId
   itsConns <- withStore' $ \db -> getConnsOfHolder db user dId
   sendDeviceChatMsg acId DCMRemoved `catchAllErrors` \_ -> pure ()
-  -- the connection is deleted when the message is delivered, or after the time for it
-  deleteAgentConnectionAsync' acId True
+  -- it gets no connections and is not asked for them; its connection stays until it says that it left
+  withAgent (`forgetDeviceConnection` acId)
   removedUid <- withStore' (`getDeviceUid` dId)
   wasMain <- (== Just dId) <$> withStore' (`getMainDevice` user)
   goneDevicePendings user dId True
-  withStore' $ \db -> deleteDevice db device
+  device' <- withStore' $ \db -> updateDeviceStatus db device DSForgotten
   tellDeviceRemoved user removedUid
   -- the main device was removed: this device is the main device until the user chooses another
   when wasMain $ void $ setProfileMainDevice_ user 0
   takeForgotten user itsConns
-  pure $ CRDeviceRemoved user device
+  pure $ CRDeviceRemoved user device'
 
 -- The connections that this device took without the device that had them, until their encryption is agreed
 -- again with the peer: the agent refuses to send before that (seconds, when the peer is online).
@@ -2051,11 +2077,19 @@ waitForcedSync acId@(AgentConnId cId) = whenM (S.member acId <$> liftIO (readTVa
         then liftIO $ atomically $ modifyTVar' deviceForced $ S.delete acId
         else when (n > 0) $ liftIO (threadDelay 100000) >> go (n - 1)
 
+-- | A device that another device removed from the profile has no other devices to ask for a conversation.
+checkNotRemoved :: User -> CM ()
+checkNotRemoved user =
+  whenM (withStore' (`getProfileRemoved` user)) $
+    throwCmdError "this device was removed from the profile on another device: this conversation is on your other devices"
+
 -- | Takes the connections of a device that is not in the profile any more, without it. With no other device in
 -- the profile every connection that this device does not have was on a device that is gone: a profile whose
 -- devices were all removed (also with a version that could not take their conversations) gets them back here.
+-- Not on a device that another device removed from the profile: it left, and what it does not have is on the
+-- devices of the profile (it would take their conversations without notifying them: it has no connections to them).
 takeForgotten :: User -> [AgentConnId] -> CM ()
-takeForgotten user itsConns = when devicesSupported $ do
+takeForgotten user itsConns = when devicesSupported $ unlessM (withStore' (`getProfileRemoved` user)) $ do
   others <- withStore' (`getDevices` user)
   conns <- if null others then withStore' (`getUserConnsNotHeld` user) else pure itsConns
   forM_ conns $ \acId@(AgentConnId cId) -> (`catchAllErrors` eToView) $ do
@@ -2294,6 +2328,8 @@ activateDevice user dId = do
   when activated $ do
     let Device {agentConnId = AgentConnId acId, initiator} = device
     withAgent (`setDeviceConnection` acId)
+    -- a device of the profile again
+    withStore' $ \db -> setProfileRemoved db user False
     toView $ CEvtDeviceActive user device
     -- before the copy of the profile: the copy is numbered when the device answers in time, and is not when not
     sendDeviceChatMsg acId (DCMAck 0 False) `catchAllErrors` \_ -> pure ()
@@ -2337,13 +2373,21 @@ receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fro
       void $ withAgent $ \a -> joinConnection a NRMBackground (aUserId user) acId True cReq info PQSupportOn subMode
   ("uid", Just deviceUid) -> withStore' $ \db -> setDeviceUid db fromId deviceUid
   -- the user removed a device on the sending device: it is removed here too, without asking it for anything
+  -- A device that took part in the leases keeps its connection until it says that it left (DSRemoved): a notice of a
+  -- takeover that it sent before is read first (E8, the check of e9a30: the queue deleted unread lost it).
   ("removed", Just deviceUid) ->
-    withStore' (\db -> getDeviceByUid db user deviceUid) >>= mapM_ (\d@Device {agentConnId = AgentConnId acId} -> do
-      sendDeviceChatMsg acId DCMRemoved `catchAllErrors` \_ -> pure ()
-      deleteAgentConnectionAsync' acId True
-      goneDevicePendings user ((\Device {deviceId = i} -> i) d) False
-      withStore' $ \db -> deleteDevice db d
-      toView $ CEvtDeviceChatsChanged user)
+    withStore' (\db -> getDeviceByUid db user deviceUid) >>= mapM_ (\d@Device {deviceId = i, agentConnId = AgentConnId acId, deviceStatus = st} ->
+      when (st `notElem` [DSForgotten, DSRemoved]) $ do
+        sendDeviceChatMsg acId DCMRemoved `catchAllErrors` \_ -> pure ()
+        goneDevicePendings user i False
+        if st == DSActive || st == DSRemoving
+          then do
+            withAgent (`forgetDeviceConnection` acId)
+            void $ withStore' $ \db -> updateDeviceStatus db d DSRemoved
+          else do
+            deleteAgentConnectionAsync' acId True
+            withStore' $ \db -> deleteDevice db d
+        toView $ CEvtDeviceChatsChanged user)
   _ -> pure ()
 
 -- The copy of the profile for the device that the user confirmed: the profile and the contacts with a ready
@@ -2434,21 +2478,33 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
         -- be taken only without this device)
         -- the messages that wait here go to the device that removes this one, and it sends them
         handOverPendings user acId
-        void $ giveAll (20 :: Int)
+        notGiven <- giveAll (20 :: Int)
+        -- What could not be given: this device stops holding it without giving it, and the device that removes this
+        -- one takes it by force. Once the connections to the devices are deleted nothing would stop this device from
+        -- sending on it, after another device took it (E8: a removed device must be silent).
+        -- The takeovers of this device that did not end stop too.
+        abandoned <- map AgentConnId <$> withAgent (\a -> abandonConnections a (aUserId user) [cId | AgentConnId cId <- notGiven]) `catchAllErrors` \e -> eToView e $> []
+        unless (null abandoned) $ do
+          withStore' $ \db -> forM_ abandoned $ \c -> setConnHeld db c False
+          sendDeviceChatMsg acId (DCMAbandoned abandoned) `catchAllErrors` \_ -> pure ()
         sendDeviceChatMsg acId (DCMIntro DeviceIntro {introStep = "left", introId = 0, introLink = Nothing}) `catchAllErrors` \_ -> pure ()
         deleteAgentConnectionAsync' acId True
         goneDevicePendings user dId False
         withStore' $ \db -> deleteDevice db device
         -- this device is not a device of the profile any more: its connections to the other devices end too
-        others <- withStore' (`getDevices` user)
+        others <- withStore' (`getAllDevices` user)
         forM_ others $ \d@Device {agentConnId = AgentConnId acId'} -> do
+          -- every device is told what this device left: the device that removed it can be leaving too (3 devices:
+          -- the conversation had no holder)
+          unless (null abandoned) $ sendDeviceChatMsg acId' (DCMAbandoned abandoned) `catchAllErrors` \_ -> pure ()
           sendDeviceChatMsg acId' (DCMIntro DeviceIntro {introStep = "left", introId = 0, introLink = Nothing}) `catchAllErrors` \_ -> pure ()
           deleteAgentConnectionAsync' acId' True
           goneDevicePendings user ((\Device {deviceId = i} -> i) d) False
           withStore' $ \db -> deleteDevice db d
+        withStore' $ \db -> setProfileRemoved db user True
         toView $ CEvtDeviceRemoved user device
       -- the sending device was removed from the profile on another device
-      Right (DCMIntro DeviceIntro {introStep = "left"}) -> whenActiveOrRemoving $ do
+      Right (DCMIntro DeviceIntro {introStep = "left"}) -> whenMember $ do
         withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
         deleteAgentConnectionAsync acId
         -- the device that removed it sends what waited there (it got the messages with pendingTake before this)
@@ -2456,6 +2512,10 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
         goneDevicePendings user dId (st == DSRemoving)
         withStore' $ \db -> deleteDevice db device
         toView $ CEvtDeviceChatsChanged user
+      -- the device leaves (it was removed): it does not hold these any more, and this device takes them
+      Right (DCMAbandoned acIds) -> whenMember $ do
+        withStore' $ \db -> setConnsHolder db dId acIds
+        void . forkIO $ takeForgotten user acIds `catchAllErrors` eToView
       Right (DCMHolds acIds) -> whenActive $ do
         withStore' $ \db -> setConnsHolder db dId acIds
         toView $ CEvtDeviceHolds user
@@ -2504,7 +2564,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
           when (p /= p' || role /= role' || status /= status') $ toView $ CEvtGroupUpdated user before after Nothing Nothing
       Right (DCMGroupMember m) -> whenActive $ void $ withStore' $ \db -> importDeviceGroupMember db user m
       Right (DCMItem i) -> whenActive $ receiveDeviceItem user i
-      Right (DCMPending p) -> whenActiveOrRemoving $ receivePending user device p
+      Right (DCMPending p) -> whenMember $ receivePending user device p
       Right (DCMPendingDone u) -> whenActive $ receivePendingDone user u
       Right (DCMGroupItem i) -> whenActive $ receiveDeviceGroupItem user i
       Right (DCMNote n) -> whenActive $ receiveDeviceNote user n
@@ -2558,10 +2618,11 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
     whenActive a = do
       Device {deviceStatus = status} <- withStore $ \db -> getDevice db user dId
       when (status == DSActive) a
-    whenActiveOrRemoving :: CM () -> CM ()
-    whenActiveOrRemoving a = do
+    -- also a device that was removed, until it says that it left
+    whenMember :: CM () -> CM ()
+    whenMember a = do
       Device {deviceStatus = status} <- withStore $ \db -> getDevice db user dId
-      when (status == DSActive || status == DSRemoving) a
+      when (status `elem` [DSActive, DSRemoving, DSForgotten, DSRemoved]) a
     -- gives the connections that this device has to the sending device; what it could not give
     giveAll :: Int -> CM [AgentConnId]
     giveAll tries = do
