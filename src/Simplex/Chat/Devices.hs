@@ -320,7 +320,10 @@ queueContactSends cxt user contactId = \case
     cis <- forM cms $ \cm@ComposedMessage {msgContent = mc} -> do
       -- the item shows the content until the message is sent; its file and the message it answers come with the sent item
       aci@(AChatItem _ _ _ ci) <- createChatItem user (CDDirectSnd ct) False (CISndMsgContent mc) Nothing Nothing Nothing
-      withStore' $ \db -> createPendingSend db user contactId (chatItemId' ci) (msgContentText mc) (safeDecodeUtf8 $ LB.toStrict $ J.encode cm)
+      uid <- liftIO $ UUID.toText <$> V4.nextRandom
+      let composed = safeDecodeUtf8 $ LB.toStrict $ J.encode cm
+      withStore' $ \db -> createPendingSend db user contactId (chatItemId' ci) (msgContentText mc) composed uid
+      sharePending user (Left contactId) uid composed (msgContentText mc) False False
       pure aci
     void . forkIO $ repeatRequest ct [30, 60, 120, 300, 600, 900, 900, 900, 1800, 1800, 3600, 3600]
     pure $ CRNewChatItems user cis
@@ -387,7 +390,7 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
       when sent $ sendInOrder rest
     sendOne pendingId itemId text composed_ =
       withStore' (\db -> runExceptT $ getDirectChatItem db user contactId itemId) >>= \case
-        Left _ -> True <$ withStore' (`deletePendingSend` pendingId)
+        Left _ -> True <$ pendingSent user False pendingId
         Right placeholder -> ifM (withStore' $ \db -> pendingWasSent db user contactId pendingId) (sentBefore pendingId placeholder) $ do
          withStore' $ \db -> setPendingSending db user contactId pendingId
          case composed_ >>= J.decodeStrict' . encodeUtf8 of
@@ -401,7 +404,7 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
                   -- the item first: when the chat stops between the two, the next time finds the row without
                   -- its item and deletes it (the other way round the item stayed beside the message that was sent)
                   deletions <- deleteDirectCIs user ct [placeholder]
-                  withStore' (`deletePendingSend` pendingId)
+                  pendingSent user False pendingId
                   toView $ CEvtChatItemsDeleted user deletions True False
                   toView $ CEvtNewChatItems user cis
                   pure True
@@ -416,7 +419,7 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
               then pure False
               else do
                 deletions <- deleteDirectCIs user ct [placeholder]
-                withStore' (`deletePendingSend` pendingId)
+                pendingSent user False pendingId
                 toView $ CEvtChatItemsDeleted user deletions True False
                 toView $ CEvtNewChatItems user $ map (AChatItem SCTDirect SMDSnd (DirectChat ct)) cis
                 mirrorSndItems user ct cis
@@ -425,7 +428,7 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
     -- (the schedules of the tests: a message came to the contact twice).
     sentBefore pendingId placeholder = do
       deletions <- deleteDirectCIs user ct [placeholder]
-      withStore' (`deletePendingSend` pendingId)
+      pendingSent user False pendingId
       toView $ CEvtChatItemsDeleted user deletions True False
       pure True
     -- the command that sends works in the active profile: for another profile the messages wait until it is active
@@ -441,7 +444,10 @@ queueGroupSends cxt user groupId asGroup sign = \case
     gInfo <- withFastStore $ \db -> getGroupInfo db cxt user groupId
     cis <- forM cms $ \cm@ComposedMessage {msgContent = mc} -> do
       aci@(AChatItem _ _ _ ci) <- createChatItem user (CDGroupSnd gInfo Nothing) asGroup (CISndMsgContent mc) Nothing Nothing Nothing
-      withStore' $ \db -> createPendingGroupSend db user groupId (chatItemId' ci) (msgContentText mc) (safeDecodeUtf8 $ LB.toStrict $ J.encode cm) asGroup sign
+      uid <- liftIO $ UUID.toText <$> V4.nextRandom
+      let composed = safeDecodeUtf8 $ LB.toStrict $ J.encode cm
+      withStore' $ \db -> createPendingGroupSend db user groupId (chatItemId' ci) (msgContentText mc) composed asGroup sign uid
+      sharePending user (Right groupId) uid composed (msgContentText mc) asGroup sign
       pure aci
     void . forkIO $ repeatRequest [30, 60, 120, 300, 600, 900, 900, 900, 1800, 1800, 3600, 3600]
     pure $ CRNewChatItems user cis
@@ -495,12 +501,12 @@ sendPendingGroupMessages user@User {userId = pendingUserId} gInfo@GroupInfo {gro
       when sent $ sendInOrder rest
     sendOne pendingId itemId composed asGroup sign =
       withStore' (\db -> runExceptT $ getGroupChatItem db user gInfo itemId) >>= \case
-        Left _ -> True <$ withStore' (`deletePendingGroupSend` pendingId)
+        Left _ -> True <$ pendingSent user True pendingId
         Right placeholder -> ifM (withStore' $ \db -> pendingGroupWasSent db user groupId pendingId) (replaced pendingId placeholder []) $ do
           withStore' $ \db -> setPendingGroupSending db user groupId pendingId
           case J.decodeStrict' (encodeUtf8 composed) of
             -- a message that cannot be read is not sent, and its item stays
-            Nothing -> True <$ withStore' (`deletePendingGroupSend` pendingId)
+            Nothing -> True <$ pendingSent user True pendingId
             Just cm -> liftIO (readTVarIO deviceCommand) >>= \case
               Nothing -> pure False
               Just runCommand ->
@@ -511,11 +517,114 @@ sendPendingGroupMessages user@User {userId = pendingUserId} gInfo@GroupInfo {gro
     replaced pendingId placeholder cis = do
       ts <- liftIO getCurrentTime
       deletions <- deleteGroupCIs user gInfo Nothing [placeholder] Nothing ts
-      withStore' (`deletePendingGroupSend` pendingId)
+      pendingSent user True pendingId
       toView $ CEvtChatItemsDeleted user deletions True False
       unless (null cis) $ toView $ CEvtNewChatItems user cis
       pure True
     activeProfile = maybe False (\User {userId} -> userId == pendingUserId) <$> chatReadVar currentUser
+
+-- | The other devices of the profile show the message that waits here (see DevicePending).
+sharePending :: User -> Either Int64 Int64 -> Text -> Text -> Text -> Bool -> Bool -> CM ()
+sharePending user chat uid composed text asGroup sign =
+  (`catchAllErrors` eToView) $ devicePendingOf user chat uid composed text asGroup sign >>= mapM_ (toAllDevices user . DCMPending)
+
+devicePendingOf :: User -> Either Int64 Int64 -> Text -> Text -> Text -> Bool -> Bool -> CM (Maybe DevicePending)
+devicePendingOf user chat uid composed text asGroup sign = do
+  cxt <- asks storeCxt
+  (contact, group) <- case chat of
+    Left ctId -> withStore (\db -> getContact db cxt user ctId) >>= \Contact {activeConn} -> pure ((\Connection {agentConnId} -> agentConnId) <$> activeConn, Nothing)
+    Right gId -> withStore (\db -> getGroupInfo db cxt user gId) >>= \g -> pure (Nothing, Just $ groupDeviceKey g)
+  pure $
+    if isNothing contact && isNothing group
+      then Nothing
+      else Just DevicePending {pendingUid = uid, pendingContact = contact, pendingGroup = group, pendingMsg = composed, pendingText = text, pendingAsGroup = asGroup, pendingSign = sign, pendingTake = Nothing}
+
+toAllDevices :: User -> DeviceChatMsg -> CM ()
+toAllDevices user msg = do
+  devices <- withStore' (`getActiveUserDevices` user)
+  forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId msg `catchAllErrors` eToView
+
+-- | The waiting message was sent (or its item deleted): its row goes, and the other devices remove their copies.
+pendingSent :: User -> Bool -> Int64 -> CM ()
+pendingSent user isGroup pendingId = do
+  uid_ <- withStore' $ \db -> getPendingUid db isGroup pendingId
+  withStore' $ \db -> if isGroup then deletePendingGroupSend db pendingId else deletePendingSend db pendingId
+  forM_ uid_ $ toAllDevices user . DCMPendingDone
+
+-- | A message that waits on another device: it is shown here; with pendingTake this device sends it.
+receivePending :: User -> Device -> DevicePending -> CM ()
+receivePending user Device {deviceId = dId} DevicePending {pendingUid, pendingContact, pendingGroup, pendingMsg, pendingText, pendingAsGroup, pendingSign, pendingTake} = do
+  cxt <- asks storeCxt
+  old <- withStore' (`takePendingCopy` pendingUid)
+  chat_ <- case (pendingContact, pendingGroup) of
+    (Just acId, _) -> fmap Left <$> withStore' (\db -> getContactIdByConn db user acId)
+    (_, Just key) -> fmap Right <$> withStore' (\db -> localGroupId db user key)
+    _ -> pure Nothing
+  forM_ chat_ $ \chat -> do
+    let mc = maybe (MCText pendingText) (\ComposedMessage {msgContent} -> msgContent) (J.decodeStrict' $ encodeUtf8 pendingMsg)
+    itemId <- case old of
+      Just (_, _, i, _, _, _, _) -> pure i
+      Nothing -> do
+        aci@(AChatItem _ _ _ ci) <- case chat of
+          Left ctId -> withStore (\db -> getContact db cxt user ctId) >>= \ct -> createChatItem user (CDDirectSnd ct) False (CISndMsgContent mc) Nothing Nothing Nothing
+          Right gId -> withStore (\db -> getGroupInfo db cxt user gId) >>= \g -> createChatItem user (CDGroupSnd g Nothing) pendingAsGroup (CISndMsgContent mc) Nothing Nothing Nothing
+        toView $ CEvtNewChatItems user [aci]
+        pure $ chatItemId' ci
+    withStore' $ \db -> createPendingCopy db user dId pendingUid chat itemId pendingText pendingMsg pendingAsGroup pendingSign
+    when (pendingTake == Just True) $ do
+      withStore' (`takePendingCopy` pendingUid) >>= mapM_ (adoptCopy user)
+      requestWaiting user
+
+-- | The device that sent the message sent it, or the user deleted it there.
+receivePendingDone :: User -> Text -> CM ()
+receivePendingDone user uid = withStore' (`takePendingCopy` uid) >>= mapM_ (\(_, chat, itemId, _, _, _, _) -> deletePlaceholder user chat itemId)
+
+deletePlaceholder :: User -> Either Int64 Int64 -> Int64 -> CM ()
+deletePlaceholder user chat itemId = (`catchAllErrors` \_ -> pure ()) $ do
+  cxt <- asks storeCxt
+  case chat of
+    Left ctId -> do
+      ct <- withStore $ \db -> getContact db cxt user ctId
+      ci <- withStore $ \db -> getDirectChatItem db user ctId itemId
+      ds <- deleteDirectCIs user ct [ci]
+      toView $ CEvtChatItemsDeleted user ds True False
+    Right gId -> do
+      g <- withStore $ \db -> getGroupInfo db cxt user gId
+      ci <- withStore $ \db -> getGroupChatItem db user g itemId
+      ts <- liftIO getCurrentTime
+      ds <- deleteGroupCIs user g Nothing [ci] Nothing ts
+      toView $ CEvtChatItemsDeleted user ds True False
+
+-- | The copy becomes a message that waits on this device (its item stays), and the other devices learn it.
+-- Its file stays on the device that is gone: the message is sent without it.
+adoptCopy :: User -> PendingCopy -> CM ()
+adoptCopy user (uid, chat, itemId, text, composed, asGroup, sign) = do
+  let composed' = maybe composed (\ComposedMessage {quotedItemId, msgContent, mentions, priority} -> safeDecodeUtf8 $ LB.toStrict $ J.encode ComposedMessage {fileSource = Nothing, quotedItemId, msgContent, mentions, priority}) (J.decodeStrict' $ encodeUtf8 composed)
+  withStore' $ \db -> case chat of
+    Left ctId -> createPendingSend db user ctId itemId text composed' uid
+    Right gId -> createPendingGroupSend db user gId itemId text composed' asGroup sign uid
+  sharePending user chat uid composed' text asGroup sign
+
+-- | A device is not in the profile any more: the copies of its waiting messages are taken by this device when it
+-- removed the device (adopt), and removed otherwise (the device that removed it sends them).
+goneDevicePendings :: User -> Int64 -> Bool -> CM ()
+goneDevicePendings user dId adopt = (`catchAllErrors` eToView) $ do
+  copies <- withStore' (`getPendingCopiesOf` dId)
+  forM_ copies $ \copy@(_, chat, itemId, _, _, _, _) -> if adopt then adoptCopy user copy else deletePlaceholder user chat itemId
+  when (adopt && not (null copies)) $ requestWaiting user
+
+-- | This device leaves the profile: the messages that wait here go to the device that it gives its conversations to,
+-- which sends them. Sent before "left" and not numbered, so that they come before it. The items here are removed.
+handOverPendings :: User -> ConnId -> CM ()
+handOverPendings user acId = (`catchAllErrors` eToView) $ do
+  cxt <- asks storeCxt
+  ps <- withStore' (`getOwnPendings` user)
+  forM_ ps $ \(uid, contact, groupId_, composed, text, asGroup, sign) -> do
+    group <- forM groupId_ $ \gId -> groupDeviceKey <$> withStore (\db -> getGroupInfo db cxt user gId)
+    let p = DevicePending {pendingUid = uid, pendingContact = contact, pendingGroup = group, pendingMsg = composed, pendingText = text, pendingAsGroup = asGroup, pendingSign = sign, pendingTake = Just True}
+    void $ withAgent $ \a -> sendDeviceMessage a acId MsgFlags {notification = False} $ encodeDeviceMsg (DCMPending p)
+  items <- withStore' (`takeOwnPendings` user)
+  forM_ items $ uncurry (deletePlaceholder user)
 
 -- The messages of the profile that waited while another profile was active: sent for the conversations that
 -- this device has.
@@ -1917,6 +2026,7 @@ forgetDevice dId = do
   deleteAgentConnectionAsync' acId True
   removedUid <- withStore' (`getDeviceUid` dId)
   wasMain <- (== Just dId) <$> withStore' (`getMainDevice` user)
+  goneDevicePendings user dId True
   withStore' $ \db -> deleteDevice db device
   tellDeviceRemoved user removedUid
   -- the main device was removed: this device is the main device until the user chooses another
@@ -2087,6 +2197,7 @@ leaveUserDevices user = when devicesSupported $ do
       left <- give targetConn (15 :: Int)
       unless (null left) $
         throwCmdError "this device has conversations of the profile that it could not give to your other device: both devices have to be online. The profile was not deleted, try again later"
+      handOverPendings user targetConn
       unlessM (waitSent deviceConns (300 :: Int)) $
         throwCmdError "the conversations were given to your other device, but they are not sent to it yet. The profile was not deleted, try again when this device is online"
       -- the other devices forget this device; the profile is deleted here also when they do not get it
@@ -2230,6 +2341,7 @@ receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fro
     withStore' (\db -> getDeviceByUid db user deviceUid) >>= mapM_ (\d@Device {agentConnId = AgentConnId acId} -> do
       sendDeviceChatMsg acId DCMRemoved `catchAllErrors` \_ -> pure ()
       deleteAgentConnectionAsync' acId True
+      goneDevicePendings user ((\Device {deviceId = i} -> i) d) False
       withStore' $ \db -> deleteDevice db d
       toView $ CEvtDeviceChatsChanged user)
   _ -> pure ()
@@ -2320,21 +2432,28 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
         -- a conversation that stays here cannot be used on any device of the profile
         -- (a connection with a message that is not delivered is tried for 14 seconds; what is not given then can
         -- be taken only without this device)
+        -- the messages that wait here go to the device that removes this one, and it sends them
+        handOverPendings user acId
         void $ giveAll (20 :: Int)
         sendDeviceChatMsg acId (DCMIntro DeviceIntro {introStep = "left", introId = 0, introLink = Nothing}) `catchAllErrors` \_ -> pure ()
         deleteAgentConnectionAsync' acId True
+        goneDevicePendings user dId False
         withStore' $ \db -> deleteDevice db device
         -- this device is not a device of the profile any more: its connections to the other devices end too
         others <- withStore' (`getDevices` user)
         forM_ others $ \d@Device {agentConnId = AgentConnId acId'} -> do
           sendDeviceChatMsg acId' (DCMIntro DeviceIntro {introStep = "left", introId = 0, introLink = Nothing}) `catchAllErrors` \_ -> pure ()
           deleteAgentConnectionAsync' acId' True
+          goneDevicePendings user ((\Device {deviceId = i} -> i) d) False
           withStore' $ \db -> deleteDevice db d
         toView $ CEvtDeviceRemoved user device
       -- the sending device was removed from the profile on another device
       Right (DCMIntro DeviceIntro {introStep = "left"}) -> whenActiveOrRemoving $ do
         withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
         deleteAgentConnectionAsync acId
+        -- the device that removed it sends what waited there (it got the messages with pendingTake before this)
+        Device {deviceStatus = st} <- withStore $ \db -> getDevice db user dId
+        goneDevicePendings user dId (st == DSRemoving)
         withStore' $ \db -> deleteDevice db device
         toView $ CEvtDeviceChatsChanged user
       Right (DCMHolds acIds) -> whenActive $ do
@@ -2385,6 +2504,8 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
           when (p /= p' || role /= role' || status /= status') $ toView $ CEvtGroupUpdated user before after Nothing Nothing
       Right (DCMGroupMember m) -> whenActive $ void $ withStore' $ \db -> importDeviceGroupMember db user m
       Right (DCMItem i) -> whenActive $ receiveDeviceItem user i
+      Right (DCMPending p) -> whenActiveOrRemoving $ receivePending user device p
+      Right (DCMPendingDone u) -> whenActive $ receivePendingDone user u
       Right (DCMGroupItem i) -> whenActive $ receiveDeviceGroupItem user i
       Right (DCMNote n) -> whenActive $ receiveDeviceNote user n
       Right (DCMFile f) -> whenActive $ receiveDeviceFile user f

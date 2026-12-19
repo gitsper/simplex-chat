@@ -288,6 +288,9 @@ testDeviceRemovedWithRequest = withDevicesX 3 id [cathProfile] withCath $ \Devs 
   stopDev 3
   d2 `send` "@cath waits on the second"
   labelledFor 40 4 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 1]
+  -- the other device that is online shows the message that waits (Kacper's item 1 of 2026-12-18)
+  labelledFor 30 41 (query_' d1 "SELECT COUNT(1) FROM device_pending_copies") [Only 1]
+  labelled 42 (sent d1 "waits on the second") [Only 1]
   d1 `send` "/device remove 1"
   labelledFor 90 5 (activeDevices d1) [Only 1]
   labelledFor 30 6 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 0]
@@ -300,6 +303,12 @@ testDeviceRemovedWithRequest = withDevicesX 3 id [cathProfile] withCath $ \Devs 
     forM_ [("device 1", d1), ("device 3", d3')] $ \(name, c) -> allLines c >>= \ls -> putStrLn ("DIAG " <> name <> " lines: " <> show (drop (length ls - 14) ls))
   -- the message that waited on the removed device is not lost
   labelledFor 30 8 (rcvd cath "waits on the second") [Only 1]
+  -- once, and the removed device does not keep it
+  labelled 9 (sent d1 "waits on the second") [Only 1]
+  labelled 10 (query_' d1 "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+  labelled 11 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+  threadDelay 3000000
+  labelled 12 (rcvd cath "waits on the second") [Only 1]
 
 -- | A device is offline while the other devices have more for it than the window (a device that is offline for
 -- long is the usual case): the other devices give the agent a window of messages and keep the rest, the device

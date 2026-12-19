@@ -157,7 +157,30 @@ data DeviceChatMsg
     -- queue of a device that is offline, for however long, is not filled, the rest waits on the sending device.
     -- A device numbers its messages for a device that sent this message at least once.
     DCMAck Int64 Bool
+  | -- | a message that waits on the sending device for its conversation: the receiving device shows it, and sends
+    -- it when it removes the sending device (see DevicePending)
+    DCMPending DevicePending
+  | -- | the message that waited (by its uid) was sent, or the user deleted it: the receiving device removes its copy
+    DCMPendingDone Text
   | DCMUnknown Text
+  deriving (Eq, Show)
+
+-- | A message that the user sent on a device while another device had the conversation (see queueContactSends),
+-- as that device gives it to the other devices of the profile. One of contact and group is present: the connection
+-- of the contact (the same on all devices) or the key of the group (groupDeviceKey). The device where the user wrote
+-- it sends it; the device that removes that device takes it and sends it.
+data DevicePending = DevicePending
+  { pendingUid :: Text,
+    pendingContact :: Maybe AgentConnId,
+    pendingGroup :: Maybe Text,
+    -- | the whole message, as the command that sends it has it (ComposedMessage)
+    pendingMsg :: Text,
+    pendingText :: Text,
+    pendingAsGroup :: Bool,
+    pendingSign :: Bool,
+    -- | the sending device leaves the profile: the receiving device takes the message and sends it
+    pendingTake :: Maybe Bool
+  }
   deriving (Eq, Show)
 
 -- | A contact as one device gives it to another. The connection of the agent is not in it:
@@ -451,6 +474,8 @@ $(JQ.deriveJSON defaultJSON ''DeviceGroupItem)
 
 $(JQ.deriveJSON defaultJSON ''DeviceGroupMember)
 
+$(JQ.deriveJSON defaultJSON ''DevicePending)
+
 instance ToJSON DeviceChatMsg where
   toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m)
   toEncoding m = J.pairs $ ("event" .= deviceChatMsgTag m) <> maybe mempty ("params" .=) (deviceChatMsgParams m)
@@ -480,6 +505,8 @@ instance FromJSON DeviceChatMsg where
       "call" -> DCMCall <$> o .: "params"
       "holds" -> DCMHolds <$> o .: "params"
       "ack" -> uncurry DCMAck <$> o .: "params"
+      "pending" -> DCMPending <$> o .: "params"
+      "pendingDone" -> DCMPendingDone <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -506,6 +533,8 @@ deviceChatMsgTag = \case
   DCMMain _ -> "main"
   DCMIntro _ -> "intro"
   DCMCall _ -> "call"
+  DCMPending _ -> "pending"
+  DCMPendingDone _ -> "pendingDone"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
@@ -530,6 +559,8 @@ deviceChatMsgParams = \case
   DCMAction a -> Just $ toJSON a
   DCMGroupEvent e -> Just $ toJSON e
   DCMMain m -> Just $ toJSON m
+  DCMPending p -> Just $ toJSON p
+  DCMPendingDone u -> Just $ toJSON u
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)

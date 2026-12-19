@@ -81,6 +81,13 @@ module Simplex.Chat.Devices.Store
     pendingGroupWasSent,
     deletePendingGroupSend,
     getPendingSendGroupIds,
+    getPendingUid,
+    getOwnPendings,
+    takeOwnPendings,
+    createPendingCopy,
+    takePendingCopy,
+    getPendingCopiesOf,
+    PendingCopy,
     getReadTime,
     getUserConnsNotHeld,
     deleteDevice,
@@ -114,6 +121,7 @@ where
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.List (sortOn)
+import Data.Maybe (fromMaybe)
 import Data.Int (Int64)
 import Data.Text (Text)
 import Data.ByteString.Char8 (ByteString)
@@ -131,12 +139,12 @@ import Simplex.Messaging.Agent.Store.AgentStore (firstRow, maybeFirstRow)
 import Simplex.Messaging.Agent.Store.DB (BoolInt (..))
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 #if defined(dbPostgres)
-import Database.PostgreSQL.Simple (Only (..), Query)
+import Database.PostgreSQL.Simple (Only (..), Query, (:.) (..))
 #else
 import Control.Exception (onException)
 import Data.Functor (($>))
 import qualified Data.Text as T
-import Database.SQLite.Simple (Only (..), Query)
+import Database.SQLite.Simple (Only (..), Query, (:.) (..))
 import Simplex.Messaging.Agent.Store.Shared (Migration (..), MigrationConfig (..), MigrationError)
 import Simplex.Messaging.Agent.Store.SQLite (closeDBStore, migrateDBSchema)
 import Simplex.Messaging.Agent.Store.SQLite.Common (DBOpts (..), DBStore)
@@ -186,8 +194,42 @@ deviceMigrations_ =
     -- The last item of the conversation when this device began to send the waiting message: a chat that stopped
     -- after the message was sent and before its row was deleted finds the sent item after it, and does not send again.
     Migration {name = "d20261225_device_pending_sending", up = "ALTER TABLE device_pending_sends ADD COLUMN sending_after INTEGER;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN sending_after;"},
-    Migration {name = "d20261226_device_pending_group_sends", up = d20261226_device_pending_group_sends, down = Just "DROP INDEX idx_device_pending_group_sends_group;\nDROP TABLE device_pending_group_sends;"}
+    Migration {name = "d20261226_device_pending_group_sends", up = d20261226_device_pending_group_sends, down = Just "DROP INDEX idx_device_pending_group_sends_group;\nDROP TABLE device_pending_group_sends;"},
+    Migration {name = "d20261227_device_pending_copies", up = d20261227_device_pending_copies, down = Just down_d20261227_device_pending_copies}
   ]
+
+-- pending_uid: the name of a waiting message on all devices of the profile (see DevicePending).
+-- device_pending_copies: the messages that wait on other devices (device_id: the device that sends it), shown here by
+-- chat_item_id. The device that removes the device takes them into its own tables.
+d20261227_device_pending_copies :: Text
+d20261227_device_pending_copies =
+  T.unlines
+    [ "ALTER TABLE device_pending_sends ADD COLUMN pending_uid TEXT;",
+      "ALTER TABLE device_pending_group_sends ADD COLUMN pending_uid TEXT;",
+      "CREATE TABLE device_pending_copies(",
+      "  pending_uid TEXT PRIMARY KEY,",
+      "  user_id INTEGER NOT NULL,",
+      "  device_id INTEGER NOT NULL,",
+      "  contact_id INTEGER,",
+      "  group_id INTEGER,",
+      "  chat_item_id INTEGER NOT NULL,",
+      "  msg_text TEXT NOT NULL,",
+      "  composed_msg TEXT NOT NULL,",
+      "  as_group INTEGER NOT NULL DEFAULT 0,",
+      "  sign INTEGER NOT NULL DEFAULT 0,",
+      "  created_at TEXT NOT NULL DEFAULT(datetime('now'))",
+      ");",
+      "CREATE INDEX idx_device_pending_copies_device ON device_pending_copies(device_id);"
+    ]
+
+down_d20261227_device_pending_copies :: Text
+down_d20261227_device_pending_copies =
+  T.unlines
+    [ "DROP INDEX idx_device_pending_copies_device;",
+      "DROP TABLE device_pending_copies;",
+      "ALTER TABLE device_pending_sends DROP COLUMN pending_uid;",
+      "ALTER TABLE device_pending_group_sends DROP COLUMN pending_uid;"
+    ]
 
 -- The messages to a group that the user sent while another device had connections of its members and did not
 -- give them (as device_pending_sends for a contact). composed_msg is the whole message, as_group and sign the
@@ -430,6 +472,7 @@ deleteUserDevices db User {userId} = do
   DB.execute db "DELETE FROM device_leases WHERE agent_conn_id IN (SELECT agent_conn_id FROM connections WHERE user_id = ?)" (Only userId)
   DB.execute db "DELETE FROM device_pending_sends WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_pending_group_sends WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_pending_copies WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_profiles WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM devices WHERE user_id = ?" (Only userId)
 
@@ -608,9 +651,9 @@ takePendingChanges db User {userId} sharedMsgId = do
   DB.execute db "DELETE FROM device_pending_changes WHERE user_id = ? AND shared_msg_id = ?" (userId, sharedMsgId)
   pure cs
 
-createPendingSend :: DB.Connection -> User -> Int64 -> Int64 -> Text -> Text -> IO ()
-createPendingSend db User {userId} contactId itemId msgText composedMsg =
-  DB.execute db "INSERT INTO device_pending_sends (user_id, contact_id, chat_item_id, msg_text, composed_msg) VALUES (?,?,?,?,?)" (userId, contactId, itemId, msgText, composedMsg)
+createPendingSend :: DB.Connection -> User -> Int64 -> Int64 -> Text -> Text -> Text -> IO ()
+createPendingSend db User {userId} contactId itemId msgText composedMsg uid =
+  DB.execute db "INSERT INTO device_pending_sends (user_id, contact_id, chat_item_id, msg_text, composed_msg, pending_uid) VALUES (?,?,?,?,?,?)" (userId, contactId, itemId, msgText, composedMsg, uid)
 
 -- | (pending id, chat item id, text, the whole message), in the order of sending.
 -- A message that waited since a version that kept only the text has no whole message.
@@ -636,9 +679,60 @@ pendingWasSent db User {userId} contactId pendingId =
       "SELECT 1 FROM device_pending_sends p JOIN chat_items i ON i.user_id = p.user_id AND i.contact_id = p.contact_id WHERE p.pending_id = ? AND p.user_id = ? AND p.contact_id = ? AND p.sending_after IS NOT NULL AND i.chat_item_id > p.sending_after AND i.item_sent = 1 AND i.item_text = p.msg_text AND i.chat_item_id != p.chat_item_id LIMIT 1"
       (pendingId, userId, contactId))
 
-createPendingGroupSend :: DB.Connection -> User -> Int64 -> Int64 -> Text -> Text -> Bool -> Bool -> IO ()
-createPendingGroupSend db User {userId} groupId itemId msgText composedMsg asGroup sign =
-  DB.execute db "INSERT INTO device_pending_group_sends (user_id, group_id, chat_item_id, msg_text, composed_msg, as_group, sign) VALUES (?,?,?,?,?,?,?)" (userId, groupId, itemId, msgText, composedMsg, BI asGroup, BI sign)
+createPendingGroupSend :: DB.Connection -> User -> Int64 -> Int64 -> Text -> Text -> Bool -> Bool -> Text -> IO ()
+createPendingGroupSend db User {userId} groupId itemId msgText composedMsg asGroup sign uid =
+  DB.execute db "INSERT INTO device_pending_group_sends (user_id, group_id, chat_item_id, msg_text, composed_msg, as_group, sign, pending_uid) VALUES (?,?,?,?,?,?,?,?)" (userId, groupId, itemId, msgText, composedMsg, BI asGroup, BI sign, uid)
+
+-- | The uid of a waiting message of this device (True: of a group), when it has one.
+getPendingUid :: DB.Connection -> Bool -> Int64 -> IO (Maybe Text)
+getPendingUid db isGroup pendingId =
+  join <$> maybeFirstRow fromOnly (DB.query db (if isGroup then "SELECT pending_uid FROM device_pending_group_sends WHERE pending_id = ?" else "SELECT pending_uid FROM device_pending_sends WHERE pending_id = ?") (Only pendingId))
+
+-- | The waiting messages of this device in the profile, with a uid (to give them to another device).
+-- (uid, contact connection, group id, whole message, text, as group, sign)
+getOwnPendings :: DB.Connection -> User -> IO [(Text, Maybe AgentConnId, Maybe Int64, Text, Text, Bool, Bool)]
+getOwnPendings db User {userId} = do
+  cts <- DB.query db "SELECT p.pending_uid, c.agent_conn_id, p.composed_msg, p.msg_text FROM device_pending_sends p JOIN connections c ON c.contact_id = p.contact_id AND c.user_id = p.user_id WHERE p.user_id = ? AND p.pending_uid IS NOT NULL AND p.composed_msg IS NOT NULL ORDER BY p.pending_id" (Only userId)
+  gs <- DB.query db "SELECT pending_uid, group_id, composed_msg, msg_text, as_group, sign FROM device_pending_group_sends WHERE user_id = ? AND pending_uid IS NOT NULL ORDER BY pending_id" (Only userId)
+  pure $ [(u, Just c, Nothing, m, t, False, False) | (u, c, m, t) <- cts] <> [(u, Nothing, Just g, m, t, a, s) | (u, g, m, t, BI a, BI s) <- gs]
+
+-- | Removes the waiting messages of this device in the profile (it gave them to another device): their items.
+takeOwnPendings :: DB.Connection -> User -> IO [(Either Int64 Int64, Int64)]
+takeOwnPendings db User {userId} = do
+  cts <- DB.query db "SELECT contact_id, chat_item_id FROM device_pending_sends WHERE user_id = ? AND pending_uid IS NOT NULL AND composed_msg IS NOT NULL" (Only userId)
+  gs <- DB.query db "SELECT group_id, chat_item_id FROM device_pending_group_sends WHERE user_id = ? AND pending_uid IS NOT NULL" (Only userId)
+  DB.execute db "DELETE FROM device_pending_sends WHERE user_id = ? AND pending_uid IS NOT NULL AND composed_msg IS NOT NULL" (Only userId)
+  DB.execute db "DELETE FROM device_pending_group_sends WHERE user_id = ? AND pending_uid IS NOT NULL" (Only userId)
+  pure $ [(Left c, i) | (c, i) <- cts] <> [(Right g, i) | (g, i) <- gs]
+
+-- | The copy of a message that waits on another device: a copy that came again (also from another device, which
+-- took the message when it removed the first one) replaces the one that is here.
+createPendingCopy :: DB.Connection -> User -> Int64 -> Text -> Either Int64 Int64 -> Int64 -> Text -> Text -> Bool -> Bool -> IO ()
+createPendingCopy db User {userId} dId uid chat itemId msgText composedMsg asGroup sign =
+  DB.execute
+    db
+    "INSERT OR REPLACE INTO device_pending_copies (pending_uid, user_id, device_id, contact_id, group_id, chat_item_id, msg_text, composed_msg, as_group, sign) VALUES (?,?,?,?,?,?,?,?,?,?)"
+    ((uid, userId, dId, either Just (const Nothing) chat, either (const Nothing) Just chat) :. (itemId, msgText, composedMsg, BI asGroup, BI sign))
+
+-- | Removes the copy and gives it: (contact or group, item, text, whole message, as group, sign).
+takePendingCopy :: DB.Connection -> Text -> IO (Maybe PendingCopy)
+takePendingCopy db uid = do
+  r <- maybeFirstRow pendingCopy $ DB.query db "SELECT pending_uid, contact_id, group_id, chat_item_id, msg_text, composed_msg, as_group, sign FROM device_pending_copies WHERE pending_uid = ?" (Only uid)
+  DB.execute db "DELETE FROM device_pending_copies WHERE pending_uid = ?" (Only uid)
+  pure r
+
+-- | The copies of the messages that wait on a device, in their order; they are removed.
+getPendingCopiesOf :: DB.Connection -> Int64 -> IO [PendingCopy]
+getPendingCopiesOf db dId = do
+  rs <- map pendingCopy <$> DB.query db "SELECT pending_uid, contact_id, group_id, chat_item_id, msg_text, composed_msg, as_group, sign FROM device_pending_copies WHERE device_id = ? ORDER BY created_at, rowid" (Only dId)
+  DB.execute db "DELETE FROM device_pending_copies WHERE device_id = ?" (Only dId)
+  pure rs
+
+-- | (uid, contact or group, placeholder item, text, whole message, as group, sign)
+type PendingCopy = (Text, Either Int64 Int64, Int64, Text, Text, Bool, Bool)
+
+pendingCopy :: (Text, Maybe Int64, Maybe Int64, Int64, Text, Text, BoolInt, BoolInt) -> PendingCopy
+pendingCopy (u, ct, g, i, t, m, BI a, BI s) = (u, maybe (Right $ fromMaybe 0 g) Left ct, i, t, m, a, s)
 
 -- | (pending id, chat item id, text, the whole message, as group, sign), in the order of sending.
 getPendingGroupSends :: DB.Connection -> User -> Int64 -> IO [(Int64, Int64, Text, Text, Bool, Bool)]

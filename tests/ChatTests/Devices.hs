@@ -9,7 +9,9 @@ import ChatTests.DBUtils
 import ChatTests.Utils
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently)
+import Control.Monad (replicateM)
 import Control.Monad.Except (runExceptT)
+import Data.Maybe (fromMaybe)
 import qualified Data.ByteString.Base64 as B64
 import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy as LB
@@ -18,7 +20,7 @@ import Simplex.Messaging.Crypto.File (CryptoFile (..), CryptoFileArgs (..))
 import qualified Simplex.Messaging.Crypto.File as CF
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, sort)
 import System.Timeout (timeout)
 import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
@@ -295,9 +297,13 @@ testPairDevices =
     d2 <##~ "cath: this device has the conversation now"
     d2 <##~ "message deleted"
     d2 <#~ "@cath it waited"
-    d1 <##~ "cath: another device of yours has the conversation now"
+    -- the other device shows the message while it waits (Kacper's item 1 of 2026-12-18), and removes that copy
+    -- when the message is sent; the copy can come before or after the conversation moves
     cath <# "alice> it waited"
-    d1 <#~ "@cath it waited"
+    d1Lines <- replicateM 4 (skipSubscribed d1)
+    sort (map (\l -> fromMaybe l $ dropTime_ l) d1Lines) `shouldBe` sort ["@cath it waited", "cath: another device of yours has the conversation now", "@cath it waited", "message deleted"]
+    -- the copy before the sent message, its removal after it
+    filter (/= "cath: another device of yours has the conversation now") (map (\l -> fromMaybe l $ dropTime_ l) d1Lines) `shouldBe` ["@cath it waited", "@cath it waited", "message deleted"]
     d2 ##> "/_device wait 150"
     d2 <##~ "ok"
     -- an edit, a reaction and a deletion are shown on the other device too
