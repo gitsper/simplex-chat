@@ -155,6 +155,8 @@ import Simplex.Messaging.Crypto.Ratchet (pattern IKPQOn, pattern PQSupportOn)
 #if defined(dbPostgres)
 import Simplex.Messaging.Agent.Client (AgentClient)
 import Simplex.Messaging.Crypto.Ratchet (PQEncryption, pattern PQEncOn)
+#else
+import Simplex.Messaging.Agent.Store.SQLite.Common (DBStore (..))
 #endif
 import Simplex.Messaging.Protocol (MsgFlags (..))
 import Simplex.Messaging.Encoding.String (strDecode, strEncode)
@@ -382,7 +384,9 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
     sendOne pendingId itemId text composed_ =
       withStore' (\db -> runExceptT $ getDirectChatItem db user contactId itemId) >>= \case
         Left _ -> True <$ withStore' (`deletePendingSend` pendingId)
-        Right placeholder -> case composed_ >>= J.decodeStrict' . encodeUtf8 of
+        Right placeholder -> ifM (withStore' $ \db -> pendingWasSent db user contactId pendingId) (sentBefore pendingId placeholder) $ do
+         withStore' $ \db -> setPendingSending db user contactId pendingId
+         case composed_ >>= J.decodeStrict' . encodeUtf8 of
           -- the whole message is sent as the command of the user sends it (the command takes the lock of the contact);
           -- the command does not make the message wait again while the waiting messages are sent (devicePendingFlush)
           Just cm -> liftIO (readTVarIO deviceCommand) >>= \case
@@ -413,6 +417,13 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
                 toView $ CEvtNewChatItems user $ map (AChatItem SCTDirect SMDSnd (DirectChat ct)) cis
                 mirrorSndItems user ct cis
                 pure True
+    -- The chat stopped after the message was sent and before the item that waited was deleted: it is not sent again
+    -- (the schedules of the tests: a message came to the contact twice).
+    sentBefore pendingId placeholder = do
+      deletions <- deleteDirectCIs user ct [placeholder]
+      withStore' (`deletePendingSend` pendingId)
+      toView $ CEvtChatItemsDeleted user deletions True False
+      pure True
     -- the command that sends works in the active profile: for another profile the messages wait until it is active
     activeProfile = maybe False (\User {userId} -> userId == pendingUserId) <$> chatReadVar currentUser
 
@@ -501,12 +512,32 @@ receiveDeviceGroupEvent user DeviceGroupEvent {geGroup, geMemberId, geContent, g
       _ -> pure ())
 
 -- The messages that wait are sent by one thread at a time: the conversation can come while a repeated request runs.
-devicePendingLock :: TMVar ()
-devicePendingLock = unsafePerformIO $ newTMVarIO ()
-{-# NOINLINE devicePendingLock #-}
+devicePendingLocks :: TVar (M.Map String (TMVar ()))
+devicePendingLocks = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE devicePendingLocks #-}
 
 withPendingLock :: CM a -> CM a
-withPendingLock = withDeviceLock devicePendingLock
+withPendingLock = withClientLock devicePendingLocks
+
+-- A lock of this chat client, not of the process: the clients of a test are in one process, and one that waited
+-- for a conversation inside the lock kept the device that had the conversation from sending its waiting
+-- messages (which the first one waited for).
+withClientLock :: TVar (M.Map String (TMVar ())) -> CM a -> CM a
+withClientLock locks a = do
+  key <- clientKey
+  lock <- liftIO $ do
+    new <- newTMVarIO ()
+    atomically $ stateTVar locks $ \m -> case M.lookup key m of
+      Just l -> (l, m)
+      Nothing -> (new, M.insert key new m)
+  withDeviceLock lock a
+
+clientKey :: CM String
+#if defined(dbPostgres)
+clientKey = pure ""
+#else
+clientKey = asks $ \ChatController {chatStore = DBStore {dbFilePath}} -> dbFilePath
+#endif
 
 -- | The lock is given back also when the thread is killed (the chat is stopped): the locks are variables of the
 -- process, and the chat that starts again in the process (as the apps do) would wait for a lock that was not
@@ -715,12 +746,12 @@ applyDeviceAction user@User {userId} action@DeviceAction {actConnId, actGroup, a
             forM_ (L.nonEmpty itemIds) $ \itemIds' -> void $ run $ APIDeleteChatItem ref itemIds' (if mark then CIDMInternalMark else CIDMInternal)
       _ -> pure ()
 
-deviceActionLock :: TMVar ()
-deviceActionLock = unsafePerformIO $ newTMVarIO ()
-{-# NOINLINE deviceActionLock #-}
+deviceActionLocks :: TVar (M.Map String (TMVar ()))
+deviceActionLocks = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceActionLocks #-}
 
 withActionLock :: CM a -> CM a
-withActionLock = withDeviceLock deviceActionLock
+withActionLock = withClientLock deviceActionLocks
 
 -- | The processing of commands (set when the chat starts): this module cannot import it.
 deviceCommand :: TVar (Maybe (ChatCommand -> CM ChatResponse))

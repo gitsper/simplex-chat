@@ -28,7 +28,7 @@ import Simplex.Messaging.Crypto.File (CryptoFile (..), CryptoFileArgs (..))
 import qualified Simplex.Messaging.Crypto.File as CF
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
-import Data.List (isInfixOf, isPrefixOf)
+import Data.List (transpose, isInfixOf, isPrefixOf)
 import qualified Data.Text as T
 import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
@@ -1047,6 +1047,23 @@ testDeviceTraffic n rounds k = withDevices n $ \ds cath -> do
                 sendCath = forM_ [c .. c + k - 1] $ \m -> cath `send` ("@alice c-" <> show m)
             mapConcurrently_ id (sendCath : map sendFrom senders)
             let nexts' = [if i `elem` senders then m + k else m | (i, m) <- zip [0 ..] nexts]
+            -- what a grant of the conversation carries: the rows of the agent for the connections that were given
+            when (r `mod` 10 == 0) $ do
+              sizes <- forM ds $ \d -> forM ["messages", "rcv_messages", "snd_messages", "snd_message_deliveries", "encrypted_rcv_message_hashes", "skipped_messages", "commands"] $ \t ->
+                withCCAgentTransaction d (\db -> DB.query_ db $ "SELECT COUNT(1) FROM " <> t <> " WHERE conn_id IN (SELECT conn_id FROM conn_leases)") :: IO [Only Int]
+              parts <- forM ds $ \d -> withCCAgentTransaction d (\db -> DB.query_ db "SELECT COALESCE(MAX(part_no), 0) FROM lease_grant_parts") :: IO [Only Int]
+              let leased = " WHERE conn_id IN (SELECT conn_id FROM conn_leases)"
+                  byteQueries =
+                    [ "SELECT COALESCE(SUM(LENGTH(msg_body)), 0) FROM messages" <> leased,
+                      "SELECT COALESCE(SUM(LENGTH(msg_encrypt_key)), 0) FROM snd_messages" <> leased,
+                      "SELECT COALESCE(SUM(LENGTH(ratchet_state)), 0) FROM ratchets" <> leased,
+                      "SELECT COALESCE(SUM(LENGTH(command)), 0) FROM commands" <> leased,
+                      "SELECT COALESCE(SUM(LENGTH(agent_msg)), 0) FROM snd_message_bodies WHERE snd_message_body_id IN (SELECT snd_message_body_id FROM snd_messages" <> leased <> ")",
+                      "SELECT COALESCE(MAX(LENGTH(snapshot)), 0) FROM lease_grants"
+                    ]
+              bytes <- forM ds $ \d -> forM byteQueries $ \q -> withCCAgentTransaction d (\db -> DB.query_ db q) :: IO [Only Int]
+              putStrLn $ "DIAG round " <> show r <> " bytes (message bodies, encrypt keys, ratchet, commands, unsent bodies, a grant that waits), the largest of the devices: " <> show (map maximum $ transpose $ map (map (sum . map fromOnly)) bytes)
+              putStrLn $ "DIAG round " <> show r <> " sizes (messages, rcv, snd, deliveries, hashes, skipped, commands), the largest of the devices: " <> show (map maximum $ transpose $ map (map (sum . map fromOnly)) sizes) <> ", last part " <> show (maximum $ map (sum . map fromOnly) parts)
             -- the round ends when the contact has the messages of the round, so that the next device takes
             -- the conversation from a device that still sends or receives only in the rounds with two senders
             waitFor 120 (countLike cath "d_-%" False) (sum nexts' - n) `onException` do

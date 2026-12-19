@@ -72,6 +72,8 @@ module Simplex.Chat.Devices.Store
     setUserMembershipDeleted,
     removeDeviceReaction,
     getPendingSends,
+    setPendingSending,
+    pendingWasSent,
     deletePendingSend,
     getReadTime,
     getUserConnsNotHeld,
@@ -174,7 +176,10 @@ deviceMigrations_ =
     Migration {name = "d20261223_device_lease_holder", up = "ALTER TABLE device_leases ADD COLUMN holder_device_id INTEGER;", down = Just "ALTER TABLE device_leases DROP COLUMN holder_device_id;"},
     Migration {name = "d20261223_device_last_seen", up = "ALTER TABLE devices ADD COLUMN last_seen_at TEXT;", down = Just "ALTER TABLE devices DROP COLUMN last_seen_at;"},
     Migration {name = "d20261224_device_outbox", up = d20261224_device_outbox, down = Just down_d20261224_device_outbox},
-    Migration {name = "d20261217_device_pending_composed", up = "ALTER TABLE device_pending_sends ADD COLUMN composed_msg TEXT;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN composed_msg;"}
+    Migration {name = "d20261217_device_pending_composed", up = "ALTER TABLE device_pending_sends ADD COLUMN composed_msg TEXT;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN composed_msg;"},
+    -- The last item of the conversation when this device began to send the waiting message: a chat that stopped
+    -- after the message was sent and before its row was deleted finds the sent item after it, and does not send again.
+    Migration {name = "d20261225_device_pending_sending", up = "ALTER TABLE device_pending_sends ADD COLUMN sending_after INTEGER;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN sending_after;"}
   ]
 
 -- The messages for another device of the user, numbered for the device (seq). A message is given to the agent
@@ -583,6 +588,24 @@ createPendingSend db User {userId} contactId itemId msgText composedMsg =
 getPendingSends :: DB.Connection -> User -> Int64 -> IO [(Int64, Int64, Text, Maybe Text)]
 getPendingSends db User {userId} contactId =
   DB.query db "SELECT pending_id, chat_item_id, msg_text, composed_msg FROM device_pending_sends WHERE user_id = ? AND contact_id = ? ORDER BY pending_id" (userId, contactId)
+
+-- | Marks the waiting message as being sent, with the last item of the conversation at this moment.
+setPendingSending :: DB.Connection -> User -> Int64 -> Int64 -> IO ()
+setPendingSending db User {userId} contactId pendingId =
+  DB.execute
+    db
+    "UPDATE device_pending_sends SET sending_after = (SELECT COALESCE(MAX(chat_item_id), 0) FROM chat_items WHERE user_id = ? AND contact_id = ?) WHERE pending_id = ?"
+    (userId, contactId, pendingId)
+
+-- | Whether the waiting message was sent when this device tried the last time: a sent item with its text after
+-- the item that was the last one then.
+pendingWasSent :: DB.Connection -> User -> Int64 -> Int64 -> IO Bool
+pendingWasSent db User {userId} contactId pendingId =
+  maybe False (const True) <$> maybeFirstRow (fromOnly :: Only Int64 -> Int64) (
+    DB.query
+      db
+      "SELECT 1 FROM device_pending_sends p JOIN chat_items i ON i.user_id = p.user_id AND i.contact_id = p.contact_id WHERE p.pending_id = ? AND p.user_id = ? AND p.contact_id = ? AND p.sending_after IS NOT NULL AND i.chat_item_id > p.sending_after AND i.item_sent = 1 AND i.item_text = p.msg_text AND i.chat_item_id != p.chat_item_id LIMIT 1"
+      (pendingId, userId, contactId))
 
 -- | The connections of the profile that another device of the user has.
 -- | The contacts of the profile with messages that wait for their conversations.
