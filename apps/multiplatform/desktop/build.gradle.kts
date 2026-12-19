@@ -181,6 +181,18 @@ tasks.named("clean") {
 tasks.named("compileKotlinJvm") {
   dependsOn("cmakeBuildAndCopy")
 }
+// The Linux launcher made by jpackage from some JDK 17 and 21 builds aborts in its helper process at every start,
+// so the desktop reports a crash ("pure virtual method called", JDK-8312488, fixed in JDK 22).
+// simplex.jpackage.java_home makes the launcher with a newer JDK; the app still runs on the runtime jlink bundles.
+// In afterEvaluate, because the Compose plugin sets javaHome of its tasks there.
+val jpackageJavaHome = rootProject.findProperty("simplex.jpackage.java_home") as String?
+if (jpackageJavaHome != null) {
+  afterEvaluate {
+    tasks.withType<AbstractJPackageTask>().configureEach {
+      javaHome.set(jpackageJavaHome)
+    }
+  }
+}
 tasks.withType<AbstractJPackageTask>().configureEach {
   if (targetFormat == TargetFormat.Msi) {
     doLast {
