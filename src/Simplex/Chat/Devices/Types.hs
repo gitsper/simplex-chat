@@ -93,7 +93,9 @@ data Device = Device
     initiator :: Bool,
     createdAt :: UTCTime,
     -- | when this device got the last message from the device (to the minute)
-    lastSeen :: Maybe UTCTime
+    lastSeen :: Maybe UTCTime,
+    -- | the messages for the device that wait on this device (see DCMAck)
+    waiting :: Int
   }
   deriving (Eq, Show)
 
@@ -149,6 +151,12 @@ data DeviceChatMsg
     DCMIntro DeviceIntro
   | -- | a call of a contact: it rings on all devices of the user (see DeviceCall)
     DCMCall DeviceCall
+  | -- | The receiving device has all the numbered messages of the sending device up to this number; True: it asks
+    -- for the messages after it again (it saw a number that is not the next one).
+    -- A device gives the other device a limited number of messages that are not acknowledged (the window): the
+    -- queue of a device that is offline, for however long, is not filled, the rest waits on the sending device.
+    -- A device numbers its messages for a device that sent this message at least once.
+    DCMAck Int64 Bool
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -471,6 +479,7 @@ instance FromJSON DeviceChatMsg where
       "intro" -> DCMIntro <$> o .: "params"
       "call" -> DCMCall <$> o .: "params"
       "holds" -> DCMHolds <$> o .: "params"
+      "ack" -> uncurry DCMAck <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -478,6 +487,7 @@ deviceChatMsgTag = \case
   DCMVerified -> "verified"
   DCMRemoved -> "removed"
   DCMHolds _ -> "holds"
+  DCMAck _ _ -> "ack"
   DCMProfile _ -> "profile"
   DCMContact _ -> "contact"
   DCMCopyEnd _ -> "copyEnd"
@@ -503,6 +513,7 @@ deviceChatMsgParams = \case
   DCMIntro i -> Just $ toJSON i
   DCMCall c -> Just $ toJSON c
   DCMHolds cs -> Just $ toJSON cs
+  DCMAck n resend -> Just $ toJSON (n, resend)
   DCMProfile p -> Just $ toJSON p
   DCMContact c -> Just $ toJSON c
   DCMCopyEnd n -> Just $ toJSON n

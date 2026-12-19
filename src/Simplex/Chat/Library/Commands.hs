@@ -283,6 +283,7 @@ startChatController mainApp enableSndFiles serviceRequests = do
         then do
           startXFTP xftpStartWorkers
           void $ forkIO $ startFilesToReceive users
+          void $ forkIO $ void $ runExceptT $ forM_ users helloDevices
           startDeliveryWorkers
           startRelayRequestWorker_
           startCleanupManager
@@ -3895,6 +3896,7 @@ processChatCommand_ cxt nm = \case
   APISetDeviceMode userId enable -> withUserId userId $ \user -> setProfileDeviceMode user enable
   SetDeviceMode enable -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetDeviceMode userId enable
   APISetDeviceTakeWait n -> setDeviceTakeWait n >> ok_
+  APISetDeviceWindow n -> setDeviceWindow n >> ok_
   APITakeContact contactId -> withUser $ \user -> do
     ct <- withFastStore $ \db -> getContact db cxt user contactId
     requestContactConnection user ct >> ok_
@@ -7412,6 +7414,7 @@ chatCommandP =
       "/device connect " *> (ConnectDevice <$> strP),
       "/_device take @" *> (APITakeContact <$> A.decimal),
       "/_device wait " *> (APISetDeviceTakeWait <$> A.decimal),
+      "/_device window " *> (APISetDeviceWindow <$> A.decimal),
       "/_device mode " *> (APISetDeviceMode <$> A.decimal <* A.space <*> onOffP),
       "/device mode " *> (SetDeviceMode <$> onOffP),
       "/device take " *> char_ '@' *> (TakeContact <$> displayNameP),

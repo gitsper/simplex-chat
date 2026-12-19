@@ -40,6 +40,17 @@ module Simplex.Chat.Devices.Store
     getUserConnsHeld,
     setConnsHolder,
     setDeviceSeen,
+    getDeviceFlow,
+    setDeviceFlow,
+    getDeviceRcvSeq,
+    setDeviceRcvSeq,
+    outboxAdd,
+    outboxToHand,
+    outboxHanded,
+    outboxAcked,
+    outboxUnhand,
+    outboxUnhandMsg,
+    outboxBehind,
     getChatHolders,
     getConnsOfHolder,
     getChatsElsewhere,
@@ -97,7 +108,8 @@ import Control.Monad.IO.Class (liftIO)
 import Data.List (sortOn)
 import Data.Int (Int64)
 import Data.Text (Text)
-import Data.Time.Clock (UTCTime, addUTCTime, getCurrentTime)
+import Data.ByteString.Char8 (ByteString)
+import Data.Time.Clock (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
 import Simplex.Chat.Devices.Types
 import Simplex.Chat.Store.Profiles (getUser)
 import Control.Monad (forM, forM_, join, when)
@@ -161,8 +173,42 @@ deviceMigrations_ =
     -- The device that has the connection, as it said (see DCMHolds): NULL when this device has it, or does not know.
     Migration {name = "d20261223_device_lease_holder", up = "ALTER TABLE device_leases ADD COLUMN holder_device_id INTEGER;", down = Just "ALTER TABLE device_leases DROP COLUMN holder_device_id;"},
     Migration {name = "d20261223_device_last_seen", up = "ALTER TABLE devices ADD COLUMN last_seen_at TEXT;", down = Just "ALTER TABLE devices DROP COLUMN last_seen_at;"},
+    Migration {name = "d20261224_device_outbox", up = d20261224_device_outbox, down = Just down_d20261224_device_outbox},
     Migration {name = "d20261217_device_pending_composed", up = "ALTER TABLE device_pending_sends ADD COLUMN composed_msg TEXT;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN composed_msg;"}
   ]
+
+-- The messages for another device of the user, numbered for the device (seq). A message is given to the agent
+-- (agent_msg_id, handed_at) while its number is within the window after the last number that the device
+-- acknowledged (devices.snd_acked); it is deleted when the device acknowledges it. devices.flow: the device
+-- numbers and acknowledges (it sent an acknowledgement at least once); rcv_seq: the last number from the device
+-- that this device accepted.
+d20261224_device_outbox :: Text
+d20261224_device_outbox =
+  T.unlines
+    [ "CREATE TABLE device_outbox(",
+      "  device_id INTEGER NOT NULL,",
+      "  seq INTEGER NOT NULL,",
+      "  body BLOB NOT NULL,",
+      "  agent_msg_id INTEGER,",
+      "  handed_at TEXT,",
+      "  created_at TEXT NOT NULL,",
+      "  PRIMARY KEY (device_id, seq)",
+      ") WITHOUT ROWID;",
+      "ALTER TABLE devices ADD COLUMN flow INTEGER NOT NULL DEFAULT 0;",
+      "ALTER TABLE devices ADD COLUMN snd_seq INTEGER NOT NULL DEFAULT 0;",
+      "ALTER TABLE devices ADD COLUMN snd_acked INTEGER NOT NULL DEFAULT 0;",
+      "ALTER TABLE devices ADD COLUMN rcv_seq INTEGER NOT NULL DEFAULT 0;"
+    ]
+
+down_d20261224_device_outbox :: Text
+down_d20261224_device_outbox =
+  T.unlines
+    [ "DROP TABLE device_outbox;",
+      "ALTER TABLE devices DROP COLUMN flow;",
+      "ALTER TABLE devices DROP COLUMN snd_seq;",
+      "ALTER TABLE devices DROP COLUMN snd_acked;",
+      "ALTER TABLE devices DROP COLUMN rcv_seq;"
+    ]
 
 -- The files that another device of the user gave for the messages of a conversation: file_id is the file
 -- that this device downloads for the item. The row is removed when the download ends.
@@ -241,11 +287,77 @@ migrateDeviceSchema opts MigrationConfig {confirm} st = do
     Left e -> closeDBStore st $> Left e
 #endif
 
-type DeviceRow = (Int64, AgentConnId, Text, DeviceStatus, BoolInt, BoolInt, BoolInt, UTCTime, Maybe UTCTime)
+type DeviceRow = (Int64, AgentConnId, Text, DeviceStatus, BoolInt, BoolInt, BoolInt, UTCTime, Maybe UTCTime, Int)
 
 toDevice :: DeviceRow -> Device
-toDevice (dId, acId, dName, status, BI lv, BI pv, BI ini, ts, seen) =
-  Device {deviceId = dId, agentConnId = acId, deviceName = dName, deviceStatus = status, localVerified = lv, peerVerified = pv, initiator = ini, createdAt = ts, lastSeen = seen}
+toDevice (dId, acId, dName, status, BI lv, BI pv, BI ini, ts, seen, waiting) =
+  Device {deviceId = dId, agentConnId = acId, deviceName = dName, deviceStatus = status, localVerified = lv, peerVerified = pv, initiator = ini, createdAt = ts, lastSeen = seen, waiting}
+
+-- | The device numbers and acknowledges its messages (it sent an acknowledgement), and the device of the connection.
+getDeviceFlow :: DB.Connection -> AgentConnId -> IO (Maybe (Int64, Bool))
+#if defined(dbPostgres)
+getDeviceFlow _ _ = pure Nothing
+#else
+getDeviceFlow db acId =
+  maybeFirstRow (\(dId, BI flow) -> (dId, flow)) $ DB.query db "SELECT device_id, flow FROM devices WHERE agent_conn_id = ?" (Only acId)
+#endif
+
+setDeviceFlow :: DB.Connection -> Int64 -> IO ()
+setDeviceFlow db dId = DB.execute db "UPDATE devices SET flow = 1 WHERE device_id = ?" (Only dId)
+
+getDeviceRcvSeq :: DB.Connection -> Int64 -> IO Int64
+getDeviceRcvSeq db dId = maybe 0 fromOnly <$> maybeFirstRow id (DB.query db "SELECT rcv_seq FROM devices WHERE device_id = ?" (Only dId))
+
+setDeviceRcvSeq :: DB.Connection -> Int64 -> Int64 -> IO ()
+setDeviceRcvSeq db dId n = DB.execute db "UPDATE devices SET rcv_seq = ? WHERE device_id = ?" (n, dId)
+
+-- | Keeps a message for the device, with the next number.
+outboxAdd :: DB.Connection -> Int64 -> ByteString -> IO Int64
+outboxAdd db dId body = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE devices SET snd_seq = snd_seq + 1 WHERE device_id = ?" (Only dId)
+  n <- maybe 0 fromOnly <$> maybeFirstRow id (DB.query db "SELECT snd_seq FROM devices WHERE device_id = ?" (Only dId))
+  DB.execute db "INSERT INTO device_outbox (device_id, seq, body, created_at) VALUES (?,?,?,?)" (dId, n, DB.Binary body, ts)
+  pure n
+
+-- | The messages to give to the agent now: within the window, and not given, or given so long ago that the
+-- router does not have them any more (the routers keep a message for 21 days).
+outboxToHand :: DB.Connection -> Int64 -> Int -> IO [(Int64, ByteString)]
+outboxToHand db dId window = do
+  ts <- getCurrentTime
+  map (\(n, DB.Binary body) -> (n, body))
+    <$> DB.query
+      db
+      "SELECT o.seq, o.body FROM device_outbox o JOIN devices d ON d.device_id = o.device_id WHERE o.device_id = ? AND o.seq <= d.snd_acked + ? AND (o.agent_msg_id IS NULL OR o.handed_at < ?) ORDER BY o.seq"
+      (dId, window, addUTCTime (-outboxHandedTtl) ts)
+
+outboxHandedTtl :: NominalDiffTime
+outboxHandedTtl = 20 * 86400
+
+outboxHanded :: DB.Connection -> Int64 -> Int64 -> Int64 -> IO ()
+outboxHanded db dId n agentMsgId = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE device_outbox SET agent_msg_id = ?, handed_at = ? WHERE device_id = ? AND seq = ?" (agentMsgId, ts, dId, n)
+
+-- | The device has all the messages up to the number.
+outboxAcked :: DB.Connection -> Int64 -> Int64 -> IO ()
+outboxAcked db dId n = do
+  DB.execute db "DELETE FROM device_outbox WHERE device_id = ? AND seq <= ?" (dId, n)
+  DB.execute db "UPDATE devices SET snd_acked = ? WHERE device_id = ? AND snd_acked < ? AND snd_seq >= ?" (n, dId, n, n)
+
+-- | The device asks for the messages that it did not acknowledge again.
+outboxUnhand :: DB.Connection -> Int64 -> IO ()
+outboxUnhand db dId = DB.execute db "UPDATE device_outbox SET agent_msg_id = NULL, handed_at = NULL WHERE device_id = ?" (Only dId)
+
+-- | The agent could not send the message: it is given again with the next messages.
+outboxUnhandMsg :: DB.Connection -> Int64 -> Int64 -> IO ()
+outboxUnhandMsg db dId agentMsgId =
+  DB.execute db "UPDATE device_outbox SET agent_msg_id = NULL, handed_at = NULL WHERE device_id = ? AND agent_msg_id = ?" (dId, agentMsgId)
+
+-- | The device did not acknowledge a whole window of messages: it is offline, or far behind.
+outboxBehind :: DB.Connection -> Int64 -> Int -> IO Bool
+outboxBehind db dId window =
+  maybe False (>= (fromIntegral window :: Int64)) <$> maybeFirstRow fromOnly (DB.query db "SELECT snd_seq - snd_acked FROM devices WHERE device_id = ?" (Only dId))
 
 -- | A message came from the device. Written once in a minute at most.
 setDeviceSeen :: DB.Connection -> Int64 -> IO ()
@@ -254,7 +366,7 @@ setDeviceSeen db deviceId = do
   DB.execute db "UPDATE devices SET last_seen_at = ? WHERE device_id = ? AND (last_seen_at IS NULL OR last_seen_at < ?)" (ts, deviceId, addUTCTime (-60) ts)
 
 deviceQuery :: Query
-deviceQuery = "SELECT device_id, agent_conn_id, device_name, device_status, local_verified, peer_verified, initiator, created_at, last_seen_at FROM devices"
+deviceQuery = "SELECT device_id, agent_conn_id, device_name, device_status, local_verified, peer_verified, initiator, created_at, last_seen_at, (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id) FROM devices"
 
 createDevice :: DB.Connection -> User -> AgentConnId -> DeviceStatus -> IO Device
 createDevice db User {userId} acId status = do
@@ -264,7 +376,7 @@ createDevice db User {userId} acId status = do
     "INSERT INTO devices (user_id, agent_conn_id, device_status, initiator, created_at, updated_at) VALUES (?,?,?,?,?,?)"
     (userId, acId, status, BI ini, ts, ts)
   dId <- insertedRowId db
-  pure $ toDevice (dId, acId, "", status, BI False, BI False, BI ini, ts, Nothing)
+  pure $ toDevice (dId, acId, "", status, BI False, BI False, BI ini, ts, Nothing, 0)
   where
     -- the device that makes the invitation has the profile
     ini = status == DSInvited
@@ -301,13 +413,13 @@ getUserDevice :: DB.Connection -> AgentConnId -> IO (Maybe (User, Device))
 getUserDevice _ _ = pure Nothing
 #else
 getUserDevice db acId =
-  maybeFirstRow id (DB.query db "SELECT user_id, device_id, device_name, device_status, local_verified, peer_verified, initiator, created_at, last_seen_at FROM devices WHERE agent_conn_id = ?" (Only acId)) >>= \case
+  maybeFirstRow id (DB.query db "SELECT user_id, device_id, device_name, device_status, local_verified, peer_verified, initiator, created_at, last_seen_at, (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id) FROM devices WHERE agent_conn_id = ?" (Only acId)) >>= \case
     Just row -> userDevice row
     Nothing -> pure Nothing
   where
-    userDevice :: (UserId, Int64, Text, DeviceStatus, BoolInt, BoolInt, BoolInt, UTCTime, Maybe UTCTime) -> IO (Maybe (User, Device))
-    userDevice (uId, dId, dName, status, lv, pv, ini, ts, seen) =
-      either (const Nothing) (Just . (,toDevice (dId, acId, dName, status, lv, pv, ini, ts, seen))) <$> runExceptT (getUser db uId)
+    userDevice :: (UserId, Int64, Text, DeviceStatus, BoolInt, BoolInt, BoolInt, UTCTime, Maybe UTCTime, Int) -> IO (Maybe (User, Device))
+    userDevice (uId, dId, dName, status, lv, pv, ini, ts, seen, waiting) =
+      either (const Nothing) (Just . (,toDevice (dId, acId, dName, status, lv, pv, ini, ts, seen, waiting))) <$> runExceptT (getUser db uId)
 #endif
 
 -- | Creates the contact that another device of the user sent, unless there is one for this connection.
@@ -556,6 +668,7 @@ getUserConnsNotHeld db User {userId} =
 deleteDevice :: DB.Connection -> Device -> IO ()
 deleteDevice db Device {deviceId} = do
   DB.execute db "UPDATE device_profiles SET main_device_id = NULL WHERE main_device_id = ?" (Only deviceId)
+  DB.execute db "DELETE FROM device_outbox WHERE device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM devices WHERE device_id = ?" (Only deviceId)
 
 -- | The main device of the profile: Nothing is this device.

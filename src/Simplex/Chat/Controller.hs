@@ -713,6 +713,7 @@ data ChatCommand
   | APIAbortSwitchDeviceLink {userId :: UserId, deviceId :: Int64}
   | ForgetDevice Int64
   | APISetDeviceTakeWait Int
+  | APISetDeviceWindow Int
   | APITakeContact {contactId :: ContactId}
   | APISetDeviceMode {userId :: UserId, enable :: Bool}
   | SetDeviceMode Bool
@@ -816,6 +817,7 @@ allowRemoteCommand = \case
   ForgetDevice _ -> False
   APITakeContact {} -> False
   APISetDeviceTakeWait _ -> False
+  APISetDeviceWindow _ -> False
   APISetDeviceMode {} -> False
   SetDeviceMode _ -> False
   TakeContact _ -> False

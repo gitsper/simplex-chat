@@ -1,4 +1,5 @@
 {-# LANGUAGE NamedFieldPuns #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
@@ -14,14 +15,14 @@ import ChatTests.Direct (serialize, testCallType, testWebRTCCallOffer, testWebRT
 import ChatTests.Utils
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently, mapConcurrently_)
-import Control.Exception (bracket, onException)
+import Control.Exception (bracket, finally, onException)
 import Control.Monad
 import Control.Monad.Except (runExceptT)
 import qualified Data.ByteString.Base64 as B64
 import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy as LB
 import Data.IORef
-import Data.Maybe (catMaybes)
+import Data.Maybe (catMaybes, isNothing)
 import qualified Simplex.Messaging.Crypto as C
 import Simplex.Messaging.Crypto.File (CryptoFile (..), CryptoFileArgs (..))
 import qualified Simplex.Messaging.Crypto.File as CF
@@ -31,6 +32,8 @@ import Data.List (isInfixOf, isPrefixOf)
 import qualified Data.Text as T
 import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
+import Control.Concurrent.STM (atomically, writeTVar)
+import Simplex.Chat.Devices (deviceTakeWait, deviceWindow)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Types (Profile)
 import System.Timeout (timeout)
@@ -42,6 +45,12 @@ chatDeviceStressTests :: SpecWith TestParams
 chatDeviceStressTests = pure ()
 #else
 chatDeviceStressTests = do
+  -- Random schedules: the seed gives the steps. A seed that failed stays here with what it found.
+  describe "random schedules" $ do
+    forM_ [1 .. 6 :: Int] $ \seed ->
+      longIt 600 ("should bring 3 devices to the same state after devices were offline: seed " <> show seed) $ testDeviceSchedule 3 seed 40
+    forM_ [11 .. 13 :: Int] $ \seed ->
+      longIt 600 ("should bring 4 devices to the same state after devices were offline: seed " <> show seed) $ testDeviceSchedule 4 seed 60
   describe "several devices" $ do
     it "should connect three devices of a profile to each other" $ testDeviceMesh 3
     it "should connect five devices of a profile to each other" $ testDeviceMesh 5
@@ -60,6 +69,8 @@ chatDeviceStressTests = do
     it "should tell a device that was offline of a device that was added" testDeviceAddedWhileOffline
     it "should remove a device while another device, with the conversation, is offline" testDeviceRemovedWhileOtherOffline
     it "should take the conversation of a device that the user forgets" testDeviceForget
+    it "should not give the conversation to a device that was removed while it asked for it" testDeviceRemovedWithRequest
+    it "should keep what is over the window for a device that is offline, and give it when it is back" testDeviceAwayPastWindow
   describe "groups, files, restarts" $ do
     longIt 1800 "should keep all messages of a group, once and in order: 3 devices, 2 members, about 540 messages" $ testDeviceGroupTraffic 3 18 10
     longIt 3600 "should keep all messages of a group, once and in order: 5 devices, 2 members, about 1350 messages" $ testDeviceGroupTraffic 5 45 10
@@ -135,8 +146,9 @@ withDevicesK k n setOpts others setup test ps =
           dev i = readIORef ref >>= maybe (error $ "device " <> show i <> " is stopped") pure . (!! (i - 1))
           setAt i v = modifyIORef ref $ \l -> take (i - 1) l <> [v] <> drop i l
           stopDev i = dev i >>= stopTestChat ps >> setAt i Nothing
-          startDev i = startTestChat ps testCfg opts (show i) >>= setAt i . Just
-          devs = take n . catMaybes <$> readIORef ref
+          -- a device that is not stopped stays as it is
+          startDev i = readIORef ref >>= \l -> when (isNothing (l !! (i - 1))) $ startTestChat ps testCfg opts (show i) >>= setAt i . Just
+          devs = catMaybes . take n <$> readIORef ref
       setup (head ds) os
       pairDevices (take k ds)
       test Devs {dev, stopDev, startDev, devs} os
@@ -229,6 +241,194 @@ testDeviceForget = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDe
     `onException` do
       leaseDiag [d1]
       forM_ [("device 1", d1), ("cath", cath)] $ \(name, c) -> allLines c >>= \ls -> putStrLn ("DIAG " <> name <> " lines: " <> show (drop (length ls - 16) ls))
+
+-- | A device with a message that waits for the conversation is removed while the device that has the conversation
+-- is offline (Kacper, 2026-12-18): the request of the removed device is in the queue of the holder when it comes
+-- back. The conversation must not go to the device that is gone: the device that stays gets it and sends.
+testDeviceRemovedWithRequest :: HasCallStack => TestParams -> IO ()
+testDeviceRemovedWithRequest = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  d3 `send` "@cath on the third"
+  labelled 2 (rcvd cath "on the third") [Only 1]
+  forM_ [d1, d2] $ \d -> labelled 3 (sent d "on the third") [Only 1]
+  stopDev 3
+  d2 `send` "@cath waits on the second"
+  labelledFor 40 4 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 1]
+  d1 `send` "/device remove 1"
+  labelledFor 90 5 (activeDevices d1) [Only 1]
+  labelledFor 30 6 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 0]
+  startDev 3
+  d3' <- dev 3
+  threadDelay 5000000
+  d1 `send` "@cath after the removal"
+  (labelledFor 90 7 (rcvd cath "after the removal") [Only 1]) `onException` do
+    leaseDiag [d1, d3']
+    forM_ [("device 1", d1), ("device 3", d3')] $ \(name, c) -> allLines c >>= \ls -> putStrLn ("DIAG " <> name <> " lines: " <> show (drop (length ls - 14) ls))
+  -- the message that waited on the removed device is not lost
+  labelledFor 30 8 (rcvd cath "waits on the second") [Only 1]
+
+-- | A device is offline while the other devices have more for it than the window (a device that is offline for
+-- long is the usual case): the other devices give the agent a window of messages and keep the rest, the device
+-- gets all of it in order when it is back, and nothing waits then.
+testDeviceAwayPastWindow :: HasCallStack => TestParams -> IO ()
+testDeviceAwayPastWindow = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 40 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  -- the devices number and acknowledge for each other
+  forM_ [d1, d2, d3] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+  atomically $ writeTVar deviceWindow 8
+  awayPastWindow cath n d1 d2 d3 dev stopDev startDev `finally` atomically (writeTVar deviceWindow 48)
+  where
+    awayPastWindow cath n d1 d2 d3 dev stopDev startDev = do
+      d1 `send` "@cath before"
+      labelled 3 (rcvd cath "before") [Only 1]
+      labelled 4 (sent d3 "before") [Only 1]
+      stopDev 3
+      forM_ [1 .. n] $ \i -> do
+        d1 `send` ("@cath away-" <> show i)
+        when (i `mod` 4 == 0) $ cath `send` ("@alice back-" <> show i)
+      labelledFor 60 5 (rcvd cath ("away-" <> show n)) [Only 1]
+      labelledFor 60 6 (sent d2 ("away-" <> show n)) [Only 1]
+      -- a window is with the agent for the device that is offline, the rest waits; nothing waits for the other device
+      labelledFor 30 7 (query_' d1 "SELECT COALESCE(MAX(c), 0) FROM (SELECT COUNT(1) c FROM device_outbox WHERE agent_msg_id IS NOT NULL GROUP BY device_id)") [Only 8]
+      waiting <- query_' d1 "SELECT COUNT(1) FROM device_outbox"
+      labelled 8 (pure $ map (\(Only w) -> w >= n) waiting) [True]
+      labelled 9 (query_' d1 "SELECT COUNT(DISTINCT device_id) FROM device_outbox") [Only 1]
+      startDev 3
+      d3' <- dev 3
+      (`onException` (outboxDiag [d1, d2, d3'] >> leaseDiag [d1, d2, d3'])) $ forM_ [1 .. n] $ \i -> do
+        labelledFor 90 10 (sent d3' ("away-" <> show i)) [Only 1]
+        when (i `mod` 4 == 0) $ labelledFor 90 11 (rcvd d3' ("back-" <> show i)) [Only 1]
+      forM_ [d1, d2] $ \d -> labelledFor 60 12 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+      -- and the device that was offline goes on
+      d3' `send` "@cath after"
+      labelledFor 60 13 (rcvd cath "after") [Only 1]
+      labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- | A step of a random schedule (see testDeviceSchedule).
+data Step
+  = -- | the device sends a message to the contact
+    StSend Int
+  | -- | the contact sends a message
+    StContact
+  | -- | the device goes offline (at least one device stays online)
+    StStop Int
+  | -- | the device comes back
+    StStart Int
+  | -- | nothing happens for a moment
+    StWait
+  deriving (Show)
+
+-- | The steps of the schedule of a seed: the same seed gives the same steps on every run. A schedule that failed
+-- is kept as a test with its seed.
+scheduleSteps :: Int -> Int -> Int -> [Step]
+scheduleSteps n seed steps = go steps (rands seed) (replicate n True)
+  where
+    -- a linear congruential generator (the numbers of Numerical Recipes): no library, the same numbers everywhere
+    rands :: Int -> [Int]
+    rands s = let s' = (s * 1664525 + 1013904223) `mod` 4294967296 in (s' `div` 65536) : rands s'
+    go 0 _ _ = []
+    go k (r1 : r2 : rs) online =
+      let on = [i | (i, True) <- zip [1 ..] online]
+          off = [i | (i, False) <- zip [1 ..] online]
+          pick xs = xs !! (r2 `mod` length xs)
+          set i v = [if j == i then v else o | (j, o) <- zip [1 ..] online]
+          c = r1 `mod` 100
+          step
+            | c < 45 = StSend (pick on)
+            | c < 65 = StContact
+            | c < 78 && length on > 1 = StStop (pick on)
+            | c < 93 && not (null off) = StStart (pick off)
+            | c < 97 = StWait
+            | otherwise = StSend (pick on)
+          online' = case step of
+            StStop i -> set i False
+            StStart i -> set i True
+            _ -> online
+       in step : go (k - 1 :: Int) rs online'
+    go _ _ _ = []
+
+-- | Devices of a profile go offline and come back in a random order while the user writes on the devices that are
+-- online and the contact writes. A device that is offline misses more than the window (the window is small here).
+-- A device can write while the device that has the conversation is offline: its messages wait.
+-- At the end all devices are online: the contact has every message of the devices once, the messages of one device
+-- in the order in which they were written; every device has every message once, the messages of the contact in
+-- their order; one device has the conversation, no message waits for a conversation or for a device.
+testDeviceSchedule :: HasCallStack => Int -> Int -> Int -> TestParams -> IO ()
+testDeviceSchedule n seed steps = withDevicesX n id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} os -> do
+  let cath = head os
+      schedule = scheduleSteps n seed steps
+      diag = do
+        putStrLn $ "DIAG schedule (devices " <> show n <> ", seed " <> show seed <> "): " <> show schedule
+        ds <- devs
+        outboxDiag ds
+        leaseDiag ds
+        forM_ (zip [1 :: Int ..] ds) $ \(j, d') -> allLines d' >>= \ls -> putStrLn ("DIAG device " <> show j <> " lines: " <> show (drop (length ls - 10) ls))
+  ds0 <- devs
+  forM_ ds0 $ \d -> labelled 1 (activeDevices d) [Only (n - 1)]
+  forM_ ds0 $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only (n - 1)]
+  -- a small window, and a short wait for a conversation: a send on a device without it becomes a message that waits
+  atomically $ writeTVar deviceWindow 6
+  atomically $ writeTVar deviceTakeWait 20
+  counters <- newIORef (0 :: Int, [] :: [(Int, String)], [] :: [String])
+  -- the window and the wait are variables of the process: the tests after this one get the usual ones
+  -- (set here and not with the commands: a client that is stopped right after a command does not do it)
+  (`finally` atomically (writeTVar deviceWindow 48 >> writeTVar deviceTakeWait 150)) $ (`onException` diag) $ do
+    forM_ schedule $ \case
+      StSend i -> do
+        d <- dev i
+        k <- atomicModifyIORef' counters $ \(c, sentMsgs, rcvdMsgs) -> let t = "m" <> show i <> "-" <> show (c + 1) in ((c + 1, (i, t) : sentMsgs, rcvdMsgs), t)
+        d `send` ("@cath " <> k)
+        -- the message is on the device before the next step, sent or waiting
+        labelledFor 30 3 (sent d k) [Only 1]
+      StContact -> do
+        k <- atomicModifyIORef' counters $ \(c, sentMsgs, rcvdMsgs) -> let t = "c-" <> show (c + 1) in ((c + 1, sentMsgs, t : rcvdMsgs), t)
+        cath `send` ("@alice " <> k)
+        threadDelay 150000
+      StStop i -> stopDev i
+      StStart i -> startDev i
+      StWait -> threadDelay 2000000
+    -- all devices come back
+    forM_ [1 .. n] $ \i -> startDev i
+    ds <- devs
+    (_, sentMsgs', rcvdMsgs') <- readIORef counters
+    let sentMsgs = reverse sentMsgs'
+        rcvdMsgs = reverse rcvdMsgs'
+    let have t = do
+          at <- forM ds $ \d -> (,) <$> sent d t <*> rcvd d t
+          atCath <- rcvd cath t
+          waits <- forM ds $ \d -> withCCTransaction d (\db -> DB.query db "SELECT COUNT(1) FROM device_pending_sends p JOIN chat_items i ON i.chat_item_id = p.chat_item_id WHERE i.item_text = ?" (Only t)) :: IO [Only Int]
+          putStrLn $ "DIAG " <> t <> ": on the devices (sent, received) " <> show at <> ", waits " <> show waits <> ", at the contact " <> show atCath
+    forM_ sentMsgs $ \(_, t) -> (`onException` have t) $ do
+      labelledFor 180 4 (rcvd cath t) [Only 1]
+      forM_ ds $ \d -> labelledFor 120 5 (sent d t) [Only 1]
+    forM_ rcvdMsgs $ \t -> (`onException` have t) $ forM_ ds $ \d -> labelledFor 120 6 (rcvd d t) [Only 1]
+    -- the order
+    forM_ [1 .. n] $ \i -> do
+      atCath <- textsLike cath ("m" <> show i <> "-%") False
+      labelled 7 (pure atCath) [t | (j, t) <- sentMsgs, j == i]
+    forM_ ds $ \d -> do
+      fromCath <- textsLike d "c-%" False
+      labelled 8 (pure fromCath) rcvdMsgs
+    -- nothing waits, one device has the conversation
+    forM_ ds $ \d -> do
+      labelledFor 60 9 (query_' d "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+      labelledFor 60 10 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+    labelledFor 30 11 (sum . map (\(Only h) -> h) . concat <$> mapM held ds) 1
+
+-- the numbered messages between the devices, for a test that failed
+outboxDiag :: [TestCC] -> IO ()
+outboxDiag ds = forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
+  devs <- withCCTransaction d (\db -> DB.query_ db "SELECT device_id, CAST(device_status AS TEXT), flow, snd_seq, snd_acked, rcv_seq, (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id), (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id AND o.agent_msg_id IS NOT NULL) FROM devices ORDER BY device_id") :: IO [(Int, String, Int, Int, Int, Int, Int, Int)]
+  putStrLn $ "DIAG device " <> show i <> " devices (id, status, flow, sent, acked, received, waiting, given): " <> show devs
 
 -- the state of the lease in the agents of the devices, for a test that failed
 leaseDiag :: [TestCC] -> IO ()
@@ -476,9 +676,17 @@ testDeviceLinkSwitch = withDevices 3 $ \ds cath -> do
         d3 `send` ("@cath v" <> k <> "-" <> show i)
       complete k = forM_ [1 :: Int .. 8] $ \i -> do
         forM_ ds $ \d -> do
-          labelled 1 (rcvd d ("s" <> k <> "-" <> show i)) [Only 1]
-          labelled 2 (sent d ("t" <> k <> "-" <> show i)) [Only 1]
-          labelled 3 (sent d ("v" <> k <> "-" <> show i)) [Only 1]
+          labelled 1 (rcvd d ("s" <> k <> "-" <> show i)) [Only 1] `onException` do
+            at <- forM ds $ \d' -> rcvd d' ("s" <> k <> "-" <> show i)
+            putStrLn $ "DIAG device links: s" <> k <> "-" <> show i <> " is not on a device: " <> show at
+            outboxDiag ds
+            leaseDiag ds
+            forM_ (zip [1 :: Int ..] ds) $ \(j, d') -> allLines d' >>= \ls -> putStrLn ("DIAG device " <> show j <> " lines: " <> show (drop (length ls - 14) ls))
+          (labelled 2 (sent d ("t" <> k <> "-" <> show i)) [Only 1] >> labelled 3 (sent d ("v" <> k <> "-" <> show i)) [Only 1]) `onException` do
+            putStrLn $ "DIAG device links: t or v " <> k <> "-" <> show i <> " is not on a device"
+            leaseDiag ds
+            outboxDiag ds
+            forM_ (zip [1 :: Int ..] ds) $ \(j, d') -> allLines d' >>= \ls -> putStrLn ("DIAG device " <> show j <> " lines: " <> show (drop (length ls - 14) ls))
         labelled 4 (rcvd cath ("t" <> k <> "-" <> show i)) [Only 1]
         labelled 5 (rcvd cath ("v" <> k <> "-" <> show i)) [Only 1]
   threadDelay 1000000
