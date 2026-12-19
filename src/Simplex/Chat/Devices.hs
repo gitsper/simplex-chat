@@ -57,6 +57,10 @@ module Simplex.Chat.Devices
     callChanged,
     keepCallConnection,
     takeGroupNow,
+    takeGroupForSend,
+    queueGroupSends,
+    pendingGroupSendMode,
+    sendPendingGroupWhenHeld,
     memberLeaseChanged,
     syncDeviceGroupMember,
     syncDeviceGroupEvent,
@@ -427,6 +431,92 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
     -- the command that sends works in the active profile: for another profile the messages wait until it is active
     activeProfile = maybe False (\User {userId} -> userId == pendingUserId) <$> chatReadVar currentUser
 
+-- | The other device did not give the connections of the group in time: as for a contact (queueContactSends),
+-- the messages are kept and shown, and they are sent when this device has all the connections of the group.
+-- A live message, a message with its own timer and a message to the support of a member do not wait.
+queueGroupSends :: StoreCxt -> User -> GroupId -> ShowGroupAsSender -> Bool -> Maybe [ComposedMessage] -> CM ChatResponse
+queueGroupSends cxt user groupId asGroup sign = \case
+  Nothing -> throwCmdError "another device of yours has this group and did not give it yet: it has to be online. A live message, a message with its own timer or a message to the support of a member cannot wait for it"
+  Just cms -> do
+    gInfo <- withFastStore $ \db -> getGroupInfo db cxt user groupId
+    cis <- forM cms $ \cm@ComposedMessage {msgContent = mc} -> do
+      aci@(AChatItem _ _ _ ci) <- createChatItem user (CDGroupSnd gInfo Nothing) asGroup (CISndMsgContent mc) Nothing Nothing Nothing
+      withStore' $ \db -> createPendingGroupSend db user groupId (chatItemId' ci) (msgContentText mc) (safeDecodeUtf8 $ LB.toStrict $ J.encode cm) asGroup sign
+      pure aci
+    void . forkIO $ repeatRequest [30, 60, 120, 300, 600, 900, 900, 900, 1800, 1800, 3600, 3600]
+    pure $ CRNewChatItems user cis
+  where
+    repeatRequest :: [Int] -> CM ()
+    repeatRequest [] = pure ()
+    repeatRequest (d : ds) = do
+      liftIO $ threadDelay $ d * 1000000
+      pending <- withStore' $ \db -> getPendingGroupSends db user groupId
+      unless (null pending) $
+        withStore' (`getGroupConnsNotHeld` groupId) >>= \case
+          [] -> withStore (\db -> getGroupInfo db cxt user groupId) >>= sendPendingGroupMessages user
+          conns -> requestGroupConnections user conns >> repeatRequest ds
+
+-- The group whose waiting messages are being sent now, and the thread that sends them (see devicePendingFlush).
+devicePendingGroupFlush :: TVar (S.Set (GroupId, ThreadId))
+devicePendingGroupFlush = unsafePerformIO $ newTVarIO S.empty
+{-# NOINLINE devicePendingGroupFlush #-}
+
+-- | As pendingSendMode, for a group.
+pendingGroupSendMode :: User -> GroupId -> CM PendingSend
+pendingGroupSendMode user groupId = do
+  tId <- liftIO myThreadId
+  flushing <- S.member (groupId, tId) <$> liftIO (readTVarIO devicePendingGroupFlush)
+  if flushing
+    then pure PSFlush
+    else do
+      waiting <- withStore' $ \db -> getPendingGroupSends db user groupId
+      pure $ if null waiting then PSSend else PSWait
+
+-- | As sendPendingWhenHeld, for a group.
+sendPendingGroupWhenHeld :: StoreCxt -> User -> GroupId -> CM ()
+sendPendingGroupWhenHeld cxt user groupId = void . forkIO $ (`catchAllErrors` \_ -> pure ()) $ do
+  notHeld <- withStore' (`getGroupConnsNotHeld` groupId)
+  when (null notHeld) $ withStore (\db -> getGroupInfo db cxt user groupId) >>= sendPendingGroupMessages user
+
+-- | Sends the messages that waited for the connections of the group, in their order, each with the command of the
+-- user, and replaces the items that showed them (as sendPendingMessages for a contact).
+sendPendingGroupMessages :: User -> GroupInfo -> CM ()
+sendPendingGroupMessages user@User {userId = pendingUserId} gInfo@GroupInfo {groupId} = whenM activeProfile $ withPendingLock $ do
+  pending <- withStore' $ \db -> getPendingGroupSends db user groupId
+  tId <- liftIO myThreadId
+  ExceptT $ UE.bracket_
+    (liftIO $ atomically $ modifyTVar' devicePendingGroupFlush $ S.insert (groupId, tId))
+    (liftIO $ atomically $ modifyTVar' devicePendingGroupFlush $ S.delete (groupId, tId))
+    (runExceptT $ sendInOrder pending)
+  where
+    sendInOrder [] = pure ()
+    sendInOrder ((pendingId, itemId, _, composed, asGroup, sign) : rest) = do
+      sent <- sendOne pendingId itemId composed asGroup sign `catchAllErrors` \_ -> pure False
+      when sent $ sendInOrder rest
+    sendOne pendingId itemId composed asGroup sign =
+      withStore' (\db -> runExceptT $ getGroupChatItem db user gInfo itemId) >>= \case
+        Left _ -> True <$ withStore' (`deletePendingGroupSend` pendingId)
+        Right placeholder -> ifM (withStore' $ \db -> pendingGroupWasSent db user groupId pendingId) (replaced pendingId placeholder []) $ do
+          withStore' $ \db -> setPendingGroupSending db user groupId pendingId
+          case J.decodeStrict' (encodeUtf8 composed) of
+            -- a message that cannot be read is not sent, and its item stays
+            Nothing -> True <$ withStore' (`deletePendingGroupSend` pendingId)
+            Just cm -> liftIO (readTVarIO deviceCommand) >>= \case
+              Nothing -> pure False
+              Just runCommand ->
+                runCommand (APISendMessages (SRGroup groupId Nothing asGroup) False Nothing sign (cm L.:| [])) >>= \case
+                  CRNewChatItems _ cis -> replaced pendingId placeholder cis
+                  _ -> pure False
+    -- the item first, then the row (see sendPendingMessages)
+    replaced pendingId placeholder cis = do
+      ts <- liftIO getCurrentTime
+      deletions <- deleteGroupCIs user gInfo Nothing [placeholder] Nothing ts
+      withStore' (`deletePendingGroupSend` pendingId)
+      toView $ CEvtChatItemsDeleted user deletions True False
+      unless (null cis) $ toView $ CEvtNewChatItems user cis
+      pure True
+    activeProfile = maybe False (\User {userId} -> userId == pendingUserId) <$> chatReadVar currentUser
+
 -- The messages of the profile that waited while another profile was active: sent for the conversations that
 -- this device has.
 sendUserPendingMessages :: User -> CM ()
@@ -437,6 +527,10 @@ sendUserPendingMessages user = do
     ct@Contact {activeConn} <- withStore $ \db -> getContact db cxt user contactId
     held <- maybe (pure False) (\Connection {agentConnId} -> withStore' (`getConnHeld` agentConnId)) activeConn
     when held $ sendPendingMessages user ct
+  groupIds <- withStore' (`getPendingSendGroupIds` user)
+  forM_ groupIds $ \groupId -> (`catchAllErrors` eToView) $ do
+    notHeld <- withStore' (`getGroupConnsNotHeld` groupId)
+    when (null notHeld) $ withStore (\db -> getGroupInfo db cxt user groupId) >>= sendPendingGroupMessages user
 
 -- | The messages that wait for a conversation are asked for again when another device of the user shows that it is
 -- online (it acknowledges, or says what it has), and when the chat starts: the device that has the conversation
@@ -471,6 +565,28 @@ requestWaiting user = when devicesSupported . void . forkIO $ (`catchAllErrors` 
               liftIO $ threadDelay $ ceiling (wait * 1000000) + 200000
               requestWaiting user
             Nothing -> pure ()
+  groupIds <- withStore' (`getPendingSendGroupIds` user)
+  forM_ groupIds $ \groupId -> (`catchAllErrors` \_ -> pure ()) $ do
+    gInfo <- withStore $ \db -> getGroupInfo db cxt user groupId
+    withStore' (`getGroupConnsNotHeld` groupId) >>= \case
+      [] -> sendPendingGroupMessages user gInfo
+      conns@(c : _) -> do
+        -- the first connection that this device does not have stands for the group
+        let key = (c, self)
+        now <- liftIO getCurrentTime
+        ask <- liftIO $ atomically $ stateTVar deviceWaitingAsked $ \m -> case M.lookup key m of
+          Just (t, later) | diffUTCTime now t < 8 -> (if later then Nothing else Just (8 - diffUTCTime now t), M.insert key (t, True) m)
+          _ -> (Just 0, M.insert key (now, False) m)
+        case ask of
+          Just 0 -> requestGroupConnections user conns
+          Just wait -> void . forkIO $ do
+            liftIO $ threadDelay $ ceiling (wait * 1000000) + 200000
+            requestWaiting user
+          Nothing -> pure ()
+
+-- | Asks the other devices of the user for these connections of members of a group.
+requestGroupConnections :: User -> [AgentConnId] -> CM ()
+requestGroupConnections user = mapM_ $ \(AgentConnId acId) -> withAgent (\a -> requestConnection a (aUserId user) acId) `catchAllErrors` eToView
 
 -- when this device asked for the conversation last, and that a request after it is to be made
 deviceWaitingAsked :: TVar (M.Map (AgentConnId, [AgentConnId]) (UTCTime, Bool))
@@ -790,12 +906,18 @@ takeContactNow cxt user contactId =
 -- | For a command that sends to the group: when another device of the user has connections of its members, this
 -- device asks for them and waits until it has all of them, or the command fails. The other device has to be online.
 takeGroupNow :: User -> GroupId -> CM ()
-takeGroupNow user groupId = do
+takeGroupNow user groupId =
+  unlessM (takeGroupForSend user groupId) $
+    throwCmdError "another device of yours has this group and did not give it yet: it has to be online. Try again later"
+
+-- | Before sending to the group: when another device of the user has connections of its members, asks for them
+-- and waits until this device has all of them (False: it did not get them in time).
+takeGroupForSend :: User -> GroupId -> CM Bool
+takeGroupForSend user groupId = do
   takeForgotten user []
   -- a group has many connections, and its members write when they want: it gets two times the wait of a contact
   wait <- liftIO $ (* 2) <$> readTVarIO deviceTakeWait
-  unlessM (waitHeld wait) $
-    throwCmdError "another device of yours has this group and did not give it yet: it has to be online. Try again later"
+  waitHeld wait
   where
     notHeld = withFastStore' (`getGroupConnsNotHeld` groupId)
     request = mapM_ $ \(AgentConnId acId) -> withAgent (\a -> requestConnection a (aUserId user) acId) `catchAllErrors` eToView
@@ -820,7 +942,10 @@ memberLeaseChanged user gInfo@GroupInfo {groupId} Connection {agentConnId} held 
   leaseMoved agentConnId
   n <- withStore' $ \db -> setConnHeld db agentConnId held >> length <$> getGroupConnsNotHeld db groupId
   when held $ tellHolds user [agentConnId]
-  when (held && n == 0) $ toView $ CEvtGroupLease user gInfo True
+  when (held && n == 0) $ do
+    toView $ CEvtGroupLease user gInfo True
+    -- not in the thread that processes the messages from the agent: sending takes the lock of the group
+    void . forkIO $ sendPendingGroupMessages user gInfo `catchAllErrors` eToView
   when (not held && n == 1) $ do
     toView $ CEvtGroupLease user gInfo False
     void . forkIO $ (`catchAllErrors` eToView) $ do
@@ -1854,10 +1979,11 @@ deviceChats user = do
     mainId <- getMainDevice db user
     (cts, gs) <- getChatsElsewhere db user
     waiting <- getChatsWaiting db user
+    waitingGroups <- getPendingSendGroupIds db user
     let ref c i = T.pack $ c : show i
     (hcts, hgs) <- getChatHolders db user
     let holders = M.fromList $ [(ref '@' i, d) | (i, d) <- hcts] <> [(ref '#' i, d) | (i, d) <- hgs]
-    pure $ CRDeviceChats user (length devices) mainId (map (ref '@') cts <> map (ref '#') gs) (map (ref '@') waiting) holders
+    pure $ CRDeviceChats user (length devices) mainId (map (ref '@') cts <> map (ref '#') gs) (map (ref '@') waiting <> map (ref '#') waitingGroups) holders
 
 -- | The main device of the profile has its conversations while the user does not use another device: the other
 -- devices give them to it when they stop (R-HOME). 0 is this device.

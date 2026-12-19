@@ -830,12 +830,20 @@ processChatCommand_ cxt nm = \case
       case gsScope of
         Just (GCSMemberSupport _) -> when asGroup $ throwCmdError "cannot send as group in support scope"
         Nothing -> pure ()
-      takeGroupNow user chatId
-      withGroupLock "sendMessage" chatId $ do
-        (gInfo, cmrs) <- withFastStore $ \db -> do
-          gik@(GIK g _) <- getGroupInfoKeys db cxt user chatId
-          (gik,) <$> mapM (composedMessageReqMentions db user g) cms
-        sendGroupContentMessages user gInfo gsScope asGroup live itemTTL sign cmrs
+      -- as for a contact: when another device of the user has connections of the group and does not give them in
+      -- time, the messages wait (in the order the user sent them) until this device has all of them
+      mode <- pendingGroupSendMode user chatId
+      let canWait = isNothing gsScope && not live && isNothing itemTTL
+          queue = queueGroupSends cxt user chatId asGroup sign $ if canWait then Just (L.toList cms) else Nothing
+          queue' = if mode == PSFlush then throwCmdError "another device of yours has this group" else queue
+          sendHeld = withGroupLock "sendMessage" chatId $ do
+            (gInfo, cmrs) <- withFastStore $ \db -> do
+              gik@(GIK g _) <- getGroupInfoKeys db cxt user chatId
+              (gik,) <$> mapM (composedMessageReqMentions db user g) cms
+            sendGroupContentMessages user gInfo gsScope asGroup live itemTTL sign cmrs
+      if mode == PSWait && canWait
+        then queue <* sendPendingGroupWhenHeld cxt user chatId
+        else ifM (takeGroupForSend user chatId) sendHeld queue'
   APICreateChatTag (ChatTagData emoji text) -> withUser $ \user -> tagsChanged user $ withFastStore' $ \db -> do
     _ <- createChatTag db user emoji text
     CRChatTags user <$> getUserChatTags db user

@@ -16,6 +16,7 @@ import ChatTests.Utils
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently, mapConcurrently_)
 import Control.Exception (bracket, finally, onException)
+import Data.Time.Clock (getCurrentTime)
 import Control.Monad
 import Control.Monad.Except (runExceptT)
 import qualified Data.ByteString.Base64 as B64
@@ -72,6 +73,7 @@ chatDeviceStressTests = do
     it "should not give the conversation to a device that was removed while it asked for it" testDeviceRemovedWithRequest
     it "should keep what is over the window for a device that is offline, and give it when it is back" testDeviceAwayPastWindow
   describe "groups, files, restarts" $ do
+    it "should keep a group message while the device with the group is offline, and send it when it is back" testDeviceGroupWaits
     longIt 1800 "should keep all messages of a group, once and in order: 3 devices, 2 members, about 540 messages" $ testDeviceGroupTraffic 3 18 10
     longIt 3600 "should keep all messages of a group, once and in order: 5 devices, 2 members, about 1350 messages" $ testDeviceGroupTraffic 5 45 10
     longIt 1800 "should send and receive files while the conversation moves: 3 devices, 24 files" $ testDeviceFileTraffic 3 6
@@ -191,6 +193,34 @@ testDeviceAddedWhileOffline = withDevicesK 2 3 id [cathProfile] withCath $ \Devs
     d `send` ("@cath " <> t)
     labelledFor 60 5 (rcvd cath t) [Only 1]
     forM_ [d1, d2, d3] $ \d' -> labelledFor 60 6 (sent d' t) [Only 1]
+
+-- | A device sends to a group while the device that has the connections of the group is offline: the message
+-- waits on the device (it is shown, not sent, no error), and it is sent once when the other device is back and gives
+-- the group. Before 2026-12-19 the send failed with "try again later" (the group tests lost messages).
+testDeviceGroupWaits :: HasCallStack => TestParams -> IO ()
+testDeviceGroupWaits = withDevicesX 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      dan = os !! 1
+      t = "waits for the group"
+  d2 <- dev 2
+  labelled 1 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only (2 :: Int)]
+  atomically $ writeTVar deviceTakeWait 20
+  (`finally` atomically (writeTVar deviceTakeWait 150)) $ do
+    stopDev 1
+    d2 `send` ("#team " <> t)
+    labelled 2 (sent d2 t) [Only 1]
+    threadDelay 3000000
+    labelled 3 (rcvd cath t) [Only 0]
+    startDev 1
+    d1 <- dev 1
+    forM_ [cath, dan] $ \c -> labelledFor 90 4 (rcvd c t) [Only 1]
+    forM_ [d1, d2] $ \d -> labelledFor 60 5 (sent d t) [Only 1]
+    -- a message after it goes without waiting, and after it
+    d2 `send` "#team after the wait"
+    forM_ [cath, dan] $ \c -> labelledFor 60 6 (rcvd c "after the wait") [Only 1]
+    threadDelay 2000000
+    forM_ [cath, dan] $ \c -> labelled 7 (rcvd c t) [Only 1]
+    noErrors [d1, d2, cath, dan]
 
 -- | A device is removed while a third device, which has the conversation, is offline: the device that is removed
 -- is online and has no conversation, so it is removed; the conversation stays with the device that is offline.
@@ -441,6 +471,11 @@ leaseDiag ds = forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
   cmds <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT conn_id IN (SELECT conn_id FROM device_conns), CAST(command_tag AS TEXT), COUNT(1) FROM commands WHERE failed = 0 GROUP BY 1, 2") :: IO [(Int, String, Int)]
   grants <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT COUNT(1) FROM lease_grants") :: IO [Only Int]
   ls <- filter (\l -> "error" `isInfixOf` l) <$> allLines d
+  -- the commands that wait, and the receiving queues: why an acknowledgement waits (rotation test)
+  cmdRows <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT command_id, conn_id IN (SELECT conn_id FROM device_conns), CAST(command_tag AS TEXT), host, port, created_at FROM commands WHERE failed = 0 ORDER BY command_id") :: IO [(Int, Int, String, Maybe String, Maybe String, String)]
+  rqs <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT conn_id IN (SELECT conn_id FROM device_conns), rcv_queue_id, rcv_primary, replace_rcv_queue_id, status, switch_status, deleted, port FROM rcv_queues ORDER BY conn_id, rcv_queue_id") :: IO [(Int, Int, Int, Maybe Int, String, Maybe String, Int, String)]
+  now <- getCurrentTime
+  putStrLn $ "DIAG device " <> show i <> " at " <> show now <> ": commands (id, to a device, tag, host, port, created) " <> show cmdRows <> ", receiving queues (to a device, id, primary, replaces, status, switch, deleted, port) " <> show rqs
   putStrLn $ "DIAG device " <> show i <> ": held " <> show h <> ", pending sends " <> show waiting <> ", leases (holds, epoch) " <> show leases <> ", deliveries waiting (to a device, count) " <> show dels <> ", commands waiting " <> show cmds <> ", grants waiting " <> show grants <> ", log " <> show logs <> ", error lines " <> show (take 8 ls)
 
 -- | A group with two other members under load: in a round one device (another one in each round) sends `k`

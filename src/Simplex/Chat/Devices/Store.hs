@@ -75,6 +75,12 @@ module Simplex.Chat.Devices.Store
     setPendingSending,
     pendingWasSent,
     deletePendingSend,
+    createPendingGroupSend,
+    getPendingGroupSends,
+    setPendingGroupSending,
+    pendingGroupWasSent,
+    deletePendingGroupSend,
+    getPendingSendGroupIds,
     getReadTime,
     getUserConnsNotHeld,
     deleteDevice,
@@ -179,8 +185,30 @@ deviceMigrations_ =
     Migration {name = "d20261217_device_pending_composed", up = "ALTER TABLE device_pending_sends ADD COLUMN composed_msg TEXT;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN composed_msg;"},
     -- The last item of the conversation when this device began to send the waiting message: a chat that stopped
     -- after the message was sent and before its row was deleted finds the sent item after it, and does not send again.
-    Migration {name = "d20261225_device_pending_sending", up = "ALTER TABLE device_pending_sends ADD COLUMN sending_after INTEGER;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN sending_after;"}
+    Migration {name = "d20261225_device_pending_sending", up = "ALTER TABLE device_pending_sends ADD COLUMN sending_after INTEGER;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN sending_after;"},
+    Migration {name = "d20261226_device_pending_group_sends", up = d20261226_device_pending_group_sends, down = Just "DROP INDEX idx_device_pending_group_sends_group;\nDROP TABLE device_pending_group_sends;"}
   ]
+
+-- The messages to a group that the user sent while another device had connections of its members and did not
+-- give them (as device_pending_sends for a contact). composed_msg is the whole message, as_group and sign the
+-- options of the command that sends it; sending_after as in device_pending_sends.
+d20261226_device_pending_group_sends :: Text
+d20261226_device_pending_group_sends =
+  T.unlines
+    [ "CREATE TABLE device_pending_group_sends(",
+      "  pending_id INTEGER PRIMARY KEY AUTOINCREMENT,",
+      "  user_id INTEGER NOT NULL,",
+      "  group_id INTEGER NOT NULL,",
+      "  chat_item_id INTEGER NOT NULL,",
+      "  msg_text TEXT NOT NULL,",
+      "  composed_msg TEXT NOT NULL,",
+      "  as_group INTEGER NOT NULL DEFAULT 0,",
+      "  sign INTEGER NOT NULL DEFAULT 0,",
+      "  sending_after INTEGER,",
+      "  created_at TEXT NOT NULL DEFAULT(datetime('now'))",
+      ");",
+      "CREATE INDEX idx_device_pending_group_sends_group ON device_pending_group_sends(user_id, group_id);"
+    ]
 
 -- The messages for another device of the user, numbered for the device (seq). A message is given to the agent
 -- (agent_msg_id, handed_at) while its number is within the window after the last number that the device
@@ -401,6 +429,7 @@ deleteUserDevices :: DB.Connection -> User -> IO ()
 deleteUserDevices db User {userId} = do
   DB.execute db "DELETE FROM device_leases WHERE agent_conn_id IN (SELECT agent_conn_id FROM connections WHERE user_id = ?)" (Only userId)
   DB.execute db "DELETE FROM device_pending_sends WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_pending_group_sends WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_profiles WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM devices WHERE user_id = ?" (Only userId)
 
@@ -606,6 +635,39 @@ pendingWasSent db User {userId} contactId pendingId =
       db
       "SELECT 1 FROM device_pending_sends p JOIN chat_items i ON i.user_id = p.user_id AND i.contact_id = p.contact_id WHERE p.pending_id = ? AND p.user_id = ? AND p.contact_id = ? AND p.sending_after IS NOT NULL AND i.chat_item_id > p.sending_after AND i.item_sent = 1 AND i.item_text = p.msg_text AND i.chat_item_id != p.chat_item_id LIMIT 1"
       (pendingId, userId, contactId))
+
+createPendingGroupSend :: DB.Connection -> User -> Int64 -> Int64 -> Text -> Text -> Bool -> Bool -> IO ()
+createPendingGroupSend db User {userId} groupId itemId msgText composedMsg asGroup sign =
+  DB.execute db "INSERT INTO device_pending_group_sends (user_id, group_id, chat_item_id, msg_text, composed_msg, as_group, sign) VALUES (?,?,?,?,?,?,?)" (userId, groupId, itemId, msgText, composedMsg, BI asGroup, BI sign)
+
+-- | (pending id, chat item id, text, the whole message, as group, sign), in the order of sending.
+getPendingGroupSends :: DB.Connection -> User -> Int64 -> IO [(Int64, Int64, Text, Text, Bool, Bool)]
+getPendingGroupSends db User {userId} groupId =
+  map (\(p, i, t, c, BI a, BI s) -> (p, i, t, c, a, s))
+    <$> DB.query db "SELECT pending_id, chat_item_id, msg_text, composed_msg, as_group, sign FROM device_pending_group_sends WHERE user_id = ? AND group_id = ? ORDER BY pending_id" (userId, groupId)
+
+setPendingGroupSending :: DB.Connection -> User -> Int64 -> Int64 -> IO ()
+setPendingGroupSending db User {userId} groupId pendingId =
+  DB.execute
+    db
+    "UPDATE device_pending_group_sends SET sending_after = (SELECT COALESCE(MAX(chat_item_id), 0) FROM chat_items WHERE user_id = ? AND group_id = ?) WHERE pending_id = ?"
+    (userId, groupId, pendingId)
+
+-- | As pendingWasSent, for a group.
+pendingGroupWasSent :: DB.Connection -> User -> Int64 -> Int64 -> IO Bool
+pendingGroupWasSent db User {userId} groupId pendingId =
+  maybe False (const True) <$> maybeFirstRow (fromOnly :: Only Int64 -> Int64) (
+    DB.query
+      db
+      "SELECT 1 FROM device_pending_group_sends p JOIN chat_items i ON i.user_id = p.user_id AND i.group_id = p.group_id WHERE p.pending_id = ? AND p.user_id = ? AND p.group_id = ? AND p.sending_after IS NOT NULL AND i.chat_item_id > p.sending_after AND i.item_sent = 1 AND i.item_text = p.msg_text AND i.chat_item_id != p.chat_item_id LIMIT 1"
+      (pendingId, userId, groupId))
+
+deletePendingGroupSend :: DB.Connection -> Int64 -> IO ()
+deletePendingGroupSend db pendingId = DB.execute db "DELETE FROM device_pending_group_sends WHERE pending_id = ?" (Only pendingId)
+
+-- | The groups of the profile with messages that wait for their connections.
+getPendingSendGroupIds :: DB.Connection -> User -> IO [Int64]
+getPendingSendGroupIds db User {userId} = map fromOnly <$> DB.query db "SELECT DISTINCT group_id FROM device_pending_group_sends WHERE user_id = ?" (Only userId)
 
 -- | The connections of the profile that another device of the user has.
 -- | The contacts of the profile with messages that wait for their conversations.
