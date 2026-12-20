@@ -2487,7 +2487,10 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
   -- profile when it read the removal, before it acknowledged it, and gave none (E8, #199 comments 510, 513: a removed
   -- device that went on holding, giving or sending while it left, or whose client was slow to process the removal,
   -- could write after the other device took the conversations). The device that removes it takes them by force.
-  DEV_REMOVED abandoned -> whenActive $ leaveProfile (map AgentConnId abandoned)
+  -- The agent stopped holding also when the removing device is being removed itself (it forgot this device while
+  -- another device removed it): this device leaves then too, and tells the devices what it abandoned, otherwise
+  -- nobody holds these conversations (the forget-while-removed test, check 52).
+  DEV_REMOVED abandoned -> whenMember $ leaveProfile (map AgentConnId abandoned)
   MSG MsgMeta {recipient = (msgId, _)} _msgFlags msgBody -> do
     withStore' (`setDeviceSeen` dId) `catchAllErrors` \_ -> pure ()
     -- A numbered message is accepted when its number is the next one. A message that this device has is dropped;
