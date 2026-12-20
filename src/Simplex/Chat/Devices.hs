@@ -2484,6 +2484,8 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
         -- sending on it, after another device took it (E8: a removed device must be silent).
         -- The takeovers of this device that did not end stop too.
         abandoned <- map AgentConnId <$> withAgent (\a -> abandonConnections a (aUserId user) [cId | AgentConnId cId <- notGiven]) `catchAllErrors` \e -> eToView e $> []
+        -- from here this device takes nothing by force in the profile (E8: never after "left")
+        withStore' $ \db -> setProfileRemoved db user True
         unless (null abandoned) $ do
           withStore' $ \db -> forM_ abandoned $ \c -> setConnHeld db c False
           sendDeviceChatMsg acId (DCMAbandoned abandoned) `catchAllErrors` \_ -> pure ()
@@ -2501,7 +2503,6 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
           deleteAgentConnectionAsync' acId' True
           goneDevicePendings user ((\Device {deviceId = i} -> i) d) False
           withStore' $ \db -> deleteDevice db d
-        withStore' $ \db -> setProfileRemoved db user True
         toView $ CEvtDeviceRemoved user device
       -- the sending device was removed from the profile on another device
       Right (DCMIntro DeviceIntro {introStep = "left"}) -> whenMember $ do
