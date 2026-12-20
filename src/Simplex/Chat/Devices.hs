@@ -585,7 +585,10 @@ receivePending :: User -> Device -> DevicePending -> CM ()
 receivePending user Device {deviceId = dId} DevicePending {pendingUid, pendingContact, pendingGroup, pendingMsg, pendingText, pendingAsGroup, pendingSign, pendingTake} = do
   cxt <- asks storeCxt
   old <- withStore' (`takePendingCopy` pendingUid)
-  chat_ <- case (pendingContact, pendingGroup) of
+  -- the same message again (the device stopped after it took the message, before it counted it, and the agent
+  -- gave it again when it started): this device has it to send already, and a second item is not made
+  adopted <- withStore' (`pendingUidExists` pendingUid)
+  chat_ <- if adopted then pure Nothing else case (pendingContact, pendingGroup) of
     (Just acId, _) -> fmap Left <$> withStore' (\db -> getContactIdByConn db user acId)
     (_, Just key) -> fmap Right <$> withStore' (\db -> localGroupId db user key)
     _ -> pure Nothing

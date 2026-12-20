@@ -87,6 +87,7 @@ module Simplex.Chat.Devices.Store
     getOwnPendings,
     takeOwnPendings,
     createPendingCopy,
+    pendingUidExists,
     takePendingCopy,
     getPendingCopiesOf,
     PendingCopy,
@@ -760,6 +761,11 @@ takeOwnPendings db User {userId} = do
 
 -- | The copy of a message that waits on another device: a copy that came again (also from another device, which
 -- took the message when it removed the first one) replaces the one that is here.
+-- | This device has a message to send with this name (it took it from another device).
+pendingUidExists :: DB.Connection -> Text -> IO Bool
+pendingUidExists db uid =
+  not . null <$> (DB.query db "SELECT 1 FROM device_pending_sends WHERE pending_uid = ? UNION ALL SELECT 1 FROM device_pending_group_sends WHERE pending_uid = ? LIMIT 1" (uid, uid) :: IO [Only Int])
+
 createPendingCopy :: DB.Connection -> User -> Int64 -> Text -> Either Int64 Int64 -> Int64 -> Text -> Text -> Bool -> Bool -> IO ()
 createPendingCopy db User {userId} dId uid chat itemId msgText composedMsg asGroup sign =
   DB.execute
