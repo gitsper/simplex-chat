@@ -195,6 +195,9 @@ setLeaseUserLeft _ _ _ = pure ()
 getConnsGrantedTo :: AgentClient -> ConnId -> AE [ConnId]
 getConnsGrantedTo _ _ = pure []
 
+sendDeviceRemoved :: AgentClient -> ConnId -> AE ()
+sendDeviceRemoved _ _ = pure ()
+
 connectionLeases :: AgentClient -> UserId -> AE [(ConnId, Bool)]
 connectionLeases _ _ = pure []
 #endif
@@ -2032,7 +2035,7 @@ removeDevice dId = do
         forM_ theirs $ \(AgentConnId cId) -> withAgent (\a -> requestConnection a (aUserId user) cId) `catchAllErrors` \_ -> pure ()
         takeWait <- liftIO $ readTVarIO deviceTakeWait
         waitTaken theirs takeWait
-      sendDeviceChatMsg acId DCMRemoved `catchAllErrors` eToView
+      withAgent (`sendDeviceRemoved` acId) `catchAllErrors` eToView
       device' <- withStore' $ \db -> updateDeviceStatus db device DSRemoving
       tellDeviceRemoved user removedUid
       when wasMain $ void $ setProfileMainDevice_ user 0
@@ -2067,7 +2070,7 @@ forgetDevice dId = do
   checkDevicesSupported
   (user, device@Device {agentConnId = AgentConnId acId}) <- withStore $ \db -> getDeviceUser db dId
   itsConns <- withStore' $ \db -> getConnsOfHolder db user dId
-  sendDeviceChatMsg acId DCMRemoved `catchAllErrors` \_ -> pure ()
+  withAgent (`sendDeviceRemoved` acId) `catchAllErrors` \_ -> pure ()
   -- it gets no connections and is not asked for them; its connection stays until it says that it left
   withAgent (`forgetDeviceConnection` acId)
   removedUid <- withStore' (`getDeviceUid` dId)
@@ -2399,7 +2402,7 @@ receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fro
   ("removed", Just deviceUid) ->
     withStore' (\db -> getDeviceByUid db user deviceUid) >>= mapM_ (\d@Device {deviceId = i, agentConnId = AgentConnId acId, deviceStatus = st} ->
       when (st `notElem` [DSForgotten, DSRemoved]) $ do
-        sendDeviceChatMsg acId DCMRemoved `catchAllErrors` \_ -> pure ()
+        withAgent (`sendDeviceRemoved` acId) `catchAllErrors` \_ -> pure ()
         goneDevicePendings user i False
         if st == DSActive || st == DSRemoving
           then do
@@ -2477,6 +2480,11 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
     ifM (withStore' (`getDeviceIntroduced` dId)) (void $ activateDevice user dId) $ do
       code <- deviceCode acId
       toView $ CEvtDeviceConnected user device' code
+  -- The device was removed from the profile on the sending device. The agent stopped holding all conversations of the
+  -- profile when it read the removal, before it acknowledged it, and gave none (E8, #199 comments 510, 513: a removed
+  -- device that went on holding, giving or sending while it left, or whose client was slow to process the removal,
+  -- could write after the other device took the conversations). The device that removes it takes them by force.
+  DEV_REMOVED abandoned -> whenActive $ leaveProfile (map AgentConnId abandoned)
   MSG MsgMeta {recipient = (msgId, _)} _msgFlags msgBody -> do
     withStore' (`setDeviceSeen` dId) `catchAllErrors` \_ -> pure ()
     -- A numbered message is accepted when its number is the next one. A message that this device has is dropped;
@@ -2491,34 +2499,12 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
     -- the message is acknowledged also when it fails: the agent does not send to contacts while a device message waits
     (`catchAllErrors` eToView) $ case accepted >>= decodeDeviceMsg of
       -- the other device took the conversations before this message: this device keeps the records of the profile
+      -- from a device before e9a40 (the agent processes LMRemoved now, see DEV_REMOVED)
       Right DCMRemoved -> whenActive $ do
-        -- This device stops holding all conversations of the profile at once, before the message is acknowledged,
-        -- and gives none: the device that removes it takes them by force (E8, #199 comment 510: a removed device that
-        -- went on holding, giving and sending while it left could finish a takeover of its own and write on an old
-        -- log of IDs). Its takeovers that did not end stop too. Then the list goes to the device that removes it.
         conns <- withStore' (`getUserLeasedConns` user)
         abandoned <- map AgentConnId <$> withAgent (\a -> abandonConnections a (aUserId user) [cId | AgentConnId cId <- conns]) `catchAllErrors` \e -> eToView e $> []
-        -- from here this device takes nothing by force in the profile (E8: never after "left")
-        withStore' $ \db -> setProfileRemoved db user True >> forM_ abandoned (\c -> setConnHeld db c False)
         withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
-        -- the messages that wait here go to the device that removes this one, and it sends them
-        handOverPendings user acId
-        unless (null abandoned) $ sendDeviceChatMsg acId (DCMAbandoned abandoned) `catchAllErrors` \_ -> pure ()
-        sendDeviceChatMsg acId (DCMIntro DeviceIntro {introStep = "left", introId = 0, introLink = Nothing}) `catchAllErrors` \_ -> pure ()
-        deleteAgentConnectionAsync' acId True
-        goneDevicePendings user dId False
-        withStore' $ \db -> deleteDevice db device
-        -- this device is not a device of the profile any more: its connections to the other devices end too
-        others <- withStore' (`getAllDevices` user)
-        forM_ others $ \d@Device {agentConnId = AgentConnId acId'} -> do
-          -- every device is told what this device left: the device that removed it can be leaving too (3 devices:
-          -- the conversation had no holder)
-          unless (null abandoned) $ sendDeviceChatMsg acId' (DCMAbandoned abandoned) `catchAllErrors` \_ -> pure ()
-          sendDeviceChatMsg acId' (DCMIntro DeviceIntro {introStep = "left", introId = 0, introLink = Nothing}) `catchAllErrors` \_ -> pure ()
-          deleteAgentConnectionAsync' acId' True
-          goneDevicePendings user ((\Device {deviceId = i} -> i) d) False
-          withStore' $ \db -> deleteDevice db d
-        toView $ CEvtDeviceRemoved user device
+        leaveProfile abandoned
       -- the sending device was removed from the profile on another device
       Right (DCMIntro DeviceIntro {introStep = "left"}) -> whenMember $ do
         withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
@@ -2636,6 +2622,30 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
       Device {deviceStatus = status, initiator} <- withStore $ \db -> getDevice db user dId
       when (status == DSActive && not initiator) a
     -- nothing is accepted from a device that the user did not confirm
+    -- This device stopped holding what it abandoned: it takes nothing by force in the profile from here (E8: never
+    -- after "left"), gives the waiting messages to the device that removes it, tells all devices what it left and
+    -- leaves.
+    leaveProfile :: [AgentConnId] -> CM ()
+    leaveProfile abandoned = do
+      withStore' $ \db -> setProfileRemoved db user True >> forM_ abandoned (\c -> setConnHeld db c False)
+      -- the messages that wait here go to the device that removes this one, and it sends them
+      handOverPendings user acId
+      unless (null abandoned) $ sendDeviceChatMsg acId (DCMAbandoned abandoned) `catchAllErrors` \_ -> pure ()
+      sendDeviceChatMsg acId (DCMIntro DeviceIntro {introStep = "left", introId = 0, introLink = Nothing}) `catchAllErrors` \_ -> pure ()
+      deleteAgentConnectionAsync' acId True
+      goneDevicePendings user dId False
+      withStore' $ \db -> deleteDevice db device
+      -- this device is not a device of the profile any more: its connections to the other devices end too
+      others <- withStore' (`getAllDevices` user)
+      forM_ others $ \d@Device {agentConnId = AgentConnId acId'} -> do
+        -- every device is told what this device left: the device that removed it can be leaving too (3 devices:
+        -- the conversation had no holder)
+        unless (null abandoned) $ sendDeviceChatMsg acId' (DCMAbandoned abandoned) `catchAllErrors` \_ -> pure ()
+        sendDeviceChatMsg acId' (DCMIntro DeviceIntro {introStep = "left", introId = 0, introLink = Nothing}) `catchAllErrors` \_ -> pure ()
+        deleteAgentConnectionAsync' acId' True
+        goneDevicePendings user ((\Device {deviceId = i} -> i) d) False
+        withStore' $ \db -> deleteDevice db d
+      toView $ CEvtDeviceRemoved user device
     whenActive :: CM () -> CM ()
     whenActive a = do
       Device {deviceStatus = status} <- withStore $ \db -> getDevice db user dId
