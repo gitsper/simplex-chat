@@ -2471,24 +2471,18 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
     (`catchAllErrors` eToView) $ case accepted >>= decodeDeviceMsg of
       -- the other device took the conversations before this message: this device keeps the records of the profile
       Right DCMRemoved -> whenActive $ do
+        -- This device stops holding all conversations of the profile at once, before the message is acknowledged,
+        -- and gives none: the device that removes it takes them by force (E8, #199 comment 510: a removed device that
+        -- went on holding, giving and sending while it left could finish a takeover of its own and write on an old
+        -- log of IDs). Its takeovers that did not end stop too. Then the list goes to the device that removes it.
+        conns <- withStore' (`getUserLeasedConns` user)
+        abandoned <- map AgentConnId <$> withAgent (\a -> abandonConnections a (aUserId user) [cId | AgentConnId cId <- conns]) `catchAllErrors` \e -> eToView e $> []
+        -- from here this device takes nothing by force in the profile (E8: never after "left")
+        withStore' $ \db -> setProfileRemoved db user True >> forM_ abandoned (\c -> setConnHeld db c False)
         withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
-        -- the conversations that this device has go to the device that removes it, before this device leaves:
-        -- a conversation that stays here cannot be used on any device of the profile
-        -- (a connection with a message that is not delivered is tried for 14 seconds; what is not given then can
-        -- be taken only without this device)
         -- the messages that wait here go to the device that removes this one, and it sends them
         handOverPendings user acId
-        notGiven <- giveAll (20 :: Int)
-        -- What could not be given: this device stops holding it without giving it, and the device that removes this
-        -- one takes it by force. Once the connections to the devices are deleted nothing would stop this device from
-        -- sending on it, after another device took it (E8: a removed device must be silent).
-        -- The takeovers of this device that did not end stop too.
-        abandoned <- map AgentConnId <$> withAgent (\a -> abandonConnections a (aUserId user) [cId | AgentConnId cId <- notGiven]) `catchAllErrors` \e -> eToView e $> []
-        -- from here this device takes nothing by force in the profile (E8: never after "left")
-        withStore' $ \db -> setProfileRemoved db user True
-        unless (null abandoned) $ do
-          withStore' $ \db -> forM_ abandoned $ \c -> setConnHeld db c False
-          sendDeviceChatMsg acId (DCMAbandoned abandoned) `catchAllErrors` \_ -> pure ()
+        unless (null abandoned) $ sendDeviceChatMsg acId (DCMAbandoned abandoned) `catchAllErrors` \_ -> pure ()
         sendDeviceChatMsg acId (DCMIntro DeviceIntro {introStep = "left", introId = 0, introLink = Nothing}) `catchAllErrors` \_ -> pure ()
         deleteAgentConnectionAsync' acId True
         goneDevicePendings user dId False
@@ -2625,17 +2619,6 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
       Device {deviceStatus = status} <- withStore $ \db -> getDevice db user dId
       when (status `elem` [DSActive, DSRemoving, DSForgotten, DSRemoved]) a
     -- gives the connections that this device has to the sending device; what it could not give
-    giveAll :: Int -> CM [AgentConnId]
-    giveAll tries = do
-      connIds <- withStore' (`getUserConnsHeld` user)
-      if null connIds
-        then pure []
-        else do
-          given <- withAgent (\a -> releaseConnections a acId [cId | AgentConnId cId <- connIds]) `catchAllErrors` \_ -> pure []
-          withStore' $ \db -> forM_ given $ \cId -> setConnHeld db (AgentConnId cId) False
-          if length given < length connIds
-            then if tries > 1 then liftIO (threadDelay 700000) >> giveAll (tries - 1) else withStore' (`getUserConnsHeld` user)
-            else pure []
     saveDeviceInfo connInfo = case J.eitherDecodeStrict' connInfo of
       Right DeviceInfo {name, uid} -> withStore' $ \db -> do
         void $ setDeviceName db device name

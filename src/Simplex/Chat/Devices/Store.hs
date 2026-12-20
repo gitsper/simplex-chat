@@ -38,6 +38,7 @@ module Simplex.Chat.Devices.Store
     getMainDevice,
     setMainDevice,
     getUserConnsHeld,
+    getUserLeasedConns,
     setConnsHolder,
     setDeviceSeen,
     getDeviceFlow,
@@ -905,6 +906,12 @@ setMainDevice db User {userId} mainId =
   DB.execute db "INSERT INTO device_profiles (user_id, enabled, main_device_id) VALUES (?,0,?) ON CONFLICT (user_id) DO UPDATE SET main_device_id = EXCLUDED.main_device_id" (userId, mainId)
 
 -- | The connections of the conversations of the profile that this device has.
+-- | All connections of contacts and members of the profile, whoever holds them (a device that leaves stops holding
+-- all that its agent holds: the agent knows, the records of this device can be a moment behind it).
+getUserLeasedConns :: DB.Connection -> User -> IO [AgentConnId]
+getUserLeasedConns db User {userId} =
+  map fromOnly <$> DB.query db "SELECT agent_conn_id FROM connections WHERE user_id = ? AND (contact_id IS NOT NULL OR group_member_id IS NOT NULL)" (Only userId)
+
 getUserConnsHeld :: DB.Connection -> User -> IO [AgentConnId]
 getUserConnsHeld db User {userId} =
   map fromOnly
