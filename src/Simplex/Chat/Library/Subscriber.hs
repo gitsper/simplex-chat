@@ -1120,7 +1120,10 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
             deliveryTaskContext_ <- case event of
               XMsgNew mc ->
                 checkSendAsGroup asGroup $
-                  memberCanSend (Just m'') scope $ newGroupContentMessage gInfo' (Just m'') mc msg brokerTs False
+                  memberCanSend (Just m'') scope $
+                    -- with other devices: the order of two messages of a member in one second does not depend on
+                    -- the device that received them (a copy from another device comes later, see deviceRcvItemTs)
+                    deviceRcvItemTs user msgMeta >>= \itemTs -> newGroupContentMessage gInfo' (Just m'') mc msg itemTs False
                 where
                   MsgContainer {scope, asGroup} = mc
               -- file description is always allowed, to allow sending files to support scope
