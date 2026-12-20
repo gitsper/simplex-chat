@@ -189,6 +189,12 @@ forgetDeviceConnection _ _ = pure ()
 abandonConnections :: AgentClient -> UserId -> [ConnId] -> AE [ConnId]
 abandonConnections _ _ _ = pure []
 
+setLeaseUserLeft :: AgentClient -> UserId -> Bool -> AE ()
+setLeaseUserLeft _ _ _ = pure ()
+
+getConnsGrantedTo :: AgentClient -> ConnId -> AE [ConnId]
+getConnsGrantedTo _ _ = pure []
+
 connectionLeases :: AgentClient -> UserId -> AE [(ConnId, Bool)]
 connectionLeases _ _ = pure []
 #endif
@@ -2016,6 +2022,16 @@ removeDevice dId = do
   wasMain <- (== Just dId) <$> withStore' (`getMainDevice` user)
   if status == DSActive || status == DSRemoving
     then do
+      -- First this device asks for the conversations of the device, by the rules of every request: the device gives
+      -- them while it is a device of the profile. After it reads the removal it gives nothing and stops holding what
+      -- it has at once (E8, #199 comment 510), and this device takes that by force: the contacts would see that the
+      -- encryption was agreed again. Only with an answer in time (deviceTakeWait).
+      when (status == DSActive) $ do
+        others <- withStore' (`getDevices` user)
+        theirs <- withStore' $ \db -> if all (\Device {deviceId = i} -> i == dId) others then getUserConnsNotHeld db user else getConnsOfHolder db user dId
+        forM_ theirs $ \(AgentConnId cId) -> withAgent (\a -> requestConnection a (aUserId user) cId) `catchAllErrors` \_ -> pure ()
+        takeWait <- liftIO $ readTVarIO deviceTakeWait
+        waitTaken theirs takeWait
       sendDeviceChatMsg acId DCMRemoved `catchAllErrors` eToView
       device' <- withStore' $ \db -> updateDeviceStatus db device DSRemoving
       tellDeviceRemoved user removedUid
@@ -2030,6 +2046,10 @@ removeDevice dId = do
       withStore' $ \db -> deleteDevice db device
       pure $ CRDeviceRemoved user device
   where
+    waitTaken :: [AgentConnId] -> Int -> CM ()
+    waitTaken conns n = do
+      left <- withStore' $ \db -> filterM (fmap not . getConnHeld db) conns
+      unless (null left || n <= 0) $ liftIO (threadDelay 100000) >> waitTaken left (n - 1)
     waitGone :: Int -> CM Bool
     waitGone n = do
       gone <- withStore' $ \db -> isLeft <$> runExceptT (getDeviceUser db dId)
