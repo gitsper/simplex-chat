@@ -40,6 +40,7 @@ module Simplex.Chat.Devices.Store
     getUserConnsHeld,
     getUserLeasedConns,
     setConnsHolder,
+    filterConnsHeldBy,
     setDeviceSeen,
     getDeviceFlow,
     setDeviceFlow,
@@ -134,7 +135,7 @@ import Data.ByteString.Char8 (ByteString)
 import Data.Time.Clock (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
 import Simplex.Chat.Devices.Types
 import Simplex.Chat.Store.Profiles (getUser)
-import Control.Monad (forM, forM_, join, when)
+import Control.Monad (filterM, forM, forM_, join, when)
 import Simplex.Chat.Store.Direct (createDirectContact, getContact, updateContactUserPreferences)
 import Simplex.Chat.Store.Shared (StoreError (..), createConnection_, createIncognitoProfile_, insertedRowId)
 import Simplex.Chat.Protocol (MsgReaction)
@@ -630,6 +631,12 @@ setConnHeld db acId held =
 
 -- | Another device said that it has the connections. Not recorded for a connection that this device has: the
 -- agent of this device knows better (the message can be older than the last move of the connection).
+-- | Of these connections, those that this device does not have and that the device has as far as this device knows
+-- (or no device is known to have).
+filterConnsHeldBy :: DB.Connection -> Int64 -> [AgentConnId] -> IO [AgentConnId]
+filterConnsHeldBy db deviceId = filterM $ \acId ->
+  not . null <$> (DB.query db "SELECT 1 FROM device_leases WHERE agent_conn_id = ? AND held = 0 AND (holder_device_id IS NULL OR holder_device_id = ?)" (acId, deviceId) :: IO [Only Int])
+
 setConnsHolder :: DB.Connection -> Int64 -> [AgentConnId] -> IO ()
 setConnsHolder db deviceId acIds =
   forM_ acIds $ \acId -> DB.execute db "UPDATE device_leases SET holder_device_id = ? WHERE agent_conn_id = ? AND held = 0" (deviceId, acId)

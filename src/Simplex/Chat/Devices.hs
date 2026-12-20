@@ -2328,8 +2328,9 @@ activateDevice user dId = do
   when activated $ do
     let Device {agentConnId = AgentConnId acId, initiator} = device
     withAgent (`setDeviceConnection` acId)
-    -- a device of the profile again
+    -- a device of the profile again (its agent accepts grants again)
     withStore' $ \db -> setProfileRemoved db user False
+    withAgent $ \a -> setLeaseUserLeft a (aUserId user) False
     toView $ CEvtDeviceActive user device
     -- before the copy of the profile: the copy is numbered when the device answers in time, and is not when not
     sendDeviceChatMsg acId (DCMAck 0 False) `catchAllErrors` \_ -> pure ()
@@ -2501,6 +2502,12 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
       -- the sending device was removed from the profile on another device
       Right (DCMIntro DeviceIntro {introStep = "left"}) -> whenMember $ do
         withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
+        -- What this device gave to it and that it did not give on: a grant that came after it left was refused, and
+        -- one that came before is in its list of what it abandoned. This device takes it by force (E8, #199 comment
+        -- 511; a second takeover of a connection that is taken already does nothing).
+        granted <- map AgentConnId <$> withAgent (`getConnsGrantedTo` acId) `catchAllErrors` \e -> eToView e $> []
+        stillThere <- withStore' $ \db -> filterConnsHeldBy db dId granted
+        unless (null stillThere) $ void . forkIO $ takeForgotten user stillThere `catchAllErrors` eToView
         deleteAgentConnectionAsync acId
         -- the device that removed it sends what waited there (it got the messages with pendingTake before this)
         Device {deviceStatus = st} <- withStore $ \db -> getDevice db user dId
