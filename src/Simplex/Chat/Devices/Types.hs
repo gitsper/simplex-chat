@@ -26,7 +26,7 @@ import Data.Time.Clock (UTCTime)
 import Simplex.Chat.Call (CallId, CallInvitation)
 import Simplex.Chat.Protocol (MsgContent, MsgReaction)
 import Simplex.FileTransfer.Description (FileDigest)
-import Simplex.Chat.Types (FileDescr, MemberId, AgentConnId, LocalAlias, Profile, SharedMsgId, VersionChat, VersionRangeChat)
+import Simplex.Chat.Types (FileDescr, MemberId, AgentConnId, LocalAlias, Profile, SecurityCode, SharedMsgId, VersionChat, VersionRangeChat)
 import Simplex.Chat.Types.Preferences (Preferences)
 import Simplex.Messaging.Crypto.Ratchet (PQSupport)
 import Simplex.Messaging.Agent.Store.DB (fromTextField_)
@@ -212,7 +212,9 @@ data DeviceContact = DeviceContact
     contactShown :: Maybe Bool,
     contactChatDeleted :: Maybe Bool,
     -- | the profile that the contact sees, when the user connected incognito
-    contactIncognito :: Maybe Profile
+    contactIncognito :: Maybe Profile,
+    -- | the user verified the security code of the contact: the code is of the connection, the same on all devices
+    contactCode :: Maybe SecurityCode
   }
   deriving (Eq, Show)
 

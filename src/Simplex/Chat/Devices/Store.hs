@@ -140,7 +140,7 @@ import Control.Monad (filterM, forM, forM_, join, when)
 import Simplex.Chat.Store.Direct (createDirectContact, getContact, updateContactUserPreferences)
 import Simplex.Chat.Store.Shared (StoreError (..), createConnection_, createIncognitoProfile_, insertedRowId)
 import Simplex.Chat.Protocol (MsgReaction)
-import Simplex.Chat.Types (MemberId, AgentConnId (..), ConnStatus (..), ConnType (..), Connection (..), Contact (..), SharedMsgId, StoreCxt, User (..))
+import Simplex.Chat.Types (MemberId, AgentConnId (..), ConnStatus (..), ConnType (..), Connection (..), Contact (..), SecurityCode (..), SharedMsgId, StoreCxt, User (..))
 import Simplex.Messaging.Protocol (SubscriptionMode (..))
 import Simplex.Messaging.Agent.Protocol (UserId)
 import Simplex.Messaging.Agent.Store.AgentStore (firstRow, maybeFirstRow)
@@ -531,7 +531,7 @@ getUserDevice db acId =
 -- | Creates the contact that another device of the user sent, unless there is one for this connection.
 -- The connection is ready for the chat; the agent gets it from the device that holds it.
 createDeviceContact :: DB.Connection -> StoreCxt -> User -> DeviceContact -> ExceptT StoreError IO (Maybe Contact)
-createDeviceContact db cxt user@User {userId} DeviceContact {contactConnId = AgentConnId acId, contactProfile, contactAlias, chatVersion, peerVRange, contactPQSupport, contactUserPrefs, contactShown, contactChatDeleted, contactIncognito} = do
+createDeviceContact db cxt user@User {userId} DeviceContact {contactConnId = AgentConnId acId, contactProfile, contactAlias, chatVersion, peerVRange, contactPQSupport, contactUserPrefs, contactShown, contactChatDeleted, contactIncognito, contactCode} = do
   existing <- liftIO $ DB.query db "SELECT contact_id FROM connections WHERE agent_conn_id = ?" (Only (AgentConnId acId)) :: ExceptT StoreError IO [Only (Maybe Int64)]
   case existing of
     -- the contact that this device has gets what the user set for it on the other device
@@ -543,13 +543,19 @@ createDeviceContact db cxt user@User {userId} DeviceContact {contactConnId = Age
     [] -> do
       ts <- liftIO getCurrentTime
       incognitoId <- liftIO $ forM contactIncognito $ createIncognitoProfile_ db userId ts
-      conn <- liftIO $ createConnection_ db userId ConnContact Nothing acId ConnReady chatVersion peerVRange Nothing Nothing incognitoId 0 ts SMSubscribe contactPQSupport
+      conn@Connection {connId = newConnId} <- liftIO $ createConnection_ db userId ConnContact Nothing acId ConnReady chatVersion peerVRange Nothing Nothing incognitoId 0 ts SMSubscribe contactPQSupport
       liftIO $ setConnHeld db (AgentConnId acId) False
       ct@Contact {contactId} <- createDirectContact db cxt user (conn :: Connection) {localAlias = contactAlias} Nothing contactProfile
+      liftIO $ forM_ contactCode $ setDeviceContactCode db newConnId
       forM_ contactUserPrefs $ liftIO . updateContactUserPreferences db user ct
       liftIO $ forM_ contactShown $ \shown -> DB.execute db "UPDATE contacts SET contact_used = ? WHERE contact_id = ?" (BI shown, contactId)
       liftIO $ forM_ contactChatDeleted $ \del -> DB.execute db "UPDATE contacts SET chat_deleted = ? WHERE contact_id = ?" (BI del, contactId)
       Just <$> getContact db cxt user contactId
+
+-- | The security code that the user verified on another device (with the time it was verified there).
+setDeviceContactCode :: DB.Connection -> Int64 -> SecurityCode -> IO ()
+setDeviceContactCode db connId SecurityCode {securityCode, verifiedAt} =
+  DB.execute db "UPDATE connections SET security_code = ?, security_code_verified_at = ? WHERE connection_id = ?" (securityCode, verifiedAt, connId)
 
 -- | The devices of the profile that the user confirmed.
 getActiveUserDevices :: DB.Connection -> User -> IO [Device]
