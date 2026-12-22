@@ -2458,11 +2458,12 @@ sendProfileCopy user@User {profile = userProfile} device@Device {agentConnId = A
         CChatItem SMDRcv ChatItem {meta = CIMeta {itemSharedMsgId, itemTs, itemTimed}, content = CIRcvMsgContent mc, quotedItem} ->
           send $ DCMItem DeviceItem {itemConnId, itemSent = False, itemMsgId = itemSharedMsgId, itemContent = mc, itemTime = itemTs, itemQuote = directQuote <$> quotedItem, itemTtl = timedTtl itemTimed, itemDeleteAt = timedDeleteAt itemTimed}
         _ -> pure ()
-      -- after the messages, as on a device that has the profile: the receipts of the contact and what the user read
+      -- after the messages, as on a device that has the profile: the receipts of the contact (for the messages above
+      -- only: a change of a message that the device does not get waits there for ever) and what the user read
       -- (without them the new device showed the sent messages without receipts and the read ones as unread)
       changeTime <- liftIO getCurrentTime
       forM_ cis $ \case
-        CChatItem SMDSnd ChatItem {meta = CIMeta {itemSharedMsgId = Just changeMsgId, itemStatus = CISSndRcvd st _}} ->
+        CChatItem SMDSnd ChatItem {meta = CIMeta {itemSharedMsgId = Just changeMsgId, itemStatus = CISSndRcvd st _}, content = CISndMsgContent _} ->
           send $ DCMChange DeviceItemChange {changeConnId = itemConnId, changeMsgId, changeSent = True, changeContent = Nothing, changeDelete = Nothing, changeReaction = Nothing, changeReactionAdd = False, changeRcvd = Just (st == MROk), changeTime}
         _ -> pure ()
       withStore' (\db -> getReadTime db user (Left contactId)) >>= mapM_ (\readTime -> send $ DCMRead DeviceRead {readConnId = Just itemConnId, readGroup = Nothing, readTime})
