@@ -5,6 +5,7 @@
 module ChatTests.Devices where
 
 import ChatClient
+import Simplex.Chat.Options (ChatOpts (..))
 import ChatTests.DBUtils
 import ChatTests.Utils
 import Control.Concurrent (threadDelay)
@@ -44,6 +45,7 @@ chatDeviceTests = do
     it "should give the files of messages to the other device" testDeviceFiles
     it "should keep the devices of two profiles apart" testTwoProfiles
     it "should do what the user does with a conversation on the other device" testDeviceChatActions
+    it "should copy the receipts, what was read and the verified contact to the new device" testDeviceCopyState
     it "should give incognito conversations to the other device" testDeviceIncognito
     it "should give the conversations to the main device when a device stops" testMainDevice
 
@@ -566,6 +568,62 @@ testDeviceChatActions =
     collect cc = timeout 1500000 (getTermLine cc) >>= maybe (pure []) (\l -> (l :) <$> collect cc)
     -- no line in two seconds, but the lines about subscriptions
     none cc = filter (not . isInfixOf "subscribed ") <$> collect cc >>= (`shouldBe` [])
+    codeOf cc = until' cc "compare this code with the code on the other device:" >> getTermLine cc
+    pair from to idFrom idTo = do
+      cmd from "/device mode on"
+      from <##~ "other devices are allowed for this profile"
+      cmd from "/device add"
+      from <##~ "open this invitation link on your other device:"
+      from <##~ ""
+      link <- getTermLine from
+      cmd to ("/device connect " <> link)
+      (code1, code2) <- concurrently (codeOf from) (codeOf to)
+      code1 `shouldBe` code2
+      from `send` ("/device verify " <> idFrom <> " " <> code1)
+      until' from "confirmed on this device"
+      to `send` ("/device verify " <> idTo <> " " <> code2)
+      until' from "contact(s) sent to the device"
+      until' to "contact(s) received from the device"
+
+-- The new device gets the conversation as the device that has the profile shows it: the receipts of the messages
+-- that the user sent, the messages that the user read as read (and the later ones as unread), and the contact as
+-- verified (Kacper's build of 2026-12-22: none of them were copied).
+testDeviceCopyState :: HasCallStack => TestParams -> IO ()
+testDeviceCopyState =
+  -- the clients of the test do not read the messages when they show them, as the apps do not
+  testChatOpts3 testOpts {markRead = False} aliceProfile bobProfile cathProfile $ \d1 d2 cath -> do
+    connectUsers d1 cath
+    d1 #>~ "@cath sent before"
+    cath <# "alice> sent before"
+    sentStatus d1 "sent before" `shouldEventuallyReturn` [Only ("snd_rcvd ok complete" :: String)]
+    cath #> "@alice read before"
+    d1 <#~ "cath> read before"
+    d1 ##> "/_read chat @2"
+    d1 <##~ "ok"
+    rcvStatus d1 "read before" `shouldEventuallyReturn` [Only ("rcv_read" :: String)]
+    -- the read time is of the router, in seconds: the next message comes in another second
+    threadDelay 1100000
+    cath #> "@alice unread before"
+    d1 <#~ "cath> unread before"
+    rcvStatus d1 "unread before" `shouldReturn` [Only ("rcv_new" :: String)]
+    cmd d1 "/code cath"
+    code <- getTermLine d1
+    cmd d1 ("/verify cath " <> code)
+    d1 <##~ "connection verified"
+    pair d1 d2 "1" "1"
+    quiet d1 >> quiet d2
+    sentStatus d2 "sent before" `shouldEventuallyReturn` [Only ("snd_rcvd ok complete" :: String)]
+    rcvStatus d2 "read before" `shouldEventuallyReturn` [Only ("rcv_read" :: String)]
+    rcvStatus d2 "unread before" `shouldReturn` [Only ("rcv_new" :: String)]
+    withCCTransaction d2 (\db -> DB.query_ db "SELECT security_code FROM connections WHERE contact_id IS NOT NULL AND security_code IS NOT NULL")
+      `shouldReturn` [Only code]
+  where
+    cmd cc s = cc `send` s >> (cc <##~ s)
+    until' cc text = getTermLine cc >>= \l -> if text `isInfixOf` l then pure () else until' cc text
+    quiet cc = timeout 1500000 (getTermLine cc) >>= mapM_ (\_ -> quiet cc)
+    status sent cc text = withCCTransaction cc $ \db -> DB.query db "SELECT item_status FROM chat_items WHERE item_text = ? AND item_sent = ?" (text :: String, sent :: Int)
+    sentStatus = status 1
+    rcvStatus = status 0
     codeOf cc = until' cc "compare this code with the code on the other device:" >> getTermLine cc
     pair from to idFrom idTo = do
       cmd from "/device mode on"
