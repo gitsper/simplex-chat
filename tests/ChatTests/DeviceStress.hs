@@ -34,7 +34,7 @@ import qualified Data.Text as T
 import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Control.Concurrent.STM (atomically, writeTVar)
-import Simplex.Chat.Devices (deviceTakeWait, deviceWindow)
+import Simplex.Chat.Devices (deviceTakeWait, deviceWindow, setDeviceBundleUploadWait)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Types (Profile)
 import System.Timeout (timeout)
@@ -447,6 +447,11 @@ testDeviceAwayPastWindow = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev
         labelledFor 90 10 (sent d3' ("away-" <> show i)) [Only 1]
         when (i `mod` 4 == 0) $ labelledFor 90 11 (rcvd d3' ("back-" <> show i)) [Only 1]
       forM_ [d1, d2] $ \d -> labelledFor 60 12 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+      -- There is no file server here: the upload of a bundle for the device that was back (see DeviceBundle) cannot
+      -- end. It is stopped when the device has acknowledged its messages, and nothing of it is kept.
+      forM_ [d1, d2] $ \d -> do
+        labelledFor 60 15 (query_' d "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+        labelledFor 60 16 (query_' d "SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle' AND COALESCE(cancelled, 0) = 0") [Only 0]
       -- and the device that was offline goes on
       d3' `send` "@cath after"
       labelledFor 60 13 (rcvd cath "after") [Only 1]
@@ -459,13 +464,16 @@ testDeviceBundleCatchUp :: HasCallStack => TestParams -> IO ()
 testDeviceBundleCatchUp ps = withXFTPServer ps $ flip (withDevicesX 2 id [cathProfile] withCath) ps $ \Devs {dev, stopDev, startDev} os -> do
   let cath = head os
       n = 160 :: Int
-      window = 8 :: Int
+      carried = 8 :: Int
   d1 <- dev 1
   d2 <- dev 2
   forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
   forM_ [d1, d2] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
-  atomically $ writeTVar deviceWindow window
-  (`finally` atomically (writeTVar deviceWindow 48)) $ do
+  -- The messages that the agent does not have are not given as messages while the bundle is uploaded: without it
+  -- the messages and the upload race, and the messages were faster when the tests ran in parallel (run 169: no
+  -- message came in the bundle). Only for this client: the other tests have no file server.
+  setDeviceBundleUploadWait (chatController d1) 240
+  (`finally` setDeviceBundleUploadWait (chatController d1) 0) $ do
     d1 `send` "@cath before"
     labelled 3 (rcvd cath "before") [Only 1]
     labelled 4 (sent d2 "before") [Only 1]
@@ -479,9 +487,9 @@ testDeviceBundleCatchUp ps = withXFTPServer ps $ flip (withDevicesX 2 id [cathPr
     d2' <- dev 2
     (`onException` outboxDiag [d1, d2']) $ do
       forM_ [1 .. n] $ \i -> labelledFor 120 8 (sent d2' ("away-" <> show i)) [Only 1]
-      -- the first windows can come as messages while the file is uploaded; a window at least came in the bundle
+      -- some messages come as messages while the file is uploaded; the bundle carried the others
       bundled <- query_' d2' "SELECT COALESCE(SUM(applied), 0) FROM device_rcv_bundles"
-      labelled 9 (pure $ map (\(Only k) -> k >= window) bundled) [True]
+      labelled 9 (pure $ map (\(Only k) -> k >= carried) bundled) [True]
       labelled 10 (query_' d2' "SELECT COUNT(1) FROM chat_items a JOIN chat_items b ON b.chat_item_id > a.chat_item_id WHERE a.item_text LIKE 'away-%' AND b.item_text LIKE 'away-%' AND CAST(substr(b.item_text, 6) AS INTEGER) < CAST(substr(a.item_text, 6) AS INTEGER)") [Only 0]
       labelledFor 60 11 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
       labelledFor 60 12 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
@@ -664,6 +672,10 @@ outboxDiag :: [TestCC] -> IO ()
 outboxDiag ds = forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
   devs <- withCCTransaction d (\db -> DB.query_ db "SELECT device_id, CAST(device_status AS TEXT), flow, snd_seq, snd_acked, rcv_seq, (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id), (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id AND o.agent_msg_id IS NOT NULL) FROM devices ORDER BY device_id") :: IO [(Int, String, Int, Int, Int, Int, Int, Int)]
   putStrLn $ "DIAG device " <> show i <> " devices (id, status, flow, sent, acked, received, waiting, given): " <> show devs
+  sndBundles <- withCCTransaction d (\db -> DB.query_ db "SELECT b.file_id, b.device_id, b.from_seq, b.to_seq, b.sent, b.hold_until IS NOT NULL, COALESCE(f.cancelled, 0) FROM device_snd_bundles b LEFT JOIN files f ON f.file_id = b.file_id ORDER BY b.file_id") :: IO [(Int, Int, Int, Int, Int, Int, Int)]
+  rcvBundles <- withCCTransaction d (\db -> DB.query_ db "SELECT file_id, device_id, to_seq, COALESCE(applied, -1) FROM device_rcv_bundles ORDER BY file_id") :: IO [(Int, Int, Int, Int)]
+  bundleFiles <- withCCTransaction d (\db -> DB.query_ db "SELECT file_id, COALESCE(cancelled, 0), CAST(ci_file_status AS TEXT) FROM files WHERE file_name = 'device-bundle' ORDER BY file_id") :: IO [(Int, Int, String)]
+  putStrLn $ "DIAG device " <> show i <> " bundles made (file, device, from, to, upload ended, held, cancelled): " <> show sndBundles <> ", downloaded (file, device, to, new messages or -1): " <> show rcvBundles <> ", files (file, cancelled, status): " <> show bundleFiles
 
 -- the state of the lease in the agents of the devices, for a test that failed
 -- | The messages from the devices that the client did not acknowledge: they close the fence of the holder.

@@ -59,7 +59,10 @@ module Simplex.Chat.Devices.Store
     getSndBundle,
     setSndBundleSent,
     sndBundleAcked,
+    getUnsentSndBundles,
+    deleteSndBundle,
     setSndBundleHold,
+    clearSndBundleHold,
     createRcvBundle,
     getRcvBundle,
     setRcvBundleApplied,
@@ -379,8 +382,8 @@ down_d20261215_devices =
 -- The bundles (see DeviceBundle). device_snd_bundles: a bundle that this device made for the device, by its file.
 -- sent: the upload ended, with the description sent or with an error. The row stays until the device acknowledges
 -- to_seq, and no other bundle is made for the device until then: the messages of a bundle that failed go as
--- messages. hold_until: the device said that it downloads the bundle, the messages up to to_seq are not given to
--- the agent until this time. device_rcv_bundles: a bundle that this device downloads from the device, and the
+-- messages. hold_until: the messages up to to_seq are not given to the agent until this time (the bundle is
+-- uploaded, see deviceBundleUploadWait, or the device said that it downloads it). device_rcv_bundles: a bundle that this device downloads from the device, and the
 -- number of its messages that were new here (applied) once they are processed.
 d20261230_device_bundles :: Text
 d20261230_device_bundles =
@@ -509,10 +512,10 @@ bundleDue db dId window = do
 sndBundleUploadTtl :: NominalDiffTime
 sndBundleUploadTtl = 2 * 86400
 
-createSndBundle :: DB.Connection -> Int64 -> Int64 -> Int64 -> Int64 -> IO ()
-createSndBundle db dId fileId fromSeq toSeq = do
+createSndBundle :: DB.Connection -> Int64 -> Int64 -> Int64 -> Int64 -> Maybe UTCTime -> IO ()
+createSndBundle db dId fileId fromSeq toSeq holdUntil = do
   ts <- getCurrentTime
-  DB.execute db "INSERT INTO device_snd_bundles (file_id, device_id, from_seq, to_seq, created_at) VALUES (?,?,?,?,?)" (fileId, dId, fromSeq, toSeq, ts)
+  DB.execute db "INSERT INTO device_snd_bundles (file_id, device_id, from_seq, to_seq, hold_until, created_at) VALUES (?,?,?,?,?,?)" (fileId, dId, fromSeq, toSeq, holdUntil, ts)
 
 -- | The bundle of the file: the device and its connection, the first and the last number, and the last number
 -- that the device acknowledged.
@@ -529,10 +532,22 @@ sndBundleAcked db dId n = do
   ts <- getCurrentTime
   DB.execute db "DELETE FROM device_snd_bundles WHERE device_id = ? AND to_seq <= ? AND (sent = 1 OR created_at < ?)" (dId, n, addUTCTime (-sndBundleUploadTtl) ts)
 
+-- | The files of the bundles for the device whose upload did not end, with all their messages acknowledged.
+getUnsentSndBundles :: DB.Connection -> Int64 -> Int64 -> IO [Int64]
+getUnsentSndBundles db dId n =
+  map fromOnly <$> DB.query db "SELECT file_id FROM device_snd_bundles WHERE device_id = ? AND to_seq <= ? AND sent = 0" (dId, n)
+
+deleteSndBundle :: DB.Connection -> Int64 -> IO ()
+deleteSndBundle db fileId = DB.execute db "DELETE FROM device_snd_bundles WHERE file_id = ?" (Only fileId)
+
 -- | The device downloads the bundle that ends with the number (until the time), or could not get it (Nothing).
 setSndBundleHold :: DB.Connection -> Int64 -> Int64 -> Maybe UTCTime -> IO ()
 setSndBundleHold db dId toSeq holdUntil =
   DB.execute db "UPDATE device_snd_bundles SET hold_until = ? WHERE device_id = ? AND to_seq = ? AND sent = 1" (holdUntil, dId, toSeq)
+
+-- | The upload of the bundle failed: its messages are given as messages.
+clearSndBundleHold :: DB.Connection -> Int64 -> IO ()
+clearSndBundleHold db fileId = DB.execute db "UPDATE device_snd_bundles SET hold_until = NULL WHERE file_id = ?" (Only fileId)
 
 createRcvBundle :: DB.Connection -> Int64 -> Int64 -> Int64 -> IO ()
 createRcvBundle db dId fileId toSeq = do
