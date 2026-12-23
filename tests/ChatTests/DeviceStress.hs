@@ -488,8 +488,8 @@ testDeviceBundleCatchUp ps = withXFTPServer ps $ flip (withDevicesX 2 id [cathPr
     (`onException` outboxDiag [d1, d2']) $ do
       forM_ [1 .. n] $ \i -> labelledFor 120 8 (sent d2' ("away-" <> show i)) [Only 1]
       -- some messages come as messages while the file is uploaded; the bundle carried the others
-      bundled <- query_' d2' "SELECT COALESCE(SUM(applied), 0) FROM device_rcv_bundles"
-      labelled 9 (pure $ map (\(Only k) -> k >= carried) bundled) [True]
+      -- the number is recorded after the messages of the bundle are processed: the check waits for it (chat-night-8)
+      labelledFor 30 9 (map (\(Only k) -> k >= carried) <$> query_' d2' "SELECT COALESCE(SUM(applied), 0) FROM device_rcv_bundles") [True]
       labelled 10 (query_' d2' "SELECT COUNT(1) FROM chat_items a JOIN chat_items b ON b.chat_item_id > a.chat_item_id WHERE a.item_text LIKE 'away-%' AND b.item_text LIKE 'away-%' AND CAST(substr(b.item_text, 6) AS INTEGER) < CAST(substr(a.item_text, 6) AS INTEGER)") [Only 0]
       labelledFor 60 11 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
       labelledFor 60 12 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
