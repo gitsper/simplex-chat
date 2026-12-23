@@ -710,6 +710,7 @@ data ChatCommand
   | APIForgetDevice {userId :: UserId, deviceId :: Int64}
   | APIDeviceLink {userId :: UserId, deviceId :: Int64}
   | APISwitchDeviceLink {userId :: UserId, deviceId :: Int64}
+  | APISwitchDeviceLinks {userId :: UserId}
   | APIAbortSwitchDeviceLink {userId :: UserId, deviceId :: Int64}
   | ForgetDevice Int64
   | APISetDeviceTakeWait Int
@@ -813,6 +814,7 @@ allowRemoteCommand = \case
   APIForgetDevice {} -> False
   APIDeviceLink {} -> False
   APISwitchDeviceLink {} -> False
+  APISwitchDeviceLinks {} -> False
   APIAbortSwitchDeviceLink {} -> False
   ForgetDevice _ -> False
   APITakeContact {} -> False
@@ -960,7 +962,7 @@ data ChatResponse
   | CRDeviceInvitation {user :: User, device :: Device, connReqInvitation :: ConnReqInvitation}
   | CRDeviceConnecting {user :: User, device :: Device}
   | CRDeviceVerified {user :: User, device :: Device, verified :: Bool, expectedCode :: Text}
-  | CRDevices {user :: User, devices :: [Device], enabled :: Bool, mainDeviceId :: Maybe Int64, chatCount :: Int, chatsElsewhere :: Int}
+  | CRDevices {user :: User, devices :: [Device], enabled :: Bool, mainDeviceId :: Maybe Int64, chatCount :: Int, chatsElsewhere :: Int, deviceLinks :: [DeviceLink]}
   | CRDeviceChats {user :: User, activeDevices :: Int, mainDeviceId :: Maybe Int64, elsewhere :: [Text], waiting :: [Text], holders :: Map Text Text}
   | CRDeviceMain {user :: User, mainDeviceId :: Maybe Int64}
   | CRDeviceChatsGiven {user :: User, given :: Int}
@@ -1531,6 +1533,13 @@ ntfMsgAckInfo msgId msgTs_ = NtfMsgAckInfo {msgId = decodeLatin1 $ strEncode msg
 crNtfToken :: (DeviceToken, NtfTknStatus, NotificationsMode, NtfServer) -> ChatResponse
 crNtfToken (token, status, ntfMode, ntfServer) = CRNtfToken {token, status, ntfMode, ntfServer}
 
+-- | The routers of the connection to another device of the user.
+data DeviceLink = DeviceLink
+  { deviceId :: Int64,
+    connectionStats :: ConnectionStats
+  }
+  deriving (Show)
+
 data SwitchProgress = SwitchProgress
   { queueDirection :: QueueDirection,
     switchPhase :: SwitchPhase,
@@ -2031,6 +2040,8 @@ $(JQ.deriveJSON (sumTypeJSON $ dropPrefix "RNM") ''RcvNtfMsgInfo)
 $(JQ.deriveJSON defaultJSON ''NtfConn)
 
 $(JQ.deriveJSON defaultJSON ''NtfMsgAckInfo)
+
+$(JQ.deriveJSON defaultJSON ''DeviceLink)
 
 $(JQ.deriveJSON defaultJSON ''SwitchProgress)
 

@@ -303,7 +303,7 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
     | otherwise -> ttyUser u [viewDeviceName d <> ": not confirmed, the code on this device:", plain code]
   CRDeviceMode u enabled -> ttyUser u ["other devices are " <> (if enabled then "allowed" else "not allowed") <> " for this profile"]
   -- the main device and the numbers of conversations are for the apps (the lines of the terminal did not change)
-  CRDevices u ds _ _ _ _ -> ttyUser u $ if null ds then ["no other devices"] else map viewDevice ds
+  CRDevices u ds _ _ _ _ links -> ttyUser u $ if null ds then ["no other devices"] else map (viewDeviceWithLink links) ds
   CRDeviceChats u _ _ elsewhere waiting holders -> ttyUser u [plain $ "on other devices: " <> T.unpack (T.unwords [c <> maybe "" (\d -> " (" <> d <> ")") (M.lookup c holders) | c <- elsewhere]), plain $ "messages wait: " <> T.unpack (T.unwords waiting)]
   CRDeviceMain u mainId -> ttyUser u [viewMainDevice mainId]
   CRDeviceChatsGiven u n -> ttyUser u [plain $ show n <> " connection(s) given to the main device"]
@@ -1127,6 +1127,14 @@ viewDevice d@Device {deviceStatus, localVerified, peerVerified} = viewDeviceName
       | localVerified = ", confirmed on this device"
       | peerVerified = ", confirmed on the other device"
       | otherwise = ", not confirmed"
+
+viewDeviceWithLink :: [DeviceLink] -> Device -> StyledString
+viewDeviceWithLink links d@Device {deviceId = dId} =
+  viewDevice d <> mconcat [r | DeviceLink {deviceId, connectionStats} <- links, deviceId == dId, r <- routers connectionStats]
+  where
+    routers ConnectionStats {rcvQueuesInfo, sndQueuesInfo} =
+      [", receiving via: " <> viewRcvQueuesInfo rcvQueuesInfo | not $ null rcvQueuesInfo]
+        <> [", sending via: " <> viewSndQueuesInfo sndQueuesInfo | not $ null sndQueuesInfo]
 
 viewConnReqInvitation :: Bool -> CreatedLinkInvitation -> [StyledString]
 viewConnReqInvitation showFullLinks (CCLink cReq shortLink) =

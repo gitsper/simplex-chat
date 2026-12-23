@@ -901,6 +901,11 @@ testDeviceLinkSwitch = withDevices 3 $ \ds cath -> do
   mapM_ drain ds
   d1 `send` "/_device link 1 1"
   lineWith d1 "receiving messages via"
+  -- the list of the devices has the routers of each connection
+  d1 `send` "/devices"
+  forM_ [1 :: Int, 2] $ \_ -> do
+    l <- lineWithGet d1 ", receiving via: localhost"
+    l `shouldContain` ", sending via: localhost"
   -- the first device changes where it receives from the second device
   d1 `send` "/_device switch 1 1"
   traffic "a"
@@ -917,6 +922,16 @@ testDeviceLinkSwitch = withDevices 3 $ \ds cath -> do
   forM_ [d2, d3] $ \d -> lineWith d "this device changed address" >> lineWith d "this device changed address"
   traffic "c"
   complete "c"
+  -- the first device changes where it receives from all the other devices, with one command
+  d1 `send` "/_device switch all 1"
+  traffic "d"
+  lineWith d1 "this device changed address"
+  lineWith d1 "this device changed address"
+  complete "d"
+  d1 `send` "/devices"
+  forM_ [1 :: Int, 2] $ \_ -> do
+    l <- lineWithGet d1 ", receiving via: localhost"
+    l `shouldNotContain` "switch"
   (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
 
 -- | What the user does with the conversation on any device is on all devices: read, alias, notifications, time to keep,
@@ -1413,6 +1428,9 @@ drain cc = timeout 2000000 (getTermLine cc) >>= mapM_ (\_ -> drain cc)
 
 lineWith :: HasCallStack => TestCC -> String -> IO ()
 lineWith cc s = getTermLine cc >>= \l -> unless (s `isInfixOf` l) $ lineWith cc s
+
+lineWithGet :: HasCallStack => TestCC -> String -> IO String
+lineWithGet cc s = getTermLine cc >>= \l -> if s `isInfixOf` l then pure l else lineWithGet cc s
 
 linkOf :: HasCallStack => TestCC -> IO String
 linkOf d = getTermLine d >>= \l -> if "simplex:" `isInfixOf` l || "https://" `isInfixOf` l then pure l else linkOf d

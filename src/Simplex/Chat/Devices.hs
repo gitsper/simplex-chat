@@ -52,6 +52,7 @@ module Simplex.Chat.Devices
     heldContact,
     contactNotHeld,
     deviceLink,
+    switchDeviceLinks,
     DeviceLinkAction (..),
     mirrorCallInvitation,
     callChanged,
@@ -104,7 +105,7 @@ import Control.Monad.Except (runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Reader (asks)
 import Data.Functor (($>))
-import Data.Either (isLeft, isRight, rights)
+import Data.Either (isLeft, isRight, lefts, rights)
 import qualified Data.List.NonEmpty as L
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
@@ -256,6 +257,18 @@ deviceLink user dId action = do
     DLSwitch -> switchConnectionAsync a "" acId
     DLAbort -> abortConnectionSwitch a acId
   pure $ CRDeviceLink user device stats
+
+-- | The change of the address where this device receives from each active device of the profile. A connection that
+-- is being changed already is left as it is; the command fails only when no connection could be changed.
+switchDeviceLinks :: User -> CM ChatResponse
+switchDeviceLinks user = do
+  checkDevicesSupported
+  ds <- withStore' (`getActiveUserDevices` user)
+  rs <- forM ds $ \Device {agentConnId = AgentConnId acId} -> tryAllErrors $ withAgent $ \a -> switchConnectionAsync a "" acId
+  case lefts rs of
+    e : _ | all isLeft rs -> throwError e
+    es -> mapM_ eToView es
+  listDevices user
 
 checkUserDevice :: User -> Int64 -> CM ()
 checkUserDevice User {userId} dId = do
@@ -2131,13 +2144,17 @@ listDevices user = do
     whenM (isNothing <$> withStore' (`getDeviceUid` dId)) $ sendOwnUid user acId
   -- the user looks at the devices: they learn what this device has (it is said also whenever a connection moves)
   void . forkIO $ tellAllHolds user `catchAllErrors` \_ -> pure ()
-  withStore' $ \db -> do
+  (ds, enabled, mainId, n, elsewhere) <- withStore' $ \db -> do
     ds <- getDevices db user
     enabled <- getDeviceMode db user
     mainId <- getMainDevice db user
     n <- countUserChats db user
     (cts, gs) <- getChatsElsewhere db user
-    pure $ CRDevices user ds enabled mainId n (length cts + length gs)
+    pure (ds, enabled, mainId, n, length cts + length gs)
+  -- not for a device whose connection has no routers to show (it was forgotten)
+  links <- fmap concat . forM ds $ \Device {deviceId = dId, agentConnId = AgentConnId acId} ->
+    ((: []) . DeviceLink dId <$> withAgent (`getConnectionServers` acId)) `catchAllErrors` \_ -> pure []
+  pure $ CRDevices user ds enabled mainId n elsewhere links
 
 -- | The conversations of the profile that another device has, and those with messages that wait: for the marks in
 -- the list of chats. The names are the names of chats in the commands ("@1", "#2").
