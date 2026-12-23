@@ -105,7 +105,6 @@ import Control.Monad
 import Control.Monad.Except (runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Reader (asks)
-import Control.Monad.Trans.Class (lift)
 import Data.Functor (($>))
 import Data.Either (isLeft, isRight, rights)
 import qualified Data.List.NonEmpty as L
@@ -137,7 +136,7 @@ import Simplex.Chat.Controller
 import Simplex.Chat.Devices.Groups
 import Simplex.Chat.Devices.Store
 import Simplex.Chat.Devices.Types
-import Simplex.Chat.Files (getChatTempDirectory, uniqueCombine)
+import Simplex.Chat.Files (uniqueCombine)
 import Simplex.Chat.Library.Internal (agentXFTPDeleteRcvFile, roundedFDCount, createInternalChatItem_, NewSndChatItemData (..), deleteGroupCIs, markGroupCIsDeleted, deleteAgentConnectionAsync, deleteAgentConnectionAsync', dummyFileDescr, getRcvFilePath, receiveFileEvt', parseFileDescription, setFileToEncrypt, splitFileDescr, createChatItem, updateDirectChatItemView, startProximateTimedItemThread, deleteDirectCIs, markDirectCIsDeleted, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
 import Simplex.Chat.Messages
 import Simplex.Chat.Messages.CIContent
@@ -160,7 +159,7 @@ import qualified Simplex.FileTransfer.Description as FD
 import Simplex.Messaging.Crypto.File (CryptoFile (..))
 import qualified Simplex.Messaging.Crypto.File as CF
 import Simplex.Messaging.Crypto.Ratchet (pattern PQEncOff)
-import UnliftIO.Directory (removeFile)
+import UnliftIO.Directory (getTemporaryDirectory, removeFile)
 import Simplex.Messaging.Agent
 import Simplex.Messaging.Agent.Protocol
 import Simplex.Messaging.Client (NetworkRequestMode (..))
@@ -1618,8 +1617,8 @@ startDeviceBundle user dId = do
       (fromSeq, _) : _ -> do
         let bundleBody = smpEncode $ DeviceBundleMsgs msgs
             bundleSize = fromIntegral $ B.length bundleBody
-        tmpDir <- lift getChatTempDirectory
-        bundlePath <- liftIO $ tmpDir `uniqueCombine` "device-bundle"
+        tempDir <- chatReadVar tempDirectory >>= maybe getTemporaryDirectory pure
+        bundlePath <- liftIO $ tempDir `uniqueCombine` "device-bundle"
         -- the messages are not written to the disk as they are
         cfArgs <- liftIO . atomically . CF.randomArgs =<< asks random
         let srcFile = CryptoFile bundlePath (Just cfArgs)
