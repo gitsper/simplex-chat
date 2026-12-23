@@ -53,6 +53,16 @@ module Simplex.Chat.Devices.Store
     outboxUnhand,
     outboxUnhandMsg,
     outboxBehind,
+    outboxForBundle,
+    bundleDue,
+    createSndBundle,
+    getSndBundle,
+    setSndBundleSent,
+    sndBundleAcked,
+    setSndBundleHold,
+    createRcvBundle,
+    getRcvBundle,
+    setRcvBundleApplied,
     getChatHolders,
     getConnsOfHolder,
     getChatsElsewhere,
@@ -208,7 +218,8 @@ deviceMigrations_ =
     -- by force any more (see takeForgotten), until it is a device of the profile again.
     Migration {name = "d20261228_device_removed", up = "ALTER TABLE device_profiles ADD COLUMN removed_at TEXT;", down = Just "ALTER TABLE device_profiles DROP COLUMN removed_at;"},
     -- The last message (messages.message_id) when this device began to send the waiting message: see pendingSentMessage.
-    Migration {name = "d20261229_device_pending_sending_msg", up = "ALTER TABLE device_pending_sends ADD COLUMN sending_after_msg INTEGER;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN sending_after_msg;"}
+    Migration {name = "d20261229_device_pending_sending_msg", up = "ALTER TABLE device_pending_sends ADD COLUMN sending_after_msg INTEGER;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN sending_after_msg;"},
+    Migration {name = "d20261230_device_bundles", up = d20261230_device_bundles, down = Just "DROP INDEX idx_device_snd_bundles_device;\nDROP TABLE device_snd_bundles;\nDROP TABLE device_rcv_bundles;"}
   ]
 
 -- pending_uid: the name of a waiting message on all devices of the profile (see DevicePending).
@@ -365,6 +376,34 @@ down_d20261215_devices =
       "DROP TABLE devices;"
     ]
 
+-- The bundles (see DeviceBundle). device_snd_bundles: a bundle that this device made for the device, by its file.
+-- sent: the upload ended, with the description sent or with an error. The row stays until the device acknowledges
+-- to_seq, and no other bundle is made for the device until then: the messages of a bundle that failed go as
+-- messages. hold_until: the device said that it downloads the bundle, the messages up to to_seq are not given to
+-- the agent until this time. device_rcv_bundles: a bundle that this device downloads from the device, and the
+-- number of its messages that were new here (applied) once they are processed.
+d20261230_device_bundles :: Text
+d20261230_device_bundles =
+  T.unlines
+    [ "CREATE TABLE device_snd_bundles(",
+      "  file_id INTEGER PRIMARY KEY,",
+      "  device_id INTEGER NOT NULL,",
+      "  from_seq INTEGER NOT NULL,",
+      "  to_seq INTEGER NOT NULL,",
+      "  sent INTEGER NOT NULL DEFAULT 0,",
+      "  hold_until TEXT,",
+      "  created_at TEXT NOT NULL",
+      ");",
+      "CREATE INDEX idx_device_snd_bundles_device ON device_snd_bundles(device_id);",
+      "CREATE TABLE device_rcv_bundles(",
+      "  file_id INTEGER PRIMARY KEY,",
+      "  device_id INTEGER NOT NULL,",
+      "  to_seq INTEGER NOT NULL,",
+      "  applied INTEGER,",
+      "  created_at TEXT NOT NULL",
+      ");"
+    ]
+
 -- | Runs the device migrations on a store that has the main schema. Closes the store on error.
 -- No backup and no vacuum here: both belong to the main list.
 migrateDeviceSchema :: DBOpts -> MigrationConfig -> DBStore -> IO (Either MigrationError DBStore)
@@ -416,8 +455,8 @@ outboxToHand db dId window = do
   map (\(n, DB.Binary body) -> (n, body))
     <$> DB.query
       db
-      "SELECT o.seq, o.body FROM device_outbox o JOIN devices d ON d.device_id = o.device_id WHERE o.device_id = ? AND o.seq <= d.snd_acked + ? AND (o.agent_msg_id IS NULL OR o.handed_at < ?) ORDER BY o.seq"
-      (dId, window, addUTCTime (-outboxHandedTtl) ts)
+      "SELECT o.seq, o.body FROM device_outbox o JOIN devices d ON d.device_id = o.device_id WHERE o.device_id = ? AND o.seq <= d.snd_acked + ? AND (o.agent_msg_id IS NULL OR o.handed_at < ?) AND NOT EXISTS (SELECT 1 FROM device_snd_bundles b WHERE b.device_id = o.device_id AND o.seq <= b.to_seq AND b.hold_until > ?) ORDER BY o.seq"
+      (dId, window, addUTCTime (-outboxHandedTtl) ts, ts)
 
 outboxHandedTtl :: NominalDiffTime
 outboxHandedTtl = 20 * 86400
@@ -446,6 +485,66 @@ outboxUnhandMsg db dId agentMsgId =
 outboxBehind :: DB.Connection -> Int64 -> Int -> IO Bool
 outboxBehind db dId window =
   maybe False (>= (fromIntegral window :: Int64)) <$> maybeFirstRow fromOnly (DB.query db "SELECT snd_seq - snd_acked FROM devices WHERE device_id = ?" (Only dId))
+
+-- | The first messages that wait for the device, for a bundle.
+outboxForBundle :: DB.Connection -> Int64 -> Int -> IO [(Int64, ByteString)]
+outboxForBundle db dId limit =
+  map (\(n, DB.Binary body) -> (n, body))
+    <$> DB.query db "SELECT seq, body FROM device_outbox WHERE device_id = ? ORDER BY seq LIMIT ?" (dId, limit)
+
+-- | More than a window of messages waits for the device, and this device made no bundle for it that the device
+-- did not acknowledge. A bundle whose upload did not end in the time that the agent uploads a file for is not counted.
+bundleDue :: DB.Connection -> Int64 -> Int -> IO Bool
+bundleDue db dId window = do
+  ts <- getCurrentTime
+  isJust
+    <$> maybeFirstRow
+      (fromOnly :: Only Int -> Int)
+      ( DB.query
+          db
+          "SELECT 1 FROM devices d WHERE d.device_id = ? AND d.snd_seq - d.snd_acked > ? AND NOT EXISTS (SELECT 1 FROM device_snd_bundles b WHERE b.device_id = d.device_id AND (b.sent = 1 OR b.created_at > ?))"
+          (dId, window, addUTCTime (-sndBundleUploadTtl) ts)
+      )
+
+sndBundleUploadTtl :: NominalDiffTime
+sndBundleUploadTtl = 2 * 86400
+
+createSndBundle :: DB.Connection -> Int64 -> Int64 -> Int64 -> Int64 -> IO ()
+createSndBundle db dId fileId fromSeq toSeq = do
+  ts <- getCurrentTime
+  DB.execute db "INSERT INTO device_snd_bundles (file_id, device_id, from_seq, to_seq, created_at) VALUES (?,?,?,?,?)" (fileId, dId, fromSeq, toSeq, ts)
+
+-- | The bundle of the file: the device and its connection, the first and the last number, and the last number
+-- that the device acknowledged.
+getSndBundle :: DB.Connection -> Int64 -> IO (Maybe (Int64, AgentConnId, Int64, Int64, Int64))
+getSndBundle db fileId =
+  maybeFirstRow id $ DB.query db "SELECT b.device_id, d.agent_conn_id, b.from_seq, b.to_seq, d.snd_acked FROM device_snd_bundles b JOIN devices d ON d.device_id = b.device_id WHERE b.file_id = ?" (Only fileId)
+
+setSndBundleSent :: DB.Connection -> Int64 -> IO ()
+setSndBundleSent db fileId = DB.execute db "UPDATE device_snd_bundles SET sent = 1 WHERE file_id = ?" (Only fileId)
+
+-- | The device has all the messages up to the number: the bundles that end before it are done.
+sndBundleAcked :: DB.Connection -> Int64 -> Int64 -> IO ()
+sndBundleAcked db dId n = do
+  ts <- getCurrentTime
+  DB.execute db "DELETE FROM device_snd_bundles WHERE device_id = ? AND to_seq <= ? AND (sent = 1 OR created_at < ?)" (dId, n, addUTCTime (-sndBundleUploadTtl) ts)
+
+-- | The device downloads the bundle that ends with the number (until the time), or could not get it (Nothing).
+setSndBundleHold :: DB.Connection -> Int64 -> Int64 -> Maybe UTCTime -> IO ()
+setSndBundleHold db dId toSeq holdUntil =
+  DB.execute db "UPDATE device_snd_bundles SET hold_until = ? WHERE device_id = ? AND to_seq = ? AND sent = 1" (holdUntil, dId, toSeq)
+
+createRcvBundle :: DB.Connection -> Int64 -> Int64 -> Int64 -> IO ()
+createRcvBundle db dId fileId toSeq = do
+  ts <- getCurrentTime
+  DB.execute db "INSERT INTO device_rcv_bundles (file_id, device_id, to_seq, created_at) VALUES (?,?,?,?)" (fileId, dId, toSeq, ts)
+
+getRcvBundle :: DB.Connection -> Int64 -> IO (Maybe (Int64, Int64))
+getRcvBundle db fileId =
+  maybeFirstRow id $ DB.query db "SELECT device_id, to_seq FROM device_rcv_bundles WHERE file_id = ?" (Only fileId)
+
+setRcvBundleApplied :: DB.Connection -> Int64 -> Int64 -> IO ()
+setRcvBundleApplied db fileId n = DB.execute db "UPDATE device_rcv_bundles SET applied = ? WHERE file_id = ?" (n, fileId)
 
 -- | A message came from the device. Written once in a minute at most.
 setDeviceSeen :: DB.Connection -> Int64 -> IO ()
@@ -913,6 +1012,8 @@ deleteDevice :: DB.Connection -> Device -> IO ()
 deleteDevice db Device {deviceId} = do
   DB.execute db "UPDATE device_profiles SET main_device_id = NULL WHERE main_device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM device_outbox WHERE device_id = ?" (Only deviceId)
+  DB.execute db "DELETE FROM device_snd_bundles WHERE device_id = ?" (Only deviceId)
+  DB.execute db "DELETE FROM device_rcv_bundles WHERE device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM devices WHERE device_id = ?" (Only deviceId)
 
 -- | The main device of the profile: Nothing is this device.

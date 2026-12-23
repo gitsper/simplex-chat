@@ -74,6 +74,7 @@ chatDeviceStressTests = do
     longIt 600 "should keep the conversation when a device forgets another while it is removed: 3 devices" testDeviceForgetWhileRemoved
     it "should not give the conversation to a device that was removed while it asked for it" testDeviceRemovedWithRequest
     it "should keep what is over the window for a device that is offline, and give it when it is back" testDeviceAwayPastWindow
+    longIt 600 "should give a device that is back what waits for it, several windows, as a bundle from the file server" testDeviceBundleCatchUp
     longIt 600 "should send and sync when the network of the device with the conversation changes, with the other device online and offline" testDeviceNetworkSwitch
   describe "groups, files, restarts" $ do
     it "should keep a group message while the device with the group is offline, and send it when it is back" testDeviceGroupWaits
@@ -450,6 +451,44 @@ testDeviceAwayPastWindow = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev
       d3' `send` "@cath after"
       labelledFor 60 13 (rcvd cath "after") [Only 1]
       labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- | A device is offline while another device has several windows of messages for it. When it is back, the other
+-- device uploads what waits as one file (a bundle, see DeviceBundle), and the device downloads it from the file
+-- server: it has all the messages then, once and in their order, as when they come as messages, and nothing waits.
+testDeviceBundleCatchUp :: HasCallStack => TestParams -> IO ()
+testDeviceBundleCatchUp ps = withXFTPServer ps $ flip (withDevicesX 2 id [cathProfile] withCath) ps $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 160 :: Int
+      window = 8 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  forM_ [d1, d2] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+  atomically $ writeTVar deviceWindow window
+  (`finally` atomically (writeTVar deviceWindow 48)) $ do
+    d1 `send` "@cath before"
+    labelled 3 (rcvd cath "before") [Only 1]
+    labelled 4 (sent d2 "before") [Only 1]
+    stopDev 2
+    forM_ [1 .. n] $ \i -> d1 `send` ("@cath away-" <> show i)
+    labelledFor 120 5 (rcvd cath ("away-" <> show n)) [Only 1]
+    waiting <- query_' d1 "SELECT COUNT(1) FROM device_outbox"
+    labelled 6 (pure $ map (\(Only w) -> w >= n) waiting) [True]
+    labelled 7 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+    startDev 2
+    d2' <- dev 2
+    (`onException` outboxDiag [d1, d2']) $ do
+      forM_ [1 .. n] $ \i -> labelledFor 120 8 (sent d2' ("away-" <> show i)) [Only 1]
+      -- the first windows can come as messages while the file is uploaded; a window at least came in the bundle
+      bundled <- query_' d2' "SELECT COALESCE(SUM(applied), 0) FROM device_rcv_bundles"
+      labelled 9 (pure $ map (\(Only k) -> k >= window) bundled) [True]
+      labelled 10 (query_' d2' "SELECT COUNT(1) FROM chat_items a JOIN chat_items b ON b.chat_item_id > a.chat_item_id WHERE a.item_text LIKE 'away-%' AND b.item_text LIKE 'away-%' AND CAST(substr(b.item_text, 6) AS INTEGER) < CAST(substr(a.item_text, 6) AS INTEGER)") [Only 0]
+      labelledFor 60 11 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
+      labelledFor 60 12 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+    -- and the device that was offline goes on
+    d2' `send` "@cath after"
+    labelledFor 60 13 (rcvd cath "after") [Only 1]
+    labelledFor 60 14 (sent d1 "after") [Only 1]
 
 -- | The device that has the conversation changes its network many times (a phone between Wi-Fi and mobile data):
 -- all its connections to the routers end and are made again. It sends and receives after each change, while the
