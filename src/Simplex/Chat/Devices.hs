@@ -156,6 +156,7 @@ import Simplex.Chat.Store.Profiles (createCall, deleteCalls, getUser, getUsers, 
 import Simplex.Chat.Types
 import Simplex.FileTransfer.Description (FileDigest)
 import qualified Simplex.FileTransfer.Description as FD
+import Simplex.FileTransfer.Types (RcvFileId)
 import Simplex.Messaging.Crypto.File (CryptoFile (..))
 import qualified Simplex.Messaging.Crypto.File as CF
 import Simplex.Messaging.Crypto.Ratchet (pattern PQEncOff)
