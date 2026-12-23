@@ -171,7 +171,7 @@ import Simplex.Messaging.Crypto.Ratchet (PQEncryption, pattern PQEncOn)
 #else
 import Simplex.Messaging.Agent.Store.SQLite.Common (DBStore (..))
 #endif
-import Simplex.Messaging.Protocol (MsgFlags (..))
+import Simplex.Messaging.Protocol (MsgFlags (..), unsafeMsgId)
 import Simplex.Messaging.Encoding.String (strDecode, strEncode)
 import Simplex.Messaging.Util (tryAllErrors, allFinally, safeDecodeUtf8, catchAllErrors, ifM, unlessM, whenM)
 
@@ -1694,7 +1694,8 @@ deviceBundleRcvEvent user RcvFileTransfer {fileId, cryptoArgs} aFileId rcvEvent 
             bundleBody <- liftIO (runExceptT $ CF.readFile $ CryptoFile bundlePath cryptoArgs) >>= either (throwChatError . CEInternalError . show) (pure . LB.toStrict)
             DeviceBundleMsgs msgs <- either (throwChatError . CEInternalError) pure $ smpDecode bundleBody
             ts <- liftIO getCurrentTime
-            let meta = MsgMeta {integrity = MsgOk, recipient = (0, ts), broker = ("", ts), sndMsgId = 0, pqEncryption = PQEncOff, redelivered = False}
+            -- not a message of the agent or of a router: its ids are not read (see fromAgent in processDeviceEvent)
+            let meta = MsgMeta {integrity = MsgOk, recipient = (0, ts), broker = (unsafeMsgId $ B.replicate 24 '\0', ts), sndMsgId = 0, pqEncryption = PQEncOff, redelivered = False}
             forM_ msgs $ \(n, body) -> processDeviceEvent False user device $ MSG meta MsgFlags {notification = False} ("Q" <> B.pack (show n) <> " " <> body)
           seqAfter <- withStore' (`getDeviceRcvSeq` dId)
           withStore' $ \db -> do
@@ -2653,11 +2654,11 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
       Right DCMRemoved -> whenActive $ do
         conns <- withStore' (`getUserLeasedConns` user)
         abandoned <- map AgentConnId <$> withAgent (\a -> abandonConnections a (aUserId user) [cId | AgentConnId cId <- conns]) `catchAllErrors` \e -> eToView e $> []
-        withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
+        when fromAgent $ withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
         leaveProfile abandoned
       -- the sending device was removed from the profile on another device
       Right (DCMIntro DeviceIntro {introStep = "left"}) -> whenMember $ do
-        withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
+        when fromAgent $ withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
         -- What this device gave to it and that it did not give on: a grant that came after it left was refused, and
         -- one that came before is in its list of what it abandoned. This device takes it by force (E8, #199 comment
         -- 511; a second takeover of a connection that is taken already does nothing).
