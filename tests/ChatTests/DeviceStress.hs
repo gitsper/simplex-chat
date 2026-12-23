@@ -935,39 +935,44 @@ testDeviceLinkSwitch = withDevices 3 $ \ds cath -> do
     l `shouldNotContain` "switch"
   (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
 
--- | The command for all connections while one of them is being changed: the others are changed, and the error of
--- the one is shown. When all of them are being changed, the command fails.
+-- | The command for all connections while one of them is being changed: the others are changed, and the one is left
+-- as it is, without an error. When all of them are being changed, the command changes nothing and returns the list.
 testDeviceLinkSwitchAll :: HasCallStack => TestParams -> IO ()
 testDeviceLinkSwitchAll = withDevices 3 $ \ds _cath -> do
   forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only 2]
   let d1 = head ds
       rcvIds = withCCAgentTransaction d1 (\db -> DB.query_ db "SELECT hex(rcv_id) FROM rcv_queues WHERE deleted = 0 AND conn_id IN (SELECT conn_id FROM device_conns) ORDER BY rcv_queue_id") :: IO [Only String]
-      listed = do
-        d1 `send` "/devices"
-        forM [1 :: Int, 2] $ \_ -> lineWithGet d1 ", receiving via: localhost"
+      -- the two lines of the list of the devices, and the lines before them
+      listLines :: [String] -> [String] -> IO ([String], [String])
+      listLines skipped found = do
+        l <- getTermLine d1
+        if ", receiving via: localhost" `isInfixOf` l
+          then if null found then listLines skipped [l] else pure (skipped, found <> [l])
+          else listLines (l : skipped) found
+      switching = do
+        (skipped, ls) <- listLines [] []
+        filter ("error" `isInfixOf`) skipped `shouldBe` []
+        forM_ ls (`shouldContain` "(switch ")
       settled :: Int -> IO ()
       settled n = do
-        ls <- listed
+        d1 `send` "/devices"
+        (_, ls) <- listLines [] []
         when (any ("switch" `isInfixOf`) ls) $
           if n == 0 then expectationFailure ("the addresses are still being changed: " <> show ls) else threadDelay 1000000 >> settled (n - 1)
   threadDelay 1000000
   mapM_ drain ds
-  before <- rcvIds
-  length before `shouldBe` 2
+  ids0 <- rcvIds
+  length ids0 `shouldBe` 2
   d1 `send` "/_device switch 1 1"
   d1 `send` "/_device switch all 1"
-  lineWith d1 "error: command is prohibited, switchConnectionAsync: already switching"
-  -- the list that the command returns: both connections are being changed
-  forM_ [1 :: Int, 2] $ \_ -> do
-    l <- lineWithGet d1 ", receiving via: localhost"
-    l `shouldContain` "(switch "
-  -- no connection can be changed now
+  switching
+  -- every connection is being changed now
   d1 `send` "/_device switch all 1"
-  lineWith d1 "error: command is prohibited, switchConnectionAsync: already switching"
+  switching
   settled 60
-  after <- rcvIds
-  length after `shouldBe` 2
-  filter (`elem` before) after `shouldBe` []
+  ids1 <- rcvIds
+  length ids1 `shouldBe` 2
+  filter (`elem` ids0) ids1 `shouldBe` []
 
 -- | What the user does with the conversation on any device is on all devices: read, alias, notifications, time to keep,
 -- reactions, an edit and a deletion of a message that another device sent, the conversation cleared.

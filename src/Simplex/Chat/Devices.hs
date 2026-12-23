@@ -259,15 +259,16 @@ deviceLink user dId action = do
   pure $ CRDeviceLink user device stats
 
 -- | The change of the address where this device receives from each active device of the profile. A connection that
--- is being changed already is left as it is; the command fails only when no connection could be changed.
+-- is being changed already is left as it is.
 switchDeviceLinks :: User -> CM ChatResponse
 switchDeviceLinks user = do
   checkDevicesSupported
   ds <- withStore' (`getActiveUserDevices` user)
-  rs <- forM ds $ \Device {agentConnId = AgentConnId acId} -> tryAllErrors $ withAgent $ \a -> switchConnectionAsync a "" acId
-  case lefts rs of
-    e : _ | all isLeft rs -> throwError e
-    es -> mapM_ eToView es
+  rs <- forM ds $ \Device {agentConnId = AgentConnId acId} -> tryAllErrors $ do
+    ConnectionStats {rcvQueuesInfo} <- withAgent (`getConnectionServers` acId)
+    unless (any (\RcvQueueInfo {rcvSwitchStatus} -> isJust rcvSwitchStatus) rcvQueuesInfo) $
+      void $ withAgent $ \a -> switchConnectionAsync a "" acId
+  mapM_ throwError $ take 1 $ lefts rs
   listDevices user
 
 checkUserDevice :: User -> Int64 -> CM ()
