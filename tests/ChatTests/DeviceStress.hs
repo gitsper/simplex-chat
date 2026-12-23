@@ -74,6 +74,7 @@ chatDeviceStressTests = do
     longIt 600 "should keep the conversation when a device forgets another while it is removed: 3 devices" testDeviceForgetWhileRemoved
     it "should not give the conversation to a device that was removed while it asked for it" testDeviceRemovedWithRequest
     it "should keep what is over the window for a device that is offline, and give it when it is back" testDeviceAwayPastWindow
+    longIt 600 "should send and sync when the network of the device with the conversation changes, with the other device online and offline" testDeviceNetworkSwitch
   describe "groups, files, restarts" $ do
     it "should keep a group message while the device with the group is offline, and send it when it is back" testDeviceGroupWaits
     longIt 1800 "should keep all messages of a group, once and in order: 3 devices, 2 members, about 540 messages" $ testDeviceGroupTraffic 3 18 10
@@ -449,6 +450,64 @@ testDeviceAwayPastWindow = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev
       d3' `send` "@cath after"
       labelledFor 60 13 (rcvd cath "after") [Only 1]
       labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- | The device that has the conversation changes its network many times (a phone between Wi-Fi and mobile data):
+-- all its connections to the routers end and are made again. It sends and receives after each change, while the
+-- other device is online and gets messages all the time, and while it is offline with more than a window waiting
+-- for it; the other device gets everything when it is back (Kacper's phone and laptop, 2026-12-22, Vikunja #219:
+-- the phone did not send until the app was started again).
+testDeviceNetworkSwitch :: HasCallStack => TestParams -> IO ()
+testDeviceNetworkSwitch = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      rounds = 12 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  forM_ [d1, d2] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+  atomically $ writeTVar deviceWindow 8
+  switches cath rounds d1 d2 dev stopDev startDev `finally` atomically (writeTVar deviceWindow 48)
+  where
+    switches cath rounds d1 d2 dev stopDev startDev = do
+      let switch i = do
+            -- the network is lost and is there again, as another network; every second time the connections
+            -- end without it (the routers are reached by another path)
+            if even (i :: Int)
+              then do
+                d1 `send` "/_network info {\"networkType\":\"none\",\"online\":false}"
+                threadDelay 300000
+                d1 `send` ("/_network info {\"networkType\":\"" <> (if i `mod` 4 == 0 then "cellular" else "wifi") <> "\",\"online\":true}")
+              else pure ()
+            d1 `send` "/reconnect"
+          phase tag diag others = forM_ [1 .. rounds] $ \i -> (`onException` diag) $ do
+            -- messages of the contact and of the device are on their way when the network changes
+            cath `send` ("@alice " <> tag <> "-in-" <> show i <> "a")
+            d1 `send` ("@cath " <> tag <> "-out-" <> show i <> "a")
+            switch i
+            cath `send` ("@alice " <> tag <> "-in-" <> show i <> "b")
+            d1 `send` ("@cath " <> tag <> "-out-" <> show i <> "b")
+            forM_ ["a", "b"] $ \x -> do
+              labelledFor 45 3 (rcvd cath (tag <> "-out-" <> show i <> x)) [Only 1]
+              labelledFor 45 4 (rcvd d1 (tag <> "-in-" <> show i <> x)) [Only 1]
+              forM_ others $ \d -> do
+                labelledFor 45 5 (sent d (tag <> "-out-" <> show i <> x)) [Only 1]
+                labelledFor 45 6 (rcvd d (tag <> "-in-" <> show i <> x)) [Only 1]
+      phase "on" (outboxDiag [d1, d2] >> leaseDiag [d1, d2]) [d2]
+      stopDev 2
+      phase "off" (outboxDiag [d1] >> leaseDiag [d1]) []
+      startDev 2
+      d2' <- dev 2
+      (`onException` (outboxDiag [d1, d2'] >> leaseDiag [d1, d2'])) $ do
+        forM_ [1 .. rounds] $ \i -> forM_ ["a", "b"] $ \x -> do
+          labelledFor 90 7 (sent d2' ("off-out-" <> show i <> x)) [Only 1]
+          labelledFor 90 8 (rcvd d2' ("off-in-" <> show i <> x)) [Only 1]
+        labelledFor 60 9 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
+        -- the device that was offline takes the conversation and sends, the first device changes its network again
+        d2' `send` "@cath after"
+        d1 `send` "/reconnect"
+        labelledFor 60 10 (rcvd cath "after") [Only 1]
+        labelledFor 60 11 (sent d1 "after") [Only 1]
+        d1 `send` "@cath back on the first"
+        labelledFor 60 12 (rcvd cath "back on the first") [Only 1]
 
 -- | A step of a random schedule (see testDeviceSchedule).
 data Step
