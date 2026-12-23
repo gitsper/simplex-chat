@@ -63,6 +63,7 @@ private data class DevicesInfo(
   val mainDeviceId: Long? = null,
   val chatCount: Int = 0,
   val chatsElsewhere: Int = 0,
+  val links: Map<Long, DeviceLink> = emptyMap(),
   val loaded: Boolean = false
 ) {
   val activeDevices: List<DeviceRow> get() = devices.filter { it.active }
@@ -98,6 +99,12 @@ private suspend fun loadDevices(userId: Long): DevicesInfo? {
     mainDeviceId = res.long("mainDeviceId"),
     chatCount = res.int("chatCount"),
     chatsElsewhere = res.int("chatsElsewhere"),
+    links = (res["deviceLinks"] as? JsonArray)?.mapNotNull { el ->
+      val o = el as? JsonObject
+      val id = o?.long("deviceId")
+      val l = deviceLinkOf(o)
+      if (id != null && l != null) id to l else null
+    }?.toMap() ?: emptyMap(),
     loaded = true
   )
 }
@@ -258,7 +265,7 @@ fun DevicesView() {
     // 3. the devices
     SectionDividerSpaced()
     SectionView("DEVICES") {
-      DeviceItem(painterResource(if (appPlatform.isDesktop) MR.images.ic_desktop else MR.images.ic_smartphone), "This device", if (others.isEmpty()) "" else if (i.thisIsMain) "Main device" else "", null)
+      DeviceItem(painterResource(if (appPlatform.isDesktop) MR.images.ic_desktop else MR.images.ic_smartphone), "This device", if (others.isEmpty()) "" else if (i.thisIsMain) "Main device" else "", null, null)
       i.devices.forEach { d ->
         val status = when {
           d.removing -> "Being removed: it leaves when it is online"
@@ -270,7 +277,10 @@ fun DevicesView() {
           d.status == "joined" -> "Connecting…"
           else -> d.status
         }
-        DeviceItem(painterResource(MR.images.ic_desktop), d.title, status) {
+        val routers = i.links[d.id]?.takeIf { d.active }?.let { l ->
+          "Receiving via ${l.receivingVia.joinToString(", ").ifEmpty { "—" }}" + (if (l.changing) " (changing…)" else "") + " · sending via ${l.sendingVia.joinToString(", ").ifEmpty { "—" }}"
+        }
+        DeviceItem(painterResource(MR.images.ic_desktop), d.title, status, routers) {
           ModalManager.start.showModalCloseable { close ->
             DeviceDetailsView(userId, d, i, close) { withBGApi { reload() } }
           }
@@ -297,15 +307,9 @@ fun DevicesView() {
             confirmText = "Change",
             onConfirm = {
               withBGApi {
-                var failed: String? = null
-                withProgress("Changing the receiving addresses…") {
-                  others.forEach { d ->
-                    val (_, err) = DeviceState.cmd("/_device switch $userId ${d.id}")
-                    if (err != null && failed == null) failed = err
-                  }
-                }
-                val e = failed
-                if (e != null) showError(e) else showToast("The addresses are being changed. Open a device to see its routers.")
+                val (_, e) = withProgress("Changing the receiving addresses…") { DeviceState.cmd("/_device switch all $userId") }
+                if (e != null) showError(e) else showToast("The addresses are being changed.")
+                reload()
               }
             }
           )
@@ -356,7 +360,7 @@ private fun StateRow(icon: Painter, title: String, value: String) {
 }
 
 @Composable
-private fun DeviceItem(icon: Painter, title: String, status: String, click: (() -> Unit)?) {
+private fun DeviceItem(icon: Painter, title: String, status: String, routers: String? = null, click: (() -> Unit)?) {
   SectionItemView(click) {
     Icon(icon, null, tint = MaterialTheme.colors.secondary)
     TextIconSpaced()
@@ -364,6 +368,9 @@ private fun DeviceItem(icon: Painter, title: String, status: String, click: (() 
       Text(title)
       if (status.isNotEmpty()) {
         Text(status, color = if (status == "Main device") MaterialTheme.colors.primary else MaterialTheme.colors.secondary, fontSize = 13.sp)
+      }
+      if (routers != null) {
+        Text(routers, color = MaterialTheme.colors.secondary, fontSize = 13.sp)
       }
     }
     if (click != null) {
