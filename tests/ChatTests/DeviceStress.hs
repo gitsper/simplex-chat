@@ -788,10 +788,10 @@ copyProfile names d1 os = do
     labelledFor 120 36 (rcvd o ("cs-" <> c <> "-20")) [Only 1]
     labelledFor 120 37 (rcvd d1 ("cr-" <> c <> "-10")) [Only 1]
   forM_ [1 .. 30 :: Int] $ \i -> d1 `send` ("/* note-" <> show i)
-  labelledFor 120 38 (textsLike d1 "note-%") [Only 30]
+  labelledFor 120 38 (countTextsLike d1 "note-%") [Only 30]
 
-textsLike :: TestCC -> String -> IO [Only Int]
-textsLike cc pat = withCCTransaction cc $ \db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text LIKE ?" (Only pat)
+countTextsLike :: TestCC -> String -> IO [Only Int]
+countTextsLike cc pat = withCCTransaction cc $ \db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text LIKE ?" (Only pat)
 
 -- The first device adds the device to its profile, as its i-th other device, and the user confirms the code on
 -- both: the copy of the profile starts. As pairDevice, without waiting for the line that says that the copy is
@@ -812,13 +812,13 @@ copyArrived :: HasCallStack => TestCC -> TestCC -> [String] -> IO ()
 copyArrived d1 d2 names = do
   labelledFor 120 41 (activeDevices d2) [Only 1]
   forM_ names $ \c -> do
-    labelledFor 120 42 (textsLike d2 ("cs-" <> c <> "-%")) [Only 20]
-    labelledFor 120 43 (textsLike d2 ("cr-" <> c <> "-%")) [Only 10]
-  labelledFor 120 44 (textsLike d2 "note-%") [Only 30]
+    labelledFor 120 42 (countTextsLike d2 ("cs-" <> c <> "-%")) [Only 20]
+    labelledFor 120 43 (countTextsLike d2 ("cr-" <> c <> "-%")) [Only 10]
+  labelledFor 120 44 (countTextsLike d2 "note-%") [Only 30]
   labelledFor 120 45 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
   -- and nothing came twice after that
-  forM_ names $ \c -> labelled 46 (textsLike d2 ("c_-" <> c <> "-%")) [Only 30]
-  labelled 46 (textsLike d2 "note-%") [Only 30]
+  forM_ names $ \c -> labelled 46 (countTextsLike d2 ("c_-" <> c <> "-%")) [Only 30]
+  labelled 46 (countTextsLike d2 "note-%") [Only 30]
 
 -- | A device is added to a profile that has more than a copy of a few messages: the first device uploads the copy
 -- as one file (a bundle, see DeviceBundle, as for a device that is back), and the new device downloads it from the
