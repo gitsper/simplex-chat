@@ -66,6 +66,7 @@ module Simplex.Chat.Devices.Store
     getSentSndBundle,
     deleteSndBundle,
     setSndBundleHold,
+    clearSndBundleHolds,
     deleteBundleFileRow,
     createRcvBundle,
     getRcvBundle,
@@ -570,6 +571,11 @@ deleteSndBundle db fileId = DB.execute db "DELETE FROM device_snd_bundles WHERE 
 setSndBundleHold :: DB.Connection -> Int64 -> Int64 -> UTCTime -> IO ()
 setSndBundleHold db dId toSeq holdUntil =
   DB.execute db "UPDATE device_snd_bundles SET hold_until = ? WHERE device_id = ? AND to_seq = ? AND sent = 1" (holdUntil, dId, toSeq)
+
+-- | The bundles of the user hold no messages any more (when the chat starts: see helloDevices).
+clearSndBundleHolds :: DB.Connection -> UserId -> IO ()
+clearSndBundleHolds db userId =
+  DB.execute db "UPDATE device_snd_bundles SET hold_until = NULL WHERE hold_until IS NOT NULL AND device_id IN (SELECT device_id FROM devices WHERE user_id = ?)" (Only userId)
 
 -- | The record of the file of a bundle (files, and with it rcv_files and the descriptions that are kept with a
 -- file): a bundle is not a file of a conversation, and nothing of it is kept when it is done. The numbers of files

@@ -452,9 +452,8 @@ testDeviceAwayPastWindow = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev
         when (i `mod` 4 == 0) $ labelledFor 90 11 (rcvd d3' ("back-" <> show i)) [Only 1]
       forM_ [d1, d2] $ \d -> labelledFor 60 12 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
       -- No bundle (see DeviceBundle) is made for the device that was back: fewer messages waited than a bundle is
-      -- made for (deviceBundleAfter is a number of messages, not of the windows that this test made small), so the
-      -- tests without a file server do not wait for an upload. testDeviceBundleNoFileServer has a bundle that
-      -- cannot be uploaded.
+      -- made for (deviceBundleAfter is a number of messages, not of the windows that this test made small).
+      -- testDeviceBundleNoFileServer has a bundle that cannot be uploaded.
       forM_ [d1, d2] $ \d -> do
         labelledFor 60 15 (query_' d "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
         labelledFor 60 16 (query_' d "SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle' AND COALESCE(cancelled, 0) = 0") [Only 0]
@@ -639,26 +638,29 @@ testDeviceBundleUploadStopped = withDevicesX 2 id [cathProfile] withCath $ \Devs
     labelledFor 60 14 (sent d1 "after") [Only 1]
 
 -- | There is no file server, and the device stays: the messages that the agent does not have wait while the bundle
--- is uploaded, for the time that is set without a test (deviceBundleUploadWait, 10 seconds), and come as messages
--- then. The upload is stopped when the device has acknowledged them, and nothing of the bundle is kept.
+-- is uploaded, for the time that this client is set to hold them (deviceBundleUploadWait, 5 seconds here; a client
+-- that never reached a file server holds nothing without the setting, so the other tests do not wait), and come as
+-- messages then. The upload is stopped when the device has acknowledged them, and nothing of the bundle is kept.
 testDeviceBundleNoFileServer :: HasCallStack => TestParams -> IO ()
 testDeviceBundleNoFileServer = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
   let cath = head os
       n = 160 :: Int
   d1 <- dev 1
   d2 <- dev 2
-  bundleAway cath d1 d2 stopDev n
-  startDev 2
-  d2' <- dev 2
-  (`onException` outboxDiag [d1, d2']) $ do
-    labelledFor 60 21 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 0") [Only 1]
-    -- the last message waits for the upload
-    labelled 22 (sent d2' ("away-" <> show n)) [Only 0]
-    bundleAllAsMessages d2' n
-    bundleNothingLeft d1 d2'
-  d2' `send` "@cath after"
-  labelledFor 60 13 (rcvd cath "after") [Only 1]
-  labelledFor 60 14 (sent d1 "after") [Only 1]
+  setDeviceBundleUploadWait (chatController d1) (Just 5)
+  (`finally` setDeviceBundleUploadWait (chatController d1) Nothing) $ do
+    bundleAway cath d1 d2 stopDev n
+    startDev 2
+    d2' <- dev 2
+    (`onException` outboxDiag [d1, d2']) $ do
+      labelledFor 60 21 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 0") [Only 1]
+      -- the last message waits for the upload
+      labelled 22 (sent d2' ("away-" <> show n)) [Only 0]
+      bundleAllAsMessages d2' n
+      bundleNothingLeft d1 d2'
+    d2' `send` "@cath after"
+    labelledFor 60 13 (rcvd cath "after") [Only 1]
+    labelledFor 60 14 (sent d1 "after") [Only 1]
 
 -- | The device that has the conversation changes its network many times (a phone between Wi-Fi and mobile data):
 -- all its connections to the routers end and are made again. It sends and receives after each change, while the
