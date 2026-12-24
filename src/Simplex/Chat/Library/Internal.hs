@@ -35,7 +35,7 @@ import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy.Char8 as LB
 import Data.Char (isDigit)
 import Data.Containers.ListUtils (nubOrd)
-import Data.Either (partitionEithers, rights)
+import Data.Either (lefts, partitionEithers, rights)
 import Data.Fixed (div')
 import Data.Foldable (foldr')
 import Data.Functor (($>))
@@ -71,6 +71,7 @@ import Simplex.Chat.Store
 import Simplex.Chat.Store.ContactRequest
 import Simplex.Chat.Store.Direct
 import Simplex.Chat.Store.Files
+import Simplex.Chat.Devices.Store (groupHeldElsewhere)
 import Simplex.Chat.Store.Groups
 import Simplex.Chat.Store.Messages
 import Simplex.Chat.Store.Profiles
@@ -114,6 +115,7 @@ import UnliftIO.Concurrent (forkFinally, mkWeakThreadId)
 import UnliftIO.Directory
 import UnliftIO.IO (hClose, openFile)
 import UnliftIO.STM
+import System.IO.Unsafe (unsafePerformIO)
 
 maxMsgReactions :: Int
 maxMsgReactions = 3
@@ -211,8 +213,8 @@ toggleNtf m ntfOn =
     forM_ (memberConnId m) $ \connId ->
       withAgent (\a -> toggleConnectionNtfs a connId ntfOn) `catchAllErrors` eToView
 
-prepareGroupMsg :: DB.Connection -> User -> GroupInfo -> Maybe MsgScope -> ShowGroupAsSender -> MsgContent -> Map MemberName MsgMention -> Maybe ChatItemId -> Maybe CIForwardedFrom -> Maybe FileInvitation -> Maybe CITimed -> Bool -> MsgPriority -> ExceptT StoreError IO (ChatMsgEvent 'Json, Maybe (CIQuote 'CTGroup))
-prepareGroupMsg db user g@GroupInfo {membership} msgScope showGroupAsSender mc mentions quotedItemId_ itemForwarded fInv_ timed_ live priority = do
+prepareGroupMsg :: DB.Connection -> User -> GroupInfo -> Maybe MsgScope -> ShowGroupAsSender -> MsgContent -> Map MemberName MsgMention -> Maybe ChatItemId -> Maybe CIForwardedFrom -> Maybe FileInvitation -> Maybe CITimed -> Bool -> MsgPriority -> Maybe MsgAlbum -> ExceptT StoreError IO (ChatMsgEvent 'Json, Maybe (CIQuote 'CTGroup))
+prepareGroupMsg db user g@GroupInfo {membership} msgScope showGroupAsSender mc mentions quotedItemId_ itemForwarded fInv_ timed_ live priority album = do
   (mc', quotedItem_) <- case (quotedItemId_, itemForwarded) of
     (Nothing, Nothing) -> pure (mcSimple mc, Nothing)
     (Nothing, Just ciff) -> do
@@ -229,7 +231,7 @@ prepareGroupMsg db user g@GroupInfo {membership} msgScope showGroupAsSender mc m
           quotedItem = CIQuote {chatDir = qd, itemId = Just quotedItemId, sharedMsgId = itemSharedMsgId, sentAt = itemTs, content = qmc', formattedText = ft', markdownBlocks}
       pure (mcQuote QuotedMsg {msgRef, content = qmc'} mc, Just quotedItem)
     (Just _, Just _) -> throwError SEInvalidQuote
-  let mc'' = mc' {mentions = MsgMentions mentions, file = fInv_, ttl = ttl' <$> timed_, live = justTrue live, scope = msgScope, asGroup = justTrue showGroupAsSender, priority}
+  let mc'' = mc' {mentions = MsgMentions mentions, file = fInv_, ttl = ttl' <$> timed_, live = justTrue live, scope = msgScope, asGroup = justTrue showGroupAsSender, priority, album}
   pure (XMsgNew mc'', quotedItem_)
   where
     quoteData :: ChatItem c d -> GroupMember -> ExceptT StoreError IO (MsgContent, CIQDirection 'CTGroup, Bool, Maybe GroupMember)
@@ -1537,7 +1539,7 @@ sendHistory user gInfo@GroupInfo {membership} m@GroupMember {activeConn = Just c
           if isNothing fInvDescr_ && not (msgContentHasText mc)
             then pure []
             else do
-              let CIMeta {itemTs, itemSharedMsgId, itemTimed, showGroupAsSender, priority} = meta
+              let CIMeta {itemTs, itemSharedMsgId, itemTimed, showGroupAsSender, priority, album} = meta
                   quotedItemId_ = quoteItemId =<< quotedItem
                   fInv_ = (\(fInv, _, _, _) -> fInv) <$> fInvDescr_
                   (mc', _, mentions') = updatedMentionNames mc formattedText mentions
@@ -1555,7 +1557,7 @@ sendHistory user gInfo@GroupInfo {membership} m@GroupMember {activeConn = Just c
                       pure $ VMSigned MSSVerified sm chatMsg
                 _ -> do
                   -- TODO [knocking] send history to other scopes too?
-                  (chatMsgEvent, _) <- withStore $ \db -> prepareGroupMsg db user gInfo Nothing showGroupAsSender mc' mentions'' quotedItemId_ Nothing fInv_ itemTimed False (allowedPriority False priority)
+                  (chatMsgEvent, _) <- withStore $ \db -> prepareGroupMsg db user gInfo Nothing showGroupAsSender mc' mentions'' quotedItemId_ Nothing fInv_ itemTimed False (allowedPriority False priority) album
                   pure $ VMUnsigned ChatMessage {chatVRange = senderVRange, msgId = itemSharedMsgId, chatMsgEvent}
               fileDescrEvents <- case (fInvDescr_, itemSharedMsgId) of
                 (Just (_, fileDescrText, fileExpires, descrBadge), Just msgId) -> do
@@ -1841,12 +1843,14 @@ deleteTimedItem user (ChatRef cType chatId scope, itemId) deleteAt = do
       (ct, ci) <- withStore $ \db -> (,) <$> getContact db cxt user chatId <*> getDirectChatItem db user chatId itemId
       deletions <- deleteDirectCIs user ct [ci]
       toView $ CEvtChatItemsDeleted user deletions True True
+      sendSndFileCancels user (DirectChat ct) (sndFileInProgressMsgIds [ci])
     CTGroup -> do
       (gInfo, ci) <- withStore $ \db -> getGroupInfo db cxt user chatId >>= \g -> (g,) <$> getGroupChatItem db user g itemId
       deletedTs <- liftIO getCurrentTime
       chatScopeInfo <- mapM (getChatScopeInfo cxt user) scope
       deletions <- deleteGroupCIs user gInfo chatScopeInfo [ci] Nothing deletedTs
       toView $ CEvtChatItemsDeleted user deletions True True
+      sendSndFileCancels user (GroupChat gInfo chatScopeInfo) (sndFileInProgressMsgIds [ci])
     _ -> eToView $ ChatError $ CEInternalError "bad deleteTimedItem cType"
 
 startUpdatedTimedItemThread :: User -> ChatRef -> ChatItem c d -> ChatItem c d -> CM ()
@@ -2177,6 +2181,73 @@ cancelSndFileTransfer user@User {userId} ft@SndFileTransfer {fileId, connId, fil
           (sharedMsgId, conn) <- withStore $ \db -> (,) <$> getSharedMsgIdByFileId db userId fileId <*> getConnectionById db cxt user connId
           void $ sendDirectMessage_ conn (BFileChunk sharedMsgId FileChunkCancel) (ConnectionId connId)
         _ -> throwChatError $ CEException "cancelSndFileTransfer: cancelling file via a separate connection is deprecated"
+
+-- deleting these items cancels their uploads, and the files are removed from XFTP servers
+sndFileInProgressMsgIds :: [CChatItem c] -> [SharedMsgId]
+sndFileInProgressMsgIds = mapMaybe sndFileMsgId
+  where
+    sndFileMsgId :: CChatItem c' -> Maybe SharedMsgId
+    sndFileMsgId = \case
+      CChatItem SMDSnd ChatItem {meta = CIMeta {itemSharedMsgId}, file = Just CIFile {fileProtocol = FPXFTP, fileStatus}}
+        | not (ciFileEnded fileStatus) -> itemSharedMsgId
+      _ -> Nothing
+
+-- without it, recipients of a file whose upload failed or was cancelled before they got its description wait for it forever
+sendSndFileCancels :: User -> ChatInfo c -> [SharedMsgId] -> CM ()
+sendSndFileCancels user cInfo sharedMsgIds_ =
+  forM_ (L.nonEmpty sharedMsgIds_) $ \sharedMsgIds ->
+    sendCancels (L.map XFileCancel sharedMsgIds) `catchAllErrors` eToView
+  where
+    sendCancels :: NonEmpty (ChatMsgEvent 'Json) -> CM ()
+    sendCancels events = do
+      errs <- sendEvents events
+      unless (null errs) $ toView $ CEvtChatErrors errs
+    sendEvents :: NonEmpty (ChatMsgEvent 'Json) -> CM [ChatError]
+    sendEvents events = case cInfo of
+      DirectChat ct -> lefts <$> sendDirectContactMessages user ct events
+      GroupChat GroupInfo {groupId} scopeInfo -> do
+        cxt <- chatStoreCxt
+        g@(GIK gInfo _) <- withStore $ \db -> getGroupInfoKeys db cxt user groupId
+        recipients <- getGroupRecipients cxt user gInfo scopeInfo groupKnockingVersion
+        lefts . L.toList . fst <$> sendGroupMessages user g (toChatScope <$> scopeInfo) False recipients False events
+      _ -> pure []
+
+-- for deletions of items that are not loaded (clearing a chat, chat item TTL):
+-- reads the items with uploads in progress before the action cancels them, and sends the cancels after it
+withSndFileCancels :: User -> [CIFileInfo] -> CM a -> CM a
+withSndFileCancels user filesInfo action = do
+  items <- getSndFileInProgressItems user filesInfo
+  action <* sendItemsSndFileCancels user items
+
+getSndFileInProgressItems :: User -> [CIFileInfo] -> CM [AChatItem]
+getSndFileInProgressItems user filesInfo = case mapMaybe sndFileInProgressId filesInfo of
+  [] -> pure []
+  fileIds -> do
+    cxt <- chatStoreCxt
+    (errs, items) <- lift $ partitionEithers <$> withStoreBatch (\db -> map (getItem db cxt) fileIds)
+    unless (null errs) $ toView $ CEvtChatErrors errs
+    pure $ catMaybes items
+  where
+    sndFileInProgressId :: CIFileInfo -> Maybe Int64
+    sndFileInProgressId = \case
+      CIFileInfo {fileId, fileStatus = Just (AFS SMDSnd status)}
+        | not (ciFileEnded status) -> Just fileId
+      _ -> Nothing
+    getItem :: DB.Connection -> StoreCxt -> Int64 -> IO (Either ChatError (Maybe AChatItem))
+    getItem db cxt fileId = runExceptT . withExceptT ChatErrorStore $ lookupChatItemByFileId db cxt user fileId
+
+-- one batch of cancels per chat (and group scope)
+sendItemsSndFileCancels :: User -> [AChatItem] -> CM ()
+sendItemsSndFileCancels user items =
+  forM_ (M.elems $ M.fromListWith addMsgIds $ mapMaybe chatMsgIds items) $ \(AChatInfo _ cInfo, msgIds) ->
+    sendSndFileCancels user cInfo msgIds
+  where
+    addMsgIds :: (AChatInfo, [SharedMsgId]) -> (AChatInfo, [SharedMsgId]) -> (AChatInfo, [SharedMsgId])
+    addMsgIds (_, new) (cInfo, old) = (cInfo, old <> new)
+    chatMsgIds :: AChatItem -> Maybe (ChatRef, (AChatInfo, [SharedMsgId]))
+    chatMsgIds (AChatItem cType md cInfo ci) = case sndFileInProgressMsgIds [CChatItem md ci] of
+      [] -> Nothing
+      msgIds -> (,(AChatInfo cType cInfo, msgIds)) <$> chatInfoToRef cInfo
 
 closeFileHandle :: Int64 -> (ChatController -> TVar (Map Int64 Handle)) -> CM' ()
 closeFileHandle fileId files = do
@@ -2810,6 +2881,9 @@ sendGroupMessages_ _user gInfo@(GIK g _) recipientMembers sign events =
 
 sendGroupSignedMessages_ :: MsgEncodingI e => GroupInfo -> [GroupMember] -> MsgFlags -> NonEmpty (Maybe MsgSigning, ChatMsgEvent e) -> CM (NonEmpty (Either ChatError SndMessage), GroupSndResult)
 sendGroupSignedMessages_ gInfo@GroupInfo {groupId} recipientMembers msgFlags signedEvents = do
+  -- a group that another device of the user gave to this one: this device has the records and not the connections
+  whenM (withStore' $ \db -> groupHeldElsewhere db groupId) $
+    throwCmdError "another device of yours has this group: this device shows it and cannot send to it yet"
   sndMsgs_ <- lift $ createSndMessages idsEvts
   recipientMembers' <- liftIO $ shuffleMembers recipientMembers
   let (toSend, toPending, forwarded, _, dups) =
@@ -3049,7 +3123,7 @@ saveSndChatItem user cd msg content = saveSndChatItem' user cd msg content Nothi
 saveSndChatItem' :: ChatTypeI c => User -> ChatDirection c 'MDSnd -> SndMessage -> CIContent 'MDSnd -> Maybe (CIFile 'MDSnd) -> Maybe (CIQuote c) -> Maybe CIForwardedFrom -> Maybe CITimed -> Bool -> CM (ChatItem c 'MDSnd)
 saveSndChatItem' user cd msg content ciFile quotedItem itemForwarded itemTimed live = do
   let itemTexts = ciContentTexts content
-  saveSndChatItems user cd False [Right NewSndChatItemData {msg, content, itemTexts, itemMentions = M.empty, ciFile, quotedItem, itemForwarded, priority = MPNormal}] itemTimed live >>= \case
+  saveSndChatItems user cd False [Right NewSndChatItemData {msg, content, itemTexts, itemMentions = M.empty, ciFile, quotedItem, itemForwarded, priority = MPNormal, album = Nothing}] itemTimed live >>= \case
     [Right ci] -> pure ci
     _ -> throwChatError $ CEInternalError "saveSndChatItem': expected 1 item"
 
@@ -3061,7 +3135,8 @@ data NewSndChatItemData c = NewSndChatItemData
     ciFile :: Maybe (CIFile 'MDSnd),
     quotedItem :: Maybe (CIQuote c),
     itemForwarded :: Maybe CIForwardedFrom,
-    priority :: MsgPriority
+    priority :: MsgPriority,
+    album :: Maybe MsgAlbum
   }
 
 saveSndChatItems ::
@@ -3079,15 +3154,18 @@ saveSndChatItems user cd showGroupAsSender itemsData itemTimed live = do
   cxt <- chatStoreCxt
   when (contactChatDeleted cd || any (\NewSndChatItemData {content} -> ciRequiresAttention content) (rights itemsData)) $
     void (withStore' $ \db -> updateChatTsStats db cxt user cd createdAt Nothing)
-  lift $ withStoreBatch (\db -> map (bindRight $ createItem db createdAt) itemsData)
+  cis <- lift $ withStoreBatch (\db -> map (bindRight $ createItem db createdAt) itemsData)
+  -- the other devices of the user get the records of the events of a group (the messages go another way)
+  forM_ (rights cis) $ \ci -> deviceItemSaved user $ AChatItem chatTypeI SMDSnd (toChatInfo cd) ci
+  pure cis
   where
     createItem :: DB.Connection -> UTCTime -> NewSndChatItemData c -> IO (Either ChatError (ChatItem c 'MDSnd))
-    createItem db createdAt NewSndChatItemData {msg = msg@SndMessage {sharedMsgId, signedMsg_}, content, itemTexts = itemTexts@(_, ParsedMarkdown ft_ _), itemMentions, ciFile, quotedItem, itemForwarded, priority} = do
+    createItem db createdAt NewSndChatItemData {msg = msg@SndMessage {sharedMsgId, signedMsg_}, content, itemTexts = itemTexts@(_, ParsedMarkdown ft_ _), itemMentions, ciFile, quotedItem, itemForwarded, priority, album} = do
       let hasLink_ = ciContentHasLink content ft_
           itemTs = roundDownToSecond createdAt
-      ciId <- createNewSndChatItem db user cd showGroupAsSender msg content quotedItem itemForwarded itemTimed live priority hasLink_ itemTs createdAt
+      ciId <- createNewSndChatItem db user cd showGroupAsSender msg content quotedItem itemForwarded itemTimed live priority album hasLink_ itemTs createdAt
       forM_ ciFile $ \CIFile {fileId} -> updateFileTransferChatItemId db fileId ciId createdAt
-      let ci = mkChatItem_ cd showGroupAsSender ciId content itemTexts ciFile quotedItem (Just sharedMsgId) itemForwarded itemTimed live False priority hasLink_ itemTs Nothing (toMsgVerified (signMessagesRequired cd) (MSSVerified <$ signedMsg_)) createdAt
+      let ci = mkChatItem_ cd showGroupAsSender ciId content itemTexts ciFile quotedItem (Just sharedMsgId) itemForwarded itemTimed live False priority album hasLink_ itemTs Nothing (toMsgVerified (signMessagesRequired cd) (MSSVerified <$ signedMsg_)) createdAt
       Right <$> case cd of
         CDGroupSnd g _scope | not (null itemMentions) -> createGroupCIMentions db g ci itemMentions
         _ -> pure ci
@@ -3100,7 +3178,14 @@ asNewItemTs :: ChatItemTs -> UTCTime -> Maybe ChatItemTs
 asNewItemTs itemTs = mfilter (> itemTs) . Just . addUTCTime 0.999 . roundDownToSecond
 
 saveRcvChatItemNoParse :: (ChatTypeI c, ChatTypeQuotable c) => User -> ChatDirection c 'MDRcv -> RcvMessage -> UTCTime -> CIContent 'MDRcv -> CM (ChatItem c 'MDRcv, ChatInfo c)
-saveRcvChatItemNoParse user cd msg brokerTs = saveRcvChatItem user cd msg brokerTs . ciContentNoParse
+saveRcvChatItemNoParse user cd msg brokerTs content = do
+  r@(ci, cInfo) <- saveRcvChatItem user cd msg brokerTs $ ciContentNoParse content
+  -- the other devices of the user get the records of the events of a group
+  deviceItemSaved user $ AChatItem chatTypeI SMDRcv cInfo ci
+  pure r
+
+deviceItemSaved :: User -> AChatItem -> CM ()
+deviceItemSaved user ci = readTVarIO deviceItemHook >>= mapM_ (\hook -> hook user ci `catchAllErrors` \_ -> pure ())
 
 saveRcvChatItem :: (ChatTypeI c, ChatTypeQuotable c) => User -> ChatDirection c 'MDRcv -> RcvMessage -> UTCTime -> (CIContent 'MDRcv, (Text, ParsedMarkdown)) -> CM (ChatItem c 'MDRcv, ChatInfo c)
 saveRcvChatItem user cd msg@RcvMessage {sharedMsgId_} brokerTs content =
@@ -3121,6 +3206,9 @@ saveRcvChatItem' user cd msg@RcvMessage {chatMsgEvent, msgSigned, forwardedByMem
           CIRcvMsgContent _ -> rcvPriorityAllowed memberBlocked cd
           _ -> False
         priority = allowedPriority highAllowed (cmPriority chatMsgEvent)
+        album = case content of
+          CIRcvMsgContent _ -> cmAlbum chatMsgEvent
+          _ -> Nothing
         userMention = mentionOrReply || priority == MPHigh
     cInfo' <-
       if (ciRequiresAttention content || contactChatDeleted cd)
@@ -3129,9 +3217,9 @@ saveRcvChatItem' user cd msg@RcvMessage {chatMsgEvent, msgSigned, forwardedByMem
     let showAsGroup = case cd of CDChannelRcv {} -> True; _ -> False
         hasLink_ = ciContentHasLink content ft_
     itemForwarded <- rcvForwardedFrom db user cd msg
-    (ciId, quotedItem) <- createNewRcvChatItem db user cd msg sharedMsgId_ content itemForwarded itemTimed live userMention priority hasLink_ brokerTs createdAt
+    (ciId, quotedItem) <- createNewRcvChatItem db user cd msg sharedMsgId_ content itemForwarded itemTimed live userMention priority album hasLink_ brokerTs createdAt
     forM_ ciFile $ \CIFile {fileId} -> updateFileTransferChatItemId db fileId ciId createdAt
-    let ci = mkChatItem_ cd showAsGroup ciId content ts ciFile quotedItem sharedMsgId_ itemForwarded itemTimed live userMention priority hasLink_ brokerTs forwardedByMember (toMsgVerified (signMessagesRequired cd) msgSigned) createdAt
+    let ci = mkChatItem_ cd showAsGroup ciId content ts ciFile quotedItem sharedMsgId_ itemForwarded itemTimed live userMention priority album hasLink_ brokerTs forwardedByMember (toMsgVerified (signMessagesRequired cd) msgSigned) createdAt
     ci' <- case toChatInfo cd of
       GroupChat g _ | not (null mentions') -> createGroupCIMentions db g ci mentions'
       _ -> pure ci
@@ -3168,13 +3256,13 @@ mkChatItem :: (ChatTypeI c, MsgDirectionI d) => ChatDirection c d -> ShowGroupAs
 mkChatItem cd showGroupAsSender ciId content file quotedItem sharedMsgId itemForwarded itemTimed live userMention itemTs forwardedByMember msgVerified currentTs =
   let ts@(_, ParsedMarkdown ft_ _) = ciContentTexts content
       hasLink_ = ciContentHasLink content ft_
-   in mkChatItem_ cd showGroupAsSender ciId content ts file quotedItem sharedMsgId itemForwarded itemTimed live userMention MPNormal hasLink_ itemTs forwardedByMember msgVerified currentTs
+   in mkChatItem_ cd showGroupAsSender ciId content ts file quotedItem sharedMsgId itemForwarded itemTimed live userMention MPNormal Nothing hasLink_ itemTs forwardedByMember msgVerified currentTs
 
-mkChatItem_ :: (ChatTypeI c, MsgDirectionI d) => ChatDirection c d -> ShowGroupAsSender -> ChatItemId -> CIContent d -> (Text, ParsedMarkdown) -> Maybe (CIFile d) -> Maybe (CIQuote c) -> Maybe SharedMsgId -> Maybe CIForwardedFrom -> Maybe CITimed -> Bool -> Bool -> MsgPriority -> Bool -> ChatItemTs -> Maybe GroupMemberId -> Maybe MsgVerified -> UTCTime -> ChatItem c d
-mkChatItem_ cd showGroupAsSender ciId content (itemText, ParsedMarkdown formattedText markdownBlocks) file quotedItem sharedMsgId itemForwarded itemTimed live userMention priority hasLink_ itemTs forwardedByMember msgVerified currentTs =
+mkChatItem_ :: (ChatTypeI c, MsgDirectionI d) => ChatDirection c d -> ShowGroupAsSender -> ChatItemId -> CIContent d -> (Text, ParsedMarkdown) -> Maybe (CIFile d) -> Maybe (CIQuote c) -> Maybe SharedMsgId -> Maybe CIForwardedFrom -> Maybe CITimed -> Bool -> Bool -> MsgPriority -> Maybe MsgAlbum -> Bool -> ChatItemTs -> Maybe GroupMemberId -> Maybe MsgVerified -> UTCTime -> ChatItem c d
+mkChatItem_ cd showGroupAsSender ciId content (itemText, ParsedMarkdown formattedText markdownBlocks) file quotedItem sharedMsgId itemForwarded itemTimed live userMention priority album hasLink_ itemTs forwardedByMember msgVerified currentTs =
   let itemStatus = ciCreateStatus content
       editTimeLimit = userEditTimeLimit $ toChatInfo cd
-      meta = mkCIMeta ciId content itemText itemStatus Nothing sharedMsgId itemForwarded Nothing False itemTimed (justTrue live) userMention priority hasLink_ editTimeLimit currentTs itemTs forwardedByMember showGroupAsSender msgVerified currentTs currentTs
+      meta = mkCIMeta ciId content itemText itemStatus Nothing sharedMsgId itemForwarded Nothing False itemTimed (justTrue live) userMention priority album hasLink_ editTimeLimit currentTs itemTs forwardedByMember showGroupAsSender msgVerified currentTs currentTs
    in ChatItem {chatDir = toCIDirection cd, meta, content, mentions = M.empty, formattedText, markdownBlocks, quotedItem, reactions = [], file}
 
 ciContentHasLink :: CIContent d -> Maybe MarkdownList -> Bool
@@ -3402,7 +3490,8 @@ groupFeatures g = if useRelays' g then channelGroupFeatures else regularGroupFea
 
 createGroupFeatureChangedItems :: MsgDirectionI d => User -> ChatDirection 'CTGroup d -> (GroupFeature -> GroupPreference -> Maybe Int -> Maybe GroupMemberRole -> CIContent d) -> GroupInfo -> GroupInfo -> CM ()
 createGroupFeatureChangedItems user cd ciContent GroupInfo {fullGroupPreferences = gps} g'@GroupInfo {fullGroupPreferences = gps'} =
-  forM_ (groupFeatures g') $ \(AGF f) -> do
+  -- any emoji reactions are not in the features of new groups, so that their items are only created on changes
+  forM_ (groupFeatures g' <> [AGF SGFAnyEmojiReactions | not (useRelays' g')]) $ \(AGF f) -> do
     let state = groupFeatureState $ getGroupPreference f gps
         pref' = getGroupPreference f gps'
         state'@(_, param', role') = groupFeatureState pref'
@@ -3424,8 +3513,21 @@ createGroupFeatureItems_ user cd showGroupAsSender ciContent g@GroupInfo {fullGr
 
 createInternalChatItem :: (ChatTypeI c, MsgDirectionI d) => User -> ChatDirection c d -> CIContent d -> Maybe UTCTime -> CM ()
 createInternalChatItem user cd content itemTs_ = do
+  ci <- createInternalChatItem_ user cd content itemTs_
+  -- the other devices of the user get the records of the events of a group
+  deviceItemSaved user ci
+
+-- | The record is made on this device only (it came from another device of the user).
+createInternalChatItem_ :: (ChatTypeI c, MsgDirectionI d) => User -> ChatDirection c d -> CIContent d -> Maybe UTCTime -> CM AChatItem
+createInternalChatItem_ user cd content itemTs_ = do
   ci <- createChatItem user cd False content Nothing Nothing itemTs_
   toView $ CEvtNewChatItems user [ci]
+  pure ci
+
+-- | Set when the chat starts (the module of the devices imports this module).
+deviceItemHook :: TVar (Maybe (User -> AChatItem -> CM ()))
+deviceItemHook = unsafePerformIO $ newTVarIO Nothing
+{-# NOINLINE deviceItemHook #-}
 
 createChatItem :: (ChatTypeI c, MsgDirectionI d) => User -> ChatDirection c d -> ShowGroupAsSender -> CIContent d -> Maybe SharedMsgId -> Maybe MsgSigStatus -> Maybe UTCTime -> CM AChatItem
 createChatItem user cd showGroupAsSender content sharedMsgId msgSigned itemTs_ =
@@ -3502,9 +3604,9 @@ createLocalChatItems user cd itemsData createdAt = do
     createItem db (content, ciFile, itemForwarded, ts@(_, ParsedMarkdown ft_ _)) = do
       let hasLink_ = ciContentHasLink content ft_
           itemTs = roundDownToSecond createdAt
-      ciId <- createNewChatItem_ db user cd False Nothing Nothing content (Nothing, Nothing, Nothing, Nothing, Nothing) itemForwarded Nothing False False MPNormal hasLink_ itemTs Nothing Nothing Nothing Nothing createdAt
+      ciId <- createNewChatItem_ db user cd False Nothing Nothing content (Nothing, Nothing, Nothing, Nothing, Nothing) itemForwarded Nothing False False MPNormal Nothing hasLink_ itemTs Nothing Nothing Nothing Nothing createdAt
       forM_ ciFile $ \CIFile {fileId} -> updateFileTransferChatItemId db fileId ciId createdAt
-      pure $ mkChatItem_ cd False ciId content ts ciFile Nothing Nothing itemForwarded Nothing False False MPNormal hasLink_ itemTs Nothing Nothing createdAt
+      pure $ mkChatItem_ cd False ciId content ts ciFile Nothing Nothing itemForwarded Nothing False False MPNormal Nothing hasLink_ itemTs Nothing Nothing createdAt
 
 withUser' :: (User -> CM ChatResponse) -> CM ChatResponse
 withUser' action =
