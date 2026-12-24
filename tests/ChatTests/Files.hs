@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
@@ -14,7 +15,7 @@ import Control.Concurrent (isEmptyMVar, newEmptyMVar, putMVar, readMVar, threadD
 import Control.Concurrent.Async (concurrently_)
 import Control.Concurrent.STM (TVar, atomically, check, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Logger.Simple
-import Control.Monad (forever, void, when)
+import Control.Monad (forM_, forever, void, when)
 import Control.Monad.Except (runExceptT)
 import Control.Monad.Reader (runReaderT)
 import qualified Data.Aeson as J
@@ -48,6 +49,9 @@ import System.FilePath ((</>))
 import System.IO (IOMode (..), hClose)
 import System.Timeout (timeout)
 import Test.Hspec hiding (it)
+#if defined(noImage)
+import Simplex.Chat.Library.Commands (fixedImagePreview)
+#endif
 
 chatFileTests :: SpecWith TestParams
 chatFileTests = do
@@ -66,6 +70,9 @@ chatFileTests = do
   describe "batch send messages with files" $ do
     it "with files folder: send multiple files to contact" testSendMultiFilesDirect
     it "with files folder: send multiple files to group" testSendMultiFilesGroup
+  describe "albums" $ do
+    it "send album of images and video to contact" testSendAlbumDirect
+    it "send album of images to group" testSendAlbumGroup
   describe "file transfer over XFTP" $ do
     it "round file description count" $ const testXFTPRoundFDCount
     it "send and receive file" testXFTPFileTransfer
@@ -75,8 +82,13 @@ chatFileTests = do
     it "delete uploaded file" testXFTPDeleteUploadedFile
     it "delete uploaded file in group" testXFTPDeleteUploadedFileGroup
     it "delete agent file after upload error" testXFTPUploadErrorDeletesAgentFile
+    it "upload error in group cancels file for members" testXFTPGroupUploadErrorCancelsFile
     it "delete agent file when contact is deleted during upload" testXFTPContactDeletedDuringUpload
     it "delete agent file when item is marked deleted during upload" testXFTPMarkDeletedDuringUpload
+    it "deleting item during upload cancels file for recipient" testXFTPDeleteItemDuringUpload
+    it "clearing chat during upload cancels file for recipient" testXFTPClearChatDuringUpload
+    it "clearing group during upload cancels file for members" testXFTPClearGroupDuringUpload
+    it "chat item TTL expiry during upload cancels file for recipient" testXFTPExpireItemDuringUpload
     it "delete agent file when file user is missing during upload" testXFTPMissingUserDuringUpload
     it "complete upload before chat is suspended" testXFTPSuspendDuringUpload
     it "record upload: send text" testXFTPRecordSendText
@@ -217,8 +229,12 @@ testSendImagePreview =
       bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
       alice <## "completed uploading file 1 (logo.jpg) for bob"
       preview <- lastImagePreview bob 2
+#if defined(noImage)
+      ImageData preview `shouldBe` fixedImagePreview
+#else
       T.length preview `shouldSatisfy` (<= 14000)
       preview `shouldSatisfy` ("data:image/jpg;base64," `T.isPrefixOf`)
+#endif
 
 lastImagePreview :: TestCC -> Int64 -> IO T.Text
 lastImagePreview TestCC {chatController = cc} contactId = do
@@ -636,6 +652,86 @@ testSendMultiFilesDirect =
 
       alice #$> ("/_get chat @2 count=3", chatF, [((1, "message without file"), Nothing), ((1, "sending file 1"), Just "test.jpg"), ((1, "sending file 2"), Just "test.pdf")])
       bob #$> ("/_get chat @2 count=3", chatF, [((0, "message without file"), Nothing), ((0, "sending file 1"), Just "test.jpg"), ((0, "sending file 2"), Just "test.pdf")])
+
+testSendAlbumDirect :: HasCallStack => TestParams -> IO ()
+testSendAlbumDirect =
+  testChat2 aliceProfile bobProfile $
+    \alice bob -> withXFTPServer alice $ do
+      connectUsers alice bob
+      let cm1 = "{\"msgContent\": {\"type\": \"text\", \"text\": \"photos\"}}"
+          cm2 = composedMediaJson "image" "./tests/fixtures/test.jpg" ""
+          cm3 = composedMediaJson "image" "./tests/fixtures/logo.jpg" ""
+          cm4 = composedMediaJson "video" "./tests/fixtures/test.pdf" ""
+      alice ##> ("/_send @2 json [" <> cm1 <> "," <> cm2 <> "," <> cm3 <> "," <> cm4 <> "]")
+      alice <# "@bob photos"
+      alice <# "/f @bob ./tests/fixtures/test.jpg"
+      alice <## "use /fc 1 to cancel sending"
+      alice <# "/f @bob ./tests/fixtures/logo.jpg"
+      alice <## "use /fc 2 to cancel sending"
+      alice <# "/f @bob ./tests/fixtures/test.pdf"
+      alice <## "use /fc 3 to cancel sending"
+      bob <# "alice> photos"
+      bob <# "alice> sends file test.jpg (136.5 KiB / 139737 bytes)"
+      bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
+      bob <# "alice> sends file logo.jpg (31.3 KiB / 32080 bytes)"
+      bob <## "use /fr 2 [<dir>/ | <path>] to receive it"
+      bob <# "alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+      bob <## "use /fr 3 [<dir>/ | <path>] to receive it"
+      alice
+        <### [ "completed uploading file 1 (test.jpg) for bob",
+               "completed uploading file 2 (logo.jpg) for bob",
+               "completed uploading file 3 (test.pdf) for bob"
+             ]
+      -- the recipient can receive a file of the album
+      bob ##> ("/fr 2 " <> tmpDir bob)
+      bob
+        <### [ ConsoleString $ "saving file 2 from alice to " <> tmpFile bob "logo.jpg",
+               "started receiving file 2 (logo.jpg) from alice"
+             ]
+      bob <## "completed receiving file 2 (logo.jpg) from alice"
+      -- a single image is not an album
+      alice ##> ("/_send @2 json [" <> composedMediaJson "image" "./tests/fixtures/logo.jpg" "" <> "]")
+      alice <# "/f @bob ./tests/fixtures/logo.jpg"
+      alice <## "use /fc 4 to cancel sending"
+      bob <# "alice> sends file logo.jpg (31.3 KiB / 32080 bytes)"
+      bob <## "use /fr 4 [<dir>/ | <path>] to receive it"
+      alice <## "completed uploading file 4 (logo.jpg) for bob"
+
+      aliceAlbums <- chatItemAlbums alice "/_get chat @2 count=5"
+      bobAlbums <- chatItemAlbums bob "/_get chat @2 count=5"
+      -- text is not in the album
+      map (take 1) [aliceAlbums, bobAlbums] `shouldBe` [[Nothing], [Nothing]]
+      map (drop 4) [aliceAlbums, bobAlbums] `shouldBe` [[Nothing], [Nothing]]
+      albumId <- albumOf 3 $ take 3 $ drop 1 aliceAlbums
+      albumOf 3 (take 3 $ drop 1 bobAlbums) `shouldReturn` albumId
+
+testSendAlbumGroup :: HasCallStack => TestParams -> IO ()
+testSendAlbumGroup =
+  testChat3 aliceProfile bobProfile cathProfile $
+    \alice bob cath -> withXFTPServer alice $ do
+      createGroup3 "team" alice bob cath
+      threadDelay 1000000
+      let cm1 = composedMediaJson "image" "./tests/fixtures/test.jpg" ""
+          cm2 = composedMediaJson "image" "./tests/fixtures/logo.jpg" "two photos"
+      alice ##> ("/_send #1 json [" <> cm1 <> "," <> cm2 <> "]")
+      alice <# "/f #team ./tests/fixtures/test.jpg"
+      alice <## "use /fc 1 to cancel sending"
+      alice <# "#team two photos"
+      alice <# "/f #team ./tests/fixtures/logo.jpg"
+      alice <## "use /fc 2 to cancel sending"
+      forM_ [bob, cath] $ \cc -> do
+        cc <# "#team alice> sends file test.jpg (136.5 KiB / 139737 bytes)"
+        cc <## "use /fr 1 [<dir>/ | <path>] to receive it"
+        cc <# "#team alice> two photos"
+        cc <# "#team alice> sends file logo.jpg (31.3 KiB / 32080 bytes)"
+        cc <## "use /fr 2 [<dir>/ | <path>] to receive it"
+      alice
+        <### [ "completed uploading file 1 (test.jpg) for #team",
+               "completed uploading file 2 (logo.jpg) for #team"
+             ]
+      albumId <- albumOf 2 =<< chatItemAlbums alice "/_get chat #1 content=image count=2"
+      forM_ [bob, cath] $ \cc ->
+        (albumOf 2 =<< chatItemAlbums cc "/_get chat #1 content=image count=2") `shouldReturn` albumId
 
 testSendMultiFilesGroup :: HasCallStack => TestParams -> IO ()
 testSendMultiFilesGroup =
@@ -1137,6 +1233,38 @@ testXFTPUploadErrorDeletesAgentFile ps =
       bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
       alice <## "error uploading file 1 (test.pdf) for bob"
       alice <##. "XFTP "
+      bob <## "alice cancelled sending file 1 (test.pdf)"
+      bob ##> "/fs 1"
+      bob <## "receiving file 1 (test.pdf) cancelled"
+      checkNoAgentSndFiles alice
+
+testXFTPGroupUploadErrorCancelsFile :: HasCallStack => TestParams -> IO ()
+testXFTPGroupUploadErrorCancelsFile ps =
+  withXFTPServer' (xftpServerConfig ps) {newFileBasicAuth = Just "abcd"} $
+    testChat3 aliceProfile bobProfile cathProfile test ps
+  where
+    test alice bob cath = do
+      createGroup3 "team" alice bob cath
+      alice #> "/f #team ./tests/fixtures/test.pdf"
+      alice <## "use /fc 1 to cancel sending"
+      concurrentlyN_
+        [ do
+            bob <# "#team alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+            bob <## "use /fr 1 [<dir>/ | <path>] to receive it",
+          do
+            cath <# "#team alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+            cath <## "use /fr 1 [<dir>/ | <path>] to receive it"
+        ]
+      alice <## "error uploading file 1 (test.pdf) for #team"
+      alice <##. "XFTP "
+      concurrentlyN_
+        [ bob <## "alice cancelled sending file 1 (test.pdf)",
+          cath <## "alice cancelled sending file 1 (test.pdf)"
+        ]
+      bob ##> ("/fr 1 " <> tmpDir bob)
+      bob <## "file cancelled: test.pdf"
+      cath ##> "/fs 1"
+      cath <## "receiving file 1 (test.pdf) cancelled"
       checkNoAgentSndFiles alice
 
 testXFTPContactDeletedDuringUpload :: HasCallStack => TestParams -> IO ()
@@ -1168,6 +1296,72 @@ testXFTPMarkDeletedDuringUpload =
     alice #$> ("/_delete item @2 " <> itemId 1 <> " broadcast", id, "message marked deleted")
     bob <# "alice> [marked deleted] hi, sending a file"
     (withCCAgentTransaction alice $ \db -> DB.query_ db "SELECT count(1) FROM snd_files" :: IO [[Int]]) `shouldEventuallyReturn` [[0]]
+
+testXFTPDeleteItemDuringUpload :: HasCallStack => TestParams -> IO ()
+testXFTPDeleteItemDuringUpload =
+  testChat2 aliceProfile bobProfile $ \alice bob -> do
+    connectUsers alice bob
+    alice #> "/f @bob ./tests/fixtures/test.pdf"
+    alice <## "use /fc 1 to cancel sending"
+    bob <# "alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+    bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
+    alice #$> ("/_delete item @2 " <> itemId 1 <> " internal", id, "message deleted")
+    bob <## "alice cancelled sending file 1 (test.pdf)"
+    bob ##> "/fs 1"
+    bob <## "receiving file 1 (test.pdf) cancelled"
+
+testXFTPClearChatDuringUpload :: HasCallStack => TestParams -> IO ()
+testXFTPClearChatDuringUpload =
+  testChat2 aliceProfile bobProfile $ \alice bob -> do
+    connectUsers alice bob
+    alice #> "/f @bob ./tests/fixtures/test.pdf"
+    alice <## "use /fc 1 to cancel sending"
+    bob <# "alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+    bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
+    alice #$> ("/clear bob", id, "bob: all messages are removed locally ONLY")
+    bob <## "alice cancelled sending file 1 (test.pdf)"
+    bob ##> "/fs 1"
+    bob <## "receiving file 1 (test.pdf) cancelled"
+
+testXFTPClearGroupDuringUpload :: HasCallStack => TestParams -> IO ()
+testXFTPClearGroupDuringUpload =
+  testChat3 aliceProfile bobProfile cathProfile $ \alice bob cath -> do
+    createGroup3 "team" alice bob cath
+    alice #> "/f #team ./tests/fixtures/test.pdf"
+    alice <## "use /fc 1 to cancel sending"
+    concurrentlyN_
+      [ do
+          bob <# "#team alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+          bob <## "use /fr 1 [<dir>/ | <path>] to receive it",
+        do
+          cath <# "#team alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+          cath <## "use /fr 1 [<dir>/ | <path>] to receive it"
+      ]
+    alice #$> ("/clear #team", id, "#team: all messages are removed locally ONLY")
+    concurrentlyN_
+      [ bob <## "alice cancelled sending file 1 (test.pdf)",
+        cath <## "alice cancelled sending file 1 (test.pdf)"
+      ]
+    bob ##> "/fs 1"
+    bob <## "receiving file 1 (test.pdf) cancelled"
+    cath ##> "/fs 1"
+    cath <## "receiving file 1 (test.pdf) cancelled"
+
+testXFTPExpireItemDuringUpload :: HasCallStack => TestParams -> IO ()
+testXFTPExpireItemDuringUpload =
+  testChat2 aliceProfile bobProfile $ \alice bob -> do
+    connectUsers alice bob
+    alice #> "/f @bob ./tests/fixtures/test.pdf"
+    alice <## "use /fc 1 to cancel sending"
+    bob <# "alice> sends file test.pdf (266.0 KiB / 272376 bytes)"
+    bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
+    threadDelay 2000000
+    -- the first expiration after the TTL is set is synchronous
+    alice #$> ("/_ttl 1 1", id, "ok")
+    bob <## "alice cancelled sending file 1 (test.pdf)"
+    bob ##> "/fs 1"
+    bob <## "receiving file 1 (test.pdf) cancelled"
+    alice #$> ("/_get chat @2 count=100", chat, [(1, "chat banner")])
 
 testXFTPMissingUserDuringUpload :: HasCallStack => TestParams -> IO ()
 testXFTPMissingUserDuringUpload =
@@ -1238,11 +1432,12 @@ testXFTPRecordUploadComplete ps =
 
 testXFTPRecordUploadError :: HasCallStack => TestParams -> IO ()
 testXFTPRecordUploadError ps =
-  withSndFileEvents ps $ \events alice _ ->
+  withSndFileEvents ps $ \events alice bob ->
     eventsFixture "files/upload-error" events $
       withXFTPServer' (xftpServerConfig ps) {newFileBasicAuth = Just "abcd"} $ do
         alice <## "error uploading file 1 (test.pdf) for bob"
         alice <##. "XFTP "
+        bob <## "alice cancelled sending file 1 (test.pdf)"
 
 testXFTPRecordCancel :: HasCallStack => TestParams -> IO ()
 testXFTPRecordCancel ps =
@@ -1252,8 +1447,9 @@ testXFTPRecordCancel ps =
 
 testXFTPRecordDelete :: HasCallStack => TestParams -> IO ()
 testXFTPRecordDelete ps =
-  withSndFileEvents ps $ \_ alice _ ->
+  withSndFileEvents ps $ \_ alice bob -> do
     apiFixture "files/delete" alice [] FixtureRequests {frMarkdown = [], frUris = [], frCommands = ["/_delete item @2 " <> itemId 1 <> " internal"]}
+    bob <## "alice cancelled sending file 1 (test.pdf)"
 
 withSndFileEvents :: HasCallStack => TestParams -> (TVar [J.Value] -> TestCC -> TestCC -> IO ()) -> IO ()
 withSndFileEvents ps recordings = do

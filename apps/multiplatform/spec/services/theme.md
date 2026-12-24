@@ -409,11 +409,14 @@ Delegates to the standard Compose function which reads `Configuration.uiMode`.
 
 ```kotlin
 private val detector: OsThemeDetector? = systemThemeDetector
-  ?.apply { registerListener(::reactOnDarkThemeChanges) }
+  ?.apply { registerListener { dark -> reactOnDarkThemeChanges(systemIsDark(linuxColorScheme?.scheme) { dark }) } }
+
+private val colorScheme = linuxColorScheme
+  ?.apply { monitor { reactOnDarkThemeChanges(isInNightMode()) } }
 
 @Composable
 actual fun isSystemInDarkTheme(): Boolean = try {
-  detector?.isDark ?: false
+  systemIsDark(colorScheme?.scheme) { detector?.isDark ?: false }
 } catch (e: Exception) {
   false  // Fallback for macOS exceptions
 }
@@ -422,6 +425,17 @@ actual fun isSystemInDarkTheme(): Boolean = try {
 Uses the [jSystemThemeDetector](https://github.com/Dansoftowner/jSystemThemeDetector) library (`OsThemeDetector`). The detector also registers a listener that calls `reactOnDarkThemeChanges()` proactively when the OS theme changes, ensuring the app responds even outside of composition.
 
 `systemThemeDetector` is declared in `Resources.desktop.kt` as `OsThemeDetector.getDetector()` guarded by `catch (_: LinkageError)`. It is `null` when JNA's native library cannot be loaded; the app then starts with the light theme, `isInNightMode()` and `isSystemInDarkTheme()` return `false`, and no listener is registered.
+
+On Linux the detector only supports GNOME, by the name of GTK theme,
+so the app first reads the colour scheme that the desktop (KDE, GNOME and others) publishes via XDG desktop portal:
+the setting `org.freedesktop.appearance` `color-scheme` (0 - no preference, 1 - dark, 2 - light).
+`linuxColorScheme` (`Resources.desktop.kt`, `null` on other systems) is `LinuxColorScheme`
+([`LinuxColorScheme.kt`](../../common/src/desktopMain/kotlin/chat/simplex/common/platform/LinuxColorScheme.kt)):
+- `scheme` is read at start with `gdbus call` (`Settings.ReadOne`, then `Settings.Read` for portals before 1.17).
+- `monitor` starts `gdbus monitor`, that prints a line when the portal sends `SettingChanged`: no polling.
+  The setting is also read again when the portal is restarted. The process is stopped when the app exits.
+- `systemIsDark(scheme, detectorIsDark)` defines the order, also for `isInNightMode()`:
+  1 is dark, 2 is light, any other value or no answer (no portal, no `gdbus`) is what the detector says.
 
 ### reactOnDarkThemeChanges
 
@@ -501,4 +515,5 @@ Uses the [kaml](https://github.com/charleskorn/kaml) YAML library for serializat
 | `Theme.kt` | [`common/src/commonMain/.../ui/theme/Theme.kt`](../../common/src/commonMain/kotlin/chat/simplex/common/ui/theme/Theme.kt) | 848 | Type definitions, color palettes, `SimpleXTheme` composable |
 | `Theme.android.kt` | [`common/src/androidMain/.../ui/theme/Theme.android.kt`](../../common/src/androidMain/kotlin/chat/simplex/common/ui/theme/Theme.android.kt) | 6 | Android `isSystemInDarkTheme` |
 | `Theme.desktop.kt` | [`common/src/desktopMain/.../ui/theme/Theme.desktop.kt`](../../common/src/desktopMain/kotlin/chat/simplex/common/ui/theme/Theme.desktop.kt) | 25 | Desktop `isSystemInDarkTheme` via OsThemeDetector |
+| `LinuxColorScheme.kt` | [`common/src/desktopMain/.../platform/LinuxColorScheme.kt`](../../common/src/desktopMain/kotlin/chat/simplex/common/platform/LinuxColorScheme.kt) | 81 | Linux colour scheme from XDG desktop portal |
 | `Files.kt` | [`common/src/commonMain/.../platform/Files.kt`](../../common/src/commonMain/kotlin/chat/simplex/common/platform/Files.kt) | 191 | `readThemeOverrides()` (L125), `writeThemeOverrides()` (L151) |

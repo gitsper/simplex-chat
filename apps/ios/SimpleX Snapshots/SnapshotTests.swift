@@ -1768,6 +1768,7 @@ private struct ChatRows: View {
         let ci = switch mergedItem {
         case let .single(item, _, _): item.item
         case let .grouped(items, _, _, _, _, _, _, _): items.boxedValue.last!.item
+        case let .album(items, _, _, _, _): items.boxedValue[0].item
         }
         return ChatView.ChatItemWithMenu(
             im: im,

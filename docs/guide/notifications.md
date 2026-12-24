@@ -85,12 +85,37 @@ On Android 13 and later, the app asks for permission to show notifications when
 the chat list opens. The notification service starts after notifications are
 allowed.
 
+Message notifications in direct chats and groups have **Mark read**, which marks
+the chat as read, and **Reply**, which sends your reply to the chat without
+opening the app and marks the chat as read. If the reply can't be sent, the
+notification stays and shows "Error sending message".
+**Reply** is shown only when the notification shows the message text (see
+[Notification previews](#notification-previews)) and you can send messages to
+the chat. There are no buttons while SimpleX Lock is on, and for profiles other
+than the active one.
+
+Contact request notifications have **Accept**, which accepts the request. It is
+not shown while SimpleX Lock is on: open the app to accept the request.
+
 ## Notifications on desktop
 
 The desktop app shows system notifications while it runs. The **Notifications**
 row in the settings is on iOS and Android only. When the app window is focused,
 message notifications are shown for chats other than the open one, and incoming
 calls are shown in the app window.
+
+Contact request notifications have **Accept**, which accepts the request. As on
+Android, it is not shown while SimpleX Lock is on: open the app to accept the
+request.
+
+On Linux, with a desktop that supports replies in notifications (KDE Plasma),
+message notifications in direct chats and groups have **Reply**: it sends your
+reply to the chat without opening the app and marks the chat as read. If the
+reply can't be sent, a notification shows "Error sending message". As on
+Android, **Reply** is shown only when the notification shows the message text
+(see [Notification previews](#notification-previews)) and you can send messages
+to the chat, and it is not shown while SimpleX Lock is on, and for profiles
+other than the active one.
 
 To keep receiving messages after you close the window, turn on **Close to tray**
 in [Appearance](./app-settings.md#appearance), and the app keeps running in the

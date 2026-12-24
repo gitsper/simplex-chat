@@ -29,6 +29,7 @@ extension ChatLike {
             case .support: p.support.on
             case .reports: p.reports.on
             case .signMessages: p.signMessages.on
+            case .anyEmojiReactions: p.anyEmojiReactions?.on ?? false
             }
         } else {
             return true

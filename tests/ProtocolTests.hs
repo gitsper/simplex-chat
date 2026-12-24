@@ -1,6 +1,7 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedLists #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms #-}
@@ -13,7 +14,9 @@ import Data.ByteString.Char8 (ByteString)
 import qualified Data.ByteString.Char8 as B
 import Data.List (isInfixOf)
 import qualified Data.List.NonEmpty as L
-import Data.Maybe (fromMaybe)
+import qualified Data.Map.Strict as M
+import Data.Maybe (fromMaybe, isJust)
+import qualified Data.Text as T
 import Data.Time.Clock.System (SystemTime (..), systemToUTCTime)
 import Simplex.Chat.Call
 import Simplex.Chat.Library.Internal (decodeLinkUserData, encodeShortLinkData)
@@ -40,6 +43,7 @@ protocolTests = do
   batchLimitTests
   forwardDepthTests
   preferencesJSONTests
+  reactionEmojiTests
   connectTargetTests
 
 connectTargetTests :: Spec
@@ -48,6 +52,37 @@ connectTargetTests = describe "Connect target" $
     let target = ACTarget SCMContact $ CTShortContact $ CTName $ SimplexNameInfo NTPublicGroup $ SimplexDomain TLDSimplex "alice" []
     strDecode "simplex:/name#alice.simplex" `shouldBe` Right target
     strDecode "simplex:name#alice.simplex" `shouldBe` Right target
+
+reactionEmojiTests :: Spec
+reactionEmojiTests = describe "reaction emoji" $ do
+  it "accepts the reactions of earlier versions in their form" $ do
+    mapM_ (\c -> let e = T.singleton c in mrEmojiChar e `shouldBe` Right (MREmojiChar e)) legacyReactionEmojis
+    mrEmojiChar "\x2764\xFE0F" `shouldBe` Right (MREmojiChar "\x2764")
+  it "accepts one emoji sequence in its fully-qualified form" $ do
+    let accepts e = mrEmojiChar e `shouldBe` Right (MREmojiChar e)
+    accepts "\x1F64F" -- folded hands
+    accepts "\x1F44D\x1F3FD" -- skin tone
+    accepts "\x1F1F5\x1F1F1" -- flag
+    accepts "\x1F3F4\xE0067\xE0062\xE0065\xE006E\xE0067\xE007F" -- tag sequence flag
+    accepts "\x1F469\x1F3FB\x200D\x2764\xFE0F\x200D\x1F48B\x200D\x1F468\x1F3FC" -- longest, 10 code points
+    accepts "\x263A\xFE0F"
+    accepts "\x0031\xFE0F\x20E3"
+  it "makes one spelling of an emoji" $ do
+    mrEmojiChar "\x263A" `shouldBe` Right (MREmojiChar "\x263A\xFE0F")
+    mrEmojiChar "\x0031\x20E3" `shouldBe` Right (MREmojiChar "\x0031\xFE0F\x20E3")
+    mrEmojiChar "\x1F3F3\x200D\x1F308" `shouldBe` Right (MREmojiChar "\x1F3F3\xFE0F\x200D\x1F308")
+    mrEmojiChar "\x1F600\xFE0F" `shouldBe` Right (MREmojiChar "\x1F600")
+  it "rejects what is not one emoji" $
+    mapM_
+      (\e -> mrEmojiChar e `shouldBe` Left "bad emoji")
+      (["", "\xFE0F", "a", "1", "ok", "\x1F44D\x1F44D", "\x1F44D ", "\x1F3FD", "\x200D", "\x1F44D\xFE0E", T.replicate 20 "\xFE0F" <> "\x1F44D"] :: [T.Text])
+  it "has every fully-qualified emoji of Unicode 17.0" $
+    M.size reactionEmojis `shouldBe` 3944
+  it "parses reactions that are not emoji as unknown" $ do
+    J.eitherDecodeStrict' "{\"type\":\"emoji\",\"emoji\":\"\\ud83d\\ude4f\"}" `shouldBe` Right (MREmoji $ MREmojiChar "\x1F64F")
+    (J.eitherDecodeStrict' "{\"type\":\"emoji\",\"emoji\":\"hi\"}" :: Either String MsgReaction) `shouldSatisfy` \case
+      Right MRUnknown {tag = "emoji"} -> True
+      _ -> False
 
 preferencesJSONTests :: Spec
 preferencesJSONTests = describe "preferences JSON" $ do
@@ -150,6 +185,9 @@ testE2ERatchetParams = E2ERatchetParamsUri supportedE2EEncryptVRange testDhPubKe
 testConnReq :: ConnectionRequestUri 'CMInvitation
 testConnReq = CRInvitationUri connReqData testE2ERatchetParams
 
+testAlbum :: MsgAlbum
+testAlbum = MsgAlbum {albumId = B64UrlByteString "\1\2\3\4\5\6\7\8\9\10\11\12", albumIdx = 1, albumSize = 3}
+
 testForwardLink :: ForwardLink
 testForwardLink =
   ForwardLink
@@ -205,7 +243,7 @@ testChatPreferences :: Maybe Preferences
 testChatPreferences = Just Preferences {voice = Just VoicePreference {allow = FAYes}, files = Nothing, fullDelete = Nothing, timedMessages = Nothing, calls = Nothing, reactions = Just ReactionsPreference {allow = FAYes}, sessions = Nothing, commands = Nothing, _json = NoJSON Nothing}
 
 testGroupPreferences :: Maybe GroupPreferences
-testGroupPreferences = Just GroupPreferences {timedMessages = Nothing, directMessages = Nothing, reactions = Just ReactionsGroupPreference {enable = FEOn}, voice = Just VoiceGroupPreference {enable = FEOn, role = Nothing}, files = Nothing, fullDelete = Nothing, simplexLinks = Nothing, history = Nothing, reports = Nothing, support = Nothing, sessions = Nothing, comments = Nothing, signMessages = Nothing, commands = Nothing, msgPriority = Nothing, editing = Nothing, _json = NoJSON Nothing}
+testGroupPreferences = Just GroupPreferences {timedMessages = Nothing, directMessages = Nothing, reactions = Just ReactionsGroupPreference {enable = FEOn}, voice = Just VoiceGroupPreference {enable = FEOn, role = Nothing}, files = Nothing, fullDelete = Nothing, simplexLinks = Nothing, history = Nothing, reports = Nothing, support = Nothing, sessions = Nothing, comments = Nothing, signMessages = Nothing, commands = Nothing, msgPriority = Nothing, editing = Nothing, anyEmojiReactions = Nothing, _json = NoJSON Nothing}
 
 testProfile :: Profile
 testProfile = Profile {displayName = "alice", fullName = "Alice", shortDescr = Nothing, description = Nothing, image = Just (ImageData "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAIAQMAAAD+wSzIAAAABlBMVEX///+/v7+jQ3Y5AAAADklEQVQI12P4AIX8EAgALgAD/aNpbtEAAAAASUVORK5CYII="), peerType = Nothing, contactLink = Nothing, preferences = testChatPreferences, badge = Nothing, contactDomain = Nothing}
@@ -269,6 +307,19 @@ decodeChatMessageTest = describe "Chat message encoding/decoding" $ do
   it "x.msg.new simple image with text" $
     "{\"v\":\"9\",\"event\":\"x.msg.new\",\"params\":{\"content\":{\"text\":\"here's an image\",\"type\":\"image\",\"image\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAIAQMAAAD+wSzIAAAABlBMVEX///+/v7+jQ3Y5AAAADklEQVQI12P4AIX8EAgALgAD/aNpbtEAAAAASUVORK5CYII=\"}}}"
       #==# XMsgNew (mcSimple (MCImage "here's an image" $ ImageData "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAIAQMAAAD+wSzIAAAABlBMVEX///+/v7+jQ3Y5AAAADklEQVQI12P4AIX8EAgALgAD/aNpbtEAAAAASUVORK5CYII="))
+  it "x.msg.new image in album" $
+    "{\"v\":\"9\",\"event\":\"x.msg.new\",\"params\":{\"content\":{\"text\":\"\",\"type\":\"image\",\"image\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAIAQMAAAD+wSzIAAAABlBMVEX///+/v7+jQ3Y5AAAADklEQVQI12P4AIX8EAgALgAD/aNpbtEAAAAASUVORK5CYII=\"},\"album\":{\"albumId\":\"AQIDBAUGBwgJCgsM\",\"albumIdx\":1,\"albumSize\":3}}}"
+      #==# XMsgNew ((mcSimple (MCImage "" $ ImageData "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAIAQMAAAD+wSzIAAAABlBMVEX///+/v7+jQ3Y5AAAADklEQVQI12P4AIX8EAgALgAD/aNpbtEAAAAASUVORK5CYII=")) {album = Just testAlbum})
+  it "x.msg.new without album property is parsed without album" $
+    case parseChatMessages "{\"v\":\"9\",\"event\":\"x.msg.new\",\"params\":{\"content\":{\"text\":\"\",\"type\":\"image\",\"image\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAIAQMAAAD+wSzIAAAABlBMVEX///+/v7+jQ3Y5AAAADklEQVQI12P4AIX8EAgALgAD/aNpbtEAAAAASUVORK5CYII=\"}}}" of
+      [Right (APMsg enc (ParsedMsg _ _ (ChatMessage _ _ ev)))] -> cmAlbum (ACME enc ev) `shouldBe` Nothing
+      r -> expectationFailure $ "unexpected parse result: " <> show (length r)
+  it "x.msg.new unknown container property is ignored, as album property is ignored by previous versions" $
+    "{\"v\":\"9\",\"event\":\"x.msg.new\",\"params\":{\"content\":{\"text\":\"hello\",\"type\":\"text\"},\"newAlbum\":{\"albumId\":\"AQIDBAUGBwgJCgsM\",\"albumIdx\":1,\"albumSize\":3}}}"
+      ==# XMsgNew (mcSimple (MCText "hello"))
+  it "x.msg.new album is accepted only with valid position and size" $ do
+    let albumAccepted (i, n) = isJust $ cmAlbum $ ACME SJson $ XMsgNew ((mcSimple (MCText "hello")) {album = Just testAlbum {albumIdx = i, albumSize = n}})
+    map albumAccepted [(0, 2), (1, 3), (9, 10), (2, 2), (-1, 3), (0, 1), (0, 11)] `shouldBe` [True, True, True, False, False, False, False]
   it "x.msg.new chat message" $
     "{\"v\":\"9\",\"msgId\":\"AQIDBA==\",\"event\":\"x.msg.new\",\"params\":{\"content\":{\"text\":\"hello\",\"type\":\"text\"}}}"
       ##==## ChatMessage chatInitialVRange (Just $ SharedMsgId "\1\2\3\4") (XMsgNew (mcSimple (MCText "hello")))
@@ -517,6 +568,12 @@ decodeChatMessageTest = describe "Chat message encoding/decoding" $ do
   it "x.call.offer with call version" $
     "{\"v\":\"9\",\"event\":\"x.call.offer\",\"params\":{\"callId\":\"AQIDBA==\",\"offer\":{\"callType\":{\"media\":\"video\",\"capabilities\":{\"encryption\":true}},\"rtcSession\":{\"rtcSession\":\"{}\",\"rtcIceCandidates\":\"[]\"},\"callVersion\":2}}}"
       #==# XCallOffer (CallId "\1\2\3\4") CallOffer {callType = defaultCallType, rtcSession = testRTCSession, callDhPubKey = Nothing, callVersion = Just $ VersionCall 2}
+  it "x.call.inv with video codecs" $
+    "{\"v\":\"9\",\"event\":\"x.call.inv\",\"params\":{\"callId\":\"AQIDBA==\",\"invitation\":{\"callType\":{\"media\":\"video\",\"capabilities\":{\"encryption\":true,\"videoCodecs\":[\"h264\",\"vp8\"]}},\"callVRange\":\"1-2\"}}}"
+      #==# XCallInv (CallId "\1\2\3\4") CallInvitation {callType = videoCodecsCallType, callDhPubKey = Nothing, callVRange = Just $ CallVersionRange $ mkVersionRange (VersionCall 1) (VersionCall 2)}
+  it "x.call.offer with video codecs" $
+    "{\"v\":\"9\",\"event\":\"x.call.offer\",\"params\":{\"callId\":\"AQIDBA==\",\"offer\":{\"callType\":{\"media\":\"video\",\"capabilities\":{\"encryption\":true,\"videoCodecs\":[\"h264\",\"vp8\"]}},\"rtcSession\":{\"rtcSession\":\"{}\",\"rtcIceCandidates\":\"[]\"},\"callVersion\":2}}}"
+      #==# XCallOffer (CallId "\1\2\3\4") CallOffer {callType = videoCodecsCallType, rtcSession = testRTCSession, callDhPubKey = Nothing, callVersion = Just $ VersionCall 2}
   it "x.call.extra without session" $
     "{\"v\":\"9\",\"event\":\"x.call.extra\",\"params\":{\"callId\":\"AQIDBA==\",\"extra\":{\"rtcExtraInfo\":{\"rtcIceCandidates\":\"[]\"}}}}"
       #==# XCallExtra (CallId "\1\2\3\4") CallExtraInfo {rtcExtraInfo = WebRTCExtraInfo {rtcSession = Nothing, rtcIceCandidates = "[]"}}
@@ -525,3 +582,4 @@ decodeChatMessageTest = describe "Chat message encoding/decoding" $ do
       #==# XCallExtra (CallId "\1\2\3\4") CallExtraInfo {rtcExtraInfo = WebRTCExtraInfo {rtcSession = Just "{}", rtcIceCandidates = "[]"}}
   where
     testRTCSession = WebRTCSession {rtcSession = "{}", rtcIceCandidates = "[]"}
+    videoCodecsCallType = CallType CMVideo CallCapabilities {encryption = True, videoCodecs = Just ["h264", "vp8"]}

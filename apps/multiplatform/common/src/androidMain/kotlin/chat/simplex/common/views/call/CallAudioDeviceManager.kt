@@ -35,7 +35,15 @@ interface CallAudioDeviceManagerInterface {
 @RequiresApi(Build.VERSION_CODES.S)
 class PostSCallAudioDeviceManager: CallAudioDeviceManagerInterface {
   private val am = androidAppContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-  override val devices: MutableState<List<AudioDeviceInfo>> = mutableStateOf(emptyList())
+  private val systemDevices: MutableState<List<AudioDeviceInfo>> = mutableStateOf(emptyList())
+  // Telecom routes the audio when it has the call (CallTelecom.kt): its devices, selected through it
+  override val devices: State<List<AudioDeviceInfo>> = derivedStateOf {
+    if (CallTelecom.routesAudio()) {
+      systemDevices.value.filter { CallTelecom.audioEndpoint(it) != null }.distinctBy { CallTelecom.audioEndpoint(it) }
+    } else {
+      systemDevices.value
+    }
+  }
   override val currentDevice: MutableState<AudioDeviceInfo?> = mutableStateOf(null)
 
   private val audioCallback = object: AudioDeviceCallback() {
@@ -43,7 +51,7 @@ class PostSCallAudioDeviceManager: CallAudioDeviceManagerInterface {
       Log.d(TAG, "Added audio devices: ${addedDevices.map { it.type }}")
       super.onAudioDevicesAdded(addedDevices)
       val oldDevices = devices.value
-      devices.value = am.availableCommunicationDevices
+      systemDevices.value = am.availableCommunicationDevices
       Log.d(TAG, "Added audio devices2: ${devices.value.map { it.type }}")
 
       if (devices.value.size - oldDevices.size > 0) {
@@ -54,12 +62,12 @@ class PostSCallAudioDeviceManager: CallAudioDeviceManagerInterface {
     override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
       Log.d(TAG, "Removed audio devices: ${removedDevices.map { it.type }}")
       super.onAudioDevicesRemoved(removedDevices)
-      devices.value = am.availableCommunicationDevices
+      systemDevices.value = am.availableCommunicationDevices
     }
   }
 
   private val listener: OnCommunicationDeviceChangedListener = OnCommunicationDeviceChangedListener { device ->
-    devices.value = am.availableCommunicationDevices
+    systemDevices.value = am.availableCommunicationDevices
     currentDevice.value = device
   }
 
@@ -94,18 +102,22 @@ class PostSCallAudioDeviceManager: CallAudioDeviceManagerInterface {
       return
     }
     if (externalDevice != null) {
-      am.setCommunicationDevice(externalDevice)
+      setCommunicationDevice(externalDevice)
     } else if (am.communicationDevice?.type != preferredInternalDevice) {
       am.availableCommunicationDevices.firstOrNull { it.type == preferredInternalDevice }?.let {
-        am.setCommunicationDevice(it)
+        setCommunicationDevice(it)
       }
     }
+  }
+
+  private fun setCommunicationDevice(device: AudioDeviceInfo) {
+    if (CallTelecom.routesAudio()) CallTelecom.selectAudioDevice(device) else am.setCommunicationDevice(device)
   }
 
   override fun selectDevice(id: Int) {
     val device = devices.value.lastOrNull { it.id == id }
     if (device != null && am.communicationDevice?.id != id ) {
-      am.setCommunicationDevice(device)
+      setCommunicationDevice(device)
     }
   }
 }
