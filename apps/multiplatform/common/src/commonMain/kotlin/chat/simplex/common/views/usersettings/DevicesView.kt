@@ -322,7 +322,7 @@ fun DevicesView() {
         ModalManager.start.showModalCloseable { close -> ConnectDeviceView(userId, close) }
       }, textColor = MaterialTheme.colors.primary, iconColor = MaterialTheme.colors.primary)
       if (others.isNotEmpty()) {
-        SettingsActionItem(painterResource(MR.images.ic_restart_alt), "Change receiving addresses for all devices", click = {
+        SettingsActionItem(painterResource(MR.images.ic_restart_alt), "Change all receiving addresses", click = {
           AlertManager.shared.showAlertDialog(
             title = "Change the receiving addresses?",
             text = "This device will receive from each of your other devices at a new address, on another router if you have more than one. The devices have to be online for the change to finish. Your chats are not changed.",
@@ -606,7 +606,7 @@ private fun DeviceLinkSection(userId: Long, d: DeviceRow) {
     if (l == null) {
       StateRow(painterResource(MR.images.ic_desktop), "Routers", if (notAvailable.value) "Not available" else "…")
     } else {
-      LongValueRow(painterResource(MR.images.ic_desktop), "Receiving via", routerNames(l.receivingVia), if (l.changing) "The address is being changed…" else null)
+      LongValueRow(painterResource(MR.images.ic_desktop), "Receiving via", routerNames(l.receivingVia), if (l.changing) "The address is being changed. It finishes when ${d.title} is online." else null)
       LongValueRow(painterResource(MR.images.ic_desktop), "Sending via", routerNames(l.sendingVia))
       if (!l.changing) {
         SectionItemView({
