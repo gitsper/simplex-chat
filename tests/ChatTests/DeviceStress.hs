@@ -498,6 +498,10 @@ testDeviceRemovedWithRequest = withDevicesX 3 id [cathProfile] withCath $ \Devs 
   d3 `send` "@cath on the third"
   labelled 2 (rcvd cath "on the third") [Only 1]
   forM_ [d1, d2] $ \d -> labelled 3 (sent d "on the third") [Only 1]
+  -- E9o: the third device may not have the conversation, then its message was shown here as a waiting one first. It is
+  -- stopped when the other devices know that it was sent (in run n2-3 it was stopped between the message and that:
+  -- check 41 found the copy of this message beside the copy of the next one; it goes when the device is back)
+  forM_ [d1, d2] $ \d -> labelled 31 (query_' d "SELECT COUNT(1) FROM device_pending_copies") [Only 0]
   stopDev 3
   d2 `send` "@cath waits on the second"
   labelledFor 40 4 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 1]
