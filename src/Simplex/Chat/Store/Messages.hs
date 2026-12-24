@@ -164,7 +164,7 @@ import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as L
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as M
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Ord (Down (..), comparing)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -911,7 +911,38 @@ getDirectChatPreview_ db cxt user (DirectChatPD _ contactId lastItemId_ stats) =
       previewItem <- liftIO $ safeGetDirectItem db user contact ts lastItemId
       pure [previewItem]
     Nothing -> pure []
-  pure $ AChat SCTDirect (Chat (DirectChat contact) lastItem stats)
+  lastReaction <- liftIO $ join <$> mapM (getDirectLastReaction_ db user contact) (listToMaybe lastItem)
+  pure $ AChat SCTDirect (Chat (DirectChat contact) lastItem stats lastReaction)
+
+getDirectLastReaction_ :: DB.Connection -> User -> Contact -> CChatItem 'CTDirect -> IO (Maybe (CCIReaction 'CTDirect))
+getDirectLastReaction_ db user ct@Contact {contactId} lastItem =
+  maybeFirstRow id lastReactionRow >>= \case
+    Just (reaction, BI sent, sentAt, sharedMsgId) ->
+      runExceptT (getDirectChatItemBySharedMsgId db user contactId sharedMsgId) >>= \case
+        Right cci | cciReactionAllowed cci -> do
+          chatItem <- directCIWithReactions db ct cci
+          pure . Just $
+            if sent
+              then CCIReaction SMDSnd CIReaction {chatDir = CIDirectSnd, chatItem, sentAt, reaction}
+              else CCIReaction SMDRcv CIReaction {chatDir = CIDirectRcv, chatItem, sentAt, reaction}
+        _ -> pure Nothing
+    Nothing -> pure Nothing
+  where
+    lastReactionRow :: IO [(MsgReaction, BoolInt, UTCTime, SharedMsgId)]
+    lastReactionRow =
+      DB.query
+        db
+        [sql|
+          SELECT reaction, reaction_sent, reaction_ts, shared_msg_id
+          FROM chat_item_reactions
+          WHERE contact_id = ? AND reaction_ts > ?
+          ORDER BY reaction_ts DESC, chat_item_reaction_id DESC
+          LIMIT 1
+        |]
+        (contactId, chatItemTs lastItem)
+
+cciReactionAllowed :: CChatItem c -> Bool
+cciReactionAllowed (CChatItem _ ci) = ciReactionAllowed ci
 
 findGroupChatPreviews_ :: DB.Connection -> User -> PaginationByTime -> ChatListQuery -> IO [AChatPreviewData]
 findGroupChatPreviews_ db User {userId} pagination clq =
@@ -1032,7 +1063,41 @@ getGroupChatPreview_ db cxt user (GroupChatPD _ groupId lastItemId_ stats) = do
       previewItem <- liftIO $ safeGetGroupItem db user groupInfo ts lastItemId
       pure [previewItem]
     Nothing -> pure []
-  pure $ AChat SCTGroup (Chat (GroupChat groupInfo Nothing) lastItem stats)
+  lastReaction <- liftIO $ join <$> mapM (getGroupLastReaction_ db cxt user groupInfo) (listToMaybe lastItem)
+  pure $ AChat SCTGroup (Chat (GroupChat groupInfo Nothing) lastItem stats lastReaction)
+
+-- reactions of other members to items of other members are left out
+getGroupLastReaction_ :: DB.Connection -> StoreCxt -> User -> GroupInfo -> CChatItem 'CTGroup -> IO (Maybe (CCIReaction 'CTGroup))
+getGroupLastReaction_ db cxt user g@GroupInfo {groupId, membership} lastItem =
+  maybeFirstRow id lastReactionRow >>= \case
+    Just (reaction, BI sent, sentAt, sharedMsgId, itemMemberId, reactedMemberId) -> fmap (join . eitherToMaybe) . runExceptT $ do
+      chatItem <- case itemMemberId of
+        Just itemMemberId' -> getGroupMemberCIBySharedMsgId db user g itemMemberId' sharedMsgId
+        Nothing -> getGroupChatItemBySharedMsgId db user g Nothing sharedMsgId
+      scope <- getGroupChatScopeForItem_ db (cChatItemId chatItem)
+      if isNothing scope && cciReactionAllowed chatItem
+        then case reactedMemberId of
+          _ | sent -> pure . Just $ CCIReaction SMDSnd CIReaction {chatDir = CIGroupSnd, chatItem, sentAt, reaction}
+          Just reactedMemberId' -> do
+            m <- getGroupMemberById db cxt user reactedMemberId'
+            pure . Just $ CCIReaction SMDRcv CIReaction {chatDir = CIGroupRcv m, chatItem, sentAt, reaction}
+          Nothing -> pure Nothing
+        else pure Nothing
+    Nothing -> pure Nothing
+  where
+    lastReactionRow :: IO [(MsgReaction, BoolInt, UTCTime, SharedMsgId, Maybe MemberId, Maybe GroupMemberId)]
+    lastReactionRow =
+      DB.query
+        db
+        [sql|
+          SELECT reaction, reaction_sent, reaction_ts, shared_msg_id, item_member_id, group_member_id
+          FROM chat_item_reactions
+          WHERE group_id = ? AND reaction_ts > ?
+            AND (reaction_sent = ? OR item_member_id = ?)
+          ORDER BY reaction_ts DESC, chat_item_reaction_id DESC
+          LIMIT 1
+        |]
+        (groupId, chatItemTs lastItem, BI True, memberId' membership)
 
 findLocalChatPreviews_ :: DB.Connection -> User -> PaginationByTime -> ChatListQuery -> IO [AChatPreviewData]
 findLocalChatPreviews_ db User {userId} pagination clq =
@@ -1117,7 +1182,7 @@ getLocalChatPreview_ db user (LocalChatPD _ noteFolderId lastItemId_ stats) = do
       previewItem <- liftIO $ safeGetLocalItem db user nf ts lastItemId
       pure [previewItem]
     Nothing -> pure []
-  pure $ AChat SCTLocal (Chat (LocalChat nf) lastItem stats)
+  pure $ AChat SCTLocal (Chat (LocalChat nf) lastItem stats Nothing)
 
 -- this function can be changed so it never fails, not only avoid failure on invalid json
 toLocalChatItem :: UTCTime -> ChatItemRow -> Either StoreError (CChatItem 'CTLocal)
@@ -1205,7 +1270,7 @@ getContactRequestChatPreviews_ db User {userId} pagination clq = do
     toPreview :: UTCTime -> ContactRequestRow -> AChatPreviewData
     toPreview now cReqRow =
       let cReq@UserContactRequest {updatedAt} = toContactRequest now cReqRow
-          aChat = AChat SCTContactRequest $ Chat (ContactRequest cReq) [] emptyChatStats
+          aChat = AChat SCTContactRequest $ Chat (ContactRequest cReq) [] emptyChatStats Nothing
        in ACPD SCTContactRequest $ ContactRequestPD updatedAt aChat
 
 getContactConnectionChatPreviews_ :: DB.Connection -> User -> PaginationByTime -> ChatListQuery -> IO [AChatPreviewData]
@@ -1239,7 +1304,7 @@ getContactConnectionChatPreviews_ db User {userId} pagination clq = case clq of
     toPreview :: (Int64, ConnId, ConnStatus, Maybe ByteString, Maybe Int64, Maybe GroupLinkId, Maybe Int64, Maybe ConnReqInvitation, Maybe ShortLinkInvitation, LocalAlias, UTCTime, UTCTime) -> AChatPreviewData
     toPreview connRow =
       let conn@PendingContactConnection {updatedAt} = toPendingContactConnection connRow
-          aChat = AChat SCTContactConnection $ Chat (ContactConnection conn) [] emptyChatStats
+          aChat = AChat SCTContactConnection $ Chat (ContactConnection conn) [] emptyChatStats Nothing
        in ACPD SCTContactConnection $ ContactConnectionPD updatedAt aChat
 
 checkContactHasItems :: DB.Connection -> User -> Contact -> IO Bool
@@ -1288,7 +1353,7 @@ getDirectChatLast_ db user ct contentFilter count search = do
   ciIds <- getChatItemIDs db user cInfo contentFilter CRLast count search
   ts <- liftIO getCurrentTime
   cis <- liftIO $ mapM (safeGetDirectItem db user ct ts) ciIds
-  pure $ Chat cInfo (reverse cis) emptyChatStats
+  pure $ Chat cInfo (reverse cis) emptyChatStats Nothing
 
 safeGetDirectItem :: DB.Connection -> User -> Contact -> UTCTime -> ChatItemId -> IO (CChatItem 'CTDirect)
 safeGetDirectItem db user ct currentTs itemId =
@@ -1346,7 +1411,7 @@ getDirectChatAfter_ db user ct@Contact {contactId} contentFilter afterId count s
   ciIds <- getChatItemIDs db user cInfo contentFilter range count search
   ts <- liftIO getCurrentTime
   cis <- liftIO $ mapM (safeGetDirectItem db user ct ts) ciIds
-  pure $ Chat cInfo cis emptyChatStats
+  pure $ Chat cInfo cis emptyChatStats Nothing
 
 getDirectChatBefore_ :: DB.Connection -> User -> Contact -> Maybe MsgContentTag -> ChatItemId -> Int -> Text -> ExceptT StoreError IO (Chat 'CTDirect)
 getDirectChatBefore_ db user ct@Contact {contactId} contentFilter beforeId count search = do
@@ -1356,7 +1421,7 @@ getDirectChatBefore_ db user ct@Contact {contactId} contentFilter beforeId count
   ciIds <- getChatItemIDs db user cInfo contentFilter range count search  
   ts <- liftIO getCurrentTime
   cis <- liftIO $ mapM (safeGetDirectItem db user ct ts) ciIds
-  pure $ Chat cInfo (reverse cis) emptyChatStats
+  pure $ Chat cInfo (reverse cis) emptyChatStats Nothing
 
 getDirectChatAround_ :: DB.Connection -> User -> Contact -> Maybe MsgContentTag -> ChatItemId -> Int -> Text -> ExceptT StoreError IO (Chat 'CTDirect, Maybe NavigationInfo)
 getDirectChatAround_ db user ct contentFilter aroundId count search = do
@@ -1375,7 +1440,7 @@ getDirectChatAround' db user ct@Contact {contactId} contentFilter aroundId count
   afterCIs <- liftIO $ mapM (safeGetDirectItem db user ct ts) afterIds
   let cis = reverse beforeCIs <> [aroundCI] <> afterCIs
   navInfo <- liftIO $ getNavInfo cis
-  pure (Chat cInfo cis stats, Just navInfo)
+  pure (Chat cInfo cis stats Nothing, Just navInfo)
   where
     getNavInfo cis_ = case cis_ of
       [] -> pure $ NavigationInfo 0 0
@@ -1560,7 +1625,7 @@ getGroupChatLast_ db user g scopeInfo_ contentFilter count search stats = do
   ciIds <- getChatItemIDs db user cInfo contentFilter CRLast count search
   ts <- liftIO getCurrentTime
   cis <- mapM (liftIO . safeGetGroupItem db user g ts) ciIds
-  pure $ Chat cInfo (reverse cis) stats
+  pure $ Chat cInfo (reverse cis) stats Nothing
 
 data ChatItemIDsRange = CRLast | CRAfter UTCTime ChatItemId | CRBefore UTCTime ChatItemId
 
@@ -1689,7 +1754,7 @@ getGroupChatAfter_ db user g scopeInfo contentFilter afterId count search = do
   ciIds <- getChatItemIDs db user cInfo contentFilter range count search
   ts <- liftIO getCurrentTime
   cis <- liftIO $ mapM (safeGetGroupItem db user g ts) ciIds
-  pure $ Chat cInfo cis emptyChatStats
+  pure $ Chat cInfo cis emptyChatStats Nothing
 
 getGroupChatBefore_ :: DB.Connection -> User -> GroupInfo -> Maybe GroupChatScopeInfo -> Maybe MsgContentTag -> ChatItemId -> Int -> Text -> ExceptT StoreError IO (Chat 'CTGroup)
 getGroupChatBefore_ db user g scopeInfo contentFilter beforeId count search = do
@@ -1699,7 +1764,7 @@ getGroupChatBefore_ db user g scopeInfo contentFilter beforeId count search = do
   ciIds <- getChatItemIDs db user cInfo contentFilter range count search
   ts <- liftIO getCurrentTime
   cis <- liftIO $ mapM (safeGetGroupItem db user g ts) ciIds
-  pure $ Chat cInfo (reverse cis) emptyChatStats
+  pure $ Chat cInfo (reverse cis) emptyChatStats Nothing
 
 getGroupChatAround_ :: DB.Connection -> User -> GroupInfo -> Maybe GroupChatScopeInfo -> Maybe MsgContentTag -> ChatItemId -> Int -> Text -> ExceptT StoreError IO (Chat 'CTGroup, Maybe NavigationInfo)
 getGroupChatAround_ db user g scopeInfo contentFilter aroundId count search = do
@@ -1718,7 +1783,7 @@ getGroupChatAround' db user g scopeInfo contentFilter aroundId count search stat
   afterCIs <- liftIO $ mapM (safeGetGroupItem db user g ts) afterIds
   let cis = reverse beforeCIs <> [aroundCI] <> afterCIs
   navInfo <- liftIO $ getNavInfo cis
-  pure (Chat cInfo cis stats, Just navInfo)
+  pure (Chat cInfo cis stats Nothing, Just navInfo)
   where
     getNavInfo cis_ = case cis_ of
       [] -> pure $ NavigationInfo 0 0
@@ -1878,7 +1943,7 @@ getLocalChatLast_ db user nf contentFilter count search = do
   ciIds <- getChatItemIDs db user cInfo contentFilter CRLast count search
   ts <- liftIO getCurrentTime
   cis <- liftIO $ mapM (safeGetLocalItem db user nf ts) ciIds
-  pure $ Chat cInfo (reverse cis) emptyChatStats
+  pure $ Chat cInfo (reverse cis) emptyChatStats Nothing
 
 safeGetLocalItem :: DB.Connection -> User -> NoteFolder -> UTCTime -> ChatItemId -> IO (CChatItem 'CTLocal)
 safeGetLocalItem db user NoteFolder {noteFolderId} currentTs itemId =
@@ -1916,7 +1981,7 @@ getLocalChatAfter_ db user nf@NoteFolder {noteFolderId} contentFilter afterId co
   ciIds <- getChatItemIDs db user cInfo contentFilter range count search
   ts <- liftIO getCurrentTime
   cis <- liftIO $ mapM (safeGetLocalItem db user nf ts) ciIds
-  pure $ Chat cInfo cis emptyChatStats
+  pure $ Chat cInfo cis emptyChatStats Nothing
 
 getLocalChatBefore_ :: DB.Connection -> User -> NoteFolder -> Maybe MsgContentTag -> ChatItemId -> Int -> Text -> ExceptT StoreError IO (Chat 'CTLocal)
 getLocalChatBefore_ db user nf@NoteFolder {noteFolderId} contentFilter beforeId count search = do
@@ -1926,7 +1991,7 @@ getLocalChatBefore_ db user nf@NoteFolder {noteFolderId} contentFilter beforeId 
   ciIds <- getChatItemIDs db user cInfo contentFilter range count search
   ts <- liftIO getCurrentTime
   cis <- liftIO $ mapM (safeGetLocalItem db user nf ts) ciIds
-  pure $ Chat cInfo (reverse cis) emptyChatStats
+  pure $ Chat cInfo (reverse cis) emptyChatStats Nothing
 
 getLocalChatAround_ :: DB.Connection -> User -> NoteFolder -> Maybe MsgContentTag -> ChatItemId -> Int -> Text -> ExceptT StoreError IO (Chat 'CTLocal, Maybe NavigationInfo)
 getLocalChatAround_ db user nf contentFilter aroundId count search = do
@@ -1945,7 +2010,7 @@ getLocalChatAround' db user nf@NoteFolder {noteFolderId} contentFilter aroundId 
   afterCIs <- liftIO $ mapM (safeGetLocalItem db user nf ts) afterIds
   let cis = reverse beforeCIs <> [aroundCI] <> afterCIs
   navInfo <- liftIO $ getNavInfo cis
-  pure (Chat cInfo cis stats, Just navInfo)
+  pure (Chat cInfo cis stats Nothing, Just navInfo)
   where
     getNavInfo cis_ = case cis_ of
       [] -> pure $ NavigationInfo 0 0

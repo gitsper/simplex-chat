@@ -522,6 +522,8 @@
   <string name="group_preview_join_as">Join as %s</string>
   <string name="group_preview_rejected">rejected</string>
   <string name="group_connection_pending">connecting…</string>
+  <string name="chat_preview_reacted_to">reacted %1$s to:</string>
+  <string name="chat_preview_you_reacted_to">you reacted %1$s to:</string>
   <string name="chat_with_developers">Chat with the developers</string>
   <string name="you_have_no_chats">You have no chats</string>
   <string name="talk_to_someone">Talk to someone</string>

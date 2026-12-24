@@ -1554,8 +1554,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
                         Nothing -> do
                           let cInfo = DirectChat ct
                               chat = AChat SCTDirect $ case aci_ of
-                                Just (AChatItem SCTDirect dir _ ci) -> Chat cInfo [CChatItem dir ci] emptyChatStats {unreadCount = 1, minUnreadItemId = chatItemId' ci}
-                                _ -> Chat cInfo [] emptyChatStats
+                                Just (AChatItem SCTDirect dir _ ci) -> Chat cInfo [CChatItem dir ci] emptyChatStats {unreadCount = 1, minUnreadItemId = chatItemId' ci} Nothing
+                                _ -> Chat cInfo [] emptyChatStats Nothing
                           toView $ CEvtReceivedContactRequest user ucr $ Just chat
                         Just AutoAccept {acceptIncognito} -> do
                           incognitoProfile <-

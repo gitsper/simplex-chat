@@ -20,7 +20,7 @@ module Simplex.Chat.Messages where
 
 import Control.Applicative ((<|>))
 import Control.Monad (mfilter, (>=>))
-import Data.Aeson (FromJSON, ToJSON, (.:))
+import Data.Aeson (FromJSON, ToJSON, (.:), (.:?))
 import qualified Data.Aeson as J
 import qualified Data.Aeson.Encoding as JE
 import qualified Data.Aeson.TH as JQ
@@ -453,7 +453,9 @@ data NewChatItem d = NewChatItem
 data Chat c = Chat
   { chatInfo :: ChatInfo c,
     chatItems :: [CChatItem c],
-    chatStats :: ChatStats
+    chatStats :: ChatStats,
+    -- in chat previews, the last reaction when it was sent after the last chat item
+    lastReaction :: Maybe (CCIReaction c)
   }
   deriving (Show)
 
@@ -686,6 +688,10 @@ data CIReaction (c :: ChatType) (d :: MsgDirection) = CIReaction
     reaction :: MsgReaction
   }
   deriving (Show)
+
+data CCIReaction c = forall d. MsgDirectionI d => CCIReaction (SMsgDirection d) (CIReaction c d)
+
+deriving instance Show (CCIReaction c)
 
 data AnyCIReaction = forall c d. ChatTypeI c => ACIR (SChatType c) (SMsgDirection d) (CIReaction c d)
 
@@ -1640,7 +1646,8 @@ instance FromJSON AChat where
     AChatInfo c chatInfo <- o .: "chatInfo"
     chatItems <- o .: "chatItems"
     chatStats <- o .: "chatStats"
-    pure $ AChat c Chat {chatInfo, chatItems, chatStats}
+    lastReaction <- o .:? "lastReaction"
+    pure $ AChat c Chat {chatInfo, chatItems, chatStats, lastReaction}
 
 instance ToJSON AChat where
   toJSON (AChat _ c) = J.toJSON c
@@ -1652,6 +1659,17 @@ instance (ChatTypeI c, MsgDirectionI d) => FromJSON (CIReaction c d) where
 instance ChatTypeI c => ToJSON (CIReaction c d) where
   toJSON = $(JQ.mkToJSON defaultJSON ''CIReaction)
   toEncoding = $(JQ.mkToEncoding defaultJSON ''CIReaction)
+
+instance forall c. ChatTypeI c => FromJSON (CCIReaction c) where
+  parseJSON v = J.withObject "CCIReaction" parse v
+    where
+      parse o = do
+        CCID d (_ :: CIDirection c d) <- o .: "chatDir"
+        CCIReaction d <$> J.parseJSON @(CIReaction c d) v
+
+instance ChatTypeI c => ToJSON (CCIReaction c) where
+  toJSON (CCIReaction _ r) = J.toJSON r
+  toEncoding (CCIReaction _ r) = J.toEncoding r
 
 instance FromJSON AnyCIReaction where
   parseJSON v = J.withObject "AnyCIReaction" parse v
