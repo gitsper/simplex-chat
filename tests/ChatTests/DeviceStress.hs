@@ -35,7 +35,7 @@ import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Control.Concurrent.STM (atomically, writeTVar)
 import Simplex.Chat.Controller (ChatConfig)
-import Simplex.Chat.Devices (deviceTakeWait, deviceWindow, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
+import Simplex.Chat.Devices (deviceTakeWait, deviceWindow, setDeviceAging, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Types (Profile)
 import System.Timeout (timeout)
@@ -89,6 +89,7 @@ chatDeviceStressTests = do
     longIt 300 "should not connect to a device with an invitation that the main device did not pass" testDeviceJoinNotFromMain
     longIt 300 "should give a new device the removed devices, and not connect it to one of them" testDeviceRemovedList
     longIt 300 "should not add or remove while a device has no uid, and ask the device for it" testDeviceNoUid
+    longIt 300 "should hold a new device while a device of the profile is lost until the ask aged, and tell of its removal after the notice aged" testDeviceAddWhileLost
   describe "idle" $ do
     longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
     longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
@@ -136,14 +137,17 @@ pairDevices ds = do
   forM_ (zip [1 :: Int ..] (tail ds)) $ \(i, d) -> pairDevice d1 i d
 
 -- the first device adds a device to its profile: its i-th other device
--- The main device adds one device at a time (E9m): the add is complete when the other devices answered the main
--- device, and the next device is added after that.
+-- The main device adds one device at a time (E9m): the add is complete when the new device is connected to the
+-- other devices and said that it takes part in the profile ("joined"; the main device makes it the main device only
+-- after that), and the next device is added after that.
 pairDevice :: HasCallStack => TestCC -> Int -> TestCC -> IO ()
 pairDevice d1 i d = do
   pairDeviceNoWait d1 i d
   labelledFor 60 0 (pendingChanges d1) [Only 0]
+  labelledFor 60 0 (joinPending d1) [Only 0]
 
--- as pairDevice, when a device of the profile is offline: the add is not complete until it is back
+-- as pairDevice, when a device of the profile is offline: the add is not complete until it is back, or the "ask"
+-- of the main device to it aged
 pairDeviceNoWait :: HasCallStack => TestCC -> Int -> TestCC -> IO ()
 pairDeviceNoWait d1 i d = do
   d1 `send` "/device add"
@@ -217,7 +221,8 @@ testDeviceAddedWhileOffline = withDevicesK 2 3 id [cathProfile] withCath $ \Devs
   stopDev 2
   pairDeviceNoWait d1 2 d3
   labelled 2 (activeDevices d1) [Only 2]
-  -- E9m: the add is not complete while the second device did not answer, and the main device adds no other device
+  -- E9m: the add is not complete while the new device is not connected to the second device (and the "ask" of the
+  -- main device to the second device did not age: more than 30 seconds), and the main device adds no other device
   labelled 21 (pendingChanges d1) [Only 1]
   d1 `send` "/device add"
   lineWith d1 "is being added to the profile"
@@ -1824,6 +1829,15 @@ waitFor secs get expected = go secs (-1)
 pendingChanges :: TestCC -> IO [Only Int]
 pendingChanges cc = query_' cc "SELECT COUNT(1) FROM device_profiles WHERE pending_change IS NOT NULL"
 
+-- the number of the devices that this device added and that did not say yet that they take part in the profile (E9m)
+joinPending :: TestCC -> IO [Only Int]
+joinPending cc = query_' cc "SELECT COUNT(1) FROM devices WHERE join_pending = 1"
+
+-- on a device that was added to the profile of alice: 0 when it takes part, 1 while it waits for the list of the
+-- main device, 2 while it waits for a device of the list (E9m, A4)
+joinGate :: TestCC -> IO [Only Int]
+joinGate cc = query_' cc "SELECT COALESCE((SELECT p.join_gate FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'), 0)"
+
 -- the uid of the device in the profile of alice
 ownDeviceUid :: TestCC -> IO [Only String]
 ownDeviceUid cc = withCCTransaction cc (`DB.query_` "SELECT p.device_uid FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'")
@@ -1894,6 +1908,9 @@ testDeviceNotMainInvites = withDevicesK 3 4 id [cathProfile] withCath $ \Devs {d
   d4 <- dev 4
   forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
   forM_ [d1, d2, d3] $ \d -> labelled 2 (query_' d "SELECT COUNT(1) FROM devices") [Only 2]
+  -- The database of the third device is edited on purpose (kept by the decision of 2026-12-24): no command brings a
+  -- device that is not the main device to add a device any more, and the other devices must drop what such a device
+  -- sends (an earlier version, or a device that does not know yet that it was removed).
   setMainDeviceView d3 Nothing
   d3 `send` "/device add"
   link <- linkOf d3
@@ -1919,10 +1936,16 @@ testDeviceJoinNotFromMain = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {
   pairDeviceNoWait d1 2 d3
   labelled 2 (activeDevices d3) [Only 1]
   labelled 3 (pendingChanges d1) [Only 1]
+  -- The database of the third device is edited on purpose (kept by the decision of 2026-12-24): no command gives a
+  -- new device another main device than the device that added it, and it must drop a "join" that is not from its
+  -- main device.
   setMainDeviceView d3 (Just (-1))
   startDev 2
   d2 <- dev 2
-  -- the second device answered, and the main device passed its invitation on
+  -- the second device answered the main device with an invitation for the third device (its record of it), and the
+  -- main device passed it on. The third device does not use it and does not say that it takes part: the add is
+  -- complete on the main device when its "ask" to the second device aged (more than 30 seconds after it was sent).
+  labelledFor 90 41 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 2]
   labelledFor 90 4 (pendingChanges d1) [Only 0]
   threadDelay 8000000
   labelled 5 (query_' d3 "SELECT COUNT(1) FROM devices") [Only 1]
@@ -1987,6 +2010,68 @@ testDeviceNoUid = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev, stopD
   labelledFor 90 8 (activeDevices d1) [Only 1]
   labelledFor 30 9 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 0]
   labelledFor 30 10 (activeDevices d3) [Only 1]
+
+-- | E9m, A4 with F1 (i), and A2. A device is added while another device of the profile is lost (it is offline, and
+-- does not come back in the test). The new device has the lost device in the list of the main device: it does not
+-- take part in the profile (it does not ask for the conversation, its message waits), and the add is not complete on
+-- the main device, which removes nothing and gives the role of the main device to no device. When the "ask" of the
+-- main device to the lost device aged, the main device tells the new device: it takes part, gets the conversation
+-- and sends, and the add is complete. Then the main device forgets the lost device: the new device is told of the
+-- removal only when the notice of the agent to the lost device aged, and until then the removal is not complete (no
+-- device is added).
+-- The aging time of the main device is 15 seconds here instead of the time of the agent (34 seconds): set in the
+-- test and taken back at its end.
+testDeviceAddWhileLost :: HasCallStack => TestParams -> IO ()
+testDeviceAddWhileLost = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev, stopDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d3 <- dev 3
+  d2 <- dev 2
+  labelled 1 (activeDevices d2) [Only 1]
+  uid2 <- ownDeviceUid d2
+  stopDev 2
+  setDeviceAging (chatController d1) (Just 15)
+  (`finally` setDeviceAging (chatController d1) Nothing) $ do
+    pairDeviceNoWait d1 2 d3
+    -- the new device has the list of the main device, and waits for the lost device
+    labelled 2 (joinGate d3) [Only 2]
+    labelled 3 (pendingChanges d1) [Only 1]
+    labelled 4 (joinPending d1) [Only 1]
+    d3 `send` "@cath from the new device"
+    d1 `send` "/device forget 1"
+    lineWith d1 "is being added to the profile"
+    d1 `send` "/device main 2"
+    lineWith d1 "is being added to the profile"
+    threadDelay 4000000
+    -- the new device did not ask for the conversation: it does not have it, and the contact got nothing
+    labelled 5 (rcvd cath "from the new device") [Only 0]
+    labelled 6 (held d3) [Only 0]
+    labelled 7 (joinGate d3) [Only 2]
+    -- the "ask" to the lost device aged: the new device takes part, and the add is complete
+    labelledFor 60 8 (joinGate d3) [Only 0]
+    labelledFor 30 9 (pendingChanges d1) [Only 0]
+    labelledFor 30 10 (joinPending d1) [Only 0]
+    labelledFor 60 11 (rcvd cath "from the new device") [Only 1]
+    labelledFor 30 12 (held d3) [Only 1]
+    labelled 13 (sent d1 "from the new device") [Only 1]
+    -- the lost device can be removed now
+    labelled 14 (removedDeviceUids d3) []
+    d1 `send` "/device forget 1"
+    labelledFor 30 15 (pendingChanges d1) [Only 1]
+    labelledFor 30 16 (activeDevices d1) [Only 1]
+    d1 `send` "/device add"
+    lineWith d1 "is being removed from the profile"
+    threadDelay 5000000
+    -- the notice to the lost device did not age yet: the new device is not told, and the removal is not complete
+    labelled 17 (removedDeviceUids d3) []
+    labelled 18 (pendingChanges d1) [Only 1]
+    -- it aged: the new device is told, both keep the uid of the removed device, and the removal is complete
+    labelledFor 60 19 (removedDeviceUids d3) uid2
+    labelledFor 30 20 (removedDeviceUids d1) uid2
+    labelledFor 30 21 (pendingChanges d1) [Only 0]
+    d1 `send` "@cath after the removal"
+    labelledFor 60 22 (rcvd cath "after the removal") [Only 1]
+    labelledFor 60 23 (sent d3 "after the removal") [Only 1]
 
 activeDevices :: TestCC -> IO [Only Int]
 activeDevices cc = query_' cc "SELECT COUNT(1) FROM devices d JOIN users u ON u.user_id = d.user_id WHERE u.local_display_name = 'alice' AND d.device_status = 'active'"

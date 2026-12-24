@@ -156,6 +156,20 @@ module Simplex.Chat.Devices.Store
     addRemovedUid,
     getRemovedUids,
     isRemovedUid,
+    setRemovalUid,
+    getRemovalUid,
+    setIntroSeq,
+    getIntroAsked,
+    outboxMsgHanded,
+    setJoinPending,
+    getJoinPending,
+    getJoinGate,
+    startJoinGate,
+    setJoinUids,
+    deleteJoinUid,
+    joinGateReady,
+    endJoinGate,
+    setJoinMain,
   )
 where
 
@@ -243,8 +257,47 @@ deviceMigrations_ =
     -- The last message (messages.message_id) when this device began to send the waiting message: see pendingSentMessage.
     Migration {name = "d20261229_device_pending_sending_msg", up = "ALTER TABLE device_pending_sends ADD COLUMN sending_after_msg INTEGER;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN sending_after_msg;"},
     Migration {name = "d20261230_device_bundles", up = d20261230_device_bundles, down = Just "DROP INDEX idx_device_snd_bundles_device;\nDROP TABLE device_snd_bundles;\nDROP TABLE device_rcv_bundles;"},
-    Migration {name = "d20261231_device_membership", up = d20261231_device_membership, down = Just down_d20261231_device_membership}
+    Migration {name = "d20261231_device_membership", up = d20261231_device_membership, down = Just down_d20261231_device_membership},
+    Migration {name = "d20270102_device_join_gate", up = d20270102_device_join_gate, down = Just down_d20270102_device_join_gate}
   ]
+
+-- A removal is told to the devices after its notice aged, and a new device holds itself until the devices of the
+-- profile know it (E9m, A2 and A4).
+-- device_profiles.pending_uid: the uid of the device of the removal that is not completed (its record can be gone
+-- before the other devices are told).
+-- device_profiles.join_gate: on a device that was added to the profile, while it does not ask for conversations,
+-- takes none and is not the main device: 1 from the confirmation until the list of the main device came (see
+-- DeviceList), 2 while a device of the list is awaited (device_join_uids). NULL or 0: the device takes part.
+-- device_profiles.join_main: another device made this device the main device while join_gate was not 0.
+-- devices.intro_seq: on the main device, the number of the message with its "ask" for the new device
+-- (intro_pending), or of one after it; 0: the message was sent without a number.
+-- devices.join_pending: on the main device, 1 from the confirmation of the device that it added until that device
+-- said that it takes part ("joined").
+d20270102_device_join_gate :: Text
+d20270102_device_join_gate =
+  T.unlines
+    [ "ALTER TABLE device_profiles ADD COLUMN pending_uid TEXT;",
+      "ALTER TABLE device_profiles ADD COLUMN join_gate INTEGER;",
+      "ALTER TABLE device_profiles ADD COLUMN join_main INTEGER;",
+      "ALTER TABLE devices ADD COLUMN intro_seq INTEGER;",
+      "ALTER TABLE devices ADD COLUMN join_pending INTEGER;",
+      "CREATE TABLE device_join_uids(",
+      "  user_id INTEGER NOT NULL,",
+      "  device_uid TEXT NOT NULL,",
+      "  PRIMARY KEY (user_id, device_uid)",
+      ");"
+    ]
+
+down_d20270102_device_join_gate :: Text
+down_d20270102_device_join_gate =
+  T.unlines
+    [ "DROP TABLE device_join_uids;",
+      "ALTER TABLE devices DROP COLUMN join_pending;",
+      "ALTER TABLE devices DROP COLUMN intro_seq;",
+      "ALTER TABLE device_profiles DROP COLUMN join_main;",
+      "ALTER TABLE device_profiles DROP COLUMN join_gate;",
+      "ALTER TABLE device_profiles DROP COLUMN pending_uid;"
+    ]
 
 -- Only the main device of a profile adds and removes its devices, one change at a time (E9m).
 -- device_profiles.pending_change: the change that this device, the main device, has not completed: 'add' or
@@ -716,6 +769,7 @@ deleteUserDevices db User {userId} = do
   DB.execute db "DELETE FROM device_pending_copies WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_profiles WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_removed_uids WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_join_uids WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM devices WHERE user_id = ?" (Only userId)
 
 -- | The device and the profile that it belongs to.
@@ -1326,7 +1380,7 @@ setPendingChangeDevice db User {userId} dId =
 
 clearPendingChange :: DB.Connection -> User -> IO ()
 clearPendingChange db User {userId} =
-  DB.execute db "UPDATE device_profiles SET pending_change = NULL, pending_device_id = NULL, pending_at = NULL WHERE user_id = ?" (Only userId)
+  DB.execute db "UPDATE device_profiles SET pending_change = NULL, pending_device_id = NULL, pending_at = NULL, pending_uid = NULL WHERE user_id = ?" (Only userId)
 
 setIntroPending :: DB.Connection -> Int64 -> Maybe Int64 -> IO ()
 setIntroPending db dId newId_ = DB.execute db "UPDATE devices SET intro_pending = ? WHERE device_id = ?" (newId_, dId)
@@ -1334,8 +1388,8 @@ setIntroPending db dId newId_ = DB.execute db "UPDATE devices SET intro_pending 
 getIntroPending :: DB.Connection -> Int64 -> IO (Maybe Int64)
 getIntroPending db dId = (>>= fromOnly) <$> maybeFirstRow id (DB.query db "SELECT intro_pending FROM devices WHERE device_id = ?" (Only dId))
 
--- | The devices of the profile that did not answer the main device with an invitation for the new device yet.
--- A device that is not in the profile any more does not count.
+-- | The devices of the profile whose "ask" of the main device for the new device did not age yet (see askAged in
+-- Simplex.Chat.Devices). A device that is not in the profile any more does not count.
 countIntroPending :: DB.Connection -> User -> Int64 -> IO Int
 countIntroPending db User {userId} newId =
   maybe 0 fromOnly <$> maybeFirstRow id (DB.query db "SELECT COUNT(1) FROM devices WHERE user_id = ? AND intro_pending = ? AND device_status = ?" (userId, newId, DSActive))
@@ -1352,3 +1406,108 @@ getRemovedUids db User {userId} =
 isRemovedUid :: DB.Connection -> User -> Text -> IO Bool
 isRemovedUid db User {userId} deviceUid =
   maybe False ((> (0 :: Int)) . fromOnly) <$> maybeFirstRow id (DB.query db "SELECT COUNT(1) FROM device_removed_uids WHERE user_id = ? AND device_uid = ?" (userId, deviceUid))
+
+-- | The uid of the device of the removal that is not completed (see d20270102_device_join_gate).
+setRemovalUid :: DB.Connection -> User -> Maybe Text -> IO ()
+setRemovalUid db User {userId} uid_ =
+  DB.execute db "UPDATE device_profiles SET pending_uid = ? WHERE user_id = ? AND pending_change IS NOT NULL" (uid_, userId)
+
+getRemovalUid :: DB.Connection -> User -> IO (Maybe Text)
+getRemovalUid db User {userId} =
+  (>>= fromOnly) <$> maybeFirstRow id (DB.query db "SELECT pending_uid FROM device_profiles WHERE user_id = ?" (Only userId))
+
+-- | The number of the message with the "ask" of the main device to this device, or of one after it (0: sent
+-- without a number).
+setIntroSeq :: DB.Connection -> Int64 -> Int64 -> IO ()
+setIntroSeq db dId n = DB.execute db "UPDATE devices SET intro_seq = ? WHERE device_id = ?" (n, dId)
+
+-- | The devices of the profile that the main device asked for an invitation for the new device, and whose "ask"
+-- did not age yet: the device, its connection, the number of the message (see setIntroSeq).
+getIntroAsked :: DB.Connection -> User -> Int64 -> IO [(Int64, AgentConnId, Int64)]
+getIntroAsked db User {userId} newId =
+  map asked <$> DB.query db "SELECT device_id, agent_conn_id, intro_seq FROM devices WHERE user_id = ? AND intro_pending = ? AND device_status = ? ORDER BY device_id" (userId, newId, DSActive)
+  where
+    asked :: (Int64, AgentConnId, Maybe Int64) -> (Int64, AgentConnId, Int64)
+    asked (dId, acId, n_) = (dId, acId, fromMaybe 0 n_)
+
+-- | The numbered message for the device: Nothing when the device acknowledged it (it is not kept any more),
+-- Just Nothing while the agent does not have it, Just the message of the agent that has it.
+outboxMsgHanded :: DB.Connection -> Int64 -> Int64 -> IO (Maybe (Maybe Int64))
+outboxMsgHanded db dId n =
+  maybeFirstRow fromOnly $ DB.query db "SELECT agent_msg_id FROM device_outbox WHERE device_id = ? AND seq = ?" (dId, n)
+
+-- | On the main device: the device that it added did not say yet that it takes part.
+setJoinPending :: DB.Connection -> Int64 -> Bool -> IO ()
+setJoinPending db dId awaited =
+  DB.execute db "UPDATE devices SET join_pending = ? WHERE device_id = ?" (if awaited then Just (1 :: Int) else Nothing, dId)
+
+getJoinPending :: DB.Connection -> Int64 -> IO Bool
+getJoinPending db dId =
+  maybe False ((== Just (1 :: Int)) . fromOnly) <$> maybeFirstRow id (DB.query db "SELECT join_pending FROM devices WHERE device_id = ?" (Only dId))
+
+-- | 0: this device takes part in the profile. See d20270102_device_join_gate.
+getJoinGate :: DB.Connection -> User -> IO Int
+#if defined(dbPostgres)
+getJoinGate _ _ = pure 0
+#else
+getJoinGate db User {userId} =
+  maybe 0 (fromMaybe 0 . fromOnly) <$> maybeFirstRow id (DB.query db "SELECT join_gate FROM device_profiles WHERE user_id = ?" (Only userId))
+#endif
+
+-- | This device was added to the profile: it waits for the list of the main device.
+startJoinGate :: DB.Connection -> User -> IO ()
+startJoinGate db User {userId} = do
+  DB.execute db "DELETE FROM device_join_uids WHERE user_id = ?" (Only userId)
+  DB.execute db "INSERT INTO device_profiles (user_id, enabled) VALUES (?,0) ON CONFLICT (user_id) DO NOTHING" (Only userId)
+  DB.execute db "UPDATE device_profiles SET join_gate = 1, join_main = NULL WHERE user_id = ?" (Only userId)
+
+-- | The devices of the list of the main device: this device waits for them. Only when it waits for the list.
+setJoinUids :: DB.Connection -> User -> [Text] -> IO ()
+setJoinUids db user@User {userId} uids = do
+  gate <- getJoinGate db user
+  when (gate == 1) $ do
+    forM_ uids $ \deviceUid ->
+      DB.execute db "INSERT INTO device_join_uids (user_id, device_uid) VALUES (?,?) ON CONFLICT (user_id, device_uid) DO NOTHING" (userId, deviceUid)
+    DB.execute db "UPDATE device_profiles SET join_gate = 2 WHERE user_id = ?" (Only userId)
+
+-- | The device is not awaited any more: the "ask" of the main device to it aged.
+deleteJoinUid :: DB.Connection -> User -> Text -> IO ()
+deleteJoinUid db User {userId} deviceUid =
+  DB.execute db "DELETE FROM device_join_uids WHERE user_id = ? AND device_uid = ?" (userId, deviceUid)
+
+-- | This device can take part: it has the list of the main device and awaits no device of it. A device is awaited
+-- until this device is connected to it and confirmed it, or it was removed from the profile, or its "ask" aged
+-- (deleteJoinUid).
+joinGateReady :: DB.Connection -> User -> IO Bool
+joinGateReady db user@User {userId} = do
+  gate <- getJoinGate db user
+  awaited <- awaitedCount
+  pure $ gate == 2 && awaited == 0
+  where
+    awaitedCount :: IO Int
+    awaitedCount =
+      maybe 0 fromOnly
+        <$> maybeFirstRow
+          id
+          ( DB.query
+              db
+              "SELECT COUNT(1) FROM device_join_uids j WHERE j.user_id = ? AND NOT EXISTS (SELECT 1 FROM device_removed_uids r WHERE r.user_id = j.user_id AND r.device_uid = j.device_uid) AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.user_id = j.user_id AND d.device_uid = j.device_uid AND d.device_status = ?)"
+              (userId, DSActive)
+          )
+
+-- | This device takes part from now. Nothing: it took part already. Just True: it was made the main device in the
+-- meantime (setJoinMain).
+endJoinGate :: DB.Connection -> User -> IO (Maybe Bool)
+endJoinGate db user@User {userId} = do
+  gate <- getJoinGate db user
+  if gate == 0
+    then pure Nothing
+    else do
+      mainNamed <- maybe False ((== Just (1 :: Int)) . fromOnly) <$> maybeFirstRow id (DB.query db "SELECT join_main FROM device_profiles WHERE user_id = ?" (Only userId))
+      DB.execute db "DELETE FROM device_join_uids WHERE user_id = ?" (Only userId)
+      DB.execute db "UPDATE device_profiles SET join_gate = 0, join_main = NULL WHERE user_id = ?" (Only userId)
+      pure $ Just mainNamed
+
+-- | Another device made this device the main device while it did not take part yet.
+setJoinMain :: DB.Connection -> User -> IO ()
+setJoinMain db User {userId} = DB.execute db "UPDATE device_profiles SET join_main = 1 WHERE user_id = ?" (Only userId)

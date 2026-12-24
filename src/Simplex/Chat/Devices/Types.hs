@@ -211,6 +211,8 @@ data DevicePending = DevicePending
 -- the main device and the device that gets the list. Only the main device adds and removes the devices of a profile:
 -- its list is the list of the profile. The device that gets it keeps the removed uids, and does not connect to a
 -- device with such a uid (a device that was removed can still run, and not know that it was removed).
+-- It waits for the active uids: it takes part in the profile when it is connected to each of them, or the main
+-- device said that it does not wait for one ("aged" of DeviceIntro, or it was removed).
 -- A device with an earlier version does not send the list, and ignores it.
 data DeviceList = DeviceList
   { activeUids :: [Text],
@@ -384,9 +386,11 @@ data DeviceFile = DeviceFile
 -- the devices that were connected before the uids); "removed" - the user removed the device with this uid on the
 -- sending device; "left" - the sending device was removed from the profile; "uid?" - the sending device, the main
 -- device of the profile, does not have the uid of the receiving device (it was connected before the uids): the
--- receiving device answers with "uid".
+-- receiving device answers with "uid"; "aged" (the main device to the new device) - the "ask" for the new device to
+-- the device with this uid aged, the new device does not wait for that device before it takes part in the profile;
+-- "joined" (the new device to the devices) - it takes part in the profile from now.
 -- Only the main device of the profile adds and removes its devices: "ask", "join" and "removed" are accepted from
--- the main device only, "link" by the main device only (each device by what it has as the main device).
+-- the main device only, as "aged" is, "link" by the main device only (each device by what it has as the main device).
 -- The devices do not show a code for this connection: each of them is confirmed with the introducer, and the
 -- invitation goes via the two confirmed connections.
 data DeviceIntro = DeviceIntro
