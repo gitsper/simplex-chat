@@ -71,7 +71,11 @@ module Simplex.Chat.Devices
     applyDeviceActionsAsync,
     deviceChats,
     requestDeviceHistory,
+    syncDeviceHistory,
     setDeviceHistoryOff,
+    setDeviceHistorySync,
+    setDeviceHistorySyncPage,
+    setDeviceHistoryWait,
     encodeDeviceMsg,
     decodeDeviceMsg,
     setProfileMainDevice,
@@ -123,6 +127,7 @@ import Data.List (find, partition)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Maybe (mapMaybe)
 import Text.Read (readMaybe)
+import Control.Concurrent.Async (Async, asyncThreadId)
 import Simplex.Chat.Library.Internal (ciContentHasLink)
 import Simplex.Chat.Store.Messages (createNewChatItemNoMsg)
 import qualified Data.UUID as UUID
@@ -1963,6 +1968,8 @@ helloDevices user = when devicesSupported $ do
     withOutboxLock acId $ giveOutbox dId acId
   syncHeld `catchAllErrors` \_ -> pure ()
   requestWaiting user
+  -- the background copy of the history goes on
+  startDeviceHistorySync user `catchAllErrors` \_ -> pure ()
   where
     -- The agent tells that a connection was given or taken with an event; the chat that was stopped before it
     -- processed the event has the old state for ever (two devices showed that they had a conversation).
@@ -2354,13 +2361,18 @@ requestDeviceHistory user contactId count_ = do
   if maybe False hsComplete st_
     then pure $ CRDeviceHistory user ct Nothing True
     else do
-      (d_, done) <- askDeviceHistory user contactId connId st_ $ max 1 $ min deviceHistoryPage $ fromMaybe deviceHistoryPage count_
+      (d_, done) <- withClientLock deviceHistoryLocks $ askDeviceHistory user contactId connId st_ $ max 1 $ min deviceHistoryPage $ fromMaybe deviceHistoryPage count_
+      -- the background copy goes on with this conversation first, and watches the time of the request
+      whenM historySyncOn $ do
+        withStore' $ \db -> setDeviceHistoryAsked db user contactId
+        startDeviceHistorySync user
       pure $ CRDeviceHistory user ct d_ done
 
 -- | Sends the request for the page before the oldest message that this device has to the next device that did not
 -- say that it has nothing before it: the main device first (it has the conversations while the user does not use
--- another device), then the others. Without such a device (and with devices) no device has more: the history of
--- the conversation is complete on this device (the second value).
+-- another device), then the others. A device that did not answer a request in its time (deviceHistoryWait) is not
+-- asked for a while. When every device said that it has nothing before the message, no device has more: the
+-- history of the conversation is complete on this device (the second value).
 askDeviceHistory :: User -> ContactId -> AgentConnId -> Maybe DeviceHistoryState -> Int -> CM (Maybe Device, Bool)
 askDeviceHistory user contactId connId st_ n = do
   devices <- withStore' (`getActiveUserDevices` user)
@@ -2368,17 +2380,18 @@ askDeviceHistory user contactId connId st_ n = do
   (beforeMsgId, beforeTs) <- case st_ of
     Just DeviceHistoryState {hsBeforeMsgId = Just msgId, hsBeforeTs} -> pure (Just msgId, hsBeforeTs)
     _ -> maybe (Nothing, Nothing) (\(msgId, ts) -> (Just msgId, Just ts)) <$> withStore' (\db -> getOldestHistoryItem db user contactId)
+  skipIds <- historySkipped
   let triedIds = maybe [] (historyTried . hsTried) st_
       (mains, others) = partition (\Device {deviceId} -> Just deviceId == mainId) devices
       st' = DeviceHistoryState {hsBeforeMsgId = beforeMsgId, hsBeforeTs = beforeTs, hsComplete = False, hsReqId = Nothing, hsReqDeviceId = Nothing, hsReqCount = Nothing, hsTried = maybe "" hsTried st_}
-  case filter (\Device {deviceId} -> deviceId `notElem` triedIds) (mains <> others) of
+  case filter (\Device {deviceId} -> deviceId `notElem` triedIds && deviceId `notElem` skipIds) (mains <> others) of
     d@Device {deviceId = dId, agentConnId = AgentConnId acId} : _ -> do
       reqId <- liftIO $ UUID.toText <$> V4.nextRandom
       withStore' $ \db -> setDeviceHistory db user contactId st' {hsReqId = Just reqId, hsReqDeviceId = Just dId, hsReqCount = Just n}
       sendDeviceChatMsg acId $ DCMHistoryReq DeviceHistoryReq {histReqId = reqId, histConnId = Just connId, histBeforeMsgId = beforeMsgId, histBeforeTs = beforeTs, histCount = n}
       pure (Just d, False)
     [] -> do
-      let done = not (null devices)
+      let done = not (null devices) && all (\Device {deviceId} -> deviceId `elem` triedIds) devices
       when done $ withStore' $ \db -> setDeviceHistory db user contactId st' {hsComplete = True}
       pure (Nothing, done)
 
@@ -2480,8 +2493,10 @@ receiveDeviceHistoryItem user DeviceHistoryItem {histItem = DeviceItem {itemConn
 -- other devices are asked for what is before that message, one after another; when all of them have nothing, the
 -- history of the conversation is complete on this device.
 receiveDeviceHistoryEnd :: User -> Device -> DeviceHistoryEnd -> CM ()
-receiveDeviceHistoryEnd user Device {deviceId = dId} DeviceHistoryEnd {endReqId, endCount, endOldestMsgId, endOldestTs, endMore} =
-  withStore' (\db -> getDeviceHistoryByReq db user endReqId) >>= mapM_ (\(contactId, st@DeviceHistoryState {hsReqDeviceId, hsReqCount}) ->
+receiveDeviceHistoryEnd user Device {deviceId = dId} DeviceHistoryEnd {endReqId, endCount, endOldestMsgId, endOldestTs, endMore} = do
+  -- the device answers: it is asked again
+  clientKey >>= \key -> liftIO $ atomically $ modifyTVar' deviceHistorySkip $ M.delete (key, dId)
+  withClientLock deviceHistoryLocks $ withStore' (\db -> getDeviceHistoryByReq db user endReqId) >>= mapM_ (\(contactId, st@DeviceHistoryState {hsReqDeviceId, hsReqCount}) ->
     when (hsReqDeviceId == Just dId) $ do
       cxt <- asks storeCxt
       ct@Contact {activeConn} <- withStore $ \db -> getContact db cxt user contactId
@@ -2494,6 +2509,166 @@ receiveDeviceHistoryEnd user Device {deviceId = dId} DeviceHistoryEnd {endReqId,
         Just Connection {agentConnId = connId} | not endMore -> snd <$> askDeviceHistory user contactId connId (Just st3) (fromMaybe deviceHistoryPage hsReqCount)
         _ -> pure False
       toView $ CEvtDeviceHistory user ct endCount endMore done)
+  -- the background copy asks for the next page at once
+  whenM historySyncOn $ void (historySyncStep user) `catchAllErrors` \_ -> pure ()
+
+-- The background copy of the history (E9h, H1b). A device that got the copy of a profile has the last messages of
+-- each conversation; it asks the other devices for the older ones by itself, a page at a time with the requests
+-- above, until it has every conversation whole: the search of the device finds all messages then.
+-- * Order: a conversation that the user asked for (a command: they scrolled back or searched in it), then the
+--   conversation with the newest message first; in a conversation from the newer messages to the older.
+-- * Pace: one request waits for its answer at a time, and the next one is sent when the end of the page came, so
+--   one page at most is on its way between two devices; nothing is asked while a window of messages waits for
+--   a device (the new messages go first). The messages of the agent that give a conversation are not in this queue.
+-- * Restart: the state is in device_history, the copy goes on when the chat starts.
+-- * A device that does not answer in deviceHistoryWait (a version before the history, a device that is offline or
+--   lost) is not asked for six times that time, and the next device is asked. A conversation is complete only
+--   when every device answered that it has nothing older, so it stays open while such a device does not answer.
+
+-- The settings of the background copy, for a client (clientKey) when a test set them (see bundleSetting):
+-- deviceHistorySync: 0 - no background copy and no time for the requests (the commands only); deviceHistorySyncPage:
+-- the number of messages that it asks for at a time (deviceHistoryPage); deviceHistoryWait: the seconds that a
+-- request waits for its answer (600).
+deviceHistorySync :: TVar (M.Map String Int)
+deviceHistorySync = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceHistorySync #-}
+
+deviceHistorySyncPage :: TVar (M.Map String Int)
+deviceHistorySyncPage = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceHistorySyncPage #-}
+
+deviceHistoryWait :: TVar (M.Map String Int)
+deviceHistoryWait = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceHistoryWait #-}
+
+setDeviceHistorySync :: ChatController -> Maybe Int -> IO ()
+setDeviceHistorySync = setBundleSetting deviceHistorySync
+
+setDeviceHistorySyncPage :: ChatController -> Maybe Int -> IO ()
+setDeviceHistorySyncPage = setBundleSetting deviceHistorySyncPage
+
+setDeviceHistoryWait :: ChatController -> Maybe Int -> IO ()
+setDeviceHistoryWait = setBundleSetting deviceHistoryWait
+
+historySyncOn :: CM Bool
+historySyncOn = (/= 0) <$> bundleSetting deviceHistorySync 1
+
+-- The devices that did not answer a request in its time, and until when they are not asked: of a client
+-- (clientKey; the numbers of the devices are the same in the clients of a test). Not kept when the app stops.
+deviceHistorySkip :: TVar (M.Map (String, Int64) UTCTime)
+deviceHistorySkip = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceHistorySkip #-}
+
+historySkipped :: CM [Int64]
+historySkipped = do
+  key <- clientKey
+  now <- liftIO getCurrentTime
+  skips <- liftIO $ readTVarIO deviceHistorySkip
+  pure [dId | ((k, dId), till) <- M.toList skips, k == key, till > now]
+
+-- The requests are made by one thread of a client at a time (a command, the end of a page, the background copy).
+deviceHistoryLocks :: TVar (M.Map String (TMVar ()))
+deviceHistoryLocks = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceHistoryLocks #-}
+
+-- The background copies that run: the client, the profile and the run of the chat (the thread of its agent).
+deviceHistoryWorkers :: TVar (S.Set (String, Int64, ThreadId))
+deviceHistoryWorkers = unsafePerformIO $ newTVarIO S.empty
+{-# NOINLINE deviceHistoryWorkers #-}
+
+-- | The copy of the profile ended on the device that joined: every conversation that it has now can have older
+-- messages on the other devices, and the background copy starts. (A conversation that comes later is new and
+-- comes whole.)
+historyCopyEnded :: User -> CM ()
+historyCopyEnded user = whenM historySyncOn $ syncDeviceHistory user `catchAllErrors` eToView
+
+-- | Starts the background copy for all conversations of the profile that this device has: also for a device
+-- that joined before it had the background copy (`/_device history sync`).
+syncDeviceHistory :: User -> CM ()
+syncDeviceHistory user = do
+  checkDevicesSupported
+  withStore' (`createDeviceHistoryRows` user)
+  startDeviceHistorySync user
+
+-- | Starts the thread of the background copy of the profile unless it runs: when the chat starts, when the copy
+-- of the profile ended, when the user asked for a page. It ends when no conversation is left, or with the chat.
+startDeviceHistorySync :: User -> CM ()
+startDeviceHistorySync user@User {userId = uId} = when devicesSupported $ whenM historySyncOn $ do
+  key <- clientKey
+  chatReadVar agentAsync >>= mapM_ (\(a, _) -> do
+    let w = (key, uId, asyncThreadId a)
+    new <- liftIO $ atomically $ stateTVar deviceHistoryWorkers $ \ws -> (not (S.member w ws), S.insert w ws)
+    -- the record of the thread is removed also when the thread is killed (see withDeviceLock)
+    when new $ void . forkIO $ ExceptT $ UE.finally (runExceptT $ historySyncWorker user a `catchAllErrors` \_ -> pure ()) (liftIO $ atomically $ modifyTVar' deviceHistoryWorkers $ S.delete w))
+
+historySyncWorker :: User -> Async () -> CM ()
+historySyncWorker user a = do
+  withStore' (`touchDeviceHistoryReqs` user)
+  go
+  where
+    go = do
+      -- until the chat is stopped (this is started again when the chat starts again)
+      running <- maybe False ((== a) . fst) <$> chatReadVar agentAsync
+      when running $ do
+        (left, idle) <- historySyncStep user `catchAllErrors` \_ -> pure (True, True)
+        -- when no device can be asked, the conversations are looked at less often
+        secs <- bundleSetting deviceHistoryWait 600
+        when left $ liftIO (threadDelay $ (if idle then max 2 (min 30 secs) else 2) * 1000000) >> go
+
+-- | A step of the background copy: the requests that were not answered in their time end, and when no request
+-- waits and no device has a window of messages waiting, the next page is asked for: of the first conversation
+-- that has a device to ask. The first value is False when no conversation is left; the second one is True when
+-- nothing waits and nothing could be asked for.
+historySyncStep :: User -> CM (Bool, Bool)
+historySyncStep user = withClientLock deviceHistoryLocks $ do
+  chats <- withStore' (`getIncompleteHistoryChats` user)
+  if null chats
+    then pure (False, True)
+    else do
+      now <- liftIO getCurrentTime
+      secs <- bundleSetting deviceHistoryWait 600
+      key <- clientKey
+      let late t = diffUTCTime now t > fromIntegral secs
+      forM_ chats $ \(contactId, reqDevice_, reqAt_) -> case (reqDevice_, reqAt_) of
+        (Just dId, Just t) | late t -> do
+          liftIO $ atomically $ modifyTVar' deviceHistorySkip $ M.insert (key, dId) (addUTCTime (fromIntegral $ 6 * secs) now)
+          withStore' $ \db -> clearDeviceHistoryReq db user contactId
+        _ -> pure ()
+      let inFlight = [contactId | (contactId, Just _, Just t) <- chats, not (late t)]
+      asked <-
+        if null inFlight
+          then do
+            devices <- withStore' (`getActiveUserDevices` user)
+            window <- liftIO $ readTVarIO deviceWindow
+            if any (\Device {waiting} -> waiting >= window) devices then pure False else askFirst [contactId | (contactId, _, _) <- chats]
+          else pure True
+      pure (True, not asked)
+  where
+    askFirst :: [ContactId] -> CM Bool
+    askFirst = \case
+      [] -> pure False
+      contactId : rest ->
+        historySyncAsk user contactId >>= \case
+          HAAsked -> pure True
+          HADone -> askFirst rest
+          -- another conversation can have a device to ask: one that answers and did not say that it has no more
+          HANoDevice -> askFirst rest
+
+data HistoryAsk = HAAsked | HADone | HANoDevice
+
+historySyncAsk :: User -> ContactId -> CM HistoryAsk
+historySyncAsk user contactId = do
+  cxt <- asks storeCxt
+  withStore' (\db -> runExceptT $ getContact db cxt user contactId) >>= \case
+    Right Contact {activeConn = Just Connection {agentConnId = connId}} -> do
+      st_ <- withStore' $ \db -> getDeviceHistory db user contactId
+      n <- bundleSetting deviceHistorySyncPage deviceHistoryPage
+      askDeviceHistory user contactId connId st_ (max 1 $ min deviceHistoryPage n) >>= \case
+        (Just _, _) -> pure HAAsked
+        (Nothing, True) -> pure HADone
+        (Nothing, False) -> pure HANoDevice
+    -- a conversation that was deleted, or has no connection, is not asked for again
+    _ -> withStore' (\db -> setDeviceHistoryComplete db user contactId) $> HADone
 
 -- The message of another device: it is shown in the conversation unless this device has it already.
 receiveDeviceItem :: User -> DeviceItem -> CM ()
@@ -3310,6 +3485,8 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
       Right (DCMHistory DeviceHistoryPage {pageItems}) -> whenActive $ unlessM deviceHistoryIsOff $ forM_ pageItems $ \i -> receiveDeviceHistoryItem user i `catchAllErrors` eToView
       Right (DCMHistoryEnd e) -> whenActive $ unlessM deviceHistoryIsOff $ receiveDeviceHistoryEnd user device e
       Right (DCMCopyEnd n) -> whenCopyAllowed $ do
+        -- the older messages of the conversations that came are copied in the background (E9h)
+        historyCopyEnded user
         -- the profile was changed
         user' <- withStore $ \db -> getUser db userId
         toView $ CEvtDeviceProfileCopied user' device n False

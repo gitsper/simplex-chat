@@ -707,6 +707,7 @@ data ChatCommand
   | APIDeviceChats {userId :: UserId}
   | APIDeviceHistory {contactId :: ContactId, count :: Maybe Int}
   | DeviceHistory ContactName (Maybe Int)
+  | APIDeviceHistorySync {userId :: UserId}
   | APISetMainDevice {userId :: UserId, deviceId :: Int64}
   | SetMainDevice Int64
   | APIGiveDeviceChats {userId :: UserId}

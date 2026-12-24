@@ -42,6 +42,12 @@ module Simplex.Chat.Devices.Store
     getDeviceHistoryByReq,
     setDeviceHistory,
     getOldestHistoryItem,
+    createDeviceHistoryRows,
+    getIncompleteHistoryChats,
+    clearDeviceHistoryReq,
+    touchDeviceHistoryReqs,
+    setDeviceHistoryAsked,
+    setDeviceHistoryComplete,
     getHistoryItemIds,
     getUserConnsHeld,
     getGroupMemberConns,
@@ -236,6 +242,8 @@ deviceMigrations_ =
     -- How far back this device has the history of a conversation, and what it asked another device for (see
     -- DeviceHistoryState). The place in this list does not matter, the name does (see deviceMigrations).
     Migration {name = "d20261231_device_history", up = d20261231_device_history, down = Just "DROP TABLE device_history;"},
+    -- asked_at: the user asked for the older messages of the conversation: the background copy does it first.
+    Migration {name = "d20261231_device_history_sync", up = "ALTER TABLE device_history ADD COLUMN asked_at TEXT;", down = Just "ALTER TABLE device_history DROP COLUMN asked_at;"},
     -- Another device removed this device from the profile, and it left: it takes no conversation of the profile
     -- by force any more (see takeForgotten), until it is a device of the profile again.
     Migration {name = "d20261228_device_removed", up = "ALTER TABLE device_profiles ADD COLUMN removed_at TEXT;", down = Just "ALTER TABLE device_profiles DROP COLUMN removed_at;"},
@@ -1164,11 +1172,51 @@ getDeviceHistoryByReq db User {userId} reqId =
 setDeviceHistory :: DB.Connection -> User -> Int64 -> DeviceHistoryState -> IO ()
 setDeviceHistory db User {userId} contactId DeviceHistoryState {hsBeforeMsgId, hsBeforeTs, hsComplete, hsReqId, hsReqDeviceId, hsReqCount, hsTried} = do
   ts <- getCurrentTime
-  DB.execute db "DELETE FROM device_history WHERE user_id = ? AND contact_id = ?" (userId, contactId)
+  -- the row stays when it is there: asked_at is not in the state
   DB.execute
     db
-    "INSERT INTO device_history (user_id, contact_id, before_msg_id, before_ts, complete, req_id, req_device_id, req_count, req_at, tried, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)"
+    "INSERT INTO device_history (user_id, contact_id, before_msg_id, before_ts, complete, req_id, req_device_id, req_count, req_at, tried, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (user_id, contact_id) DO UPDATE SET before_msg_id = EXCLUDED.before_msg_id, before_ts = EXCLUDED.before_ts, complete = EXCLUDED.complete, req_id = EXCLUDED.req_id, req_device_id = EXCLUDED.req_device_id, req_count = EXCLUDED.req_count, req_at = EXCLUDED.req_at, tried = EXCLUDED.tried, updated_at = EXCLUDED.updated_at"
     ((userId, contactId, hsBeforeMsgId, hsBeforeTs, BI hsComplete, hsReqId) :. (hsReqDeviceId, hsReqCount, ts <$ hsReqId, hsTried, ts))
+
+-- | The conversations of the profile that this device has now can have older messages on another device: the
+-- background copy asks for them (see getIncompleteHistoryChats). For the conversations without a row.
+createDeviceHistoryRows :: DB.Connection -> User -> IO ()
+createDeviceHistoryRows db User {userId} = do
+  ts <- getCurrentTime
+  DB.execute
+    db
+    "INSERT INTO device_history (user_id, contact_id, complete, tried, updated_at) SELECT c.user_id, c.contact_id, 0, '', ? FROM contacts c WHERE c.user_id = ? AND c.deleted = 0 AND NOT EXISTS (SELECT 1 FROM device_history h WHERE h.user_id = c.user_id AND h.contact_id = c.contact_id)"
+    (ts, userId)
+
+-- | The conversations that this device does not have the whole history of, in the order in which the background
+-- copy asks for them: what the user asked for, then the conversation with the newest message first. With the
+-- request that waits for its answer: the device that was asked, and when.
+getIncompleteHistoryChats :: DB.Connection -> User -> IO [(Int64, Maybe Int64, Maybe UTCTime)]
+getIncompleteHistoryChats db User {userId} =
+  DB.query
+    db
+    "SELECT h.contact_id, h.req_device_id, h.req_at FROM device_history h JOIN contacts c ON c.contact_id = h.contact_id WHERE h.user_id = ? AND h.complete = 0 ORDER BY h.asked_at IS NULL, h.asked_at DESC, c.chat_ts DESC, h.contact_id DESC"
+    (Only userId)
+
+-- | The request was not answered in its time: it does not wait any more (the answer, when it comes, is not counted).
+clearDeviceHistoryReq :: DB.Connection -> User -> Int64 -> IO ()
+clearDeviceHistoryReq db User {userId} contactId =
+  DB.execute db "UPDATE device_history SET req_id = NULL, req_device_id = NULL, req_count = NULL, req_at = NULL WHERE user_id = ? AND contact_id = ?" (userId, contactId)
+
+-- | The chat starts: the requests that wait have their time from now (the chat was stopped for any time).
+touchDeviceHistoryReqs :: DB.Connection -> User -> IO ()
+touchDeviceHistoryReqs db User {userId} = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE device_history SET req_at = ? WHERE user_id = ? AND req_id IS NOT NULL" (ts, userId)
+
+setDeviceHistoryAsked :: DB.Connection -> User -> Int64 -> IO ()
+setDeviceHistoryAsked db User {userId} contactId = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE device_history SET asked_at = ? WHERE user_id = ? AND contact_id = ?" (ts, userId, contactId)
+
+setDeviceHistoryComplete :: DB.Connection -> User -> Int64 -> IO ()
+setDeviceHistoryComplete db User {userId} contactId =
+  DB.execute db "UPDATE device_history SET complete = 1, req_id = NULL, req_device_id = NULL, req_count = NULL, req_at = NULL WHERE user_id = ? AND contact_id = ?" (userId, contactId)
 
 -- | The oldest message of the conversation that this device has, in the order of the conversation: its id on all
 -- devices and its time.

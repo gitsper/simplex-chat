@@ -3914,6 +3914,7 @@ processChatCommand_ cxt nm = \case
   ListDevices -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIListDevices userId
   APIDeviceChats userId -> withUserId userId deviceChats
   APIDeviceHistory contactId count_ -> withUser $ \user -> requestDeviceHistory user contactId count_
+  APIDeviceHistorySync userId -> withUserId userId $ \user -> syncDeviceHistory user >> ok user
   DeviceHistory cName count_ -> withContactName cName $ \ctId -> APIDeviceHistory ctId count_
   APISetMainDevice userId deviceId -> withUserId userId $ \user -> setProfileMainDevice user deviceId
   SetMainDevice deviceId -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetMainDevice userId deviceId
@@ -7411,6 +7412,7 @@ chatCommandP =
       "/_device verify " *> (APIVerifyDevice <$> A.decimal <* A.space <*> A.decimal <*> optional (A.space *> textP)),
       "/_devices " *> (APIListDevices <$> A.decimal),
       "/_device chats " *> (APIDeviceChats <$> A.decimal),
+      "/_device history sync " *> (APIDeviceHistorySync <$> A.decimal),
       "/_device history @" *> (APIDeviceHistory <$> A.decimal <*> optional (A.space *> A.decimal)),
       "/device history " *> char_ '@' *> (DeviceHistory <$> displayNameP <*> optional (A.space *> A.decimal)),
       "/_device main " *> (APISetMainDevice <$> A.decimal <* A.space <*> A.decimal),
