@@ -28,7 +28,10 @@ import chat.simplex.common.views.newchat.QRCodeScanner
 import chat.simplex.common.views.newchat.SimpleXLinkQRCode
 import chat.simplex.res.*
 import dev.icerock.moko.resources.compose.painterResource
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 
 // Experimental (simplex-protocol E9): the other devices of the user for the active profile.
@@ -338,7 +341,7 @@ fun DevicesView() {
                   changed == null -> showError("")
                   else -> {
                     val n = changed.activeDevices.count { changed.links[it.id]?.changing == true }
-                    showToast(
+                    toast(
                       when (n) {
                         0 -> "The receiving addresses are being changed."
                         1 -> "Changing the receiving address for 1 device. It finishes when the device is online."
@@ -360,7 +363,7 @@ fun DevicesView() {
             val (res, err) = withProgress("Handing the chats over to ${i.mainName}…") { DeviceState.cmd("/_device give $userId") }
             if (err != null) showError(err) else {
               val n = res?.int("given") ?: 0
-              showToast(if (n > 0) "The chats were given to ${i.mainName}." else "This device has no chats to give.")
+              toast(if (n > 0) "The chats were given to ${i.mainName}." else "This device has no chats to give.")
             }
             reload()
             DeviceState.refresh()
@@ -545,7 +548,7 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
               val (res, err) = withProgress("Removing ${d.title}: waiting for it to hand over its chats…") { DeviceState.cmd("/_device remove $userId ${d.id}") }
               val stillThere = ((res?.get("device") as? JsonObject)?.get("deviceStatus") as? JsonPrimitive)?.contentOrNull == "removing"
               if (err == null && !stillThere) {
-                showToast("${d.title} was removed.")
+                toast("${d.title} was removed.")
                 onChange()
                 DeviceState.refresh()
                 close()
@@ -562,7 +565,7 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
                   onConfirm = {
                     withBGApi {
                       val (_, err2) = withProgress("Removing ${d.title}…") { DeviceState.cmd("/_device forget $userId ${d.id}") }
-                      if (err2 != null) showError(err2) else showToast("${d.title} was removed.")
+                      if (err2 != null) showError(err2) else toast("${d.title} was removed.")
                       onChange()
                       DeviceState.refresh()
                       close()
@@ -593,7 +596,7 @@ private fun DeviceLinkSection(userId: Long, d: DeviceRow) {
     while (true) {
       val new = loadDeviceLink(userId, d.id)
       if (new != null) {
-        if (link.value?.changing == true && !new.changing && !stopped.value) showToast("The receiving address was changed.")
+        if (link.value?.changing == true && !new.changing && !stopped.value) toast("The receiving address was changed.")
         if (!new.changing) stopped.value = false
         link.value = new
       }
@@ -624,7 +627,7 @@ private fun DeviceLinkSection(userId: Long, d: DeviceRow) {
                   else -> {
                     stopped.value = false
                     link.value = new
-                    showToast("The receiving address is being changed. It finishes when ${d.title} is online.", 4000L)
+                    toast("The receiving address is being changed. It finishes when ${d.title} is online.", 4000L)
                   }
                 }
               }
@@ -638,7 +641,7 @@ private fun DeviceLinkSection(userId: Long, d: DeviceRow) {
             if (err != null) showError(err) else deviceLinkOf(res)?.let {
               stopped.value = true
               link.value = it
-              showToast("The change was stopped. The receiving address is the same as before.")
+              toast("The change was stopped. The receiving address is the same as before.")
             }
           }
         }) { Text("Stop changing the address", color = MaterialTheme.colors.primary) }
@@ -689,7 +692,7 @@ private fun AddDeviceView(userId: Long, close: () -> Unit) {
       SectionView {
         SectionItemView({
           clipboard.setText(AnnotatedString(link))
-          showToast("The link is copied.")
+          toast("The link is copied.")
         }) {
           Icon(painterResource(MR.images.ic_content_paste), null, tint = MaterialTheme.colors.primary)
           TextIconSpaced()
@@ -749,7 +752,7 @@ private fun ConnectDeviceView(userId: Long, close: () -> Unit) {
         // the profile of the other device is here: the app shows it
         delay(1500)
         kotlin.runCatching { chatModel.controller.changeActiveUser(null, uId, null) }
-        showToast("This device has the profile now.")
+        toast("This device has the profile now.")
         ModalManager.closeAllModalsEverywhere()
         break
       }
@@ -792,4 +795,11 @@ private fun ConnectDeviceView(userId: Long, close: () -> Unit) {
     }
     SectionBottomSpacer()
   }
+}
+
+// The toasts of this page are asked for inside withBGApi, on a background thread. On Android a toast can only be
+// made on a thread with a Looper (the app crashed with "Can't toast on a thread that has not called
+// Looper.prepare()"), so they are shown from the main thread.
+private fun toast(text: String, timeout: Long = 2500L) {
+  CoroutineScope(Dispatchers.Main).launch { showToast(text, timeout) }
 }
