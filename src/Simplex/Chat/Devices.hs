@@ -111,7 +111,7 @@ import Data.Text.Encoding (encodeUtf8)
 import Control.Monad
 import Control.Monad.Except (runExceptT)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.Reader (asks, runReaderT)
+import Control.Monad.Reader (asks)
 import Data.Functor (($>))
 import Data.Either (isLeft, isRight, lefts, rights)
 import qualified Data.List.NonEmpty as L
@@ -179,7 +179,6 @@ import Simplex.Messaging.Crypto.Ratchet (pattern IKPQOn, pattern PQSupportOn)
 import Simplex.Messaging.Agent.Client (AgentClient)
 import Simplex.Messaging.Crypto.Ratchet (PQEncryption, pattern PQEncOn)
 #else
-import Simplex.Messaging.Agent.Client (AgentClient (agentEnv), fenceSend, leaseFenceOpen)
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (DMLease), LeaseMsg (LMRemoved))
 import Simplex.Messaging.Agent.Store.SQLite.Common (DBStore (..))
 import Simplex.Messaging.Crypto.Ratchet (pattern PQEncOn)
@@ -2564,7 +2563,7 @@ commitRemovalLater user dId = forkAging user "remove" $ do
                 | otherwise -> pure NSGone
           _ -> pure NSGone
   whenM (waitNoticeAged retry probe) $ do
-    tellDeviceRemoved user removedUid
+    tellDeviceRemoved user dId removedUid
     withStore' $ \db -> do
       deleteNotices db dId "lm-removed" Nothing
       getPendingChange db user >>= \case
@@ -2861,36 +2860,14 @@ takeForgotten :: User -> [AgentConnId] -> CM ()
 takeForgotten user itsConns = when devicesSupported $ unlessM (withStore' (`getProfileRemoved` user)) $ unlessM (joinGateClosed user) $ do
   others <- withStore' (`getDevices` user)
   conns <- if null others then withStore' (`getUserConnsNotHeld` user) else pure itsConns
-  forM_ conns $ \acId@(AgentConnId cId) -> (`catchAllErrors` eToView) $ whenDevicesRead cId $ do
+  -- E9m, F5 (condition 5) and F6: the agent ends the takeover only when this device read what its devices sent (an
+  -- "ask" of the main device can wait at its router) and can notify every device it knows: not while an invitation
+  -- that it made for a device is neither used and confirmed nor deleted (see "ask" and "removed"). The agent checks
+  -- it when the takeover ends, which a check here before it starts did not cover; it needs the agent with that rule
+  -- (simplexmq, "A forced takeover ends only when every device that this device knows was notified...").
+  forM_ conns $ \acId@(AgentConnId cId) -> (`catchAllErrors` eToView) $ do
     taken <- withAgent $ \a -> takeConnectionForced a (aUserId user) cId
     when taken $ liftIO $ atomically $ modifyTVar' deviceForced $ S.insert acId
-
--- | E9m, F5, condition 5: this device takes a connection by force only when it read all that its devices sent to
--- it: an "ask" of the main device that aged while this device was offline can wait at its router, and the device
--- that was added with it would not get the notice of the takeover (this device does not know it yet).
--- "Read" is the fence of the agent for the connection (leaseFenceOpen with the check for a send): the session with
--- the router of every queue of the devices of the profile was confirmed in the fence interval, and no message of
--- a device waits to be processed or acknowledged; the chat acknowledges a message of a device after it processed it
--- (processDeviceEvent). The agent checks the same before it sends to a peer, reads a queue of a peer and gives a
--- connection to a device; it does not check it before a forced takeover, so it is checked here.
--- When the fence is closed (this device is offline, or reads the messages of its devices) the takeover waits in a
--- thread, until the chat is stopped.
-whenDevicesRead :: ConnId -> CM () -> CM ()
-whenDevicesRead cId a =
-  ifM (devicesRead cId) a $ do
-    thisRun <- fmap fst <$> chatReadVar agentAsync
-    let go = do
-          liftIO $ threadDelay 3000000
-          running <- (== thisRun) . fmap fst <$> chatReadVar agentAsync
-          when running $ ifM (devicesRead cId `catchAllErrors` \_ -> pure False) a go
-    void . forkIO $ go `catchAllErrors` eToView
-
-devicesRead :: ConnId -> CM Bool
-#if defined(dbPostgres)
-devicesRead _ = pure True
-#else
-devicesRead cId = withAgent $ \a -> liftIO $ runReaderT (leaseFenceOpen a fenceSend cId) (agentEnv a)
-#endif
 
 listDevices :: User -> CM ChatResponse
 listDevices user = do
@@ -3283,12 +3260,14 @@ sendOwnUid user acId = do
 -- This device is the main device of the profile (see checkMembershipChange): it keeps the uid for the list that a
 -- new device gets (see DeviceList), and the device has a uid (the removal is refused otherwise).
 -- Not at once: when the notice of the agent to the removed device aged (E9m, A2; see commitRemovalLater).
-tellDeviceRemoved :: User -> Maybe Text -> CM ()
-tellDeviceRemoved user = mapM_ $ \removedUid -> do
+-- introId: the number of the removed device here, as in the "ask" for it (a device deletes the invitation that it
+-- made for it and that was not used; a device with an earlier version does not read it).
+tellDeviceRemoved :: User -> Int64 -> Maybe Text -> CM ()
+tellDeviceRemoved user removedId = mapM_ $ \removedUid -> do
   withStore' $ \db -> addRemovedUid db user removedUid
   devices <- withStore' (`getActiveUserDevices` user)
   forM_ devices $ \Device {deviceId = dId, agentConnId = AgentConnId acId} ->
-    sendNotice user dId acId "removed" Nothing (Just $ DCMIntro DeviceIntro {introStep = "removed", introId = 0, introLink = Just removedUid}) `catchAllErrors` \_ -> pure ()
+    sendNotice user dId acId "removed" Nothing (Just $ DCMIntro DeviceIntro {introStep = "removed", introId = removedId, introLink = Just removedUid}) `catchAllErrors` \_ -> pure ()
 
 -- The device takes part in the leases when the user confirmed the code on both devices.
 -- The command and the message of the other device can come at the same time: each records its confirmation and
@@ -3348,11 +3327,16 @@ introduceDevice user Device {deviceId = newId} = do
 -- | See DeviceIntro. The device that the message came from is confirmed by the user.
 receiveDeviceIntro :: User -> Device -> DeviceIntro -> CM ()
 receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fromConnId} DeviceIntro {introStep, introId, introLink} = case (introStep, introLink) of
-  ("ask", _) -> fromMain $ do
+  -- One invitation for a new device: the main device can send its "ask" twice (it does not know whether the first
+  -- reached this device, see retryNotices), and the second is dropped (E9m, F6).
+  ("ask", _) -> fromMain $ unlessM (isJust <$> withStore' (\db -> getIntroDevice db user fromId introId)) $ do
     subMode <- chatReadVar subscriptionMode
     (acId, CCLink cReq _) <- withAgent $ \a -> createConnection a NRMBackground (aUserId user) True False SCMInvitation Nothing Nothing IKPQOn True subMode
     withAgent (`prepareDeviceConnection` acId)
-    withStore' $ \db -> createDevice db user (AgentConnId acId) DSInvited >>= setDeviceIntroduced db
+    withStore' $ \db -> do
+      invited@Device {deviceId = invitedId} <- createDevice db user (AgentConnId acId) DSInvited
+      setDeviceIntroduced db invited
+      setDeviceIntro db invitedId fromId introId
     sendDeviceChatMsg fromConnId $ DCMIntro DeviceIntro {introStep = "link", introId, introLink = Just $ safeDecodeUtf8 $ strEncode cReq}
   ("link", Just _) -> atMain $ do
     -- the new device can be removed by now
@@ -3403,6 +3387,15 @@ receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fro
             deleteAgentConnectionAsync' acId True
             withStore' $ \db -> deleteDevice db d
         toView $ CEvtDeviceChatsChanged user)
+    -- The invitation that this device made for the removed device (introId: its number on the main device) and that
+    -- was not used: it is deleted. The removed device cannot use it later, and the agent of this device does not
+    -- wait for it with a forced takeover (E9m, F6). An invitation that was used has the uid: see above.
+    when (introId /= 0) $
+      withStore' (\db -> getIntroDevice db user fromId introId >>= fmap join . mapM (\i -> either (const Nothing) Just <$> runExceptT (getDevice db user i))) >>= \case
+        Just invited@Device {agentConnId = AgentConnId invConnId, deviceStatus = DSInvited} -> do
+          deleteAgentConnectionAsync' invConnId True
+          withStore' $ \db -> deleteDevice db invited
+        _ -> pure ()
     -- a device that was added does not wait for a device that was removed (see checkJoinGate)
     checkJoinGate user
   _ -> pure ()

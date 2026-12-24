@@ -159,6 +159,8 @@ module Simplex.Chat.Devices.Store
     setRemovalUid,
     getRemovalUid,
     getIntroAsked,
+    setDeviceIntro,
+    getIntroDevice,
     createNotice,
     setNoticeMsg,
     noticeMsgSent,
@@ -265,7 +267,12 @@ deviceMigrations_ =
     Migration {name = "d20261230_device_bundles", up = d20261230_device_bundles, down = Just "DROP INDEX idx_device_snd_bundles_device;\nDROP TABLE device_snd_bundles;\nDROP TABLE device_rcv_bundles;"},
     Migration {name = "d20261231_device_membership", up = d20261231_device_membership, down = Just down_d20261231_device_membership},
     Migration {name = "d20270102_device_join_gate", up = d20270102_device_join_gate, down = Just down_d20270102_device_join_gate},
-    Migration {name = "d20270103_device_notices", up = d20270103_device_notices, down = Just "ALTER TABLE device_join_uids DROP COLUMN aged;\nDROP INDEX idx_device_notices_device;\nDROP TABLE device_notices;"}
+    Migration {name = "d20270103_device_notices", up = d20270103_device_notices, down = Just "ALTER TABLE device_join_uids DROP COLUMN aged;\nDROP INDEX idx_device_notices_device;\nDROP TABLE device_notices;"},
+    -- devices.intro_from_id, intro_new_id: on a device that made an invitation for a device that its main device
+    -- added ("ask"): the main device, and its number of the new device. A second "ask" for the same device makes no
+    -- second invitation, and the invitation is deleted when the main device says that it removed the device before
+    -- the invitation was used (E9m, F6).
+    Migration {name = "d20270104_device_intro_ids", up = "ALTER TABLE devices ADD COLUMN intro_from_id INTEGER;\nALTER TABLE devices ADD COLUMN intro_new_id INTEGER;", down = Just "ALTER TABLE devices DROP COLUMN intro_from_id;\nALTER TABLE devices DROP COLUMN intro_new_id;"}
   ]
 
 -- The messages of this device to its other devices that change who is in the profile and which device is its main
@@ -1460,6 +1467,19 @@ getRemovalUid db User {userId} =
 getIntroAsked :: DB.Connection -> User -> Int64 -> IO [(Int64, AgentConnId)]
 getIntroAsked db User {userId} newId =
   DB.query db "SELECT device_id, agent_conn_id FROM devices WHERE user_id = ? AND intro_pending = ? AND device_status = ? ORDER BY device_id" (userId, newId, DSActive)
+
+-- | The device is the one that this device invited when its main device (fromId) asked for the device with this
+-- number there (see d20270104_device_intro_ids).
+setDeviceIntro :: DB.Connection -> Int64 -> Int64 -> Int64 -> IO ()
+setDeviceIntro db dId fromId newId =
+  DB.execute db "UPDATE devices SET intro_from_id = ?, intro_new_id = ? WHERE device_id = ?" (fromId, newId, dId)
+
+-- | The device that this device invited for this "ask" of the main device. Not a device that was removed since:
+-- its record can stay until it says that it left.
+getIntroDevice :: DB.Connection -> User -> Int64 -> Int64 -> IO (Maybe Int64)
+getIntroDevice db User {userId} fromId newId =
+  maybeFirstRow fromOnly $
+    DB.query db "SELECT device_id FROM devices WHERE user_id = ? AND intro_from_id = ? AND intro_new_id = ? AND device_status NOT IN (?,?,?) ORDER BY device_id LIMIT 1" (userId, fromId, newId, DSRemoving, DSRemoved, DSForgotten)
 
 -- | A message without a number for the device (see d20270103_device_notices), before it is given to the agent.
 createNotice :: DB.Connection -> User -> Int64 -> Text -> Maybe Int64 -> Maybe ByteString -> IO Int64

@@ -95,6 +95,8 @@ chatDeviceStressTests = do
     longIt 300 "should add a device and remove a lost device whose window of numbered messages is full" testDeviceLostWindowFull
     longIt 300 "should give a device the main device and the ask that were sent while its window was full in the order sent" testDeviceMainThenAsk
     it "should keep a removed uid and an aged uid when the list of the main device comes after them" testDeviceJoinListOrder
+    longIt 300 "should delete the invitation for a device that was removed before it used it" testDeviceRemovedBeforeJoin
+    longIt 300 "should make one invitation for a new device when the main device asks twice" testDeviceAskTwice
   describe "idle" $ do
     longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
     longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
@@ -2180,6 +2182,77 @@ testDeviceJoinListOrder = testChat2 aliceProfile bobProfile $ \alice _ -> do
     void $ endJoinGate db user
     pure (notReady, ready, stillRemoved, waits)
   r `shouldBe` (False, True, True, True)
+
+-- the records of the other devices, with the invitations that were not used
+deviceRecords :: TestCC -> IO [Only Int]
+deviceRecords cc = query_' cc "SELECT COUNT(1) FROM devices"
+
+-- | E9m, F6 (3 (i)): the main device says that it removed a device before the device used the invitation that
+-- another device made for it. That device deletes the invitation (the removed device cannot connect to it later,
+-- and its agent does not wait for the invitation with a forced takeover).
+-- The second device is offline while the third is added, so the "ask" ages (5 s here) and the add is complete; the
+-- third device is stopped before the second reads the "ask" and makes the invitation, and is then removed as lost.
+testDeviceRemovedBeforeJoin :: HasCallStack => TestParams -> IO ()
+testDeviceRemovedBeforeJoin = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d1 <- dev 1
+  d3 <- dev 3
+  dev 2 >>= \d2 -> labelled 1 (activeDevices d2) [Only 1]
+  setDeviceAging (chatController d1) (Just 5)
+  (`finally` setDeviceAging (chatController d1) Nothing) $ do
+    stopDev 2
+    pairDeviceNoWait d1 2 d3
+    labelledFor 60 2 (joinGate d3) [Only 0]
+    labelledFor 30 3 (pendingChanges d1) [Only 0]
+    uid3 <- ownDeviceUid d3
+    stopDev 3
+    startDev 2
+    d2 <- dev 2
+    -- the second device read the "ask" and made the invitation
+    labelledFor 60 4 (deviceRecords d2) [Only 2]
+    d1 `send` "/device forget 2"
+    -- the notice aged: the second device is told, and deletes the invitation
+    labelledFor 60 5 (removedDeviceUids d2) uid3
+    labelledFor 30 6 (deviceRecords d2) [Only 1]
+    labelledFor 30 7 (pendingChanges d1) [Only 0]
+    -- the removed device is back: it has the invitation and cannot use it
+    startDev 3
+    threadDelay 8000000
+    labelled 8 (deviceRecords d2) [Only 1]
+    labelled 9 (activeDevices d2) [Only 1]
+
+-- | E9m, F6 (3 (ii)): the main device sends its "ask" for a new device twice (after it lost the event of the agent
+-- for the first, see retryNotices: here the test takes the message of the agent from the notice in its database on
+-- purpose, and the wait for the aging gives the notice again). The second device makes one invitation, and the new
+-- device is connected to it once.
+testDeviceAskTwice :: HasCallStack => TestParams -> IO ()
+testDeviceAskTwice = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d1 <- dev 1
+  dev 2 >>= \d2 -> labelled 1 (activeDevices d2) [Only 1]
+  -- the "ask" does not age in this test
+  setDeviceAging (chatController d1) (Just 300)
+  (`finally` setDeviceAging (chatController d1) Nothing) $ do
+    stopDev 2
+    dev 3 >>= \d3 -> do
+      pairDeviceNoWait d1 2 d3
+      labelled 2 (joinGate d3) [Only 2]
+    stopDev 3
+    startDev 2
+    d2 <- dev 2
+    labelledFor 60 3 (deviceRecords d2) [Only 2]
+    labelledFor 30 4 (askNotices d1 True) [Only 1]
+    withCCTransaction d1 $ \db -> DB.execute db "UPDATE device_notices SET agent_msg_id = NULL, sent = 0 WHERE kind = ?" (Only ("ask" :: T.Text))
+    -- it was given again, and the router accepted it (the change above took that away)
+    labelledFor 90 6 (askNotices d1 True) [Only 1]
+    threadDelay 5000000
+    labelled 7 (deviceRecords d2) [Only 2]
+    startDev 3
+    d3 <- dev 3
+    forM_ [d2, d3] $ \d -> labelledFor 90 8 (activeDevices d) [Only 2]
+    labelledFor 60 9 (pendingChanges d1) [Only 0]
+    labelled 10 (deviceRecords d2) [Only 2]
+  where
+    askNotices :: TestCC -> Bool -> IO [Only Int]
+    askNotices cc accepted = query_' cc $ if accepted then "SELECT COUNT(1) FROM device_notices WHERE kind = 'ask' AND sent = 1" else "SELECT COUNT(1) FROM device_notices WHERE kind = 'ask' AND sent = 0"
 
 activeDevices :: TestCC -> IO [Only Int]
 activeDevices cc = query_' cc "SELECT COUNT(1) FROM devices d JOIN users u ON u.user_id = d.user_id WHERE u.local_display_name = 'alice' AND d.device_status = 'active'"
