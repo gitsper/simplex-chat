@@ -96,7 +96,8 @@ chatDeviceStressTests = do
     longIt 300 "should answer that there is no more from a device that does not have older messages" testDeviceHistoryNoMore
     longIt 300 "should go on when a device of a version before the history does not answer" testDeviceHistoryOldVersion
     longIt 280 "should copy the whole history of several conversations to a device that joined, without a command" testDeviceHistorySync
-    longIt 280 "should go on with the copy of the history after a restart in the middle" testDeviceHistorySyncRestart
+    longIt 280 "should keep its place in the copy of the history when the device restarts in the middle" testDeviceHistorySyncRestart
+    longIt 280 "should start the copy of the history again when the chat starts and no request waits" testDeviceHistorySyncStart
     longIt 280 "should keep the new messages once and in order while the history is copied" testDeviceHistorySyncLive
     longIt 280 "should copy the conversation that the user asked for first" testDeviceHistorySyncAsked
     longIt 280 "should ask the next device when a device does not answer in its time" testDeviceHistorySyncNoAnswer
@@ -816,6 +817,31 @@ testDeviceHistorySyncRestart = withDevicesK 1 2 id [cathProfile, danProfile, eve
     soFar <- total d2
     labelled 1 (pure $ soFar < 3 * n) True
     stopDev 2
+    startDev 2
+    d2' <- dev 2
+    historySyncComplete d2' n
+
+-- | The device that joined is restarted while no answer can come: the only other device did not answer the
+-- requests (as a version before the history, it acknowledged them and sent nothing), so no end of a page comes
+-- after the restart to make the device ask again. The copy goes on only because it is started when the chat starts.
+testDeviceHistorySyncStart :: HasCallStack => TestParams -> IO ()
+testDeviceHistorySyncStart = withDevicesK 1 2 id [cathProfile, danProfile, eveProfile] historySyncSetup $ \Devs {dev, stopDev, startDev} os -> do
+  let n = 45 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  historySyncChats d1 os n
+  setDeviceHistoryOff (chatController d1) True
+  setDeviceHistoryWait (chatController d2) (Just 3)
+  (`finally` (setDeviceHistoryOff (chatController d1) False >> setDeviceHistoryWait (chatController d2) Nothing)) $ do
+    pairDevice d1 1 d2
+    -- a request waited for its time and ended: the device is not asked for a while, and nothing waits
+    labelledFor 30 1 (historyWaiting d2) [Only 1]
+    labelledFor 30 2 (historyWaiting d2) [Only 0]
+    forM_ [1 .. 3] $ \c -> labelled 3 (historySyncCount d2 c) 30
+    forM_ [d1, d2] $ \d -> labelledFor 60 4 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+    stopDev 2
+    -- the other device answers from now on
+    setDeviceHistoryOff (chatController d1) False
     startDev 2
     d2' <- dev 2
     historySyncComplete d2' n
