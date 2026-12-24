@@ -950,8 +950,9 @@ testDeviceSchedule n seed steps = withDevicesX n id [cathProfile] withCath $ \De
 -- A device that stops between the two sent a waiting message again when it started: the contact got it twice.
 -- The stop is made at this exact point: a trigger of the connection of the chat database of the device (a temporary
 -- one, it is gone when the device stops) fails the record of a new message, as a stop before it does.
--- The contact is offline meanwhile: its receipt makes the agent forget the message. With receiptFirst the contact
--- comes back before the device starts again, so the receipt comes to the device that has no record.
+-- The contact is offline meanwhile, so the agent keeps what it was given and the test counts it. With receiptFirst
+-- the contact comes back before the device starts again: the receipt comes to the device that has no record, and
+-- the agent forgets the message.
 testDeviceStopAfterTaken :: HasCallStack => Bool -> TestParams -> IO ()
 testDeviceStopAfterTaken receiptFirst = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} _ -> do
   ds0 <- devs
@@ -966,19 +967,24 @@ testDeviceStopAfterTaken receiptFirst = withDevicesX 2 id [cathProfile] withCath
     d1 `send` "@cath m0"
     labelledFor 30 3 (rcvd cath "m0") [Only 1]
     labelledFor 30 4 (sent d2 "m0") [Only 1]
+    -- the last message of the connection in the agent of the device with the conversation: the messages after it
+    -- in the agent of the other device are the ones that it was given itself (the messages that wait for a receipt
+    -- come with the conversation: the count of all messages was 2 in run c1b, with the fix)
+    cathConns <- withCCTransaction d1 (`DB.query_` "SELECT c.agent_conn_id FROM connections c JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath'") :: IO [Only AgentConnId]
+    acId <- case cathConns of
+      [Only (AgentConnId a)] -> pure a
+      _ -> error $ "expected one connection of cath, got " <> show (length cathConns)
+    lastIds <- withCCAgentTransaction d1 (\db -> DB.query db "SELECT last_internal_msg_id FROM connections WHERE conn_id = ?" (Only acId)) :: IO [Only Int]
+    let lastId = sum $ map fromOnly lastIds
     -- the device with the conversation is offline: the message of the other device waits
     stopDev 1
     d2 `send` "@cath m1"
     labelledFor 30 5 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 1]
     stopDev 3
-    acIds <- withCCTransaction d2 (`DB.query_` "SELECT c.agent_conn_id FROM connections c JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath'") :: IO [Only AgentConnId]
-    acId <- case acIds of
-      [Only (AgentConnId a)] -> pure a
-      _ -> error $ "expected one connection of cath, got " <> show (length acIds)
     -- the messages of the user that the agent of a device has for the contact
     let takenBy :: TestCC -> IO Int
         takenBy d = do
-          rows <- withCCAgentTransaction d (\db -> DB.query db "SELECT COUNT(1) FROM messages WHERE conn_id = ? AND internal_snd_id IS NOT NULL AND msg_type = x'4D'" (Only acId)) :: IO [Only Int]
+          rows <- withCCAgentTransaction d (\db -> DB.query db "SELECT COUNT(1) FROM messages WHERE conn_id = ? AND internal_id > ? AND internal_snd_id IS NOT NULL AND msg_type = x'4D'" (acId, lastId)) :: IO [Only Int]
           pure $ sum $ map fromOnly rows
         unrecorded :: TestCC -> IO Int
         unrecorded d = sum . map fromOnly <$> query_' d "SELECT COUNT(1) FROM messages m WHERE m.msg_sent = 1 AND m.chat_msg_event = 'x.msg.new' AND NOT EXISTS (SELECT 1 FROM msg_deliveries dl WHERE dl.message_id = m.message_id)"
@@ -999,8 +1005,8 @@ testDeviceStopAfterTaken receiptFirst = withDevicesX 2 id [cathProfile] withCath
         startDev 3
         cath' <- dev 3
         labelledFor 120 7 (rcvd cath' "m1") [Only 1]
-        -- the receipt came: the message is recorded before the agent forgets it
-        labelledFor 60 8 (unrecorded d2) u0
+        -- the receipt comes, and the agent forgets the message (the device may record it before, when it tries)
+        threadDelay 3000000
         stopDev 2
         startDev 2
         startDev 1

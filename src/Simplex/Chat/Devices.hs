@@ -41,7 +41,6 @@ module Simplex.Chat.Devices
     leaveUserDevices,
     forgetDevice,
     mirrorSndItems,
-    receiptOfUnrecorded,
     mirrorRcvItem,
     deviceItemExists,
     deviceRcvItemTs,
@@ -220,6 +219,9 @@ connectionLeases _ _ = pure []
 
 getSentMsgIdsAfter :: AgentClient -> ConnId -> AgentMsgId -> AE [AgentMsgId]
 getSentMsgIdsAfter _ _ _ = pure []
+
+watchSentMsgs :: AgentClient -> ConnId -> Bool -> AE ()
+watchSentMsgs _ _ _ = pure ()
 #endif
 
 -- | Asks the other devices of the user for the connection of the contact. The device that has it gives it
@@ -434,11 +436,14 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
   ExceptT $ UE.bracket_
     (liftIO $ atomically $ modifyTVar' devicePendingFlush $ S.insert (contactId, tId))
     (liftIO $ atomically $ modifyTVar' devicePendingFlush $ S.delete (contactId, tId))
-    (runExceptT $ sendInOrder pending)
+    (runExceptT $ unless (null pending) $ sendInOrder pending)
   where
+    -- the agent records the messages that it takes for the contact while a message of the contact is being sent
+    -- (E9d2, see recordTakenMessage)
+    watchTaken watch = forM_ (contactConn ct) $ \conn -> withAgent $ \a -> watchSentMsgs a (aConnId conn) watch
     -- The messages are sent in their order: when one is not sent (this device gave the conversation again), it and
     -- the messages after it stay, and they are sent when this device has the conversation again.
-    sendInOrder [] = pure ()
+    sendInOrder [] = watchTaken False `catchAllErrors` \_ -> pure ()
     sendInOrder ((pendingId, itemId, text, composed_) : rest) = do
       sent <- sendOne pendingId itemId text composed_ `catchAllErrors` \_ -> pure False
       when sent $ sendInOrder rest
@@ -457,6 +462,9 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
           Just (messageId, sharedMsgId_) -> sentNotRecorded pendingId itemId messageId sharedMsgId_
           Nothing -> do
            withStore' $ \db -> setPendingSending db user contactId pendingId
+           -- from here the agent records what it takes; what it recorded for the try before was looked at above.
+           -- An error ends the try: the message is not sent when the agent does not record it.
+           watchTaken True
            case composed_ >>= J.decodeStrict' . encodeUtf8 of
             -- the whole message is sent as the command of the user sends it (the command takes the lock of the contact);
             -- the command does not make the message wait again while the waiting messages are sent (devicePendingFlush)
@@ -522,10 +530,12 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
 -- | E9d2. The last try to send a waiting message made a message that the chat has no record of with the agent
 -- (pendingUnrecordedMessage): the chat stopped, or failed, after sendMessages returned and before the record was made
 -- (deliverMessagesB: the two are in two databases). The agent says which messages of the client it took for the
--- connection since the try began; the newest one that the chat has no record of is this message (the waiting
--- messages of a contact are sent one at a time, and each try makes its mark after the tries before it), and its
--- record is made now. The caller then finds the message as one that was sent (pendingSentMessage).
--- When the agent took nothing, the message is sent again.
+-- connection since the try began (it records them from the moment the try begins, watchSentMsgs; only what the
+-- agent of this device took, not the messages of other devices that come with the conversation); the newest one
+-- that the chat has no record of is this message (the waiting messages of a contact are sent one at a time), and
+-- its record is made now. The caller then finds the message as one that was sent (pendingSentMessage).
+-- When the agent took nothing (it refused the message: another device had the conversation; or the chat stopped
+-- before it gave the message), the message is sent again.
 recordTakenMessage :: (Int64, AgentConnId, Int64, Int64) -> CM ()
 recordTakenMessage (cId, AgentConnId acId, chatMsgId, afterId) = do
   taken <- withAgent $ \a -> getSentMsgIdsAfter a acId afterId
@@ -540,16 +550,6 @@ recordUnrecorded cId chatMsgId aMsgIds =
     case unknown of
       aId : _ | not recorded -> void $ createSndMsgDelivery db SndMsgDelivery {connId = cId, agentMsgId = aId} chatMsgId
       _ -> pure ()
-
--- | The receipt of a message that this device sent to the contact came. The agent keeps a message that was
--- delivered until its receipt is acknowledged, so this is the last moment to learn from the agent that it took a
--- message that the chat has no record of (recordTakenMessage: after it, the agent would say that it took nothing, and
--- the waiting message would be sent again). The receipt has the number of the message: when the chat has no record
--- with it, and a try to send a waiting message of the contact left a message without a record, it is this message.
-receiptOfUnrecorded :: Int64 -> AgentMsgId -> CM ()
-receiptOfUnrecorded cId aMsgId = when devicesSupported $ (`catchAllErrors` \_ -> pure ()) $
-  withStore' (`connUnrecordedMessage` cId) >>= mapM_ (\(_, _, chatMsgId, afterId) ->
-    when (aMsgId > afterId) $ recordUnrecorded cId chatMsgId [aMsgId])
 
 -- | The other device did not give the connections of the group in time: as for a contact (queueContactSends),
 -- the messages are kept and shown, and they are sent when this device has all the connections of the group.

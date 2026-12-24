@@ -140,7 +140,6 @@ module Simplex.Chat.Devices.Store
     pendingSentMessage,
     pendingItemSent,
     pendingUnrecordedMessage,
-    connUnrecordedMessage,
     agentMsgRecorded,
     messageRecorded,
     setPendingItemMessage,
@@ -920,17 +919,13 @@ pendingItemSent db itemId =
 -- it (E9d2). The chat makes the message, the agent takes it (sendMessages, in the database of the agent), and only
 -- then the chat records the number that the agent gave it (createSndMsgDelivery). A chat that stopped between the
 -- two had no record, and sent the waiting message again while the agent delivered the first one: the contact got
--- the message twice. The agent is asked (getSentMsgIdsAfter).
+-- the message twice. The agent is asked (getSentMsgIdsAfter). A message without a record is not a sign that the
+-- agent took it: the agent refuses a message when another device has the conversation, and the message stays too.
 -- (connection, connection of the agent, message, the largest number of a message of the agent that the chat had a
 -- record of for the connection when the try began: a message that the agent took in the try has a larger one)
 pendingUnrecordedMessage :: DB.Connection -> Int64 -> IO (Maybe (Int64, AgentConnId, Int64, Int64))
 pendingUnrecordedMessage db pendingId =
   maybeFirstRow id $ DB.query db (unrecordedMessageQuery <> " AND p.pending_id = ? ORDER BY m.message_id DESC LIMIT 1") (Only pendingId)
-
--- | As pendingUnrecordedMessage, for the waiting messages of the contact of the connection.
-connUnrecordedMessage :: DB.Connection -> Int64 -> IO (Maybe (Int64, AgentConnId, Int64, Int64))
-connUnrecordedMessage db connId =
-  maybeFirstRow id $ DB.query db (unrecordedMessageQuery <> " AND c.connection_id = ? ORDER BY m.message_id DESC LIMIT 1") (Only connId)
 
 unrecordedMessageQuery :: Query
 unrecordedMessageQuery =
