@@ -98,6 +98,7 @@ module Simplex.Chat.Devices
     setDeviceBundleWait,
     setDeviceBundleUploadWait,
     setDeviceBundleLimit,
+    setDeviceCopyBundleAfter,
     syncDeviceContact,
     processDeviceMessage,
   )
@@ -1606,7 +1607,7 @@ sendDeviceChatMsg acId msg
 
 -- | Gives the agent the messages of the device that are within the window. With the lock (withOutboxLock).
 giveOutbox :: Int64 -> ConnId -> CM ()
-giveOutbox dId acId = do
+giveOutbox dId acId = unlessM (copyHeld acId) $ do
   window <- liftIO $ readTVarIO deviceWindow
   msgs <- withStore' $ \db -> outboxToHand db dId window
   forM_ msgs $ \(n, body) -> do
@@ -1695,6 +1696,69 @@ bundleUploadFailed = clientKey >>= \key -> liftIO $ atomically $ modifyTVar' dev
 fileServerAnswered :: CM ()
 fileServerAnswered = clientKey >>= \key -> liftIO $ atomically $ modifyTVar' deviceBundleServers $ M.insert key True
 
+-- The copy of the profile for a new device goes as a bundle when it has more messages than this (the number of
+-- deviceBundleAfter, 192, without a setting; for a client, when a test set it): a smaller copy is there as
+-- messages before a file is uploaded and downloaded, and its upload would only show the file servers that a
+-- device was added.
+deviceCopyBundleAfter :: TVar (M.Map String Int)
+deviceCopyBundleAfter = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceCopyBundleAfter #-}
+
+-- For the tests: Nothing is the value without a setting.
+setDeviceCopyBundleAfter :: ChatController -> Maybe Int -> IO ()
+setDeviceCopyBundleAfter = setBundleSetting deviceCopyBundleAfter
+
+-- The connections to the devices that this device makes the copy of the profile for now (the connection between
+-- two devices: the clients of a test are in one process). Nothing is given to the agent for them (giveOutbox) and
+-- no bundle is made for them (startDeviceBundle) until the copy is all there. A variable of the process: it is
+-- cleared when the copy ends in any way, and when the chat starts (helloDevices).
+deviceCopyHolds :: TVar (S.Set ConnId)
+deviceCopyHolds = unsafePerformIO $ newTVarIO S.empty
+{-# NOINLINE deviceCopyHolds #-}
+
+copyHeld :: ConnId -> CM Bool
+copyHeld acId = S.member acId <$> liftIO (readTVarIO deviceCopyHolds)
+
+setCopyHold :: ConnId -> Bool -> IO ()
+setCopyHold acId holdOn = atomically $ modifyTVar' deviceCopyHolds $ if holdOn then S.insert acId else S.delete acId
+
+-- | The copy of the profile for a new device (the action sends it, as any messages for the device: this does not
+-- know which messages they are) as a bundle (see DeviceBundle).
+--
+-- Only for a device that numbers its messages already when the copy starts: a device that said so when the devices
+-- connected (see DeviceInfo, copyNumbered). For any other device the action runs as it is, and the device gets the
+-- copy as before: as messages that are not numbered, until its first acknowledgement comes.
+--
+-- While the action runs its messages are kept and not given to the agent. When it ended:
+-- - the first messages (a window, see giveOutbox) are given as messages at once: the new device shows the profile
+--   and the first contacts while the file is on its way;
+-- - when more messages wait than deviceCopyBundleAfter, all of them (up to deviceBundleMsgs; the first ones too)
+--   are uploaded as a bundle, as for a device that is back (startDeviceBundle'): the same file, the same messages
+--   about it, the same times, and the same end when the file servers cannot be reached, the upload fails, the
+--   file is not there, or the device does not know bundles - the messages go as messages. The device drops the
+--   messages of the bundle that it has (by their numbers), so nothing of the copy is processed twice;
+-- - a copy of more than deviceBundleMsgs messages: the next bundle is made when the device acknowledged this one
+--   (see DCMAck), when more than deviceBundleAfter still wait;
+-- - a smaller copy goes as messages, in windows.
+withCopyBundle :: User -> Device -> CM () -> CM ()
+withCopyBundle user Device {deviceId = dId, agentConnId = AgentConnId acId} sendCopy =
+  ifM (maybe False snd <$> withStore' (\db -> getDeviceFlow db (AgentConnId acId))) asBundle sendCopy
+  where
+    asBundle = do
+      -- the messages are given also when the copy fails; when this thread is killed (the chat is stopped) they are
+      -- given when the chat starts
+      copied <- ExceptT $ UE.onException (runExceptT $ liftIO (setCopyHold acId True) >> tryAllErrors sendCopy >>= \res -> forkEnded $> res) (liftIO $ setCopyHold acId False)
+      either throwError pure copied
+    -- not in this thread: it can be the thread that processes the messages of the agent (see DCMAck)
+    forkEnded = void . forkIO $ ExceptT $ UE.finally (runExceptT $ copyEnded `catchAllErrors` \_ -> pure ()) (liftIO $ setCopyHold acId False)
+    copyEnded = withOutboxLock acId $ do
+      liftIO $ setCopyHold acId False
+      bundleAfter <- bundleSetting deviceCopyBundleAfter deviceBundleAfter
+      -- the first window is given when the messages of the bundle are read and before the bundle holds the rest:
+      -- an acknowledgement of the first messages does not make the bundle shorter, and they are not held
+      startDeviceBundle' user dId acId bundleAfter (giveOutbox dId acId) `catchAllErrors` \_ -> pure ()
+      giveOutbox dId acId
+
 -- | Makes a bundle (see DeviceBundle) of the messages that wait for the device when they are more than
 -- deviceBundleAfter: the device is back after a long time. The file is uploaded, and the device gets its
 -- description when the upload ends (deviceBundleSndEvent). The messages that the agent does not have yet wait for
@@ -1703,14 +1767,22 @@ fileServerAnswered = clientKey >>= \key -> liftIO $ atomically $ modifyTVar' dev
 -- does not end, or a device that does not know bundles, holds them for deviceBundleUploadWait at most.
 -- With the lock (withOutboxLock).
 startDeviceBundle :: User -> Int64 -> ConnId -> CM ()
-startDeviceBundle user dId acId = do
+startDeviceBundle user dId acId =
+  -- not while the copy of the profile is made for the device: its bundle is made when all of it is there
+  unlessM (copyHeld acId) $ startDeviceBundle' user dId acId deviceBundleAfter (pure ())
+
+-- | As startDeviceBundle, for more messages waiting than the number. The action runs when the messages of the
+-- bundle are read, before the bundle holds them (see withCopyBundle).
+startDeviceBundle' :: User -> Int64 -> ConnId -> Int -> CM () -> CM ()
+startDeviceBundle' user dId acId bundleAfter beforeHold = do
   endStaleSndBundles user `catchAllErrors` \_ -> pure ()
-  whenM (withStore' $ \db -> bundleDue db dId deviceBundleAfter) $ do
+  whenM (withStore' $ \db -> bundleDue db dId bundleAfter) $ do
     -- the length of a body has two bytes in the file; a longer body does not fit a message of the agent either
     msgs <- takeWhile ((<= 65535) . B.length . snd) <$> withStore' (\db -> outboxForBundle db dId deviceBundleMsgs)
     case msgs of
       [] -> pure ()
       (fromSeq, _) : _ -> do
+        beforeHold `catchAllErrors` \_ -> pure ()
         let bundleBody = smpEncode $ DeviceBundleMsgs msgs
             bundleSize = fromIntegral $ B.length bundleBody
         tempDir <- chatReadVar tempDirectory >>= maybe getTemporaryDirectory pure
@@ -1852,16 +1924,23 @@ deviceBundleRcvEvent user RcvFileTransfer {fileId, cryptoArgs} aFileId rcvEvent 
       (`catchAllErrors` eToView) $ case rcvEvent of
         RFDONE bundlePath -> do
           device@Device {agentConnId = AgentConnId acId} <- withStore $ \db -> getDevice db user dId
-          seqBefore <- withStore' (`getDeviceRcvSeq` dId)
+          -- the number of the messages that the bundle brought: the messages that this device did not have
+          brought <- liftIO $ newTVarIO (0 :: Int64)
           (`catchAllErrors` eToView) $ do
             bundleBody <- liftIO (runExceptT $ CF.readFile $ CryptoFile bundlePath cryptoArgs) >>= either (throwChatError . CEInternalError . show) (pure . LB.toStrict)
             DeviceBundleMsgs msgs <- either (throwChatError . CEInternalError) pure $ smpDecode bundleBody
             ts <- liftIO getCurrentTime
             -- not a message of the agent or of a router: its ids are not read (see fromAgent in processDeviceEvent)
             let meta = MsgMeta {integrity = MsgOk, recipient = (0, ts), broker = (unsafeMsgId $ B.replicate 24 '\0', ts), sndMsgId = 0, pqEncryption = PQEncOff, redelivered = False}
-            forM_ msgs $ \(n, body) -> processDeviceEvent False user device $ MSG meta MsgFlags {notification = False} ("Q" <> B.pack (show n) <> " " <> body)
+            forM_ msgs $ \(n, body) -> do
+              rcvdBefore <- withStore' (`getDeviceRcvSeq` dId)
+              processDeviceEvent False user device $ MSG meta MsgFlags {notification = False} ("Q" <> B.pack (show n) <> " " <> body)
+              -- a message that this device had (it came as a message too) is dropped, and is not counted
+              rcvdAfter <- withStore' (`getDeviceRcvSeq` dId)
+              when (rcvdAfter /= rcvdBefore) $ liftIO $ atomically $ modifyTVar' brought (+ 1)
           seqAfter <- withStore' (`getDeviceRcvSeq` dId)
-          withStore' $ \db -> setRcvBundleApplied db fileId (seqAfter - seqBefore)
+          broughtCount <- liftIO $ readTVarIO brought
+          withStore' $ \db -> setRcvBundleApplied db fileId broughtCount
           endRcvBundleFile `catchAllErrors` eToView
           sendDeviceChatMsg acId $ DCMAck seqAfter False
           when (seqAfter < bundleTo) $ sendDeviceChatMsg acId $ DCMBundleRcv bundleTo False
@@ -1938,6 +2017,8 @@ helloDevices user = when devicesSupported $ do
   devices <- withStore' (`getActiveUserDevices` user)
   -- an acknowledgement that a thread of the chat that was stopped did not send is not waited for
   liftIO $ atomically $ modifyTVar' deviceAcksDue $ \m -> foldr (\Device {agentConnId = AgentConnId acId} -> M.delete acId) m devices
+  -- a copy of the profile that a thread of the chat that was stopped made holds nothing (see deviceCopyHolds)
+  liftIO $ atomically $ modifyTVar' deviceCopyHolds $ \copyHolds -> foldr (\Device {agentConnId = AgentConnId acId} -> S.delete acId) copyHolds devices
   -- The bundles that this device made before the chat was stopped: the threads that end them in their time, and
   -- that give the messages when the time that a bundle holds them for ends, are gone. So nothing is held any more
   -- (a row that was held when the chat stopped would wait for the next message or acknowledgement of the device),
@@ -2792,7 +2873,7 @@ ownDeviceInfo :: User -> CM ConnInfo
 ownDeviceInfo user = do
   name <- chatReadVar localDeviceName
   deviceUid <- ownDeviceUid user
-  pure $ LB.toStrict $ J.encode DeviceInfo {name, uid = Just deviceUid}
+  pure $ LB.toStrict $ J.encode DeviceInfo {name, uid = Just deviceUid, copyNumbered = Just True}
 
 ownDeviceUid :: User -> CM Text
 ownDeviceUid user = do
@@ -2841,7 +2922,7 @@ activateDevice user dId = do
     sendDeviceChatMsg acId (DCMAck 0 False) `catchAllErrors` \_ -> pure ()
     -- both devices of a connection that another device made have the profile already
     when (initiator && not introduced) $ do
-      sendProfileCopy user device `catchAllErrors` eToView
+      withCopyBundle user device (sendProfileCopy user device) `catchAllErrors` eToView
       introduceDevice user device `catchAllErrors` eToView
   pure device
 
@@ -3178,7 +3259,9 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
       when (status `elem` [DSActive, DSRemoving, DSForgotten, DSRemoved]) a
     -- gives the connections that this device has to the sending device; what it could not give
     saveDeviceInfo connInfo = case J.eitherDecodeStrict' connInfo of
-      Right DeviceInfo {name, uid} -> withStore' $ \db -> do
+      Right DeviceInfo {name, uid, copyNumbered} -> withStore' $ \db -> do
         void $ setDeviceName db device name
         forM_ uid $ setDeviceUid db dId
+        -- the device numbers and acknowledges from its first message: so does this device for it (see DeviceInfo)
+        when (copyNumbered == Just True) $ setDeviceFlow db dId
       Left _ -> pure ()

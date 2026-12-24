@@ -115,7 +115,11 @@ data Device = Device
 -- | What a device says about itself when the devices connect. It is sent inside the connection, not in the link.
 -- uid: the random name of the device in this profile, the same for all devices of the profile (a device has
 -- its own number for each other device): to say to a device which other device is the main one or was removed.
-data DeviceInfo = DeviceInfo {name :: Text, uid :: Maybe Text}
+-- copyNumbered: the device numbers and acknowledges the messages of the devices from the first one (see DCMAck),
+-- so the device that hears it numbers the messages for it at once, without waiting for its first acknowledgement:
+-- the copy of the profile is numbered as a whole, and can go as a bundle (see DeviceBundle). A device that does
+-- not say it gets the copy as before.
+data DeviceInfo = DeviceInfo {name :: Text, uid :: Maybe Text, copyNumbered :: Maybe Bool}
   deriving (Eq, Show)
 
 -- | A message of the chat to another device of the user.

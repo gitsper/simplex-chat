@@ -36,6 +36,7 @@ import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Control.Concurrent.STM (atomically, writeTVar)
 import Simplex.Chat.Controller (ChatConfig)
 import Simplex.Chat.Devices (deviceTakeWait, deviceWindow, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
+import Simplex.Chat.Devices (setDeviceCopyBundleAfter)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Types (Profile)
 import System.Timeout (timeout)
@@ -77,6 +78,9 @@ chatDeviceStressTests = do
     it "should not give the conversation to a device that was removed while it asked for it" testDeviceRemovedWithRequest
     it "should keep what is over the window for a device that is offline, and give it when it is back" testDeviceAwayPastWindow
     longIt 600 "should give a device that is back what waits for it, several windows, as a bundle from the file server" testDeviceBundleCatchUp
+    longIt 600 "should give a new device the copy of the profile as a bundle from the file server" testDeviceCopyBundle
+    longIt 600 "should give a new device the copy of the profile as messages when there is no file server" testDeviceCopyNoFileServer
+    longIt 600 "should not process the messages of the copy twice when they come as messages and in the bundle" testDeviceCopyOnce
     longIt 600 "should give the messages of a bundle as messages when its file is not on the file server any more" testDeviceBundleFileLost
     longIt 600 "should give the messages of a bundle as messages when the device does not get the file in the time it is waited for" testDeviceBundleHoldEnds
     longIt 600 "should stop the upload of a bundle that does not end when the device is offline again, and keep nothing of it" testDeviceBundleUploadStopped
@@ -767,6 +771,133 @@ testDeviceBundleNoFileServer = withDevicesX 2 id [cathProfile] withCath $ \Devs 
     d2' `send` "@cath after"
     labelledFor 60 13 (rcvd cath "after") [Only 1]
     labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- What the first device has before it gets another device, for the tests of the copy of the profile: the contacts
+-- (the other clients, by their names), in the conversation with each the 20 messages that it sent and the 10 that
+-- the contact sent (the copy has the last 30 messages of a conversation), and 30 notes. The copy has 94 messages
+-- of the devices at least (the profile, 2 contacts, 60 messages, 30 notes, the end) with two contacts, 63 with one,
+-- and 136 at most (a receipt for each message that the first device sent, and what the user read): fewer than
+-- the 192 that a bundle is made for without a setting.
+copyProfile :: HasCallStack => [String] -> TestCC -> [TestCC] -> IO ()
+copyProfile names d1 os = do
+  -- the contacts first: connectUsers reads the lines of the terminals, and the messages below leave theirs unread
+  forM_ (zip names os) $ \(_, o) -> connectUsers d1 o
+  forM_ (zip names os) $ \(c, o) -> do
+    forM_ [1 .. 20 :: Int] $ \i -> d1 `send` ("@" <> c <> " cs-" <> c <> "-" <> show i)
+    forM_ [1 .. 10 :: Int] $ \i -> o `send` ("@alice cr-" <> c <> "-" <> show i)
+    labelledFor 120 36 (rcvd o ("cs-" <> c <> "-20")) [Only 1]
+    labelledFor 120 37 (rcvd d1 ("cr-" <> c <> "-10")) [Only 1]
+  forM_ [1 .. 30 :: Int] $ \i -> d1 `send` ("/* note-" <> show i)
+  labelledFor 120 38 (textsLike d1 "note-%") [Only 30]
+
+textsLike :: TestCC -> String -> IO [Only Int]
+textsLike cc pat = withCCTransaction cc $ \db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text LIKE ?" (Only pat)
+
+-- The first device adds the device to its profile, as its i-th other device, and the user confirms the code on
+-- both: the copy of the profile starts. As pairDevice, without waiting for the line that says that the copy is
+-- there (the tests of the copy check the databases; a copy that waits for an upload shows no line for seconds).
+pairDeviceStart :: HasCallStack => TestCC -> Int -> TestCC -> IO ()
+pairDeviceStart d1 i d = do
+  d1 `send` "/device add"
+  link <- linkOf d1
+  d `send` ("/device connect " <> link)
+  (code1, code2) <- concurrently (codeOf d1) (codeOf d)
+  code1 `shouldBe` code2
+  d1 `send` ("/device verify " <> show i <> " " <> code1)
+  d `send` ("/device verify 1 " <> code2)
+
+-- The new device has the copy of the profile of copyProfile: the profile, every message of every conversation and
+-- every note, once; and the first device has nothing that waits for it (the new device acknowledged all of it).
+copyArrived :: HasCallStack => TestCC -> TestCC -> [String] -> IO ()
+copyArrived d1 d2 names = do
+  labelledFor 120 41 (activeDevices d2) [Only 1]
+  forM_ names $ \c -> do
+    labelledFor 120 42 (textsLike d2 ("cs-" <> c <> "-%")) [Only 20]
+    labelledFor 120 43 (textsLike d2 ("cr-" <> c <> "-%")) [Only 10]
+  labelledFor 120 44 (textsLike d2 "note-%") [Only 30]
+  labelledFor 120 45 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
+  -- and nothing came twice after that
+  forM_ names $ \c -> labelled 46 (textsLike d2 ("c_-" <> c <> "-%")) [Only 30]
+  labelled 46 (textsLike d2 "note-%") [Only 30]
+
+-- | A device is added to a profile that has more than a copy of a few messages: the first device uploads the copy
+-- as one file (a bundle, see DeviceBundle, as for a device that is back), and the new device downloads it from the
+-- file server. The first messages of the copy come as messages while the file is uploaded (a window); the bundle
+-- brings the others. Nothing of the bundle is kept, and its file is deleted from the file server.
+-- The first device makes a bundle for a copy of more than 60 messages here (192 without the setting), and holds
+-- the messages while it uploads (as in testDeviceBundleCatchUp: a client that did not reach a file server yet does
+-- not hold them without the setting, and the messages can be faster than the upload).
+testDeviceCopyBundle :: HasCallStack => TestParams -> IO ()
+testDeviceCopyBundle ps = withXFTPServer ps $ flip (withDevicesK 1 2 id [cathProfile, danProfile] (copyProfile ["cath", "dan"])) ps $ \Devs {dev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  setDeviceCopyBundleAfter (chatController d1) (Just 60)
+  setDeviceBundleUploadWait (chatController d1) (Just 240)
+  (`finally` (setDeviceCopyBundleAfter (chatController d1) Nothing >> setDeviceBundleUploadWait (chatController d1) Nothing)) $ do
+    labelled 40 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+    pairDeviceStart d1 1 d2
+    (`onException` outboxDiag [d1, d2]) $ do
+      copyArrived d1 d2 ["cath", "dan"]
+      -- the bundle carried the messages that did not come as messages: all but a window (48 messages; 94 at least
+      -- are in the copy)
+      labelledFor 30 47 (map (\(Only k) -> k >= 30) <$> query_' d2 "SELECT COALESCE(SUM(applied), 0) FROM device_rcv_bundles") [True]
+      bundleNothingLeft d1 d2
+      labelledFor 60 15 (null <$> listDirectory (xftpServerFiles ps)) True
+    -- and the new device goes on
+    d2 `send` "/user alice"
+    d2 `send` "@cath after"
+    labelledFor 60 13 (rcvd cath "after") [Only 1]
+    labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- | A device is added while no file server can be reached: the first device makes the bundle and cannot upload it.
+-- The first messages of the copy come as messages at once, the others wait for the upload for the time that this
+-- client is set to hold them (8 seconds here; a client that never reached a file server holds nothing without the
+-- setting) and come as messages then: the new device has all of the copy, none of it from a bundle. The upload is
+-- stopped when the device has acknowledged the messages, and nothing of the bundle is kept.
+testDeviceCopyNoFileServer :: HasCallStack => TestParams -> IO ()
+testDeviceCopyNoFileServer = withDevicesK 1 2 id [cathProfile, danProfile] (copyProfile ["cath", "dan"]) $ \Devs {dev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  setDeviceCopyBundleAfter (chatController d1) (Just 60)
+  setDeviceBundleUploadWait (chatController d1) (Just 8)
+  (`finally` (setDeviceCopyBundleAfter (chatController d1) Nothing >> setDeviceBundleUploadWait (chatController d1) Nothing)) $ do
+    labelled 40 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+    pairDeviceStart d1 1 d2
+    (`onException` outboxDiag [d1, d2]) $ do
+      -- the bundle is made, and its upload does not end
+      labelledFor 60 50 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 0") [Only 1]
+      copyArrived d1 d2 ["cath", "dan"]
+      labelled 51 (query_' d2 "SELECT COUNT(1) FROM device_rcv_bundles") [Only 0]
+      bundleNothingLeft d1 d2
+    d2 `send` "/user alice"
+    d2 `send` "@cath after"
+    labelledFor 60 13 (rcvd cath "after") [Only 1]
+    labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- | The first messages of the copy come to the new device twice: as messages (the first device gives a window of
+-- them at once) and, after them, in the bundle, which has all the messages of the copy. The new device processes
+-- each once: it drops the messages of the bundle that it has, by their numbers, and records how many the bundle
+-- brought. That number is smaller than the number of the last message of the bundle by a window at least; the
+-- window is 48, and other tests of the suite make it smaller (6 is the smallest) for all clients of the process
+-- while they run, so the check asks for 6.
+testDeviceCopyOnce :: HasCallStack => TestParams -> IO ()
+testDeviceCopyOnce ps = withXFTPServer ps $ flip (withDevicesK 1 2 id [cathProfile] (copyProfile ["cath"])) ps $ \Devs {dev} _ -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  setDeviceCopyBundleAfter (chatController d1) (Just 50)
+  setDeviceBundleUploadWait (chatController d1) (Just 240)
+  (`finally` (setDeviceCopyBundleAfter (chatController d1) Nothing >> setDeviceBundleUploadWait (chatController d1) Nothing)) $ do
+    pairDeviceStart d1 1 d2
+    (`onException` outboxDiag [d1, d2]) $ do
+      copyArrived d1 d2 ["cath"]
+      -- one bundle, and it brought messages (63 at least are in the copy, a window of 48 came as messages)
+      labelledFor 30 52 (query_' d2 "SELECT COUNT(1) FROM device_rcv_bundles") [Only 1]
+      labelledFor 30 53 (map (\(Only k) -> k >= 10) <$> query_' d2 "SELECT COALESCE(SUM(applied), 0) FROM device_rcv_bundles") [True]
+      -- the messages that came as messages before the bundle are in the bundle too, and were not processed again
+      labelled 54 (query_' d2 "SELECT COUNT(1) FROM device_rcv_bundles WHERE applied IS NOT NULL AND applied <= to_seq - 6") [Only 1]
+      bundleNothingLeft d1 d2
 
 -- | The device that has the conversation changes its network many times (a phone between Wi-Fi and mobile data):
 -- all its connections to the routers end and are made again. It sends and receives after each change, while the
