@@ -37,6 +37,12 @@ module Simplex.Chat.Devices.Store
     createDeviceAction,
     getMainDevice,
     setMainDevice,
+    DeviceHistoryState (..),
+    getDeviceHistory,
+    getDeviceHistoryByReq,
+    setDeviceHistory,
+    getOldestHistoryItem,
+    getHistoryItemIds,
     getUserConnsHeld,
     getGroupMemberConns,
     getConnsSendingFiles,
@@ -227,6 +233,9 @@ deviceMigrations_ =
     Migration {name = "d20261225_device_pending_sending", up = "ALTER TABLE device_pending_sends ADD COLUMN sending_after INTEGER;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN sending_after;"},
     Migration {name = "d20261226_device_pending_group_sends", up = d20261226_device_pending_group_sends, down = Just "DROP INDEX idx_device_pending_group_sends_group;\nDROP TABLE device_pending_group_sends;"},
     Migration {name = "d20261227_device_pending_copies", up = d20261227_device_pending_copies, down = Just down_d20261227_device_pending_copies},
+    -- How far back this device has the history of a conversation, and what it asked another device for (see
+    -- DeviceHistoryState). The place in this list does not matter, the name does (see deviceMigrations).
+    Migration {name = "d20261231_device_history", up = d20261231_device_history, down = Just "DROP TABLE device_history;"},
     -- Another device removed this device from the profile, and it left: it takes no conversation of the profile
     -- by force any more (see takeForgotten), until it is a device of the profile again.
     Migration {name = "d20261228_device_removed", up = "ALTER TABLE device_profiles ADD COLUMN removed_at TEXT;", down = Just "ALTER TABLE device_profiles DROP COLUMN removed_at;"},
@@ -416,6 +425,28 @@ d20261230_device_bundles =
       "  to_seq INTEGER NOT NULL,",
       "  applied INTEGER,",
       "  created_at TEXT NOT NULL",
+      ");"
+    ]
+
+-- before_msg_id, before_ts: the oldest message of the conversation that this device has from the other devices or
+-- asked the older messages before. complete: no device of the profile has older messages. req_id, req_device_id,
+-- req_count, req_at: the request that is not answered. tried: the devices that have nothing before the message.
+d20261231_device_history :: Text
+d20261231_device_history =
+  T.unlines
+    [ "CREATE TABLE device_history(",
+      "  user_id INTEGER NOT NULL,",
+      "  contact_id INTEGER NOT NULL,",
+      "  before_msg_id BLOB,",
+      "  before_ts TEXT,",
+      "  complete INTEGER NOT NULL DEFAULT 0,",
+      "  req_id TEXT,",
+      "  req_device_id INTEGER,",
+      "  req_count INTEGER,",
+      "  req_at TEXT,",
+      "  tried TEXT NOT NULL DEFAULT '',",
+      "  updated_at TEXT NOT NULL,",
+      "  PRIMARY KEY (user_id, contact_id)",
       ");"
     ]
 
@@ -672,6 +703,7 @@ deleteUserDevices db User {userId} = do
   DB.execute db "DELETE FROM device_pending_group_sends WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_pending_copies WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_profiles WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_history WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM devices WHERE user_id = ?" (Only userId)
 
 -- | The device and the profile that it belongs to.
@@ -1094,6 +1126,78 @@ getMainDevice db User {userId} =
 setMainDevice :: DB.Connection -> User -> Maybe Int64 -> IO ()
 setMainDevice db User {userId} mainId =
   DB.execute db "INSERT INTO device_profiles (user_id, enabled, main_device_id) VALUES (?,0,?) ON CONFLICT (user_id) DO UPDATE SET main_device_id = EXCLUDED.main_device_id" (userId, mainId)
+
+-- | The history of the conversation with a contact on this device (E9h).
+-- hsBeforeMsgId, hsBeforeTs: the message that this device asks the older messages before: the oldest message of the
+-- page that it got last, or its oldest message when it asked first. The messages from it to the newest one are
+-- here (the new device got the last messages when it joined, and every message since).
+-- hsComplete: every device of the profile said that it has nothing older: this device asks no more.
+-- hsReqId, hsReqDeviceId, hsReqCount: the request that waits for its answer, the device that was asked and the
+-- number of messages. hsTried: the devices that have nothing before the message, their ids with commas.
+data DeviceHistoryState = DeviceHistoryState
+  { hsBeforeMsgId :: Maybe SharedMsgId,
+    hsBeforeTs :: Maybe UTCTime,
+    hsComplete :: Bool,
+    hsReqId :: Maybe Text,
+    hsReqDeviceId :: Maybe Int64,
+    hsReqCount :: Maybe Int,
+    hsTried :: Text
+  }
+  deriving (Eq, Show)
+
+type DeviceHistoryRow = (Maybe SharedMsgId, Maybe UTCTime, BoolInt, Maybe Text, Maybe Int64, Maybe Int, Text)
+
+toDeviceHistory :: DeviceHistoryRow -> DeviceHistoryState
+toDeviceHistory (hsBeforeMsgId, hsBeforeTs, BI hsComplete, hsReqId, hsReqDeviceId, hsReqCount, hsTried) =
+  DeviceHistoryState {hsBeforeMsgId, hsBeforeTs, hsComplete, hsReqId, hsReqDeviceId, hsReqCount, hsTried}
+
+getDeviceHistory :: DB.Connection -> User -> Int64 -> IO (Maybe DeviceHistoryState)
+getDeviceHistory db User {userId} contactId =
+  maybeFirstRow toDeviceHistory $ DB.query db "SELECT before_msg_id, before_ts, complete, req_id, req_device_id, req_count, tried FROM device_history WHERE user_id = ? AND contact_id = ?" (userId, contactId)
+
+-- | The conversation (the contact) of the request that waits for its answer.
+getDeviceHistoryByReq :: DB.Connection -> User -> Text -> IO (Maybe (Int64, DeviceHistoryState))
+getDeviceHistoryByReq db User {userId} reqId =
+  maybeFirstRow (\(Only contactId :. row) -> (contactId, toDeviceHistory row)) $
+    DB.query db "SELECT contact_id, before_msg_id, before_ts, complete, req_id, req_device_id, req_count, tried FROM device_history WHERE user_id = ? AND req_id = ?" (userId, reqId)
+
+setDeviceHistory :: DB.Connection -> User -> Int64 -> DeviceHistoryState -> IO ()
+setDeviceHistory db User {userId} contactId DeviceHistoryState {hsBeforeMsgId, hsBeforeTs, hsComplete, hsReqId, hsReqDeviceId, hsReqCount, hsTried} = do
+  ts <- getCurrentTime
+  DB.execute db "DELETE FROM device_history WHERE user_id = ? AND contact_id = ?" (userId, contactId)
+  DB.execute
+    db
+    "INSERT INTO device_history (user_id, contact_id, before_msg_id, before_ts, complete, req_id, req_device_id, req_count, req_at, tried, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)"
+    ((userId, contactId, hsBeforeMsgId, hsBeforeTs, BI hsComplete, hsReqId) :. (hsReqDeviceId, hsReqCount, ts <$ hsReqId, hsTried, ts))
+
+-- | The oldest message of the conversation that this device has, in the order of the conversation: its id on all
+-- devices and its time.
+getOldestHistoryItem :: DB.Connection -> User -> Int64 -> IO (Maybe (SharedMsgId, UTCTime))
+getOldestHistoryItem db User {userId} contactId =
+  maybeFirstRow id $ DB.query db "SELECT shared_msg_id, item_ts FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id IS NOT NULL ORDER BY created_at ASC, chat_item_id ASC LIMIT 1" (userId, contactId)
+
+-- | A page of the history of the conversation: the messages (text and the messages of files, not deleted) before
+-- the message with the id, in the order of the conversation on this device, from the newest, n at most. When this
+-- device does not have that message: the messages that were sent before the time. Without both: the last ones.
+-- A message without an id that all devices have (a record of the conversation, a message of a version before the
+-- ids) is not in a page: the device that gets it twice could not tell.
+getHistoryItemIds :: DB.Connection -> User -> Int64 -> Maybe SharedMsgId -> Maybe UTCTime -> Int -> IO [Int64]
+getHistoryItemIds db User {userId} contactId beforeMsgId beforeTs n = do
+  beforeItemId <- case beforeMsgId of
+    Just msgId -> maybeFirstRow fromOnly $ DB.query db "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id = ? ORDER BY chat_item_id LIMIT 1" (userId, contactId, msgId)
+    Nothing -> pure Nothing
+  map fromOnly <$> case (beforeItemId :: Maybe Int64, beforeTs) of
+    (Just itemId, _) ->
+      DB.query
+        db
+        (msgs <> " AND (created_at < (SELECT created_at FROM chat_items WHERE chat_item_id = ?) OR (created_at = (SELECT created_at FROM chat_items WHERE chat_item_id = ?) AND chat_item_id < ?))" <> newestFirst)
+        (userId, contactId, itemId, itemId, itemId, n)
+    (Nothing, Just ts) -> DB.query db (msgs <> " AND item_ts < ?" <> newestFirst) (userId, contactId, ts, n)
+    (Nothing, Nothing) -> DB.query db (msgs <> newestFirst) (userId, contactId, n)
+  where
+    msgs, newestFirst :: Query
+    msgs = "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id IS NOT NULL AND item_deleted = 0 AND item_content_tag IN ('sndMsgContent', 'rcvMsgContent')"
+    newestFirst = " ORDER BY created_at DESC, chat_item_id DESC LIMIT ?"
 
 -- | The connections of the conversations of the profile that this device has.
 -- | All connections of contacts and members of the profile, whoever holds them (a device that leaves stops holding

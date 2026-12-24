@@ -36,6 +36,8 @@ import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Control.Concurrent.STM (atomically, writeTVar)
 import Simplex.Chat.Controller (ChatConfig)
 import Simplex.Chat.Devices (deviceTakeWait, deviceWindow, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
+import Simplex.Chat.Devices (decodeDeviceMsg, encodeDeviceMsg, setDeviceHistoryOff)
+import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), DeviceHistoryReq (..))
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Types (Profile)
 import System.Timeout (timeout)
@@ -82,6 +84,16 @@ chatDeviceStressTests = do
     longIt 600 "should stop the upload of a bundle that does not end when the device is offline again, and keep nothing of it" testDeviceBundleUploadStopped
     longIt 600 "should give the messages as messages after a short time when the bundle cannot be uploaded: no file server" testDeviceBundleNoFileServer
     longIt 600 "should send and sync when the network of the device with the conversation changes, with the other device online and offline" testDeviceNetworkSwitch
+  describe "history" $ do
+    it "should read its history messages, and a message of a later version as an unknown message" $ \_ -> do
+      decodeDeviceMsg "{\"event\":\"historyReq9\",\"params\":{\"histReqId\":\"r\"}}" `shouldBe` Right (DCMUnknown "historyReq9")
+      let req = DCMHistoryReq DeviceHistoryReq {histReqId = "r", histConnId = Nothing, histBeforeMsgId = Nothing, histBeforeTs = Nothing, histCount = 20}
+          end = DCMHistoryEnd DeviceHistoryEnd {endReqId = "r", endConnId = Nothing, endCount = 0, endOldestMsgId = Nothing, endOldestTs = Nothing, endMore = False}
+      forM_ [req, end] $ \m -> decodeDeviceMsg (encodeDeviceMsg m) `shouldBe` Right m
+    longIt 600 "should page back to the start of a conversation on a device that joined with its last messages" testDeviceHistoryPages
+    longIt 600 "should keep each message once when a page is asked twice" testDeviceHistoryTwice
+    longIt 300 "should answer that there is no more from a device that does not have older messages" testDeviceHistoryNoMore
+    longIt 300 "should go on when a device of a version before the history does not answer" testDeviceHistoryOldVersion
   describe "idle" $ do
     longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
     longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
@@ -567,6 +579,156 @@ testDeviceAwayPastWindow = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev
       d3' `send` "@cath after"
       labelledFor 60 13 (rcvd cath "after") [Only 1]
       labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- History by request (E9h, H1). The first device has a conversation of n messages with the contact (every third
+-- one from the contact, the others sent; one at a time, so their order is known) that the user read, before the
+-- second device joins the profile: the second device has the last 30 of them. The texts, in their order.
+historyChat :: HasCallStack => TestCC -> TestCC -> TestCC -> Int -> IO [String]
+historyChat d1 d2 cath n = do
+  forM_ [1 .. n] $ \i ->
+    if i `mod` 3 == 0
+      then cath `send` ("@alice c-" <> show i) >> labelledFor 60 101 (rcvd d1 ("c-" <> show i)) [Only 1]
+      else d1 `send` ("@cath h-" <> show i) >> labelledFor 60 102 (rcvd cath ("h-" <> show i)) [Only 1]
+  d1 `send` "/_read chat @2"
+  labelled 103 (query_' d1 "SELECT COUNT(1) FROM chat_items WHERE item_status = 'rcv_new'") [Only 0]
+  pairDevice d1 1 d2
+  forM_ [d1, d2] $ \d -> labelledFor 30 104 (activeDevices d) [Only 1]
+  forM_ [d1, d2] $ \d -> labelledFor 30 105 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+  labelledFor 60 106 (historyMsgs d2) [Only 30]
+  pure [(if i `mod` 3 == 0 then "c-" else "h-") <> show i | i <- [1 .. n]]
+
+-- the messages of historyChat that the device has
+historyMsgs :: TestCC -> IO [Only Int]
+historyMsgs cc = query_' cc "SELECT COUNT(1) FROM chat_items WHERE item_text LIKE 'h-%' OR item_text LIKE 'c-%'"
+
+-- in the order that the conversation shows them (the apps and getDirectChat read a conversation by created_at)
+historyTexts :: TestCC -> IO [String]
+historyTexts cc = map fromOnly <$> withCCTransaction cc (\db -> DB.query_ db "SELECT item_text FROM chat_items WHERE item_text LIKE 'h-%' OR item_text LIKE 'c-%' ORDER BY created_at, chat_item_id")
+
+historyStatuses :: TestCC -> IO [(String, String)]
+historyStatuses cc = withCCTransaction cc (\db -> DB.query_ db "SELECT item_text, item_status FROM chat_items WHERE item_text LIKE 'h-%' OR item_text LIKE 'c-%' ORDER BY created_at, chat_item_id")
+
+-- the requests for a page that are not answered
+historyWaiting :: TestCC -> IO [Only Int]
+historyWaiting cc = query_' cc "SELECT COUNT(1) FROM device_history WHERE req_id IS NOT NULL"
+
+-- the conversations that the device has the whole history of, as it knows
+historyDone :: TestCC -> IO [Only Int]
+historyDone cc = query_' cc "SELECT COUNT(1) FROM device_history WHERE complete = 1"
+
+-- | A device that joined with the last 30 messages of a conversation of 75 asks for the older ones, 20 at a time:
+-- it gets three pages (20, 20 and the first 5), has each message once, in the order and with the state (received
+-- by the contact, read) that they have on the device that gave them, and knows that it has the whole conversation.
+testDeviceHistoryPages :: HasCallStack => TestParams -> IO ()
+testDeviceHistoryPages = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev} os -> do
+  let cath = head os
+      n = 75 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  expected <- historyChat d1 d2 cath n
+  let askPage k total = do
+        d2 `send` "/device history @cath 20"
+        labelledFor 60 k (historyMsgs d2) [Only total]
+        labelledFor 60 (k + 1) (historyWaiting d2) [Only 0]
+  askPage 1 50
+  labelled 3 (historyDone d2) [Only 0]
+  askPage 4 70
+  askPage 6 75
+  -- the device that gave the pages has nothing older, and there is no other device to ask
+  labelledFor 60 8 (historyDone d2) [Only 1]
+  labelled 9 (historyTexts d2) expected
+  labelled 10 (historyTexts d1) expected
+  labelledFor 60 11 ((==) <$> historyStatuses d1 <*> historyStatuses d2) True
+  labelledFor 30 12 (query_' d2 "SELECT COUNT(1) FROM chat_items WHERE item_status = 'rcv_new'") [Only 0]
+  -- a request after that asks no device
+  d2 `send` "/device history @cath 20"
+  threadDelay 1000000
+  labelled 13 (historyWaiting d2) [Only 0]
+  labelled 14 (historyMsgs d2) [Only n]
+  -- the conversation goes on
+  d2 `send` "@cath after"
+  labelledFor 60 15 (rcvd cath "after") [Only 1]
+  labelledFor 60 16 (sent d1 "after") [Only 1]
+
+-- | The same page is asked twice while the device that has it is offline: it answers both requests when it is
+-- back, and the device that asked has each message of the page once; the next request gets the page before it.
+testDeviceHistoryTwice :: HasCallStack => TestParams -> IO ()
+testDeviceHistoryTwice = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 50 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  expected <- historyChat d1 d2 cath n
+  forM_ [d1, d2] $ \d -> labelledFor 60 1 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+  stopDev 1
+  d2 `send` "/device history @cath 10"
+  d2 `send` "/device history @cath 10"
+  labelledFor 30 2 (map (\(Only w) -> w >= 2) <$> query_' d2 "SELECT COUNT(1) FROM device_outbox") [True]
+  labelled 3 (historyMsgs d2) [Only 30]
+  startDev 1
+  d1' <- dev 1
+  labelledFor 90 4 (historyMsgs d2) [Only 40]
+  -- both answers came, and the second one is the answer that the device waited for
+  labelledFor 60 5 (query_' d1' "SELECT COUNT(1) FROM device_outbox") [Only 0]
+  labelledFor 60 6 (historyWaiting d2) [Only 0]
+  labelled 7 (historyMsgs d2) [Only 40]
+  labelled 8 (historyTexts d2) (drop 10 expected)
+  d2 `send` "/device history @cath 10"
+  labelledFor 60 9 (historyMsgs d2) [Only 50]
+  labelled 10 (historyTexts d2) expected
+  labelledFor 60 11 (historyDone d2) [Only 1]
+
+-- | The device that has the whole conversation asks the device that joined with its last messages: that device has
+-- nothing older, answers that it has no more and gives nothing. The device that asked knows that no device has
+-- more, and asks no more.
+testDeviceHistoryNoMore :: HasCallStack => TestParams -> IO ()
+testDeviceHistoryNoMore = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev} os -> do
+  let cath = head os
+      n = 40 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  expected <- historyChat d1 d2 cath n
+  d1 `send` "/device history @cath"
+  labelledFor 60 1 (historyDone d1) [Only 1]
+  labelled 2 (historyWaiting d1) [Only 0]
+  labelled 3 (historyTexts d1) expected
+  labelled 4 (historyMsgs d2) [Only 30]
+  forM_ [d1, d2] $ \d -> labelledFor 60 5 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+  d1 `send` "/device history @cath"
+  threadDelay 1000000
+  forM_ [d1, d2] $ \d -> labelled 6 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+  labelled 7 (historyDone d1) [Only 1]
+
+-- | A device of a version before the history gets a request: it takes the message as every message that it does
+-- not know (it acknowledges it and does nothing), the devices go on, and the request waits. The device here is of
+-- this version and does with the history messages what such a device does (setDeviceHistoryOff): the test does
+-- not run an earlier version. When it has the version with the history, a request that is repeated is answered.
+testDeviceHistoryOldVersion :: HasCallStack => TestParams -> IO ()
+testDeviceHistoryOldVersion = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev} os -> do
+  let cath = head os
+      n = 40 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  expected <- historyChat d1 d2 cath n
+  forM_ [d1, d2] $ \d -> labelledFor 60 1 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+  setDeviceHistoryOff (chatController d1) True
+  (`finally` setDeviceHistoryOff (chatController d1) False) $ do
+    d2 `send` "/device history @cath 10"
+    labelledFor 30 2 (historyWaiting d2) [Only 1]
+    threadDelay 2000000
+    -- the device acknowledged the request (nothing waits for it) and sent nothing
+    forM_ [d1, d2] $ \d -> labelledFor 60 3 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+    labelled 4 (historyMsgs d2) [Only 30]
+    labelled 5 (historyWaiting d2) [Only 1]
+    d1 `send` "@cath after-1"
+    labelledFor 60 6 (rcvd cath "after-1") [Only 1]
+    labelledFor 60 7 (sent d2 "after-1") [Only 1]
+    d2 `send` "@cath after-2"
+    labelledFor 60 8 (rcvd cath "after-2") [Only 1]
+    labelledFor 60 9 (sent d1 "after-2") [Only 1]
+  d2 `send` "/device history @cath 10"
+  labelledFor 60 10 (historyMsgs d2) [Only 40]
+  labelled 11 (historyTexts d2) expected
 
 -- | A device is offline while another device has several windows of messages for it. When it is back, the other
 -- device uploads what waits as one file (a bundle, see DeviceBundle), and the device downloads it from the file

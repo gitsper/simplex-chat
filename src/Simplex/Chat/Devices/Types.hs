@@ -183,6 +183,12 @@ data DeviceChatMsg
   | -- | The receiving device downloads the bundle that ends with this number (True): the sending device does not
     -- give its messages as messages for a while. False: it could not get the bundle.
     DCMBundleRcv Int64 Bool
+  | -- | the sending device asks for a page of the older messages of a conversation (see DeviceHistoryReq)
+    DCMHistoryReq DeviceHistoryReq
+  | -- | messages of the page that the receiving device asked for, one or more messages of this kind for a page
+    DCMHistory DeviceHistoryPage
+  | -- | the end of the answer to a request for a page, after its messages (see DeviceHistoryEnd)
+    DCMHistoryEnd DeviceHistoryEnd
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -275,6 +281,54 @@ data DeviceItem = DeviceItem
     -- | a disappearing message: the seconds, and when it is deleted (for a received message, when it was read)
     itemTtl :: Maybe Int,
     itemDeleteAt :: Maybe UTCTime
+  }
+  deriving (Eq, Show)
+
+-- | A request for a page of the history of a conversation: the messages before the message that the asking device
+-- names (its oldest one; by the id that the message has on all devices, and by its time for a device that does not
+-- have that message), the newest of them, histCount at most. Without a message: the last messages. The conversation
+-- is of a contact (the connection, the same on all devices). Any device of the profile answers with what it has:
+-- with DCMHistory messages and then with DCMHistoryEnd, which has the same histReqId.
+-- A device with an earlier version does not know the message and does not answer (see DCMUnknown).
+data DeviceHistoryReq = DeviceHistoryReq
+  { histReqId :: Text,
+    histConnId :: Maybe AgentConnId,
+    histBeforeMsgId :: Maybe SharedMsgId,
+    histBeforeTs :: Maybe UTCTime,
+    histCount :: Int
+  }
+  deriving (Eq, Show)
+
+-- | A message of a page of the history. It is not a new message for the user: the receiving device keeps it at
+-- its place in the conversation (histSortTs: the time that orders the conversation on the sending device) with the
+-- state that it has on the sending device, and notifies of nothing.
+data DeviceHistoryItem = DeviceHistoryItem
+  { histItem :: DeviceItem,
+    histSortTs :: Maybe UTCTime,
+    -- | the contact received the message that the user sent: the receipt is correct (True) or not
+    histRcvd :: Maybe Bool,
+    -- | the user did not read the message of the contact (True)
+    histUnread :: Maybe Bool
+  }
+  deriving (Eq, Show)
+
+-- | Some messages of a page, as many as fit one message between the devices, from the older to the newer.
+data DeviceHistoryPage = DeviceHistoryPage
+  { pageReqId :: Text,
+    pageItems :: [DeviceHistoryItem]
+  }
+  deriving (Eq, Show)
+
+-- | The end of a page: the number of its messages, the oldest of them (what the asking device asks the next page
+-- before), and whether the sending device has messages of the conversation that are older than the page.
+-- endMore = False does not say that the conversation starts there: another device can have more.
+data DeviceHistoryEnd = DeviceHistoryEnd
+  { endReqId :: Text,
+    endConnId :: Maybe AgentConnId,
+    endCount :: Int,
+    endOldestMsgId :: Maybe SharedMsgId,
+    endOldestTs :: Maybe UTCTime,
+    endMore :: Bool
   }
   deriving (Eq, Show)
 
@@ -493,6 +547,14 @@ $(JQ.deriveJSON defaultJSON ''DeviceItem)
 
 $(JQ.deriveJSON defaultJSON ''DeviceItemChange)
 
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryReq)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryItem)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryPage)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryEnd)
+
 $(JQ.deriveJSON defaultJSON ''DeviceFile)
 
 $(JQ.deriveJSON defaultJSON ''DeviceRead)
@@ -553,6 +615,9 @@ instance FromJSON DeviceChatMsg where
       "pendingDone" -> DCMPendingDone <$> o .: "params"
       "bundle" -> DCMBundle <$> o .: "params"
       "bundleRcv" -> uncurry DCMBundleRcv <$> o .: "params"
+      "historyReq" -> DCMHistoryReq <$> o .: "params"
+      "history" -> DCMHistory <$> o .: "params"
+      "historyEnd" -> DCMHistoryEnd <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -584,6 +649,9 @@ deviceChatMsgTag = \case
   DCMPendingDone _ -> "pendingDone"
   DCMBundle _ -> "bundle"
   DCMBundleRcv _ _ -> "bundleRcv"
+  DCMHistoryReq _ -> "historyReq"
+  DCMHistory _ -> "history"
+  DCMHistoryEnd _ -> "historyEnd"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
@@ -613,6 +681,9 @@ deviceChatMsgParams = \case
   DCMPendingDone u -> Just $ toJSON u
   DCMBundle b -> Just $ toJSON b
   DCMBundleRcv n ok -> Just $ toJSON (n, ok)
+  DCMHistoryReq r -> Just $ toJSON r
+  DCMHistory p -> Just $ toJSON p
+  DCMHistoryEnd e -> Just $ toJSON e
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)
