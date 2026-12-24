@@ -146,6 +146,16 @@ module Simplex.Chat.Devices.Store
     setDeviceName,
     setDeviceLocalVerified,
     setDevicePeerVerified,
+    getPendingChange,
+    reservePendingChange,
+    setPendingChangeDevice,
+    clearPendingChange,
+    setIntroPending,
+    getIntroPending,
+    countIntroPending,
+    addRemovedUid,
+    getRemovedUids,
+    isRemovedUid,
   )
 where
 
@@ -232,8 +242,41 @@ deviceMigrations_ =
     Migration {name = "d20261228_device_removed", up = "ALTER TABLE device_profiles ADD COLUMN removed_at TEXT;", down = Just "ALTER TABLE device_profiles DROP COLUMN removed_at;"},
     -- The last message (messages.message_id) when this device began to send the waiting message: see pendingSentMessage.
     Migration {name = "d20261229_device_pending_sending_msg", up = "ALTER TABLE device_pending_sends ADD COLUMN sending_after_msg INTEGER;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN sending_after_msg;"},
-    Migration {name = "d20261230_device_bundles", up = d20261230_device_bundles, down = Just "DROP INDEX idx_device_snd_bundles_device;\nDROP TABLE device_snd_bundles;\nDROP TABLE device_rcv_bundles;"}
+    Migration {name = "d20261230_device_bundles", up = d20261230_device_bundles, down = Just "DROP INDEX idx_device_snd_bundles_device;\nDROP TABLE device_snd_bundles;\nDROP TABLE device_rcv_bundles;"},
+    Migration {name = "d20261231_device_membership", up = d20261231_device_membership, down = Just down_d20261231_device_membership}
   ]
+
+-- Only the main device of a profile adds and removes its devices, one change at a time (E9m).
+-- device_profiles.pending_change: the change that this device, the main device, has not completed: 'add' or
+-- 'remove', of the device pending_device_id (0 while the command that adds makes the invitation), since pending_at.
+-- devices.intro_pending: the main device asked the device for an invitation for the new device with this id (see
+-- DeviceIntro), and the device did not answer yet.
+-- device_removed_uids: the uids of the devices that were removed from the profile (see DeviceList): of the devices
+-- that the main device removed, as this device did it or learnt it, and of the list that a new device got.
+d20261231_device_membership :: Text
+d20261231_device_membership =
+  T.unlines
+    [ "ALTER TABLE device_profiles ADD COLUMN pending_change TEXT;",
+      "ALTER TABLE device_profiles ADD COLUMN pending_device_id INTEGER;",
+      "ALTER TABLE device_profiles ADD COLUMN pending_at TEXT;",
+      "ALTER TABLE devices ADD COLUMN intro_pending INTEGER;",
+      "CREATE TABLE device_removed_uids(",
+      "  user_id INTEGER NOT NULL,",
+      "  device_uid TEXT NOT NULL,",
+      "  created_at TEXT NOT NULL,",
+      "  PRIMARY KEY (user_id, device_uid)",
+      ");"
+    ]
+
+down_d20261231_device_membership :: Text
+down_d20261231_device_membership =
+  T.unlines
+    [ "DROP TABLE device_removed_uids;",
+      "ALTER TABLE devices DROP COLUMN intro_pending;",
+      "ALTER TABLE device_profiles DROP COLUMN pending_at;",
+      "ALTER TABLE device_profiles DROP COLUMN pending_device_id;",
+      "ALTER TABLE device_profiles DROP COLUMN pending_change;"
+    ]
 
 -- pending_uid: the name of a waiting message on all devices of the profile (see DevicePending).
 -- device_pending_copies: the messages that wait on other devices (device_id: the device that sends it), shown here by
@@ -672,6 +715,7 @@ deleteUserDevices db User {userId} = do
   DB.execute db "DELETE FROM device_pending_group_sends WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_pending_copies WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_profiles WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_removed_uids WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM devices WHERE user_id = ?" (Only userId)
 
 -- | The device and the profile that it belongs to.
@@ -1253,3 +1297,58 @@ getConnsSendingFiles db User {userId} since = do
 getDeviceSndSeqs :: DB.Connection -> Int64 -> IO (Int64, Int64)
 getDeviceSndSeqs db dId =
   fromMaybe (0, 0) <$> maybeFirstRow id (DB.query db "SELECT snd_seq, snd_acked FROM devices WHERE device_id = ?" (Only dId))
+
+-- | The change of the devices of the profile that this device, its main device, has not completed: its kind ("add",
+-- "remove"), the device (0: the invitation is being made) and when it began. See d20261231_device_membership.
+getPendingChange :: DB.Connection -> User -> IO (Maybe (Text, Int64, UTCTime))
+getPendingChange db User {userId} =
+  (>>= pending) <$> maybeFirstRow id (DB.query db "SELECT pending_change, pending_device_id, pending_at FROM device_profiles WHERE user_id = ?" (Only userId))
+  where
+    pending :: (Maybe Text, Maybe Int64, Maybe UTCTime) -> Maybe (Text, Int64, UTCTime)
+    pending (kind_, dId_, ts_) = (,,) <$> kind_ <*> dId_ <*> ts_
+
+-- | Records the change unless the profile has one that is not completed: False when it has. In one transaction:
+-- of two commands at the same time one gets True.
+reservePendingChange :: DB.Connection -> User -> Text -> Int64 -> IO Bool
+reservePendingChange db user@User {userId} kind dId =
+  getPendingChange db user >>= \case
+    Just _ -> pure False
+    Nothing -> do
+      ts <- getCurrentTime
+      DB.execute db "INSERT INTO device_profiles (user_id, enabled) VALUES (?,0) ON CONFLICT (user_id) DO NOTHING" (Only userId)
+      DB.execute db "UPDATE device_profiles SET pending_change = ?, pending_device_id = ?, pending_at = ? WHERE user_id = ?" (kind, dId, ts, userId)
+      pure True
+
+-- | The device of the change that was recorded without it.
+setPendingChangeDevice :: DB.Connection -> User -> Int64 -> IO ()
+setPendingChangeDevice db User {userId} dId =
+  DB.execute db "UPDATE device_profiles SET pending_device_id = ? WHERE user_id = ? AND pending_change IS NOT NULL" (dId, userId)
+
+clearPendingChange :: DB.Connection -> User -> IO ()
+clearPendingChange db User {userId} =
+  DB.execute db "UPDATE device_profiles SET pending_change = NULL, pending_device_id = NULL, pending_at = NULL WHERE user_id = ?" (Only userId)
+
+setIntroPending :: DB.Connection -> Int64 -> Maybe Int64 -> IO ()
+setIntroPending db dId newId_ = DB.execute db "UPDATE devices SET intro_pending = ? WHERE device_id = ?" (newId_, dId)
+
+getIntroPending :: DB.Connection -> Int64 -> IO (Maybe Int64)
+getIntroPending db dId = (>>= fromOnly) <$> maybeFirstRow id (DB.query db "SELECT intro_pending FROM devices WHERE device_id = ?" (Only dId))
+
+-- | The devices of the profile that did not answer the main device with an invitation for the new device yet.
+-- A device that is not in the profile any more does not count.
+countIntroPending :: DB.Connection -> User -> Int64 -> IO Int
+countIntroPending db User {userId} newId =
+  maybe 0 fromOnly <$> maybeFirstRow id (DB.query db "SELECT COUNT(1) FROM devices WHERE user_id = ? AND intro_pending = ? AND device_status = ?" (userId, newId, DSActive))
+
+addRemovedUid :: DB.Connection -> User -> Text -> IO ()
+addRemovedUid db User {userId} deviceUid = do
+  ts <- getCurrentTime
+  DB.execute db "INSERT INTO device_removed_uids (user_id, device_uid, created_at) VALUES (?,?,?) ON CONFLICT (user_id, device_uid) DO NOTHING" (userId, deviceUid, ts)
+
+getRemovedUids :: DB.Connection -> User -> IO [Text]
+getRemovedUids db User {userId} =
+  map fromOnly <$> DB.query db "SELECT device_uid FROM device_removed_uids WHERE user_id = ? ORDER BY created_at, device_uid" (Only userId)
+
+isRemovedUid :: DB.Connection -> User -> Text -> IO Bool
+isRemovedUid db User {userId} deviceUid =
+  maybe False ((> (0 :: Int)) . fromOnly) <$> maybeFirstRow id (DB.query db "SELECT COUNT(1) FROM device_removed_uids WHERE user_id = ? AND device_uid = ?" (userId, deviceUid))

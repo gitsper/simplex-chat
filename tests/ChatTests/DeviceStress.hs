@@ -29,7 +29,7 @@ import Simplex.Messaging.Crypto.File (CryptoFile (..), CryptoFileArgs (..))
 import qualified Simplex.Messaging.Crypto.File as CF
 import System.Directory (createDirectoryIfMissing, listDirectory, removeFile)
 import System.FilePath ((</>))
-import Data.List (transpose, isInfixOf, isPrefixOf)
+import Data.List (transpose, isInfixOf, isPrefixOf, sort)
 import qualified Data.Text as T
 import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
@@ -82,6 +82,13 @@ chatDeviceStressTests = do
     longIt 600 "should stop the upload of a bundle that does not end when the device is offline again, and keep nothing of it" testDeviceBundleUploadStopped
     longIt 600 "should give the messages as messages after a short time when the bundle cannot be uploaded: no file server" testDeviceBundleNoFileServer
     longIt 600 "should send and sync when the network of the device with the conversation changes, with the other device online and offline" testDeviceNetworkSwitch
+  -- E9m: only the main device of a profile adds and removes its devices, one change at a time
+  describe "membership" $ do
+    longIt 300 "should add one device at a time, and only on the main device" testDeviceTwoAdds
+    longIt 300 "should not connect devices for a device that is not the main device and adds a device" testDeviceNotMainInvites
+    longIt 300 "should not connect to a device with an invitation that the main device did not pass" testDeviceJoinNotFromMain
+    longIt 300 "should give a new device the removed devices, and not connect it to one of them" testDeviceRemovedList
+    longIt 300 "should not add or remove while a device has no uid, and ask the device for it" testDeviceNoUid
   describe "idle" $ do
     longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
     longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
@@ -129,10 +136,23 @@ pairDevices ds = do
   forM_ (zip [1 :: Int ..] (tail ds)) $ \(i, d) -> pairDevice d1 i d
 
 -- the first device adds a device to its profile: its i-th other device
+-- The main device adds one device at a time (E9m): the add is complete when the other devices answered the main
+-- device, and the next device is added after that.
 pairDevice :: HasCallStack => TestCC -> Int -> TestCC -> IO ()
 pairDevice d1 i d = do
+  pairDeviceNoWait d1 i d
+  labelledFor 60 0 (pendingChanges d1) [Only 0]
+
+-- as pairDevice, when a device of the profile is offline: the add is not complete until it is back
+pairDeviceNoWait :: HasCallStack => TestCC -> Int -> TestCC -> IO ()
+pairDeviceNoWait d1 i d = do
   d1 `send` "/device add"
   link <- linkOf d1
+  joinDevice d1 i d link
+
+-- the device uses the invitation of the first device, where it is the i-th other device, and both confirm
+joinDevice :: HasCallStack => TestCC -> Int -> TestCC -> String -> IO ()
+joinDevice d1 i d link = do
   d `send` ("/device connect " <> link)
   (code1, code2) <- concurrently (codeOf d1) (codeOf d)
   code1 `shouldBe` code2
@@ -195,8 +215,13 @@ testDeviceAddedWhileOffline = withDevicesK 2 3 id [cathProfile] withCath $ \Devs
   d3 <- dev 3
   dev 2 >>= \d2 -> labelled 1 (activeDevices d2) [Only 1]
   stopDev 2
-  pairDevice d1 2 d3
+  pairDeviceNoWait d1 2 d3
   labelled 2 (activeDevices d1) [Only 2]
+  -- E9m: the add is not complete while the second device did not answer, and the main device adds no other device
+  labelled 21 (pendingChanges d1) [Only 1]
+  d1 `send` "/device add"
+  lineWith d1 "is being added to the profile"
+  labelled 22 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 2]
   threadDelay 3000000
   startDev 2
   d2 <- dev 2
@@ -205,6 +230,9 @@ testDeviceAddedWhileOffline = withDevicesK 2 3 id [cathProfile] withCath $ \Devs
       rows <- withCCTransaction d (`DB.query_` "SELECT device_id, device_status FROM devices") :: IO [(Int, String)]
       ls <- allLines d
       putStrLn $ "DIAG device " <> show j <> ": devices " <> show rows <> ", lines " <> show (drop (length ls - 12) ls)
+  -- E9m: the add is complete now, and the new device got the list of the main device (nobody was removed)
+  labelledFor 60 31 (pendingChanges d1) [Only 0]
+  labelled 32 (query_' d3 "SELECT COUNT(1) FROM device_removed_uids") [Only 0]
   cath `send` "@alice to all three"
   forM_ [d1, d2, d3] $ \d -> labelledFor 60 4 (rcvd d "to all three") [Only 1]
   forM_ (zip [1 :: Int ..] [d1, d2, d3]) $ \(i, d) -> do
@@ -253,6 +281,15 @@ testDeviceRemovedWhileOtherOffline = withDevicesX 3 id [cathProfile] withCath $ 
   d3 `send` "@cath on the third"
   labelled 2 (rcvd cath "on the third") [Only 1]
   forM_ [d1, d2] $ \d -> labelled 3 (sent d "on the third") [Only 1]
+  -- E9m: a device that is not the main device removes and forgets no device (here its devices 1, the main device,
+  -- and 2, the third device)
+  d2 `send` "/device remove 2"
+  lineWith d2 "remove devices on the main device of the profile"
+  d2 `send` "/device forget 1"
+  lineWith d2 "remove devices on the main device of the profile"
+  threadDelay 2000000
+  forM_ [d1, d2, d3] $ \d -> labelled 31 (activeDevices d) [Only 2]
+  uid2 <- ownDeviceUid d2
   stopDev 3
   d1 `send` "/device remove 1"
   (labelledFor 90 4 (activeDevices d1) [Only 1] >> labelledFor 30 5 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 0]) `onException` do
@@ -260,6 +297,10 @@ testDeviceRemovedWhileOtherOffline = withDevicesX 3 id [cathProfile] withCath $ 
   startDev 3
   d3' <- dev 3
   labelledFor 90 6 (activeDevices d3') [Only 1]
+  -- E9m: the device that was offline learns of the removal from the main device; both keep the uid of the removed
+  -- device, and the removal is complete on the main device
+  forM_ [d1, d3'] $ \d -> labelledFor 30 61 (removedDeviceUids d) uid2
+  labelled 62 (pendingChanges d1) [Only 0]
   d1 `send` "@cath after the removal"
   labelledFor 60 7 (rcvd cath "after the removal") [Only 1]
   labelledFor 60 8 (sent d3' "after the removal") [Only 1]
@@ -370,6 +411,8 @@ testDeviceForgetWhileRemoved = withDevicesX 3 id [cathProfile] withCath $ \Devs 
       query_' d3 "SELECT COUNT(1) FROM devices"
     let (holder, other) = if forgotten then (d1, d3) else (d3, d1)
     putStrLn $ "forget while removed: the third device was " <> (if forgotten then "forgotten" else "kept")
+    -- E9m: only the main device removes and forgets: the second device, which is not the main device, forgot nothing
+    labelled 54 (pure forgotten) False
     labelledFor 240 52 (held holder) [Only 1]
     labelled 53 (held other) [Only 0]
     labelledFor 120 7 (query_' d1 "SELECT COUNT(1) FROM devices") [Only (if forgotten then 0 else 1)]
@@ -1450,8 +1493,10 @@ testDeviceChangeOrder = withDevices 3 $ \ds cath -> do
   forM_ ["o-3", "o-4"] $ \t -> labelled 3 (has t d3) [Only 0]
   (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
 
--- | The main device chosen on one device is known on all devices; a device removed on one device is removed on all
--- (and loses all its devices), the removed main device is replaced, the messages go on between the devices that stay;
+-- | The main device chosen on one device is known on all devices; a device removed on the main device is removed on
+-- all (and loses all its devices), a device that is not the main device removes nothing (E9m: before it, the first
+-- device removed the second one while that was the main device, and became the main device by that), the messages go
+-- on between the devices that stay;
 -- a device where the profile is deleted leaves the others, and they keep the conversation.
 testDeviceRemoval :: HasCallStack => Int -> TestParams -> IO ()
 testDeviceRemoval n = withDevices n $ \ds cath -> do
@@ -1482,12 +1527,21 @@ testDeviceRemoval n = withDevices n $ \ds cath -> do
   d1 `send` "/device main 1"
   uid2 <- ownUid d2
   forM_ ds $ \d -> labelled 5 (mainUid d) uid2
-  -- the first device removes the second device, the main device
+  -- E9m: only the main device removes a device, and it is not removed itself: the first device, which is not the
+  -- main device now, does not remove the second device
+  d1 `send` "/device remove 1"
+  lineWith d1 "remove devices on the main device of the profile"
+  threadDelay 2000000
+  forM_ ds $ \d -> labelled 51 (activeDevices d) [Only (n - 1)]
+  -- the second device makes the first device the main device again: every device knows it
+  d2 `send` "/device main 1"
+  uid1 <- ownUid d1
+  forM_ ds $ \d -> labelled 52 (mainUid d) uid1
+  -- the first device, the main device, removes the second device
   d1 `send` "/device remove 1"
   let rest = head ds : drop 2 ds
   forM_ rest $ \d -> labelled 6 (activeDevices d) [Only (n - 2)]
   labelled 7 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 0]
-  uid1 <- ownUid d1
   forM_ rest $ \d -> labelled 8 (mainUid d) uid1
   flow "without 2" rest [d2]
   -- the last device deletes the profile: the devices that stay do not have it, and keep the conversation
@@ -1765,6 +1819,174 @@ waitFor secs get expected = go secs (-1)
           if left <= 0
             then expectationFailure $ show expected <> " expected, " <> show c <> " after " <> show secs <> " seconds without a change"
             else threadDelay 1000000 >> go (if c == prev then left - 1 else secs) c
+
+-- 1 while the device, the main device of its profile, adds or removes a device (E9m)
+pendingChanges :: TestCC -> IO [Only Int]
+pendingChanges cc = query_' cc "SELECT COUNT(1) FROM device_profiles WHERE pending_change IS NOT NULL"
+
+-- the uid of the device in the profile of alice
+ownDeviceUid :: TestCC -> IO [Only String]
+ownDeviceUid cc = withCCTransaction cc (`DB.query_` "SELECT p.device_uid FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'")
+
+-- the uids of the devices that were removed from the profile, as the device has them
+removedDeviceUids :: TestCC -> IO [Only String]
+removedDeviceUids cc = withCCTransaction cc (`DB.query_` "SELECT device_uid FROM device_removed_uids ORDER BY device_uid")
+
+-- what the device has as the main device of the profile of alice: NULL (this device), a device, or -1 (a device
+-- that it does not know)
+setMainDeviceView :: TestCC -> Maybe Int -> IO ()
+setMainDeviceView cc mainId = withCCTransaction cc $ \db -> DB.execute db "UPDATE device_profiles SET main_device_id = ? WHERE user_id IN (SELECT user_id FROM users WHERE local_display_name = 'alice')" (Only mainId)
+
+-- | Race 1 of E9m (two devices added at the same time on two devices never learnt of each other): a device that is
+-- not the main device adds no device, and the main device adds one device at a time. While the invitation of the
+-- first add is not used, and until the other devices are connected to the new device, it makes no other invitation,
+-- removes no device and gives the role of the main device to no device.
+testDeviceTwoAdds :: HasCallStack => TestParams -> IO ()
+testDeviceTwoAdds = withDevicesK 2 4 id [cathProfile] withCath $ \Devs {dev} os -> do
+  let cath = head os
+      mainHere d = query_' d "SELECT COUNT(1) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice' AND p.main_device_id IS NULL"
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  d4 <- dev 4
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  -- the second device is not the main device
+  d2 `send` "/device add"
+  lineWith d2 "pair new devices on the main device of the profile"
+  labelled 2 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 1]
+  labelled 3 (pendingChanges d2) [Only 0]
+  -- the main device: one invitation
+  d1 `send` "/device add"
+  link <- linkOf d1
+  labelled 4 (pendingChanges d1) [Only 1]
+  d1 `send` "/device add"
+  lineWith d1 "is being added to the profile"
+  d1 `send` "/device remove 1"
+  lineWith d1 "is being added to the profile"
+  d1 `send` "/device forget 1"
+  lineWith d1 "is being added to the profile"
+  d1 `send` "/device main 1"
+  lineWith d1 "is being added to the profile"
+  labelled 5 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 2]
+  labelled 6 (activeDevices d1) [Only 1]
+  labelled 7 (mainHere d1) [Only 1]
+  labelled 8 (mainHere d2) [Only 0]
+  -- the invitation is used: the third device is connected to both
+  joinDevice d1 2 d3 link
+  labelledFor 60 9 (pendingChanges d1) [Only 0]
+  forM_ [d1, d2, d3] $ \d -> labelledFor 60 10 (activeDevices d) [Only 2]
+  -- and the main device adds the next device
+  pairDevice d1 3 d4
+  forM_ [d1, d2, d3, d4] $ \d -> labelledFor 60 11 (activeDevices d) [Only 3]
+  cath `send` "@alice to all four"
+  forM_ [d1, d2, d3, d4] $ \d -> labelledFor 60 12 (rcvd d "to all four") [Only 1]
+
+-- | Race 2 of E9m (a device that was removed, and did not know it yet, added a device with the help of a device
+-- that did not know of the removal yet either; the new device never learnt who was removed). A device that is not
+-- the main device adds a device anyway: it has itself as the main device (set in its database here; an earlier
+-- version does not ask who the main device is). The other devices have another main device: they drop its "ask",
+-- make no invitation for the new device, and the new device is connected to the device that added it only.
+testDeviceNotMainInvites :: HasCallStack => TestParams -> IO ()
+testDeviceNotMainInvites = withDevicesK 3 4 id [cathProfile] withCath $ \Devs {dev} _ -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  d4 <- dev 4
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  forM_ [d1, d2, d3] $ \d -> labelled 2 (query_' d "SELECT COUNT(1) FROM devices") [Only 2]
+  setMainDeviceView d3 Nothing
+  d3 `send` "/device add"
+  link <- linkOf d3
+  joinDevice d3 3 d4 link
+  labelledFor 60 3 (activeDevices d3) [Only 3]
+  threadDelay 8000000
+  -- no device made an invitation for the new device, and it has the device that added it only
+  forM_ [d1, d2] $ \d -> labelled 4 (query_' d "SELECT COUNT(1) FROM devices") [Only 2]
+  labelled 5 (query_' d4 "SELECT COUNT(1) FROM devices") [Only 1]
+  labelled 6 (activeDevices d4) [Only 1]
+
+-- | The other half of race 2: the new device takes the invitation of another device ("join") from its main device
+-- only. The main device adds the third device while the second one is offline; then the third device has another
+-- device as the main device (set in its database: -1, a device that it does not know). When the second device is
+-- back it answers the main device, which passes its invitation on: the third device does not use it.
+-- (Without the change in the database this is testDeviceAddedWhileOffline: the devices connect.)
+testDeviceJoinNotFromMain :: HasCallStack => TestParams -> IO ()
+testDeviceJoinNotFromMain = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d1 <- dev 1
+  d3 <- dev 3
+  dev 2 >>= \d2 -> labelled 1 (activeDevices d2) [Only 1]
+  stopDev 2
+  pairDeviceNoWait d1 2 d3
+  labelled 2 (activeDevices d3) [Only 1]
+  labelled 3 (pendingChanges d1) [Only 1]
+  setMainDeviceView d3 (Just (-1))
+  startDev 2
+  d2 <- dev 2
+  -- the second device answered, and the main device passed its invitation on
+  labelledFor 90 4 (pendingChanges d1) [Only 0]
+  threadDelay 8000000
+  labelled 5 (query_' d3 "SELECT COUNT(1) FROM devices") [Only 1]
+  labelled 6 (activeDevices d2) [Only 1]
+
+-- | The list of the main device in the copy of the profile (E9m, A3). The main device removes the second device: it
+-- and the third device keep the uid of the removed device. Then the main device has the uid of the third device as
+-- removed too, while the third device is still its device (set in its database: a device that was removed and still
+-- runs, in the time before the devices know). The fourth device is added: it gets both uids, and when it uses the
+-- invitation of the third device and learns its uid, it ends that connection.
+testDeviceRemovedList :: HasCallStack => TestParams -> IO ()
+testDeviceRemovedList = withDevicesK 3 4 id [cathProfile] withCath $ \Devs {dev} _ -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  d4 <- dev 4
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  [Only u2] <- ownDeviceUid d2
+  [Only u3] <- ownDeviceUid d3
+  forM_ [d1, d3] $ \d -> labelled 2 (removedDeviceUids d) []
+  d1 `send` "/device remove 1"
+  labelledFor 90 3 (activeDevices d1) [Only 1]
+  labelledFor 30 4 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 0]
+  labelledFor 30 5 (activeDevices d3) [Only 1]
+  forM_ [d1, d3] $ \d -> labelledFor 30 6 (removedDeviceUids d) [Only u2]
+  labelledFor 90 7 (pendingChanges d1) [Only 0]
+  withCCTransaction d1 $ \db -> DB.execute db "INSERT INTO device_removed_uids (user_id, device_uid, created_at) SELECT user_id, ?, datetime('now') FROM users WHERE local_display_name = 'alice'" (Only u3)
+  -- the fourth device is the third device of the first one
+  pairDeviceNoWait d1 3 d4
+  labelledFor 30 8 (removedDeviceUids d4) (sort [Only u2, Only u3])
+  -- the third device answered the main device, and the main device passed its invitation on
+  labelledFor 90 9 (pendingChanges d1) [Only 0]
+  threadDelay 8000000
+  labelled 10 (withCCTransaction d4 (\db -> DB.query db "SELECT COUNT(1) FROM devices WHERE device_uid = ?" (Only u3))) [Only (0 :: Int)]
+  labelled 11 (activeDevices d4) [Only 1]
+  labelled 12 (query_' d4 "SELECT COUNT(1) FROM devices") [Only 1]
+
+-- | F4 of E9m: the devices are named by their uids in what the main device tells the others, and a device that was
+-- connected before the uids has none on the main device (here it is taken away in the database of the main device,
+-- while the device is offline). The main device adds and removes no device until it has the uid: it asks the device
+-- for it, and when the device is back and answered, it adds and removes.
+testDeviceNoUid :: HasCallStack => TestParams -> IO ()
+testDeviceNoUid = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d1 <- dev 1
+  d3 <- dev 3
+  dev 2 >>= \d2 -> labelled 1 (activeDevices d2) [Only 1]
+  labelled 2 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_uid IS NOT NULL") [Only 1]
+  stopDev 2
+  withCCTransaction d1 $ \db -> DB.execute db "UPDATE devices SET device_uid = NULL WHERE device_id = ?" (Only (1 :: Int))
+  forM_ ["/device add", "/device remove 1", "/device forget 1"] $ \c -> do
+    d1 `send` c
+    lineWith d1 "does not have the identifier of device 1"
+  labelled 3 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 1]
+  labelled 4 (activeDevices d1) [Only 1]
+  labelled 5 (pendingChanges d1) [Only 0]
+  startDev 2
+  d2 <- dev 2
+  labelledFor 90 6 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_uid IS NOT NULL") [Only 1]
+  pairDevice d1 2 d3
+  forM_ [d1, d2, d3] $ \d -> labelledFor 60 7 (activeDevices d) [Only 2]
+  d1 `send` "/device remove 1"
+  labelledFor 90 8 (activeDevices d1) [Only 1]
+  labelledFor 30 9 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 0]
+  labelledFor 30 10 (activeDevices d3) [Only 1]
 
 activeDevices :: TestCC -> IO [Only Int]
 activeDevices cc = query_' cc "SELECT COUNT(1) FROM devices d JOIN users u ON u.user_id = d.user_id WHERE u.local_display_name = 'alice' AND d.device_status = 'active'"

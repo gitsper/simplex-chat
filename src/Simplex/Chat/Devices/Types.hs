@@ -183,6 +183,9 @@ data DeviceChatMsg
   | -- | The receiving device downloads the bundle that ends with this number (True): the sending device does not
     -- give its messages as messages for a while. False: it could not get the bundle.
     DCMBundleRcv Int64 Bool
+  | -- | the devices of the profile as its main device has them (see DeviceList): in the copy of the profile for a
+    -- new device, before its end
+    DCMDeviceList DeviceList
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -201,6 +204,17 @@ data DevicePending = DevicePending
     pendingSign :: Bool,
     -- | the sending device leaves the profile: the receiving device takes the message and sends it
     pendingTake :: Maybe Bool
+  }
+  deriving (Eq, Show)
+
+-- | The devices of the profile by their uids (see DeviceInfo), as the main device of the profile has them, without
+-- the main device and the device that gets the list. Only the main device adds and removes the devices of a profile:
+-- its list is the list of the profile. The device that gets it keeps the removed uids, and does not connect to a
+-- device with such a uid (a device that was removed can still run, and not know that it was removed).
+-- A device with an earlier version does not send the list, and ignores it.
+data DeviceList = DeviceList
+  { activeUids :: [Text],
+    removedUids :: [Text]
   }
   deriving (Eq, Show)
 
@@ -368,7 +382,11 @@ data DeviceFile = DeviceFile
 -- "link" (the old device to the introducer): the invitation; "join" (introducer to the new device): use it.
 -- Other steps, with the uid of a device (see DeviceInfo) in introLink: "uid" - the uid of the sending device (for
 -- the devices that were connected before the uids); "removed" - the user removed the device with this uid on the
--- sending device; "left" - the sending device was removed from the profile.
+-- sending device; "left" - the sending device was removed from the profile; "uid?" - the sending device, the main
+-- device of the profile, does not have the uid of the receiving device (it was connected before the uids): the
+-- receiving device answers with "uid".
+-- Only the main device of the profile adds and removes its devices: "ask", "join" and "removed" are accepted from
+-- the main device only, "link" by the main device only (each device by what it has as the main device).
 -- The devices do not show a code for this connection: each of them is confirmed with the introducer, and the
 -- invitation goes via the two confirmed connections.
 data DeviceIntro = DeviceIntro
@@ -519,6 +537,8 @@ $(JQ.deriveJSON defaultJSON ''DevicePending)
 
 $(JQ.deriveJSON defaultJSON ''DeviceBundle)
 
+$(JQ.deriveJSON defaultJSON ''DeviceList)
+
 instance ToJSON DeviceChatMsg where
   toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m)
   toEncoding m = J.pairs $ ("event" .= deviceChatMsgTag m) <> maybe mempty ("params" .=) (deviceChatMsgParams m)
@@ -553,6 +573,7 @@ instance FromJSON DeviceChatMsg where
       "pendingDone" -> DCMPendingDone <$> o .: "params"
       "bundle" -> DCMBundle <$> o .: "params"
       "bundleRcv" -> uncurry DCMBundleRcv <$> o .: "params"
+      "deviceList" -> DCMDeviceList <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -584,6 +605,7 @@ deviceChatMsgTag = \case
   DCMPendingDone _ -> "pendingDone"
   DCMBundle _ -> "bundle"
   DCMBundleRcv _ _ -> "bundleRcv"
+  DCMDeviceList _ -> "deviceList"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
@@ -613,6 +635,7 @@ deviceChatMsgParams = \case
   DCMPendingDone u -> Just $ toJSON u
   DCMBundle b -> Just $ toJSON b
   DCMBundleRcv n ok -> Just $ toJSON (n, ok)
+  DCMDeviceList l -> Just $ toJSON l
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)
