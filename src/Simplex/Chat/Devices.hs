@@ -111,7 +111,7 @@ import Data.Text.Encoding (encodeUtf8)
 import Control.Monad
 import Control.Monad.Except (runExceptT)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.Reader (asks)
+import Control.Monad.Reader (asks, runReaderT)
 import Data.Functor (($>))
 import Data.Either (isLeft, isRight, lefts, rights)
 import qualified Data.List.NonEmpty as L
@@ -179,9 +179,13 @@ import Simplex.Messaging.Crypto.Ratchet (pattern IKPQOn, pattern PQSupportOn)
 import Simplex.Messaging.Agent.Client (AgentClient)
 import Simplex.Messaging.Crypto.Ratchet (PQEncryption, pattern PQEncOn)
 #else
+import Simplex.Messaging.Agent.Client (AgentClient (agentEnv), fenceSend, leaseFenceOpen)
+import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (DMLease), LeaseMsg (LMRemoved))
 import Simplex.Messaging.Agent.Store.SQLite.Common (DBStore (..))
+import Simplex.Messaging.Crypto.Ratchet (pattern PQEncOn)
 #endif
 import Simplex.Messaging.Protocol (MsgFlags (..), unsafeMsgId)
+import qualified Simplex.Messaging.Protocol as SMP
 import Simplex.Messaging.Encoding.String (strDecode, strEncode)
 import Simplex.Messaging.Util (tryAllErrors, allFinally, safeDecodeUtf8, catchAllErrors, ifM, unlessM, whenM)
 
@@ -261,6 +265,74 @@ requestHeld user@User {userId} = do
 
 joinGateClosed :: User -> CM Bool
 joinGateClosed user = (/= 0) <$> withStore' (`getJoinGate` user)
+
+-- | A message of this device to another device that changes who is in the profile or which device is its main
+-- device ("ask", "removed", DCMMain), or the notice of the agent to a device that is removed (no message), sent
+-- without a number (E9m, F5; see d20270103_device_notices). The numbered messages wait on this device for the
+-- acknowledgements of a device that is offline (sendDeviceChatMsg), and such a message would not reach its router:
+-- it would never age (see waitNoticeAged), and a device that is lost could be neither waited out nor removed.
+-- All these messages go this way, so they come to a device in the order they were sent: the agent delivers the
+-- messages of a connection in order. They can come before or after numbered messages that were sent around them.
+-- The notice is kept until the router accepted it: one that the agent could not deliver is given again
+-- (resendNotices), and does not count as accepted.
+sendNotice :: User -> Int64 -> ConnId -> Text -> Maybe Int64 -> Maybe DeviceChatMsg -> CM ()
+sendNotice user dId acId kind refId msg_ = do
+  let body_ = encodeDeviceMsg <$> msg_
+  noticeId <- withStore' $ \db -> do
+    -- only the last choice of the main device is given again after a failure
+    when (kind == "main") $ deleteNotices db dId kind refId
+    createNotice db user dId kind refId body_
+  withNoticeLock acId $ handNotice acId noticeId body_
+
+-- With the lock: the SENT event of the agent for the message is processed when the message is recorded.
+handNotice :: ConnId -> Int64 -> Maybe B.ByteString -> CM ()
+handNotice acId noticeId body_ = do
+  mId <- maybe (sendRemovedNotice acId) (\b -> withAgent $ \a -> fst <$> sendDeviceMessage a acId MsgFlags {notification = False} b) body_
+  withStore' $ \db -> setNoticeMsg db noticeId mId
+
+-- The notice of the agent to a device that is removed (sendDeviceRemoved of the agent, which does not return the
+-- message): the same message, sent here to have it.
+sendRemovedNotice :: ConnId -> CM AgentMsgId
+#if defined(dbPostgres)
+sendRemovedNotice _ = pure 0
+#else
+sendRemovedNotice acId = withAgent $ \a -> fst <$> sendMessage a acId PQEncOn MsgFlags {notification = False} (smpEncode $ DMLease LMRemoved)
+#endif
+
+-- | Gives the agent the notices for the device that it does not have: after a failure, and those of a chat that
+-- was stopped before it gave them.
+resendNotices :: Int64 -> ConnId -> CM ()
+resendNotices dId acId =
+  withNoticeLock acId $
+    withStore' (`getNoticesToSend` dId) >>= mapM_ (\(noticeId, body_) -> handNotice acId noticeId body_ `catchAllErrors` \_ -> pure ())
+
+-- | While a notice waits for its router (waitNoticeAged, every 30 seconds): gives the agent what it does not have.
+-- When the agent has nothing to send to the device and a notice is neither accepted nor failed, its event was lost
+-- (the chat was stopped between the delivery and the event): what happened to it is not known, so it does not count
+-- as accepted and is sent again. The device can get such a message twice.
+retryNotices :: Int64 -> ConnId -> CM ()
+retryNotices dId acId = do
+  let idle = not <$> withAgent (`connectionHasWork` acId)
+  whenM idle $ do
+    -- an event that is on its way is processed first
+    liftIO $ threadDelay 5000000
+    whenM idle $ withNoticeLock acId $ withStore' (`noticesUnhand` dId)
+  resendNotices dId acId
+
+-- A lock for the notices of each connection to a device, held for a moment only (not the lock of the outbox, which
+-- a thread that gives many messages holds for long: the events of the agent are processed with this one).
+deviceNoticeLocks :: TVar (M.Map ConnId (TMVar ()))
+deviceNoticeLocks = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceNoticeLocks #-}
+
+withNoticeLock :: ConnId -> CM a -> CM a
+withNoticeLock acId a = do
+  lock <- liftIO $ do
+    new <- newTMVarIO ()
+    atomically $ stateTVar deviceNoticeLocks $ \m -> case M.lookup acId m of
+      Just l -> (l, m)
+      Nothing -> (new, M.insert acId new m)
+  withDeviceLock lock a
 
 checkDevicesSupported :: CM ()
 checkDevicesSupported = unless devicesSupported $ throwCmdError "devices are not supported with this database"
@@ -2479,22 +2551,22 @@ commitRemovalLater :: User -> Int64 -> CM ()
 commitRemovalLater user dId = forkAging user "remove" $ do
   acId_ <- either (const Nothing) (\Device {agentConnId = AgentConnId acId} -> Just acId) <$> withStore' (\db -> runExceptT $ getDevice db user dId)
   removedUid <- withStore' (`getRemovalUid` user)
-  let work = maybe (pure False) (\acId -> withAgent (`connectionHasWork` acId) `catchAllErrors` \_ -> pure False) acId_
+  let retry = forM_ acId_ $ retryNotices dId
       probe = withStore' $ \db ->
         getPendingChange db user >>= \case
           Just ("remove", pendingId, _) | pendingId == dId ->
-            (\case
+            runExceptT (getDevice db user dId) >>= \case
               -- it said that it left: it read the notice
-              Left _ -> NSDone
-              -- the notice is a message of the agent, without a number of the chat
-              Right Device {deviceStatus = st} | st == DSRemoving || st == DSForgotten -> NSHanded 0
-              -- it was not told
-              Right _ -> NSGone)
-              <$> runExceptT (getDevice db user dId)
+              Left _ -> pure NSDone
+              Right Device {deviceStatus = st}
+                | st == DSRemoving || st == DSForgotten -> (\r -> if r == Just True then NSAccepted else NSWaiting) <$> getNoticeSent db dId "lm-removed" Nothing
+                -- it was not told
+                | otherwise -> pure NSGone
           _ -> pure NSGone
-  whenM (waitNoticeAged work probe) $ do
+  whenM (waitNoticeAged retry probe) $ do
     tellDeviceRemoved user removedUid
-    withStore' $ \db ->
+    withStore' $ \db -> do
+      deleteNotices db dId "lm-removed" Nothing
       getPendingChange db user >>= \case
         Just ("remove", pendingId, _) | pendingId == dId -> clearPendingChange db user
         _ -> pure ()
@@ -2528,54 +2600,48 @@ data NoticeState
     NSGone
   | -- | the device answered the notice
     NSDone
-  | -- | the agent does not have the message yet (it waits for the acknowledgements of the device, see sendDeviceChatMsg)
-    NSNotHanded
-  | -- | the agent has it, as this message (0: a message without a number of the chat)
-    NSHanded Int64
-  | -- | the device acknowledged the message
-    NSRead
+  | -- | the router of the device did not accept the message yet
+    NSWaiting
+  | -- | the router accepted it (or refused it for good: the device deleted its queue, it left)
+    NSAccepted
 
 -- | Waits until the notice aged (True), or there is nothing to wait for or the chat was stopped (False).
 -- The time starts when the router accepted the message (F2: not when it was queued here, a message that waits on
--- this device while it is offline would age before the device could see it). The chat sees that as: the agent has
--- the message, and has nothing left to deliver on the connection to the device. That is at the SENT event of the
--- agent for the message or later (the agent delivers the messages of a connection in order), never earlier; it is
--- what the agent waits for with its own notices (sndMsgPending in finishForce), so, as there, a message that the
--- router refused for good counts too (the device deleted its queue: it left). When the device acknowledged the
--- message before this device saw that, the time starts when this device sees it.
+-- this device while it is offline would age before the device could see it): at the SENT event of the agent for
+-- that message (see sendNotice, and SENT in processDeviceEvent), as this thread sees it recorded, so some tenths of
+-- a second later and never earlier. A message that the agent could not deliver (MERR) is not accepted (F5,
+-- condition 4): it is given to the agent again, here every 30 seconds while the notice waits. Only the refusal of a
+-- router whose queue the device deleted counts as accepted: the device left.
 -- The time is measured with the clock of the agent's fence (steady, and it counts the time in suspend); when its
 -- two clocks disagree the wait starts again, as in finishForce. The start is not kept: after a restart of the chat
 -- the wait starts again (later, never earlier).
-waitNoticeAged :: CM Bool -> CM NoticeState -> CM Bool
-waitNoticeAged work probe = do
+waitNoticeAged :: CM () -> CM NoticeState -> CM Bool
+waitNoticeAged retry probe = do
   thisRun <- fmap fst <$> chatReadVar agentAsync
-  go thisRun Nothing
+  go thisRun Nothing (1 :: Int)
   where
-    -- seen: the message of the agent that the router accepted, and when this device saw that
-    go thisRun seen = do
+    -- seen: when this device saw that the router accepted the message
+    go thisRun seen n = do
       -- until the chat is stopped (the threads are started again when it starts, see recoverMembershipChange)
       running <- (== thisRun) . fmap fst <$> chatReadVar agentAsync
       st <- if running then probe else pure NSGone
       case st of
         NSGone -> pure False
         NSDone -> pure True
-        NSNotHanded -> next Nothing
-        NSRead -> since $ maybe (-1) fst seen
-        NSHanded mId
-          | fmap fst seen == Just mId -> since mId
-          | otherwise -> ifM work (next Nothing) (liftIO getFenceTime >>= \now -> next $ Just (mId, now))
-      where
-        next seen' = liftIO (threadDelay 300000) >> go thisRun seen'
-        since :: Int64 -> CM Bool
-        since mId = do
+        NSWaiting -> do
+          when (n `mod` 100 == 0) $ retry `catchAllErrors` \_ -> pure ()
+          next Nothing
+        NSAccepted -> do
           now <- liftIO getFenceTime
           delta <- agingDelta
           case seen of
-            Just (_, t0) -> case fenceElapsed t0 now of
+            Just t0 -> case fenceElapsed t0 now of
               Just d | d >= delta -> pure True
               Just _ -> next seen
-              Nothing -> next $ Just (mId, now)
-            Nothing -> next $ Just (mId, now)
+              Nothing -> next $ Just now
+            Nothing -> next $ Just now
+      where
+        next seen' = liftIO (threadDelay 300000) >> go thisRun seen' (n + 1)
 
 -- The threads of the clients that wait for the aging of a notice: one for a notice. A thread is taken out also
 -- when it is killed (the chat is stopped): the chat that starts again in the process starts it again.
@@ -2592,25 +2658,21 @@ forkAging User {userId} what a = do
       runExceptT (a `catchAllErrors` \_ -> pure ()) `UE.finally` liftIO (atomically $ modifyTVar' deviceAgingThreads $ S.delete thread)
 
 -- | The aging of the "ask" of the main device for the new device to each other device (E9m, F1 (i)), in a thread
--- for a device. The "ask" is a numbered message: the agent has it when the device acknowledged the messages before
--- it up to the window, and its number is acknowledged when the device read it.
+-- for a device. The "ask" is sent without a number (see sendNotice): it reaches the router of a device that is
+-- offline also when the window of its numbered messages is full.
 askAgedLater :: User -> Int64 -> CM ()
 askAgedLater user newId = do
   asked <- withStore' $ \db -> getIntroAsked db user newId
-  forM_ asked $ \(otherId, AgentConnId acId, _) ->
+  forM_ asked $ \(otherId, AgentConnId acId) ->
     forkAging user ("ask " <> show newId <> " " <> show otherId) $ do
-      let work = withAgent (`connectionHasWork` acId) `catchAllErrors` \_ -> pure False
-          probe = withStore' $ \db -> do
+      let probe = withStore' $ \db -> do
             newActive <- either (const False) (\Device {deviceStatus = st} -> st == DSActive) <$> runExceptT (getDevice db user newId)
             -- while the device is a device of the profile and the "ask" for this new device is the last one to it
-            ns <- map (\(_, _, n) -> n) . filter (\(i, _, _) -> i == otherId) <$> getIntroAsked db user newId
-            case ns of
-              n : _ | newActive ->
-                if n < 0
-                  then pure NSNotHanded
-                  else if n == 0 then pure (NSHanded 0) else maybe NSRead (maybe NSNotHanded NSHanded) <$> outboxMsgHanded db otherId n
-              _ -> pure NSGone
-      whenM (waitNoticeAged work probe) $ askAged user newId otherId
+            stillAsked <- any ((== otherId) . fst) <$> getIntroAsked db user newId
+            if newActive && stillAsked
+              then (\r -> if r == Just True then NSAccepted else NSWaiting) <$> getNoticeSent db otherId "ask" (Just newId)
+              else pure NSGone
+      whenM (waitNoticeAged (retryNotices otherId acId) probe) $ askAged user newId otherId
 
 -- | The "ask" of the main device for the new device aged for this device: it knows the new device, or does not act
 -- until it does. The new device is told (it does not wait for this device any more, see checkJoinGate), and the add
@@ -2622,7 +2684,9 @@ askAged user newId otherId = do
     (Right Device {agentConnId = AgentConnId newConn, deviceStatus = DSActive}, Just deviceUid) ->
       sendDeviceChatMsg newConn (DCMIntro DeviceIntro {introStep = "aged", introId = 0, introLink = Just deviceUid}) `catchAllErrors` eToView
     _ -> pure ()
-  withStore' $ \db -> whenM ((== Just newId) <$> getIntroPending db otherId) $ setIntroPending db otherId Nothing
+  withStore' $ \db -> do
+    whenM ((== Just newId) <$> getIntroPending db otherId) $ setIntroPending db otherId Nothing
+    deleteNotices db otherId "ask" (Just newId)
   addIntroduced user newId
 
 -- | A device that was added to the profile takes part in it only when the devices of the profile know it (E9m, A4
@@ -2689,6 +2753,9 @@ recoverMembershipChange user = do
     Just ("add", 0, _) -> withStore' $ \db -> clearPendingChange db user
     Just ("add", dId, _) -> askAgedLater user dId
     _ -> pure ()
+  -- the notices that a chat that was stopped did not give to the agent
+  devices <- withStore' (`getAllDevices` user)
+  forM_ devices $ \Device {deviceId = dId, agentConnId = AgentConnId acId} -> resendNotices dId acId `catchAllErrors` \_ -> pure ()
   checkJoinGate user
 
 removeDevice_ :: Int64 -> CM ChatResponse
@@ -2707,7 +2774,8 @@ removeDevice_ dId = do
         forM_ theirs $ \(AgentConnId cId) -> requestConn user cId `catchAllErrors` \_ -> pure ()
         takeWait <- liftIO $ readTVarIO deviceTakeWait
         waitTaken theirs takeWait
-      withAgent (`sendDeviceRemoved` acId) `catchAllErrors` eToView
+      -- the notice of the agent (LMRemoved), sent so that this device has its message: see sendNotice
+      sendNotice user dId acId "lm-removed" Nothing Nothing `catchAllErrors` eToView
       device' <- withStore' $ \db -> updateDeviceStatus db device DSRemoving
       -- the other devices are told when this notice aged, or the device answered it (see commitRemovalLater)
       when wasMain $ void $ setProfileMainDevice_ user 0
@@ -2749,7 +2817,7 @@ forgetDevice_ :: Int64 -> CM ChatResponse
 forgetDevice_ dId = do
   (user, device@Device {agentConnId = AgentConnId acId}) <- withStore $ \db -> getDeviceUser db dId
   itsConns <- withStore' $ \db -> getConnsOfHolder db user dId
-  withAgent (`sendDeviceRemoved` acId) `catchAllErrors` \_ -> pure ()
+  sendNotice user dId acId "lm-removed" Nothing Nothing `catchAllErrors` \_ -> pure ()
   -- it gets no connections and is not asked for them; its connection stays until it says that it left
   withAgent (`forgetDeviceConnection` acId)
   wasMain <- (== Just dId) <$> withStore' (`getMainDevice` user)
@@ -2793,9 +2861,36 @@ takeForgotten :: User -> [AgentConnId] -> CM ()
 takeForgotten user itsConns = when devicesSupported $ unlessM (withStore' (`getProfileRemoved` user)) $ unlessM (joinGateClosed user) $ do
   others <- withStore' (`getDevices` user)
   conns <- if null others then withStore' (`getUserConnsNotHeld` user) else pure itsConns
-  forM_ conns $ \acId@(AgentConnId cId) -> (`catchAllErrors` eToView) $ do
+  forM_ conns $ \acId@(AgentConnId cId) -> (`catchAllErrors` eToView) $ whenDevicesRead cId $ do
     taken <- withAgent $ \a -> takeConnectionForced a (aUserId user) cId
     when taken $ liftIO $ atomically $ modifyTVar' deviceForced $ S.insert acId
+
+-- | E9m, F5, condition 5: this device takes a connection by force only when it read all that its devices sent to
+-- it: an "ask" of the main device that aged while this device was offline can wait at its router, and the device
+-- that was added with it would not get the notice of the takeover (this device does not know it yet).
+-- "Read" is the fence of the agent for the connection (leaseFenceOpen with the check for a send): the session with
+-- the router of every queue of the devices of the profile was confirmed in the fence interval, and no message of
+-- a device waits to be processed or acknowledged; the chat acknowledges a message of a device after it processed it
+-- (processDeviceEvent). The agent checks the same before it sends to a peer, reads a queue of a peer and gives a
+-- connection to a device; it does not check it before a forced takeover, so it is checked here.
+-- When the fence is closed (this device is offline, or reads the messages of its devices) the takeover waits in a
+-- thread, until the chat is stopped.
+whenDevicesRead :: ConnId -> CM () -> CM ()
+whenDevicesRead cId a =
+  ifM (devicesRead cId) a $ do
+    thisRun <- fmap fst <$> chatReadVar agentAsync
+    let go = do
+          liftIO $ threadDelay 3000000
+          running <- (== thisRun) . fmap fst <$> chatReadVar agentAsync
+          when running $ ifM (devicesRead cId `catchAllErrors` \_ -> pure False) a go
+    void . forkIO $ go `catchAllErrors` eToView
+
+devicesRead :: ConnId -> CM Bool
+#if defined(dbPostgres)
+devicesRead _ = pure True
+#else
+devicesRead cId = withAgent $ \a -> liftIO $ runReaderT (leaseFenceOpen a fenceSend cId) (agentEnv a)
+#endif
 
 listDevices :: User -> CM ChatResponse
 listDevices user = do
@@ -2872,7 +2967,8 @@ setProfileMainDevice_ user dId = do
   -- a third device gets the uid of the main device (a device without the uids takes it as "other")
   mainUid <- if dId == 0 then pure Nothing else withStore' (`getDeviceUid` dId)
   forM_ devices $ \Device {deviceId, agentConnId = AgentConnId acId} ->
-    sendDeviceChatMsg acId (DCMMain $ if dId == 0 then "me" else if deviceId == dId then "you" else maybe "other" ("uid:" <>) mainUid) `catchAllErrors` eToView
+    -- without a number, as the other messages that change the devices of the profile (E9m, F5: see sendNotice)
+    sendNotice user deviceId acId "main" Nothing (Just $ DCMMain $ if dId == 0 then "me" else if deviceId == dId then "you" else maybe "other" ("uid:" <>) mainUid) `catchAllErrors` eToView
   pure $ CRDeviceMain user mainId
 
 -- E9m, A4: a device that was added and does not take part yet (see checkJoinGate) is not the main device: that it
@@ -3191,8 +3287,8 @@ tellDeviceRemoved :: User -> Maybe Text -> CM ()
 tellDeviceRemoved user = mapM_ $ \removedUid -> do
   withStore' $ \db -> addRemovedUid db user removedUid
   devices <- withStore' (`getActiveUserDevices` user)
-  forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
-    sendDeviceChatMsg acId (DCMIntro DeviceIntro {introStep = "removed", introId = 0, introLink = Just removedUid}) `catchAllErrors` \_ -> pure ()
+  forM_ devices $ \Device {deviceId = dId, agentConnId = AgentConnId acId} ->
+    sendNotice user dId acId "removed" Nothing (Just $ DCMIntro DeviceIntro {introStep = "removed", introId = 0, introLink = Just removedUid}) `catchAllErrors` \_ -> pure ()
 
 -- The device takes part in the leases when the user confirmed the code on both devices.
 -- The command and the message of the other device can come at the same time: each records its confirmation and
@@ -3242,18 +3338,11 @@ introduceDevice :: User -> Device -> CM ()
 introduceDevice user Device {deviceId = newId} = do
   others <- filter (\Device {deviceId} -> deviceId /= newId) <$> withStore' (`getActiveUserDevices` user)
   -- the add is complete when the "ask" aged for each of them (see addIntroduced, askAgedLater): recorded for all
-  -- before any of them is asked, as not sent yet (-1)
-  withStore' $ \db -> forM_ others $ \Device {deviceId = otherId} -> setIntroPending db otherId (Just newId) >> setIntroSeq db otherId (-1)
+  -- before any of them is asked
+  withStore' $ \db -> forM_ others $ \Device {deviceId = otherId} -> setIntroPending db otherId (Just newId)
+  -- without a number (see sendNotice); an "ask" that could not be given to the agent is given again
   forM_ others $ \Device {deviceId = otherId, agentConnId = AgentConnId acId} ->
-    (do
-      sendDeviceChatMsg acId (DCMIntro DeviceIntro {introStep = "ask", introId = newId, introLink = Nothing})
-      -- the number of the message, or of one after it; 0 for a device that does not number
-      withStore' $ \db -> do
-        n <- getDeviceFlow db (AgentConnId acId) >>= \case
-          Just (_, True) -> fst <$> getDeviceSndSeqs db otherId
-          _ -> pure 0
-        setIntroSeq db otherId n)
-      `catchAllErrors` \e -> withStore' (\db -> setIntroPending db otherId Nothing) >> eToView e
+    sendNotice user otherId acId "ask" (Just newId) (Just $ DCMIntro DeviceIntro {introStep = "ask", introId = newId, introLink = Nothing}) `catchAllErrors` eToView
   askAgedLater user newId
 
 -- | See DeviceIntro. The device that the message came from is confirmed by the user.
@@ -3286,7 +3375,7 @@ receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fro
   -- E9m, A4 (F1 (i)): on a device that was added, from its main device: the "ask" for this device to the device with
   -- the uid aged, this device does not wait for that device any more (see checkJoinGate)
   ("aged", Just deviceUid) -> fromMain $ do
-    withStore' $ \db -> deleteJoinUid db user deviceUid
+    withStore' $ \db -> ageJoinUid db user deviceUid
     checkJoinGate user
   -- the device that this device added takes part in the profile (see joinGateOpened): its add is complete. Only the
   -- device that added it keeps that it waits for this.
@@ -3591,7 +3680,10 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
       withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
   -- the agent could not send a numbered message (the queue of the device was full for a week, no network for two
   -- days): it is given again with the next messages, or when the device acknowledges
-  MERR mId _ -> withStore' $ \db -> outboxUnhandMsg db dId mId
+  MERR mId e -> withStore' (\db -> outboxUnhandMsg db dId mId) >> noticeFailed [mId] e
+  MERRS mIds e -> noticeFailed (L.toList mIds) e
+  -- the router of the device accepted a message: a notice ages from now (E9m, F2; see sendNotice, waitNoticeAged)
+  SENT mId _ -> withNoticeLock acId $ withStore' $ \db -> noticeMsgSent db dId mId
   QCONT -> giveLater
   -- the receiving address of the connection between the devices is changed, by this device or by the other one
   SWITCH qd phase cStats -> toView $ CEvtDeviceSwitch user device (SwitchProgress qd phase cStats)
@@ -3600,6 +3692,14 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
   where
     User {userId} = user
     giveLater = void . forkIO $ withOutboxLock acId (giveOutbox dId acId) `catchAllErrors` \_ -> pure ()
+    -- The agent could not deliver messages. A notice among them (see sendNotice) is not accepted and is given
+    -- again, see waitNoticeAged; only when the router refused it because the device deleted its queue (AUTH: the
+    -- device left) it counts as accepted (E9m, F5, condition 4).
+    noticeFailed :: [AgentMsgId] -> AgentErrorType -> CM ()
+    noticeFailed mIds e =
+      withNoticeLock acId $ withStore' $ \db -> forM_ mIds $ \mId -> case e of
+        SMP _ SMP.AUTH -> noticeMsgSent db dId mId
+        _ -> noticeMsgFailed db dId mId
     -- the copy is accepted only by the device that used the invitation, from a device that the user confirmed
     whenCopyAllowed :: CM () -> CM ()
     whenCopyAllowed a = do

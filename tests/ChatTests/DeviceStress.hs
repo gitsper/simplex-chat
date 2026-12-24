@@ -36,7 +36,9 @@ import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Control.Concurrent.STM (atomically, writeTVar)
 import Simplex.Chat.Controller (ChatConfig)
 import Simplex.Chat.Devices (deviceTakeWait, deviceWindow, setDeviceAging, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
+import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
 import Simplex.Chat.Options (ChatOpts (..))
+import Simplex.Chat.Store.Profiles (getUsers)
 import Simplex.Chat.Types (Profile)
 import System.Timeout (timeout)
 import Test.Hspec hiding (it)
@@ -90,6 +92,9 @@ chatDeviceStressTests = do
     longIt 300 "should give a new device the removed devices, and not connect it to one of them" testDeviceRemovedList
     longIt 300 "should not add or remove while a device has no uid, and ask the device for it" testDeviceNoUid
     longIt 300 "should hold a new device while a device of the profile is lost until the ask aged, and tell of its removal after the notice aged" testDeviceAddWhileLost
+    longIt 300 "should add a device and remove a lost device whose window of numbered messages is full" testDeviceLostWindowFull
+    longIt 300 "should give a device the main device and the ask that were sent while its window was full in the order sent" testDeviceMainThenAsk
+    it "should keep a removed uid and an aged uid when the list of the main device comes after them" testDeviceJoinListOrder
   describe "idle" $ do
     longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
     longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
@@ -2072,6 +2077,109 @@ testDeviceAddWhileLost = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev
     d1 `send` "@cath after the removal"
     labelledFor 60 22 (rcvd cath "after the removal") [Only 1]
     labelledFor 60 23 (sent d3 "after the removal") [Only 1]
+
+-- the numbered messages of the device for its first other device that wait there, over the window
+outboxWaiting :: TestCC -> IO [Only Int]
+outboxWaiting cc = query_' cc "SELECT COUNT(1) FROM device_outbox WHERE device_id = 1 AND agent_msg_id IS NULL"
+
+-- | E9m, F5: as testDeviceAddWhileLost, with a device that is lost for long: the window of its numbered messages
+-- is full (4 messages here, set in the test and taken back at its end), and numbered messages wait on the main
+-- device. The "ask" for the new device and the notice of the removal are not numbered: they reach the router of the
+-- lost device and age, so the add is complete, and then the removal. (Numbered, the "ask" stayed on the main device:
+-- the add was never complete, and the lost device could not be removed.)
+testDeviceLostWindowFull :: HasCallStack => TestParams -> IO ()
+testDeviceLostWindowFull = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev, stopDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d3 <- dev 3
+  d2 <- dev 2
+  labelled 1 (activeDevices d2) [Only 1]
+  uid2 <- ownDeviceUid d2
+  atomically $ writeTVar deviceWindow 4
+  setDeviceAging (chatController d1) (Just 12)
+  (`finally` (setDeviceAging (chatController d1) Nothing >> atomically (writeTVar deviceWindow 48))) $ do
+    stopDev 2
+    forM_ [1 :: Int .. 8] $ \i -> do
+      d1 `send` ("@cath filling " <> show i)
+      labelled 2 (rcvd cath ("filling " <> show i)) [Only 1]
+    -- the window of the lost device is full: messages for it wait on the main device
+    labelledFor 30 3 ((> [Only 0]) <$> outboxWaiting d1) True
+    pairDeviceNoWait d1 2 d3
+    labelled 4 (joinGate d3) [Only 2]
+    labelled 5 (pendingChanges d1) [Only 1]
+    -- the "ask" aged: the new device takes part, and the add is complete
+    labelledFor 60 6 (joinGate d3) [Only 0]
+    labelledFor 30 7 (pendingChanges d1) [Only 0]
+    labelled 8 ((> [Only 0]) <$> outboxWaiting d1) True
+    -- the lost device is removed: the new device is told when the notice aged, and the removal is complete
+    d1 `send` "/device forget 1"
+    labelledFor 30 9 (pendingChanges d1) [Only 1]
+    labelledFor 60 10 (removedDeviceUids d3) uid2
+    labelledFor 30 11 (pendingChanges d1) [Only 0]
+    d3 `send` "@cath after the removal"
+    labelledFor 60 12 (rcvd cath "after the removal") [Only 1]
+
+-- | E9m, F5, condition 1: all messages of a device that change the devices of the profile or its main device go
+-- without a number, so a device gets them in the order they were sent. The second device is offline with a full
+-- window (4 messages, set in the test and taken back at its end). The first device says that it is the main device,
+-- and then adds the third device: its "ask" follows. The second device has another device as the main device (-1,
+-- set in its database on purpose before it stops: no command makes this state, and with it the order shows): it
+-- drops an "ask" that comes before it learnt that the first device is the main device. When it is back it makes the
+-- invitation, and the third device is connected to it.
+-- (With the main device in a numbered message, the message waited behind the window and the "ask" came first.)
+testDeviceMainThenAsk :: HasCallStack => TestParams -> IO ()
+testDeviceMainThenAsk = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      mainView d = withCCTransaction d (`DB.query_` "SELECT p.main_device_id FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'") :: IO [Only (Maybe Int)]
+  d1 <- dev 1
+  d3 <- dev 3
+  dev 2 >>= \d2 -> do
+    labelled 1 (activeDevices d2) [Only 1]
+    setMainDeviceView d2 (Just (-1))
+  atomically $ writeTVar deviceWindow 4
+  -- the "ask" does not age in this test: the second device answers it
+  setDeviceAging (chatController d1) (Just 300)
+  (`finally` (setDeviceAging (chatController d1) Nothing >> atomically (writeTVar deviceWindow 48))) $ do
+    stopDev 2
+    forM_ [1 :: Int .. 8] $ \i -> do
+      d1 `send` ("@cath filling " <> show i)
+      labelled 2 (rcvd cath ("filling " <> show i)) [Only 1]
+    labelledFor 30 3 ((> [Only 0]) <$> outboxWaiting d1) True
+    d1 `send` "/device main 0"
+    threadDelay 1000000
+    pairDeviceNoWait d1 2 d3
+    labelled 4 (activeDevices d3) [Only 1]
+    startDev 2
+    d2 <- dev 2
+    -- it learnt the main device first, and then answered its "ask"
+    labelledFor 90 5 (mainView d2) [Only (Just 1)]
+    forM_ [d2, d3] $ \d -> labelledFor 90 6 (activeDevices d) [Only 2]
+    labelledFor 60 7 (pendingChanges d1) [Only 0]
+
+-- | E9m, F5, condition 3, on the tables of a device that was added (the functions of the store that the messages
+-- use; the messages cannot be brought into this order from outside, the list is the first of them that is sent).
+-- A removal is kept: a list that comes later and has the uid as active does not make the device wait for it, and
+-- does not take it out of the removed uids. And an "aged" that comes before the list is kept: the device does not
+-- wait for that uid when the list comes.
+testDeviceJoinListOrder :: HasCallStack => TestParams -> IO ()
+testDeviceJoinListOrder = testChat2 aliceProfile bobProfile $ \alice _ -> do
+  r <- withCCTransaction alice $ \db -> do
+    user : _ <- getUsers db
+    startJoinGate db user
+    addRemovedUid db user "uid-removed"
+    ageJoinUid db user "uid-aged"
+    notReady <- joinGateReady db user
+    setJoinUids db user ["uid-removed", "uid-aged"]
+    ready <- joinGateReady db user
+    stillRemoved <- isRemovedUid db user "uid-removed"
+    -- a uid that is neither removed nor aged is waited for
+    void $ endJoinGate db user
+    startJoinGate db user
+    setJoinUids db user ["uid-other"]
+    waits <- not <$> joinGateReady db user
+    void $ endJoinGate db user
+    pure (notReady, ready, stillRemoved, waits)
+  r `shouldBe` (False, True, True, True)
 
 activeDevices :: TestCC -> IO [Only Int]
 activeDevices cc = query_' cc "SELECT COUNT(1) FROM devices d JOIN users u ON u.user_id = d.user_id WHERE u.local_display_name = 'alice' AND d.device_status = 'active'"

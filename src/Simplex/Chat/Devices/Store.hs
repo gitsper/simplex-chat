@@ -158,15 +158,21 @@ module Simplex.Chat.Devices.Store
     isRemovedUid,
     setRemovalUid,
     getRemovalUid,
-    setIntroSeq,
     getIntroAsked,
-    outboxMsgHanded,
+    createNotice,
+    setNoticeMsg,
+    noticeMsgSent,
+    noticeMsgFailed,
+    noticesUnhand,
+    getNoticesToSend,
+    getNoticeSent,
+    deleteNotices,
     setJoinPending,
     getJoinPending,
     getJoinGate,
     startJoinGate,
     setJoinUids,
-    deleteJoinUid,
+    ageJoinUid,
     joinGateReady,
     endJoinGate,
     setJoinMain,
@@ -258,8 +264,39 @@ deviceMigrations_ =
     Migration {name = "d20261229_device_pending_sending_msg", up = "ALTER TABLE device_pending_sends ADD COLUMN sending_after_msg INTEGER;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN sending_after_msg;"},
     Migration {name = "d20261230_device_bundles", up = d20261230_device_bundles, down = Just "DROP INDEX idx_device_snd_bundles_device;\nDROP TABLE device_snd_bundles;\nDROP TABLE device_rcv_bundles;"},
     Migration {name = "d20261231_device_membership", up = d20261231_device_membership, down = Just down_d20261231_device_membership},
-    Migration {name = "d20270102_device_join_gate", up = d20270102_device_join_gate, down = Just down_d20270102_device_join_gate}
+    Migration {name = "d20270102_device_join_gate", up = d20270102_device_join_gate, down = Just down_d20270102_device_join_gate},
+    Migration {name = "d20270103_device_notices", up = d20270103_device_notices, down = Just "ALTER TABLE device_join_uids DROP COLUMN aged;\nDROP INDEX idx_device_notices_device;\nDROP TABLE device_notices;"}
   ]
+
+-- The messages of this device to its other devices that change who is in the profile and which device is its main
+-- device, and are sent without a number (E9m, F5): "ask", "removed" and the main device (kind 'ask', 'removed',
+-- 'main'), and the notice of the agent to a device that is removed (kind 'lm-removed', no body). They are not in
+-- the outbox of numbered messages: a device that is offline for long has a full window there, and they would never
+-- reach its router. The agent delivers the messages of a connection in the order it got them, so these messages
+-- come to a device in the order they were sent.
+-- agent_msg_id: the message of the agent (NULL: it is to be given to the agent, again after a failure). sent: the
+-- router accepted it, or refused it for good because the device deleted its queue (the SENT and MERR events of the
+-- agent): an 'ask' and an 'lm-removed' age from then (ref_id: the new device of an 'ask'); the other kinds are
+-- deleted then.
+-- device_join_uids.aged: the main device said that its "ask" to this device aged (it can come before the list).
+-- devices.intro_seq is not used any more.
+d20270103_device_notices :: Text
+d20270103_device_notices =
+  T.unlines
+    [ "CREATE TABLE device_notices(",
+      "  notice_id INTEGER PRIMARY KEY AUTOINCREMENT,",
+      "  user_id INTEGER NOT NULL,",
+      "  device_id INTEGER NOT NULL,",
+      "  kind TEXT NOT NULL,",
+      "  ref_id INTEGER,",
+      "  body BLOB,",
+      "  agent_msg_id INTEGER,",
+      "  sent INTEGER NOT NULL DEFAULT 0,",
+      "  created_at TEXT NOT NULL",
+      ");",
+      "CREATE INDEX idx_device_notices_device ON device_notices(device_id, agent_msg_id);",
+      "ALTER TABLE device_join_uids ADD COLUMN aged INTEGER;"
+    ]
 
 -- A removal is told to the devices after its notice aged, and a new device holds itself until the devices of the
 -- profile know it (E9m, A2 and A4).
@@ -769,6 +806,7 @@ deleteUserDevices db User {userId} = do
   DB.execute db "DELETE FROM device_pending_copies WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_profiles WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_removed_uids WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_notices WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_join_uids WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM devices WHERE user_id = ?" (Only userId)
 
@@ -1180,6 +1218,7 @@ deleteDevice :: DB.Connection -> Device -> IO ()
 deleteDevice db Device {deviceId} = do
   DB.execute db "UPDATE device_profiles SET main_device_id = NULL WHERE main_device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM device_outbox WHERE device_id = ?" (Only deviceId)
+  DB.execute db "DELETE FROM device_notices WHERE device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM device_snd_bundles WHERE device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM device_rcv_bundles WHERE device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM devices WHERE device_id = ?" (Only deviceId)
@@ -1416,25 +1455,59 @@ getRemovalUid :: DB.Connection -> User -> IO (Maybe Text)
 getRemovalUid db User {userId} =
   (>>= fromOnly) <$> maybeFirstRow id (DB.query db "SELECT pending_uid FROM device_profiles WHERE user_id = ?" (Only userId))
 
--- | The number of the message with the "ask" of the main device to this device, or of one after it (0: sent
--- without a number).
-setIntroSeq :: DB.Connection -> Int64 -> Int64 -> IO ()
-setIntroSeq db dId n = DB.execute db "UPDATE devices SET intro_seq = ? WHERE device_id = ?" (n, dId)
-
 -- | The devices of the profile that the main device asked for an invitation for the new device, and whose "ask"
--- did not age yet: the device, its connection, the number of the message (see setIntroSeq).
-getIntroAsked :: DB.Connection -> User -> Int64 -> IO [(Int64, AgentConnId, Int64)]
+-- did not age yet: the device and its connection.
+getIntroAsked :: DB.Connection -> User -> Int64 -> IO [(Int64, AgentConnId)]
 getIntroAsked db User {userId} newId =
-  map asked <$> DB.query db "SELECT device_id, agent_conn_id, intro_seq FROM devices WHERE user_id = ? AND intro_pending = ? AND device_status = ? ORDER BY device_id" (userId, newId, DSActive)
-  where
-    asked :: (Int64, AgentConnId, Maybe Int64) -> (Int64, AgentConnId, Int64)
-    asked (dId, acId, n_) = (dId, acId, fromMaybe 0 n_)
+  DB.query db "SELECT device_id, agent_conn_id FROM devices WHERE user_id = ? AND intro_pending = ? AND device_status = ? ORDER BY device_id" (userId, newId, DSActive)
 
--- | The numbered message for the device: Nothing when the device acknowledged it (it is not kept any more),
--- Just Nothing while the agent does not have it, Just the message of the agent that has it.
-outboxMsgHanded :: DB.Connection -> Int64 -> Int64 -> IO (Maybe (Maybe Int64))
-outboxMsgHanded db dId n =
-  maybeFirstRow fromOnly $ DB.query db "SELECT agent_msg_id FROM device_outbox WHERE device_id = ? AND seq = ?" (dId, n)
+-- | A message without a number for the device (see d20270103_device_notices), before it is given to the agent.
+createNotice :: DB.Connection -> User -> Int64 -> Text -> Maybe Int64 -> Maybe ByteString -> IO Int64
+createNotice db User {userId} dId kind refId body_ = do
+  ts <- getCurrentTime
+  DB.execute db "INSERT INTO device_notices (user_id, device_id, kind, ref_id, body, created_at) VALUES (?,?,?,?,?,?)" (userId, dId, kind, refId, DB.Binary <$> body_, ts)
+  insertedRowId db
+
+-- | The message of the agent with the notice.
+setNoticeMsg :: DB.Connection -> Int64 -> Int64 -> IO ()
+setNoticeMsg db noticeId agentMsgId =
+  DB.execute db "UPDATE device_notices SET agent_msg_id = ? WHERE notice_id = ?" (agentMsgId, noticeId)
+
+-- | The router of the device accepted the message of the agent, or refused it because the device deleted its
+-- queue: a notice that ages is marked, another one is done.
+noticeMsgSent :: DB.Connection -> Int64 -> Int64 -> IO ()
+noticeMsgSent db dId agentMsgId = do
+  DB.execute db "UPDATE device_notices SET sent = 1 WHERE device_id = ? AND agent_msg_id = ? AND kind IN ('ask','lm-removed')" (dId, agentMsgId)
+  DB.execute db "DELETE FROM device_notices WHERE device_id = ? AND agent_msg_id = ? AND kind NOT IN ('ask','lm-removed')" (dId, agentMsgId)
+
+-- | The agent could not deliver the message: the notice is not accepted, and is given to the agent again.
+noticeMsgFailed :: DB.Connection -> Int64 -> Int64 -> IO ()
+noticeMsgFailed db dId agentMsgId =
+  DB.execute db "UPDATE device_notices SET agent_msg_id = NULL, sent = 0 WHERE device_id = ? AND agent_msg_id = ?" (dId, agentMsgId)
+
+-- | The agent has no message for the device any more, and these notices were neither accepted nor failed: the
+-- event of the agent was lost (the chat was stopped). They are given to the agent again.
+noticesUnhand :: DB.Connection -> Int64 -> IO ()
+noticesUnhand db dId =
+  DB.execute db "UPDATE device_notices SET agent_msg_id = NULL WHERE device_id = ? AND sent = 0 AND agent_msg_id IS NOT NULL" (Only dId)
+
+-- | The notices for the device that the agent does not have, in their order: the notice and its body (Nothing: the
+-- notice of the agent to a device that is removed).
+getNoticesToSend :: DB.Connection -> Int64 -> IO [(Int64, Maybe ByteString)]
+getNoticesToSend db dId =
+  map toSend <$> DB.query db "SELECT notice_id, body FROM device_notices WHERE device_id = ? AND agent_msg_id IS NULL ORDER BY notice_id" (Only dId)
+  where
+    toSend :: (Int64, Maybe (DB.Binary ByteString)) -> (Int64, Maybe ByteString)
+    toSend (noticeId, body_) = (noticeId, (\(DB.Binary body) -> body) <$> body_)
+
+-- | Nothing: there is no such notice for the device. Just True: the router accepted it.
+getNoticeSent :: DB.Connection -> Int64 -> Text -> Maybe Int64 -> IO (Maybe Bool)
+getNoticeSent db dId kind refId =
+  (>>= fmap (> (0 :: Int)) . fromOnly) <$> maybeFirstRow id (DB.query db "SELECT MAX(sent) FROM device_notices WHERE device_id = ? AND kind = ? AND COALESCE(ref_id, 0) = ?" (dId, kind, fromMaybe 0 refId))
+
+deleteNotices :: DB.Connection -> Int64 -> Text -> Maybe Int64 -> IO ()
+deleteNotices db dId kind refId =
+  DB.execute db "DELETE FROM device_notices WHERE device_id = ? AND kind = ? AND COALESCE(ref_id, 0) = ?" (dId, kind, fromMaybe 0 refId)
 
 -- | On the main device: the device that it added did not say yet that it takes part.
 setJoinPending :: DB.Connection -> Int64 -> Bool -> IO ()
@@ -1470,14 +1543,17 @@ setJoinUids db user@User {userId} uids = do
       DB.execute db "INSERT INTO device_join_uids (user_id, device_uid) VALUES (?,?) ON CONFLICT (user_id, device_uid) DO NOTHING" (userId, deviceUid)
     DB.execute db "UPDATE device_profiles SET join_gate = 2 WHERE user_id = ?" (Only userId)
 
--- | The device is not awaited any more: the "ask" of the main device to it aged.
-deleteJoinUid :: DB.Connection -> User -> Text -> IO ()
-deleteJoinUid db User {userId} deviceUid =
-  DB.execute db "DELETE FROM device_join_uids WHERE user_id = ? AND device_uid = ?" (userId, deviceUid)
+-- | The device is not awaited any more: the "ask" of the main device to it aged. Kept also when the list did not
+-- come yet (setJoinUids does not change it). Not on a device that takes part already.
+ageJoinUid :: DB.Connection -> User -> Text -> IO ()
+ageJoinUid db user@User {userId} deviceUid = do
+  gate <- getJoinGate db user
+  when (gate /= 0) $
+    DB.execute db "INSERT INTO device_join_uids (user_id, device_uid, aged) VALUES (?,?,1) ON CONFLICT (user_id, device_uid) DO UPDATE SET aged = 1" (userId, deviceUid)
 
 -- | This device can take part: it has the list of the main device and awaits no device of it. A device is awaited
--- until this device is connected to it and confirmed it, or it was removed from the profile, or its "ask" aged
--- (deleteJoinUid).
+-- until this device is connected to it and confirmed it, or it was removed from the profile (the list does not
+-- bring back a uid that this device has as removed), or its "ask" aged (ageJoinUid).
 joinGateReady :: DB.Connection -> User -> IO Bool
 joinGateReady db user@User {userId} = do
   gate <- getJoinGate db user
@@ -1491,7 +1567,7 @@ joinGateReady db user@User {userId} = do
           id
           ( DB.query
               db
-              "SELECT COUNT(1) FROM device_join_uids j WHERE j.user_id = ? AND NOT EXISTS (SELECT 1 FROM device_removed_uids r WHERE r.user_id = j.user_id AND r.device_uid = j.device_uid) AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.user_id = j.user_id AND d.device_uid = j.device_uid AND d.device_status = ?)"
+              "SELECT COUNT(1) FROM device_join_uids j WHERE j.user_id = ? AND COALESCE(j.aged, 0) = 0 AND NOT EXISTS (SELECT 1 FROM device_removed_uids r WHERE r.user_id = j.user_id AND r.device_uid = j.device_uid) AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.user_id = j.user_id AND d.device_uid = j.device_uid AND d.device_status = ?)"
               (userId, DSActive)
           )
 
