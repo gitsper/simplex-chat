@@ -1111,6 +1111,11 @@ testDeviceSync n = withDevices n $ \ds cath -> do
   head ds `send` "@cath to edit"
   everywhere (visible "to edit") [Only 1]
   visible "to edit" cath `shouldEventuallyReturn` [Only 1]
+  -- E9o: the first device does not have the conversation (the third one reacted last), so the message is kept and
+  -- shown at once, on the other devices too, and its item is replaced when it is sent. The item that shows a message
+  -- that waits cannot be edited (it has no ID of a message yet; before E9o it was there only when the conversation did
+  -- not come in 15 seconds): the edit is made when every device has the one item of the message that was sent.
+  everywhere (\d -> withCCTransaction d (\db -> DB.query db "SELECT COUNT(1), COUNT(shared_msg_id) FROM chat_items WHERE item_text = ?" (Only ("to edit" :: String))) :: IO [(Int, Int)]) [(1, 1)]
   let d2 = ds !! 1
   c2 <- ctId d2
   i2 <- itemOf d2 "to edit"

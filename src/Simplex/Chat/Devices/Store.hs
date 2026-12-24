@@ -89,6 +89,8 @@ module Simplex.Chat.Devices.Store
     createPendingCopy,
     pendingUidExists,
     takePendingCopy,
+    getPendingCopy,
+    deletePendingCopy,
     getPendingCopiesOf,
     PendingCopy,
     getReadTime,
@@ -785,6 +787,15 @@ takePendingCopy db uid = do
   r <- maybeFirstRow pendingCopy $ DB.query db "SELECT pending_uid, contact_id, group_id, chat_item_id, msg_text, composed_msg, as_group, sign FROM device_pending_copies WHERE pending_uid = ?" (Only uid)
   DB.execute db "DELETE FROM device_pending_copies WHERE pending_uid = ?" (Only uid)
   pure r
+
+-- | The copy, which stays (see receivePendingDone, receivePending: a device that stops between two steps finds it
+-- when the message of the other device comes again).
+getPendingCopy :: DB.Connection -> Text -> IO (Maybe PendingCopy)
+getPendingCopy db uid =
+  maybeFirstRow pendingCopy $ DB.query db "SELECT pending_uid, contact_id, group_id, chat_item_id, msg_text, composed_msg, as_group, sign FROM device_pending_copies WHERE pending_uid = ?" (Only uid)
+
+deletePendingCopy :: DB.Connection -> Text -> IO ()
+deletePendingCopy db uid = DB.execute db "DELETE FROM device_pending_copies WHERE pending_uid = ?" (Only uid)
 
 -- | The copies of the messages that wait on a device, in their order; they are removed.
 getPendingCopiesOf :: DB.Connection -> Int64 -> IO [PendingCopy]

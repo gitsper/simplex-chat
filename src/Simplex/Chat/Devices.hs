@@ -636,10 +636,13 @@ pendingSent user isGroup pendingId = do
 receivePending :: User -> Device -> DevicePending -> CM ()
 receivePending user Device {deviceId = dId} DevicePending {pendingUid, pendingContact, pendingGroup, pendingMsg, pendingText, pendingAsGroup, pendingSign, pendingTake} = do
   cxt <- asks storeCxt
-  old <- withStore' (`takePendingCopy` pendingUid)
+  -- the copy stays until the new one replaces it (createPendingCopy): when the chat stopped between the two, the
+  -- message that came again found no copy and made a second item, which nothing removed (E9o, run n2-1)
+  old <- withStore' (`getPendingCopy` pendingUid)
   -- the same message again (the device stopped after it took the message, before it counted it, and the agent
   -- gave it again when it started): this device has it to send already, and a second item is not made
   adopted <- withStore' (`pendingUidExists` pendingUid)
+  when adopted $ withStore' (`deletePendingCopy` pendingUid)
   chat_ <- if adopted then pure Nothing else case (pendingContact, pendingGroup) of
     (Just acId, _) -> fmap Left <$> withStore' (\db -> getContactIdByConn db user acId)
     (_, Just key) -> fmap Right <$> withStore' (\db -> localGroupId db user key)
@@ -661,7 +664,11 @@ receivePending user Device {deviceId = dId} DevicePending {pendingUid, pendingCo
 
 -- | The device that sent the message sent it, or the user deleted it there.
 receivePendingDone :: User -> Text -> CM ()
-receivePendingDone user uid = withStore' (`takePendingCopy` uid) >>= mapM_ (\(_, chat, itemId, _, _, _, _) -> deletePlaceholder user chat itemId)
+receivePendingDone user uid =
+  -- the item first, then the copy (as sendPendingMessages does): when the chat stopped after the copy was removed and
+  -- before the item was, the item stayed beside the message for ever (E9o, run n2-1: a message twice on a device that
+  -- was stopped and started while another device sent). The message comes again then, and finds the copy.
+  withStore' (`getPendingCopy` uid) >>= mapM_ (\(_, chat, itemId, _, _, _, _) -> deletePlaceholder user chat itemId >> withStore' (`deletePendingCopy` uid))
 
 deletePlaceholder :: User -> Either Int64 Int64 -> Int64 -> CM ()
 deletePlaceholder user chat itemId = (`catchAllErrors` \_ -> pure ()) $ do
