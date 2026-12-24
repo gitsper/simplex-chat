@@ -17,6 +17,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import chat.simplex.common.model.*
@@ -89,8 +90,10 @@ private fun deviceRow(el: JsonElement?): DeviceRow? {
   return DeviceRow(id, o.str("deviceName") ?: "", o.str("deviceStatus") ?: "", o.bool("localVerified"), o.bool("peerVerified"), o.str("lastSeen"))
 }
 
-private suspend fun loadDevices(userId: Long): DevicesInfo? {
-  val (res, _) = DeviceState.cmd("/_devices $userId")
+private suspend fun loadDevices(userId: Long): DevicesInfo? = devicesInfoOf(DeviceState.cmd("/_devices $userId").first)
+
+// The list of the devices in a response of the core (/_devices, /_device switch all), or null when it is not there.
+private fun devicesInfoOf(res: JsonObject?): DevicesInfo? {
   if (res == null) return null
   val arr = res["devices"] as? JsonArray ?: return null
   return DevicesInfo(
@@ -114,15 +117,21 @@ private suspend fun loadDevices(userId: Long): DevicesInfo? {
 private data class DeviceLink(val receivingVia: List<String>, val sendingVia: List<String>, val changing: Boolean, val canStop: Boolean)
 
 // the host of a router address (smp://key@host1,host2:port): the first host, without the key and the port
-private fun routerHost(addr: String): String = addr.substringAfter('@').substringBefore(',').substringBefore(':')
+private fun routerHost(addr: String): String {
+  val host = addr.substringAfter('@').substringBefore(',')
+  // an IPv6 address is in brackets and has colons of its own
+  return if (host.startsWith("[") && "]" in host) host.substringBefore(']') + "]" else host.substringBefore(':')
+}
+
+private fun routerNames(hosts: List<String>): String = hosts.joinToString(", ").ifEmpty { "—" }
 
 private fun deviceLinkOf(res: JsonObject?): DeviceLink? {
   val stats = res?.get("connectionStats") as? JsonObject ?: return null
   val rcv = (stats["rcvQueuesInfo"] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: emptyList()
   val snd = (stats["sndQueuesInfo"] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: emptyList()
   return DeviceLink(
-    receivingVia = rcv.mapNotNull { it.str("rcvServer") }.map(::routerHost).distinct(),
-    sendingVia = snd.mapNotNull { it.str("sndServer") }.map(::routerHost).distinct(),
+    receivingVia = rcv.mapNotNull { it.str("rcvServer") }.map(::routerHost).filter { it.isNotEmpty() }.distinct(),
+    sendingVia = snd.mapNotNull { it.str("sndServer") }.map(::routerHost).filter { it.isNotEmpty() }.distinct(),
     changing = rcv.any { it.str("rcvSwitchStatus") != null },
     canStop = rcv.any { it.bool("canAbortSwitch") }
   )
@@ -145,6 +154,14 @@ private fun humanError(err: String): String = when {
     "Other devices are not available with this database."
   "differentActiveUser" in err || "different active user" in err ->
     "Switch to this profile first, then try again."
+  "already switching" in err ->
+    "The receiving address is already being changed. Wait until that change has finished."
+  "abortConnectionSwitch" in err && ("not allowed" in err || "no rcv queues left" in err) ->
+    "The change cannot be stopped any more: it is finished or about to finish."
+  "send prohibited" in err ->
+    "The connection to your other device is agreeing its encryption again. Try again when both devices have been online for a moment."
+  "not duplex" in err ->
+    "The connection to your other device is not ready yet. Keep both devices online and try again."
   "timeout" in err.lowercase() ->
     "It took too long. Check that this device is online and try again."
   else -> {
@@ -277,8 +294,13 @@ fun DevicesView() {
           d.status == "joined" -> "Connecting…"
           else -> d.status
         }
+        // one line for each direction, so that a long name of a router is cut and does not push the other one away
         val routers = i.links[d.id]?.takeIf { d.active }?.let { l ->
-          "Receiving via ${l.receivingVia.joinToString(", ").ifEmpty { "—" }}" + (if (l.changing) " (changing…)" else "") + " · sending via ${l.sendingVia.joinToString(", ").ifEmpty { "—" }}"
+          listOfNotNull(
+            "Receiving via ${routerNames(l.receivingVia)}",
+            "Sending via ${routerNames(l.sendingVia)}",
+            if (l.changing) "The receiving address is being changed…" else null
+          )
         }
         DeviceItem(painterResource(MR.images.ic_desktop), d.title, status, routers) {
           ModalManager.start.showModalCloseable { close ->
@@ -307,9 +329,26 @@ fun DevicesView() {
             confirmText = "Change",
             onConfirm = {
               withBGApi {
-                val (_, e) = withProgress("Changing the receiving addresses…") { DeviceState.cmd("/_device switch all $userId") }
-                if (e != null) showError(e) else showToast("The addresses are being changed.")
-                reload()
+                val (res, e) = withProgress("Changing the receiving addresses…") { DeviceState.cmd("/_device switch all $userId") }
+                // the response is the list of the devices, with the connections that are being changed now
+                val changed = devicesInfoOf(res)
+                if (changed != null) info.value = changed
+                when {
+                  e != null -> showError(e)
+                  changed == null -> showError("")
+                  else -> {
+                    val n = changed.activeDevices.count { changed.links[it.id]?.changing == true }
+                    showToast(
+                      when (n) {
+                        0 -> "The receiving addresses are being changed."
+                        1 -> "Changing the receiving address for 1 device. It finishes when the device is online."
+                        else -> "Changing the receiving addresses for $n devices. It finishes when they are online."
+                      },
+                      4000L
+                    )
+                  }
+                }
+                if (changed == null) reload()
               }
             }
           )
@@ -360,7 +399,7 @@ private fun StateRow(icon: Painter, title: String, value: String) {
 }
 
 @Composable
-private fun DeviceItem(icon: Painter, title: String, status: String, routers: String? = null, click: (() -> Unit)?) {
+private fun DeviceItem(icon: Painter, title: String, status: String, routers: List<String>? = null, click: (() -> Unit)?) {
   SectionItemView(click) {
     Icon(icon, null, tint = MaterialTheme.colors.secondary)
     TextIconSpaced()
@@ -369,12 +408,26 @@ private fun DeviceItem(icon: Painter, title: String, status: String, routers: St
       if (status.isNotEmpty()) {
         Text(status, color = if (status == "Main device") MaterialTheme.colors.primary else MaterialTheme.colors.secondary, fontSize = 13.sp)
       }
-      if (routers != null) {
-        Text(routers, color = MaterialTheme.colors.secondary, fontSize = 13.sp)
+      routers?.forEach { line ->
+        Text(line, color = MaterialTheme.colors.secondary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
       }
     }
     if (click != null) {
       Icon(painterResource(MR.images.ic_chevron_right), null, tint = MaterialTheme.colors.secondary)
+    }
+  }
+}
+
+// A row with a value that can be long (the names of routers): the value is under the title, on two lines at most.
+@Composable
+private fun LongValueRow(icon: Painter, title: String, value: String, note: String? = null) {
+  SectionItemView {
+    Icon(icon, null, tint = MaterialTheme.colors.secondary)
+    TextIconSpaced()
+    Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+      Text(title)
+      Text(value, color = MaterialTheme.colors.secondary, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+      if (note != null) Text(note, color = MaterialTheme.colors.secondary, fontSize = 14.sp)
     }
   }
 }
@@ -532,19 +585,29 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
 @Composable
 private fun DeviceLinkSection(userId: Long, d: DeviceRow) {
   val link = remember { mutableStateOf<DeviceLink?>(null) }
+  // the core was asked and did not say how the devices are connected
+  val notAvailable = remember { mutableStateOf(false) }
+  // the user stopped the change: its end is not "the address was changed"
+  val stopped = remember { mutableStateOf(false) }
   LaunchedEffect(d.id) {
     while (true) {
-      loadDeviceLink(userId, d.id)?.let { link.value = it }
+      val new = loadDeviceLink(userId, d.id)
+      if (new != null) {
+        if (link.value?.changing == true && !new.changing && !stopped.value) showToast("The receiving address was changed.")
+        if (!new.changing) stopped.value = false
+        link.value = new
+      }
+      notAvailable.value = new == null && link.value == null
       delay(3000)
     }
   }
   val l = link.value
   SectionView("CONNECTION TO THIS DEVICE") {
     if (l == null) {
-      StateRow(painterResource(MR.images.ic_desktop), "Routers", "…")
+      StateRow(painterResource(MR.images.ic_desktop), "Routers", if (notAvailable.value) "Not available" else "…")
     } else {
-      StateRow(painterResource(MR.images.ic_desktop), "Receiving via", l.receivingVia.joinToString(", ").ifEmpty { "—" } + if (l.changing) " (changing…)" else "")
-      StateRow(painterResource(MR.images.ic_desktop), "Sending via", l.sendingVia.joinToString(", ").ifEmpty { "—" })
+      LongValueRow(painterResource(MR.images.ic_desktop), "Receiving via", routerNames(l.receivingVia), if (l.changing) "The address is being changed…" else null)
+      LongValueRow(painterResource(MR.images.ic_desktop), "Sending via", routerNames(l.sendingVia))
       if (!l.changing) {
         SectionItemView({
           AlertManager.shared.showAlertDialog(
@@ -554,7 +617,16 @@ private fun DeviceLinkSection(userId: Long, d: DeviceRow) {
             onConfirm = {
               withBGApi {
                 val (res, err) = withProgress("Changing the receiving address…") { DeviceState.cmd("/_device switch $userId ${d.id}") }
-                if (err != null) showError(err) else deviceLinkOf(res)?.let { link.value = it }
+                val new = deviceLinkOf(res)
+                when {
+                  err != null -> showError(err)
+                  new == null -> showError("")
+                  else -> {
+                    stopped.value = false
+                    link.value = new
+                    showToast("The receiving address is being changed. It finishes when ${d.title} is online.", 4000L)
+                  }
+                }
               }
             }
           )
@@ -563,7 +635,11 @@ private fun DeviceLinkSection(userId: Long, d: DeviceRow) {
         SectionItemView({
           withBGApi {
             val (res, err) = DeviceState.cmd("/_device abort switch $userId ${d.id}")
-            if (err != null) showError(err) else deviceLinkOf(res)?.let { link.value = it }
+            if (err != null) showError(err) else deviceLinkOf(res)?.let {
+              stopped.value = true
+              link.value = it
+              showToast("The change was stopped. The receiving address is the same as before.")
+            }
           }
         }) { Text("Stop changing the address", color = MaterialTheme.colors.primary) }
       }
