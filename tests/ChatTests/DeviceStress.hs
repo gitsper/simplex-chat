@@ -787,6 +787,8 @@ copyProfile names d1 os = do
     forM_ [1 .. 10 :: Int] $ \i -> o `send` ("@alice cr-" <> c <> "-" <> show i)
     labelledFor 120 36 (rcvd o ("cs-" <> c <> "-20")) [Only 1]
     labelledFor 120 37 (rcvd d1 ("cr-" <> c <> "-10")) [Only 1]
+  -- the profile of a test client has no notes until they are made (run c1b: no note was kept, check 38 had 0)
+  createCCNoteFolder d1
   forM_ [1 .. 30 :: Int] $ \i -> d1 `send` ("/* note-" <> show i)
   labelledFor 120 38 (countTextsLike d1 "note-%") [Only 30]
 
