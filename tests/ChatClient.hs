@@ -310,8 +310,14 @@ testCfg =
       tbqSize = 16,
       channelSubscriberRole = GRObserver,
       linkNoticeEndTimeRounding = 1,
+      -- the devices of the tests keep the conversations that they have: a test of the idle rule sets its time
+      deviceIdleAfter = 0,
       confirmMigrations = MCYesUp
     }
+
+-- a device that gives a conversation that it did not use for the seconds back to the main device (R-IDLE)
+testCfgIdle :: Int -> ChatConfig
+testCfgIdle secs = testCfg {deviceIdleAfter = secs}
 
 testAgentCfgVPrev :: AgentConfig
 testAgentCfgVPrev =

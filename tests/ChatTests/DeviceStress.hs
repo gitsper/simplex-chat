@@ -27,14 +27,15 @@ import Data.Maybe (catMaybes, isNothing)
 import qualified Simplex.Messaging.Crypto as C
 import Simplex.Messaging.Crypto.File (CryptoFile (..), CryptoFileArgs (..))
 import qualified Simplex.Messaging.Crypto.File as CF
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing, listDirectory, removeFile)
 import System.FilePath ((</>))
 import Data.List (transpose, isInfixOf, isPrefixOf)
 import qualified Data.Text as T
 import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Control.Concurrent.STM (atomically, writeTVar)
-import Simplex.Chat.Devices (deviceTakeWait, deviceWindow)
+import Simplex.Chat.Controller (ChatConfig)
+import Simplex.Chat.Devices (deviceTakeWait, deviceWindow, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Types (Profile)
 import System.Timeout (timeout)
@@ -75,7 +76,16 @@ chatDeviceStressTests = do
     longIt 600 "should keep the conversation when a device forgets another while it is removed: 3 devices" testDeviceForgetWhileRemoved
     it "should not give the conversation to a device that was removed while it asked for it" testDeviceRemovedWithRequest
     it "should keep what is over the window for a device that is offline, and give it when it is back" testDeviceAwayPastWindow
+    longIt 600 "should give a device that is back what waits for it, several windows, as a bundle from the file server" testDeviceBundleCatchUp
+    longIt 600 "should give the messages of a bundle as messages when its file is not on the file server any more" testDeviceBundleFileLost
+    longIt 600 "should give the messages of a bundle as messages when the device does not get the file in the time it is waited for" testDeviceBundleHoldEnds
+    longIt 600 "should stop the upload of a bundle that does not end when the device is offline again, and keep nothing of it" testDeviceBundleUploadStopped
+    longIt 600 "should give the messages as messages after a short time when the bundle cannot be uploaded: no file server" testDeviceBundleNoFileServer
     longIt 600 "should send and sync when the network of the device with the conversation changes, with the other device online and offline" testDeviceNetworkSwitch
+  describe "idle" $ do
+    longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
+    longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
+    longIt 300 "should keep the conversations while the main device is offline, and give them when it is back" testDeviceIdleMainOffline
   describe "groups, files, restarts" $ do
     it "should keep a group message while the device with the group is offline, and send it when it is back" testDeviceGroupWaits
     longIt 1800 "should keep all messages of a group, once and in order: 3 devices, 2 members, about 540 messages" $ testDeviceGroupTraffic 3 18 10
@@ -142,9 +152,13 @@ withDevicesX n = withDevicesK n n
 
 -- | As withDevicesX, with only the first k of the n devices in the profile at the start: the test adds the others.
 withDevicesK :: HasCallStack => Int -> Int -> (ChatOpts -> ChatOpts) -> [Profile] -> (HasCallStack => TestCC -> [TestCC] -> IO ()) -> (HasCallStack => Devs -> [TestCC] -> IO ()) -> TestParams -> IO ()
-withDevicesK k n setOpts others setup test ps =
+withDevicesK = withDevicesC (const testCfg)
+
+-- | As withDevicesK, with the configuration of each client by its number (the devices from 1, then the others).
+withDevicesC :: HasCallStack => (Int -> ChatConfig) -> Int -> Int -> (ChatOpts -> ChatOpts) -> [Profile] -> (HasCallStack => TestCC -> [TestCC] -> IO ()) -> (HasCallStack => Devs -> [TestCC] -> IO ()) -> TestParams -> IO ()
+withDevicesC cfgOf k n setOpts others setup test ps =
   bracket
-    (mapM (\(p, i) -> createTestChat ps testCfg opts (show i) False p) (zip (deviceProfiles n <> others) [1 :: Int ..]) >>= newIORef . map Just)
+    (mapM (\(p, i) -> createTestChat ps (cfgOf i) opts (show i) False p) (zip (deviceProfiles n <> others) [1 :: Int ..]) >>= newIORef . map Just)
     (\ref -> readIORef ref >>= mapConcurrently_ (mapM_ (stopTestChat ps)))
     $ \ref -> do
       ccs <- catMaybes <$> readIORef ref
@@ -154,7 +168,7 @@ withDevicesK k n setOpts others setup test ps =
           setAt i v = modifyIORef ref $ \l -> take (i - 1) l <> [v] <> drop i l
           stopDev i = dev i >>= stopTestChat ps >> setAt i Nothing
           -- a device that is not stopped stays as it is
-          startDev i = readIORef ref >>= \l -> when (isNothing (l !! (i - 1))) $ startTestChat ps testCfg opts (show i) >>= setAt i . Just
+          startDev i = readIORef ref >>= \l -> when (isNothing (l !! (i - 1))) $ startTestChat ps (cfgOf i) opts (show i) >>= setAt i . Just
           devs = catMaybes . take n <$> readIORef ref
       setup (head ds) os
       pairDevices (take k ds)
@@ -410,6 +424,102 @@ testDeviceRemovedWithRequest = withDevicesX 3 id [cathProfile] withCath $ \Devs 
   threadDelay 3000000
   labelled 12 (rcvd cath "waits on the second") [Only 1]
 
+-- | Two devices and cath: the second device, which is not the main device, gives a conversation that it did not
+-- use for 8 to 12 seconds back to the first one (R-IDLE in the core, E9i; in the apps it is 60 to 90 seconds).
+withIdleDevices :: HasCallStack => (HasCallStack => Devs -> [TestCC] -> IO ()) -> TestParams -> IO ()
+withIdleDevices = withDevicesC (\i -> if i == 2 then testCfgIdle 8 else testCfg) 2 2 id [cathProfile] withCath
+
+-- the devices number and acknowledge for each other (the second device asks the main device with a numbered
+-- message), and the second device knows that the first one is the main device
+idleReady :: HasCallStack => TestCC -> TestCC -> IO ()
+idleReady d1 d2 = do
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  forM_ [d1, d2] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+  labelledFor 30 2 (query_' d2 "SELECT COUNT(1) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice' AND p.main_device_id = 1") [Only 1]
+
+-- | The laptop of Kacper kept the conversations in which he had written, and the phone, the main device, did not
+-- have them when the laptop slept (2026-12-23, Vikunja #224). The second device takes the conversation with a send
+-- and does nothing more: the conversation goes back to the main device by itself. Then the second device stops
+-- without a word (no hand-back of a device that stops), and the main device sends at once: it has the
+-- conversation, nothing waits and nothing is taken by force.
+testDeviceIdleGives :: HasCallStack => TestParams -> IO ()
+testDeviceIdleGives = withIdleDevices $ \Devs {dev, stopDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  idleReady d1 d2
+  d2 `send` "@cath from the second"
+  labelled 3 (rcvd cath "from the second") [Only 1]
+  labelled 4 (held d2) [Only 1]
+  labelled 5 (held d1) [Only 0]
+  (`onException` (outboxDiag [d1, d2] >> leaseDiag [d1, d2])) $ do
+    labelledFor 60 6 (held d1) [Only 1]
+    labelled 7 (held d2) [Only 0]
+    -- the main device receives for the conversation, and the second device gets the message from it
+    cath `send` "@alice to the main device"
+    labelled 8 (rcvd d1 "to the main device") [Only 1]
+    labelled 9 (rcvd d2 "to the main device") [Only 1]
+  stopDev 2
+  d1 `send` "@cath from the main device"
+  (`onException` leaseDiag [d1]) $ do
+    labelledFor 15 10 (rcvd cath "from the main device") [Only 1]
+    labelledFor 0 11 (query_' d1 "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+    forcedN <- withCCAgentTransaction d1 (\db -> DB.query_ db "SELECT COUNT(1) FROM lease_log WHERE log_event IN ('forced', 'forcing')") :: IO [Only Int]
+    forcedN `shouldBe` [Only 0]
+
+-- | The user writes on the second device every 2 seconds for 20 seconds, more than the idle time: the conversation
+-- stays there all that time (it is checked before every send), and goes back when the user stops.
+testDeviceIdleUsed :: HasCallStack => TestParams -> IO ()
+testDeviceIdleUsed = withIdleDevices $ \Devs {dev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  idleReady d1 d2
+  d2 `send` "@cath used-0"
+  labelled 3 (rcvd cath "used-0") [Only 1]
+  labelled 4 (held d2) [Only 1]
+  (`onException` (outboxDiag [d1, d2] >> leaseDiag [d1, d2])) $ do
+    forM_ [1 .. 10 :: Int] $ \i -> do
+      threadDelay 2000000
+      labelledFor 0 5 (held d2) [Only 1]
+      labelledFor 0 6 (held d1) [Only 0]
+      d2 `send` ("@cath used-" <> show i)
+    labelled 7 (rcvd cath "used-10") [Only 1]
+    labelledFor 60 8 (held d1) [Only 1]
+    labelled 9 (held d2) [Only 0]
+
+-- | The main device is offline: a grant to it would leave the conversation with no device until it is back, and
+-- the second device, which the user has, could not send or receive in it. The second device keeps the
+-- conversation and uses it, and gives it when the main device is back and answers.
+testDeviceIdleMainOffline :: HasCallStack => TestParams -> IO ()
+testDeviceIdleMainOffline = withIdleDevices $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  idleReady d1 d2
+  d2 `send` "@cath before"
+  labelled 3 (rcvd cath "before") [Only 1]
+  labelled 4 (held d2) [Only 1]
+  labelled 4 (sent d1 "before") [Only 1]
+  stopDev 1
+  -- more than the idle time (12 seconds at most) and the time to ask the main device
+  threadDelay 20000000
+  (`onException` (outboxDiag [d2] >> leaseDiag [d2])) $ do
+    labelledFor 0 5 (held d2) [Only 1]
+    d2 `send` "@cath while the main device is offline"
+    labelledFor 15 6 (rcvd cath "while the main device is offline") [Only 1]
+    labelledFor 0 7 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+    cath `send` "@alice and back"
+    labelled 8 (rcvd d2 "and back") [Only 1]
+  startDev 1
+  d1' <- dev 1
+  (`onException` (outboxDiag [d1', d2] >> leaseDiag [d1', d2])) $ do
+    labelledFor 90 9 (held d1') [Only 1]
+    labelled 10 (held d2) [Only 0]
+    labelledFor 30 11 (rcvd d1' "and back") [Only 1]
+    d1' `send` "@cath from the main device"
+    labelled 12 (rcvd cath "from the main device") [Only 1]
+
 -- | A device is offline while the other devices have more for it than the window (a device that is offline for
 -- long is the usual case): the other devices give the agent a window of messages and keep the rest, the device
 -- gets all of it in order when it is back, and nothing waits then.
@@ -447,10 +557,216 @@ testDeviceAwayPastWindow = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev
         labelledFor 90 10 (sent d3' ("away-" <> show i)) [Only 1]
         when (i `mod` 4 == 0) $ labelledFor 90 11 (rcvd d3' ("back-" <> show i)) [Only 1]
       forM_ [d1, d2] $ \d -> labelledFor 60 12 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+      -- No bundle (see DeviceBundle) is made for the device that was back: fewer messages waited than a bundle is
+      -- made for (deviceBundleAfter is a number of messages, not of the windows that this test made small).
+      -- testDeviceBundleNoFileServer has a bundle that cannot be uploaded.
+      forM_ [d1, d2] $ \d -> do
+        labelledFor 60 15 (query_' d "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+        labelledFor 60 16 (query_' d "SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle' AND COALESCE(cancelled, 0) = 0") [Only 0]
       -- and the device that was offline goes on
       d3' `send` "@cath after"
       labelledFor 60 13 (rcvd cath "after") [Only 1]
       labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- | A device is offline while another device has several windows of messages for it. When it is back, the other
+-- device uploads what waits as one file (a bundle, see DeviceBundle), and the device downloads it from the file
+-- server: it has all the messages then, once and in their order, as when they come as messages, and nothing waits.
+testDeviceBundleCatchUp :: HasCallStack => TestParams -> IO ()
+testDeviceBundleCatchUp ps = withXFTPServer ps $ flip (withDevicesX 2 id [cathProfile] withCath) ps $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 160 :: Int
+      carried = 8 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  forM_ [d1, d2] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+  -- The messages that the agent does not have are not given as messages while the bundle is uploaded: without it
+  -- the messages and the upload race, and the messages were faster when the tests ran in parallel (run 169: no
+  -- message came in the bundle). Only for this client: the other tests have no file server.
+  setDeviceBundleUploadWait (chatController d1) (Just 240)
+  (`finally` setDeviceBundleUploadWait (chatController d1) Nothing) $ do
+    d1 `send` "@cath before"
+    labelled 3 (rcvd cath "before") [Only 1]
+    labelled 4 (sent d2 "before") [Only 1]
+    stopDev 2
+    forM_ [1 .. n] $ \i -> d1 `send` ("@cath away-" <> show i)
+    labelledFor 120 5 (rcvd cath ("away-" <> show n)) [Only 1]
+    waiting <- query_' d1 "SELECT COUNT(1) FROM device_outbox"
+    labelled 6 (pure $ map (\(Only w) -> w >= n) waiting) [True]
+    labelled 7 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+    startDev 2
+    d2' <- dev 2
+    (`onException` outboxDiag [d1, d2']) $ do
+      forM_ [1 .. n] $ \i -> labelledFor 120 8 (sent d2' ("away-" <> show i)) [Only 1]
+      -- some messages come as messages while the file is uploaded; the bundle carried the others
+      -- the number is recorded after the messages of the bundle are processed: the check waits for it (chat-night-8)
+      labelledFor 30 9 (map (\(Only k) -> k >= carried) <$> query_' d2' "SELECT COALESCE(SUM(applied), 0) FROM device_rcv_bundles") [True]
+      labelled 10 (query_' d2' "SELECT COUNT(1) FROM chat_items a JOIN chat_items b ON b.chat_item_id > a.chat_item_id WHERE a.item_text LIKE 'away-%' AND b.item_text LIKE 'away-%' AND CAST(substr(b.item_text, 6) AS INTEGER) < CAST(substr(a.item_text, 6) AS INTEGER)") [Only 0]
+      labelledFor 60 11 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
+      labelledFor 60 12 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+      -- nothing of the bundle is kept on the devices, and its file is deleted from the file server
+      bundleNothingLeft d1 d2'
+      labelledFor 60 15 (null <$> listDirectory (xftpServerFiles ps)) True
+    -- and the device that was offline goes on
+    d2' `send` "@cath after"
+    labelledFor 60 13 (rcvd cath "after") [Only 1]
+    labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- The start of the tests of the bundles that fail: the second device is offline while the first one has more
+-- messages for it than a bundle is made for.
+bundleAway :: HasCallStack => TestCC -> TestCC -> TestCC -> (Int -> IO ()) -> Int -> IO ()
+bundleAway cath d1 d2 stopDev n = do
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  forM_ [d1, d2] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+  d1 `send` "@cath before"
+  labelled 3 (rcvd cath "before") [Only 1]
+  labelled 4 (sent d2 "before") [Only 1]
+  stopDev 2
+  forM_ [1 .. n] $ \i -> d1 `send` ("@cath away-" <> show i)
+  labelledFor 120 5 (rcvd cath ("away-" <> show n)) [Only 1]
+  -- more than deviceBundleAfter
+  labelled 6 (map (\(Only w) -> w > 192) <$> query_' d1 "SELECT COUNT(1) FROM device_outbox") [True]
+  labelled 7 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+
+-- The second device comes back while there is no file server, and goes offline again: the first device made a
+-- bundle for it, and the upload cannot end. The first device holds the messages while it uploads (the test set
+-- deviceBundleUploadWait), so the second device has only the messages that were in its queue.
+bundleMadeDeviceGone :: HasCallStack => TestCC -> (Int -> IO ()) -> (Int -> IO ()) -> IO ()
+bundleMadeDeviceGone d1 startDev stopDev = do
+  startDev 2
+  labelledFor 60 20 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 0") [Only 1]
+  stopDev 2
+
+-- All the messages came, in their order, and none in a bundle.
+bundleAllAsMessages :: HasCallStack => TestCC -> Int -> IO ()
+bundleAllAsMessages d2 n = do
+  forM_ [1 .. n] $ \i -> labelledFor 120 8 (sent d2 ("away-" <> show i)) [Only 1]
+  labelled 9 (query_' d2 "SELECT COALESCE(SUM(applied), 0) FROM device_rcv_bundles") [Only 0]
+  labelled 10 (query_' d2 "SELECT COUNT(1) FROM chat_items a JOIN chat_items b ON b.chat_item_id > a.chat_item_id WHERE a.item_text LIKE 'away-%' AND b.item_text LIKE 'away-%' AND CAST(substr(b.item_text, 6) AS INTEGER) < CAST(substr(a.item_text, 6) AS INTEGER)") [Only 0]
+
+-- Nothing waits for the second device, and nothing of a bundle is kept on the two devices: no row of a bundle that
+-- is made or downloaded, no record of a file (with the description of the file, that has its key), and no file that
+-- an agent uploads or downloads.
+bundleNothingLeft :: HasCallStack => TestCC -> TestCC -> IO ()
+bundleNothingLeft d1 d2 = do
+  labelledFor 60 30 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
+  labelledFor 60 31 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+  labelledFor 60 32 (query_' d2 "SELECT COUNT(1) FROM device_rcv_bundles WHERE applied IS NULL") [Only 0]
+  forM_ [d1, d2] $ \d -> labelledFor 60 33 (query_' d "SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle'") [Only 0]
+  labelledFor 60 34 (agentQuery_' d1 "SELECT COUNT(1) FROM snd_files WHERE deleted = 0") [Only 0]
+  labelledFor 60 35 (agentQuery_' d2 "SELECT COUNT(1) FROM rcv_files WHERE deleted = 0") [Only 0]
+
+agentQuery_' :: TestCC -> Query -> IO [Only Int]
+agentQuery_' cc q = withCCAgentTransaction cc (`DB.query_` q)
+
+-- | The file of a bundle is not on the file server when the device asks for it (the server deleted it, or it
+-- expired: a server keeps a file for two days): the device says that it could not get the file, and the messages
+-- come as messages at once, not after the time that the download is waited for.
+testDeviceBundleFileLost :: HasCallStack => TestParams -> IO ()
+testDeviceBundleFileLost ps = flip (withDevicesX 2 id [cathProfile] withCath) ps $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 160 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  setDeviceBundleUploadWait (chatController d1) (Just 240)
+  (`finally` setDeviceBundleUploadWait (chatController d1) Nothing) $ do
+    bundleAway cath d1 d2 stopDev n
+    bundleMadeDeviceGone d1 startDev stopDev
+    withXFTPServer ps $ do
+      -- the upload ends, and the description waits in the queue of the device
+      labelledFor 120 21 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 1") [Only 1]
+      chunkFiles <- listDirectory (xftpServerFiles ps)
+      labelled 22 (pure $ null chunkFiles) False
+      forM_ chunkFiles $ \f -> removeFile (xftpServerFiles ps </> f)
+      startDev 2
+      d2' <- dev 2
+      (`onException` outboxDiag [d1, d2']) $ do
+        bundleAllAsMessages d2' n
+        bundleNothingLeft d1 d2'
+      d2' `send` "@cath after"
+      labelledFor 60 13 (rcvd cath "after") [Only 1]
+      labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- | The device says that it downloads a bundle, and does not get it (the file server is not there any more): the
+-- messages come as messages when the time that the download is waited for ends (deviceBundleWait, 5 seconds for the
+-- first device here), and the device stops the download that is of no use.
+testDeviceBundleHoldEnds :: HasCallStack => TestParams -> IO ()
+testDeviceBundleHoldEnds ps = flip (withDevicesX 2 id [cathProfile] withCath) ps $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 160 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  setDeviceBundleUploadWait (chatController d1) (Just 240)
+  setDeviceBundleWait (chatController d1) (Just 5)
+  (`finally` (setDeviceBundleUploadWait (chatController d1) Nothing >> setDeviceBundleWait (chatController d1) Nothing)) $ do
+    bundleAway cath d1 d2 stopDev n
+    bundleMadeDeviceGone d1 startDev stopDev
+    -- the upload ends, and the description waits in the queue of the device; then the file server is stopped
+    withXFTPServer ps $ labelledFor 120 21 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 1") [Only 1]
+    startDev 2
+    d2' <- dev 2
+    (`onException` outboxDiag [d1, d2']) $ do
+      -- the device downloads the bundle
+      labelledFor 60 22 (query_' d2' "SELECT COUNT(1) FROM device_rcv_bundles WHERE applied IS NULL") [Only 1]
+      bundleAllAsMessages d2' n
+      bundleNothingLeft d1 d2'
+    d2' `send` "@cath after"
+    labelledFor 60 13 (rcvd cath "after") [Only 1]
+    labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- | The upload of a bundle does not end (no file server), and the device goes offline again before it has the
+-- messages: the upload is stopped after the time of a bundle (deviceBundleLimit, 10 seconds for the first device
+-- here) and nothing of the bundle is kept, the messages wait as before. When the device is back it gets them.
+testDeviceBundleUploadStopped :: HasCallStack => TestParams -> IO ()
+testDeviceBundleUploadStopped = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 160 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  setDeviceBundleUploadWait (chatController d1) (Just 240)
+  setDeviceBundleLimit (chatController d1) (Just 10)
+  (`finally` (setDeviceBundleUploadWait (chatController d1) Nothing >> setDeviceBundleLimit (chatController d1) Nothing)) $ do
+    bundleAway cath d1 d2 stopDev n
+    bundleMadeDeviceGone d1 startDev stopDev
+    (`onException` outboxDiag [d1]) $ do
+      labelledFor 60 21 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+      labelledFor 60 22 (query_' d1 "SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle'") [Only 0]
+      labelledFor 60 23 (agentQuery_' d1 "SELECT COUNT(1) FROM snd_files WHERE deleted = 0") [Only 0]
+      -- the messages are kept
+      labelled 24 (map (\(Only w) -> w > 192) <$> query_' d1 "SELECT COUNT(1) FROM device_outbox") [True]
+    startDev 2
+    d2' <- dev 2
+    (`onException` outboxDiag [d1, d2']) $ do
+      bundleAllAsMessages d2' n
+      bundleNothingLeft d1 d2'
+    d2' `send` "@cath after"
+    labelledFor 60 13 (rcvd cath "after") [Only 1]
+    labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- | There is no file server, and the device stays: the messages that the agent does not have wait while the bundle
+-- is uploaded, for the time that this client is set to hold them (deviceBundleUploadWait, 5 seconds here; a client
+-- that never reached a file server holds nothing without the setting, so the other tests do not wait), and come as
+-- messages then. The upload is stopped when the device has acknowledged them, and nothing of the bundle is kept.
+testDeviceBundleNoFileServer :: HasCallStack => TestParams -> IO ()
+testDeviceBundleNoFileServer = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 160 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  setDeviceBundleUploadWait (chatController d1) (Just 5)
+  (`finally` setDeviceBundleUploadWait (chatController d1) Nothing) $ do
+    bundleAway cath d1 d2 stopDev n
+    startDev 2
+    d2' <- dev 2
+    (`onException` outboxDiag [d1, d2']) $ do
+      labelledFor 60 21 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 0") [Only 1]
+      -- the last message waits for the upload
+      labelled 22 (sent d2' ("away-" <> show n)) [Only 0]
+      bundleAllAsMessages d2' n
+      bundleNothingLeft d1 d2'
+    d2' `send` "@cath after"
+    labelledFor 60 13 (rcvd cath "after") [Only 1]
+    labelledFor 60 14 (sent d1 "after") [Only 1]
 
 -- | The device that has the conversation changes its network many times (a phone between Wi-Fi and mobile data):
 -- all its connections to the routers end and are made again. It sends and receives after each change, while the
@@ -626,6 +942,10 @@ outboxDiag :: [TestCC] -> IO ()
 outboxDiag ds = forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
   devs <- withCCTransaction d (\db -> DB.query_ db "SELECT device_id, CAST(device_status AS TEXT), flow, snd_seq, snd_acked, rcv_seq, (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id), (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id AND o.agent_msg_id IS NOT NULL) FROM devices ORDER BY device_id") :: IO [(Int, String, Int, Int, Int, Int, Int, Int)]
   putStrLn $ "DIAG device " <> show i <> " devices (id, status, flow, sent, acked, received, waiting, given): " <> show devs
+  sndBundles <- withCCTransaction d (\db -> DB.query_ db "SELECT b.file_id, b.device_id, b.from_seq, b.to_seq, b.sent, b.hold_until IS NOT NULL, COALESCE(f.cancelled, 0) FROM device_snd_bundles b LEFT JOIN files f ON f.file_id = b.file_id ORDER BY b.file_id") :: IO [(Int, Int, Int, Int, Int, Int, Int)]
+  rcvBundles <- withCCTransaction d (\db -> DB.query_ db "SELECT file_id, device_id, to_seq, COALESCE(applied, -1) FROM device_rcv_bundles ORDER BY file_id") :: IO [(Int, Int, Int, Int)]
+  bundleFiles <- withCCTransaction d (\db -> DB.query_ db "SELECT file_id, COALESCE(cancelled, 0), CAST(ci_file_status AS TEXT) FROM files WHERE file_name = 'device-bundle' ORDER BY file_id") :: IO [(Int, Int, String)]
+  putStrLn $ "DIAG device " <> show i <> " bundles made (file, device, from, to, upload ended, held, cancelled): " <> show sndBundles <> ", downloaded (file, device, to, new messages or -1): " <> show rcvBundles <> ", files (file, cancelled, status): " <> show bundleFiles
 
 -- the state of the lease in the agents of the devices, for a test that failed
 -- | The messages from the devices that the client did not acknowledge: they close the fence of the holder.

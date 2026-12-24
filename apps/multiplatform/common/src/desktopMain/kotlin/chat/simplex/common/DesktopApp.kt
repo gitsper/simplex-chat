@@ -11,7 +11,6 @@ import androidx.compose.ui.awt.ComposeWindow
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.*
 import chat.simplex.common.model.*
@@ -142,16 +141,10 @@ private fun ApplicationScope.AppWindow(closedByError: MutableState<Boolean>) {
     }, title = "SimpleX") {
 //      val hardwareAccelerationDisabled = remember { listOf(GraphicsApi.SOFTWARE_FAST, GraphicsApi.SOFTWARE_COMPAT, GraphicsApi.UNKNOWN).contains(window.renderApi) }
       simplexWindowState.window = window
-      // experimental (simplex-protocol E9, R-IDLE): the window is not used for some minutes (another window has the
-      // focus, or the app is in the tray): the chats that this device has go to the main devices of their profiles.
-      // The time is not exact, so that the move does not tell an observer when the user left.
-      val windowUsed = LocalWindowInfo.current.isWindowFocused && simplexWindowState.windowVisible.value
-      LaunchedEffect(windowUsed) {
-        if (!windowUsed) {
-          delay(5 * 60_000L + (0L..60_000L).random())
-          kotlin.runCatching { DeviceState.giveAllToMain() }
-        }
-      }
+      // experimental (simplex-protocol E9i, R-IDLE): the core gives a chat that this device did not use for about a
+      // minute back to the main device of its profile, each chat at its own time, when the main device answers
+      // (deviceIdleWorker). The timer of the window that was here gave all chats at once after 5 to 6 minutes,
+      // only while the window was not used, and also to a main device that was offline.
       val parentUriHandler = LocalUriHandler.current
       CompositionLocalProvider(LocalUriHandler provides remember { desktopUriHandler(desktopPlatform, thisInstallation(), parentUriHandler, ::runProcess, ::startProcess, ::windowsSchemeHasApp, ::windowsShellOpen) }) {
         AppScreen()
