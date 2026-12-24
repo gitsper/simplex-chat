@@ -35,7 +35,7 @@ import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Control.Concurrent.STM (atomically, writeTVar)
 import Simplex.Chat.Controller (ChatConfig)
-import Simplex.Chat.Devices (deviceTakeWait, deviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
+import Simplex.Chat.Devices (deviceGaveWait, deviceTakeWait, deviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Store.Profiles (getUsers)
@@ -98,6 +98,8 @@ chatDeviceStressTests = do
     longIt 300 "should delete the invitation for a device that was removed before it used it" testDeviceRemovedBeforeJoin
     longIt 300 "should make one invitation for a new device when the main device asks twice" testDeviceAskTwice
     longIt 300 "should not acknowledge the ask for a new device until its invitation is made" testDeviceAskFails
+    longIt 300 "should not take by force what a device that left gave to another device" $ testDeviceLeftGave False
+    longIt 400 "should take by force what a device that left gave to a device that does not say that it has it" $ testDeviceLeftGave True
   describe "idle" $ do
     longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
     longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
@@ -2290,6 +2292,53 @@ testDeviceAskFails = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev} os
     -- the messages of the devices that the client did not acknowledge to its agent
     unackedDeviceMsgs :: TestCC -> IO [Only Int]
     unackedDeviceMsgs cc = withCCAgentTransaction cc (`DB.query_` "SELECT COUNT(1) FROM rcv_messages WHERE user_ack = 0 AND conn_id IN (SELECT conn_id FROM device_conns)")
+
+-- | E9m, task 237 (E8, F7): the third device has the conversation, from the second device. It deletes the profile
+-- and gives the conversation to the first device, the main device, which is offline: it cannot say that it has it.
+-- The third device says which device got the conversation before it says that it left (DeviceGave).
+-- Without the fallback (the wait is 600 s here): the second device does not take the conversation by force, and the
+-- first device has it when it is back. (Without the message of the third device the second device took it by force
+-- when it read "left".)
+-- With the fallback (the wait is 5 s here): the first device does not say that it has the conversation in time, and
+-- the second device takes it by force and has it.
+-- The wait is set in the test and taken back at its end.
+testDeviceLeftGave :: HasCallStack => Bool -> TestParams -> IO ()
+testDeviceLeftGave fallback = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d2 <- dev 2
+  d3 <- dev 3
+  dev 1 >>= \d1 -> forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  d2 `send` "@cath from the second"
+  labelled 2 (rcvd cath "from the second") [Only 1]
+  d3 `send` "@cath from the third"
+  labelled 3 (rcvd cath "from the third") [Only 1]
+  labelled 4 (held d3) [Only 1]
+  atomically $ writeTVar deviceGaveWait (if fallback then 5 else 600)
+  (`finally` atomically (writeTVar deviceGaveWait 60)) $ do
+    stopDev 1
+    d3 `send` "/user dev3"
+    threadDelay 500000
+    d3 `send` "/_delete user 2 del_smp=on"
+    labelledFor 60 5 (activeDevices d2) [Only 1]
+    if fallback
+      then do
+        labelledFor 30 6 (forcings d2) [Only 1]
+        labelledFor 120 7 (held d2) [Only 1]
+        d2 `send` "@cath after the takeover"
+        labelledFor 60 8 (rcvd cath "after the takeover") [Only 1]
+      else do
+        threadDelay 8000000
+        labelled 6 (forcings d2) [Only 0]
+        startDev 1
+        d1 <- dev 1
+        labelledFor 60 7 (held d1) [Only 1]
+        d1 `send` "@cath after the first is back"
+        labelledFor 60 8 (rcvd cath "after the first is back") [Only 1]
+        labelled 9 (forcings d2) [Only 0]
+  where
+    -- the forced takeovers that the agent of the device started
+    forcings :: TestCC -> IO [Only Int]
+    forcings cc = withCCAgentTransaction cc (`DB.query_` "SELECT COUNT(1) FROM lease_log WHERE log_event = 'forcing'")
 
 activeDevices :: TestCC -> IO [Only Int]
 activeDevices cc = query_' cc "SELECT COUNT(1) FROM devices d JOIN users u ON u.user_id = d.user_id WHERE u.local_display_name = 'alice' AND d.device_status = 'active'"

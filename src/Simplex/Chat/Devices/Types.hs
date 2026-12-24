@@ -186,6 +186,9 @@ data DeviceChatMsg
   | -- | the devices of the profile as its main device has them (see DeviceList): in the copy of the profile for a
     -- new device, before its end
     DCMDeviceList DeviceList
+  | -- | The sending device leaves the profile (the user deleted it there) and gave these connections to the device
+    -- with this uid, before it says that it left (see DeviceGave). Not numbered, as "left" is.
+    DCMGave DeviceGave
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -217,6 +220,19 @@ data DevicePending = DevicePending
 data DeviceList = DeviceList
   { activeUids :: [Text],
     removedUids :: [Text]
+  }
+  deriving (Eq, Show)
+
+-- | What a device that leaves the profile gave, and to which device (E9m, task 237; E8, F7). A device that gave a
+-- connection to the leaving device took it by force when it read "left" before the device that got the connection
+-- said that it has it (the two come on different connections): that device lost the conversation for the time of
+-- the takeover. With this the device knows who has the connections when it reads "left", without any timing. When
+-- the named device does not say that it has a connection in time (it refused the grant, or is lost), the device
+-- takes it by force then.
+-- A device with an earlier version does not send it, and ignores it.
+data DeviceGave = DeviceGave
+  { gaveTo :: Text,
+    gaveConns :: [AgentConnId]
   }
   deriving (Eq, Show)
 
@@ -543,6 +559,8 @@ $(JQ.deriveJSON defaultJSON ''DeviceBundle)
 
 $(JQ.deriveJSON defaultJSON ''DeviceList)
 
+$(JQ.deriveJSON defaultJSON ''DeviceGave)
+
 instance ToJSON DeviceChatMsg where
   toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m)
   toEncoding m = J.pairs $ ("event" .= deviceChatMsgTag m) <> maybe mempty ("params" .=) (deviceChatMsgParams m)
@@ -578,6 +596,7 @@ instance FromJSON DeviceChatMsg where
       "bundle" -> DCMBundle <$> o .: "params"
       "bundleRcv" -> uncurry DCMBundleRcv <$> o .: "params"
       "deviceList" -> DCMDeviceList <$> o .: "params"
+      "gave" -> DCMGave <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -610,6 +629,7 @@ deviceChatMsgTag = \case
   DCMBundle _ -> "bundle"
   DCMBundleRcv _ _ -> "bundleRcv"
   DCMDeviceList _ -> "deviceList"
+  DCMGave _ -> "gave"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
@@ -640,6 +660,7 @@ deviceChatMsgParams = \case
   DCMBundle b -> Just $ toJSON b
   DCMBundleRcv n ok -> Just $ toJSON (n, ok)
   DCMDeviceList l -> Just $ toJSON l
+  DCMGave g -> Just $ toJSON g
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)

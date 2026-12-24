@@ -33,6 +33,7 @@ module Simplex.Chat.Devices
     setDeviceWindow,
     deviceWindow,
     deviceTakeWait,
+    deviceGaveWait,
     helloDevices,
     contactLeaseChanged,
     contactSubscriptionEnded,
@@ -465,6 +466,40 @@ takeContactForSend cxt user contactId = do
 deviceTakeWait :: TVar Int
 deviceTakeWait = unsafePerformIO $ newTVarIO 150
 {-# NOINLINE deviceTakeWait #-}
+
+-- How long a device waits for the device that got the connections of a device that left to say that it has them,
+-- in seconds, before it takes them by force (see DeviceGave, gaveLater). 60: the grants are at the router of that
+-- device when the device that left says so, and a device that is online says that it has them in a second or two;
+-- a minute also covers a device that connects again. A longer time costs only when that device is lost: the
+-- conversation is on no device for that much longer. A variable for the tests.
+deviceGaveWait :: TVar Int
+deviceGaveWait = unsafePerformIO $ newTVarIO 60
+{-# NOINLINE deviceGaveWait #-}
+
+-- The connections that a device that left gave to another device, which did not say yet that it has them (by
+-- client): see gaveLater. Not kept: after a restart of the chat nothing is taken for them.
+deviceGaveWaiting :: TVar (S.Set (String, AgentConnId))
+deviceGaveWaiting = unsafePerformIO $ newTVarIO S.empty
+{-# NOINLINE deviceGaveWaiting #-}
+
+-- | The device with this id got these connections from a device that left (DeviceGave). When it did not say that
+-- it has one of them in time (DCMHolds takes it from the list), and this device still has it as being there, this
+-- device takes it by force: the device refused the grant, or is lost, and no device has the conversation.
+-- The takeover is safe whoever has the connection (E8, F7): it only costs the device that has it the conversation
+-- for the time of the takeover.
+gaveLater :: User -> Int64 -> [AgentConnId] -> CM ()
+gaveLater user toId acIds = unless (null acIds) $ do
+  ck <- clientKey
+  liftIO $ atomically $ modifyTVar' deviceGaveWaiting $ S.union $ S.fromList $ map (\acId -> (ck, acId)) acIds
+  thisRun <- fmap fst <$> chatReadVar agentAsync
+  wait <- liftIO $ readTVarIO deviceGaveWait
+  void . forkIO $ (`catchAllErrors` eToView) $ do
+    liftIO $ threadDelay $ wait * 1000000
+    waiting <- liftIO $ atomically $ stateTVar deviceGaveWaiting $ \w -> (filter (\acId -> S.member (ck, acId) w) acIds, foldr (\acId -> S.delete (ck, acId)) w acIds)
+    running <- (== thisRun) . fmap fst <$> chatReadVar agentAsync
+    when running $ do
+      notThere <- withStore' $ \db -> filterConnsHeldBy db toId waiting
+      unless (null notThere) $ takeForgotten user notThere
 
 setDeviceTakeWait :: Int -> CM ()
 setDeviceTakeWait = liftIO . atomically . writeTVar deviceTakeWait
@@ -1710,6 +1745,8 @@ sendDeviceChatMsg acId msg
       DCMAbandoned _ -> True
       DCMVerified -> True
       DCMIntro DeviceIntro {introStep = "left"} -> True
+      -- before "left", in its stream: a numbered message could come after it
+      DCMGave _ -> True
       _ -> False
     momentary = case msg of
       DCMCall _ -> True
@@ -3193,12 +3230,19 @@ leaveUserDevices user = when devicesSupported $ do
       let Device {deviceId = targetId, agentConnId = AgentConnId targetConn} = fromMaybe d0 $ find (\Device {deviceId} -> Just deviceId == mainId) devices
           deviceConns = [acId | Device {agentConnId = AgentConnId acId} <- devices]
       when (mainId /= Just targetId) $ void $ setProfileMainDevice_ user targetId
+      heldBefore <- withStore' (`getUserConnsHeld` user)
       left <- give targetConn (15 :: Int)
       unless (null left) $
         throwCmdError "this device has conversations of the profile that it could not give to your other device: both devices have to be online. The profile was not deleted, try again later"
       handOverPendings user targetConn
       unlessM (waitSent deviceConns (300 :: Int)) $
         throwCmdError "the conversations were given to your other device, but they are not sent to it yet. The profile was not deleted, try again when this device is online"
+      -- the other devices learn which device got the conversations before they learn that this device left (see
+      -- DeviceGave): a device that gave one of them to this device does not take it by force then
+      targetUid <- withStore' (`getDeviceUid` targetId)
+      forM_ targetUid $ \targetUid' -> unless (null heldBefore) $
+        forM_ devices $ \Device {deviceId = i, agentConnId = AgentConnId acId} ->
+          when (i /= targetId) $ sendDeviceChatMsg acId (DCMGave DeviceGave {gaveTo = targetUid', gaveConns = heldBefore}) `catchAllErrors` \_ -> pure ()
       -- the other devices forget this device; the profile is deleted here also when they do not get it
       forM_ deviceConns $ \acId -> sendDeviceChatMsg acId (DCMIntro DeviceIntro {introStep = "left", introId = 0, introLink = Nothing}) `catchAllErrors` eToView
       void $ waitSent deviceConns (100 :: Int)
@@ -3562,7 +3606,15 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
         -- 511; a second takeover of a connection that is taken already does nothing).
         granted <- map AgentConnId <$> withAgent (`getConnsGrantedTo` acId) `catchAllErrors` \e -> eToView e $> []
         stillThere <- withStore' $ \db -> filterConnsHeldBy db dId granted
-        unless (null stillThere) $ void . forkIO $ takeForgotten user stillThere `catchAllErrors` eToView
+        -- A device with this version said before which device got what it gave on (DeviceGave): that is not in
+        -- stillThere. For a device with an earlier version this device learns it from the device that got it, on
+        -- another connection, at about the same time: it reads who has the connections again after two seconds (a
+        -- patch of the timing only: when "left" came first this device took by force what the other device had
+        -- just got, the removal test with 5 devices in candidate c5).
+        unless (null stillThere) $ void . forkIO $ (`catchAllErrors` eToView) $ do
+          liftIO $ threadDelay 2000000
+          stillThere' <- withStore' $ \db -> filterConnsHeldBy db dId stillThere
+          unless (null stillThere') $ takeForgotten user stillThere'
         deleteAgentConnectionAsync acId
         -- the device that removed it sends what waited there (it got the messages with pendingTake before this)
         Device {deviceStatus = st} <- withStore $ \db -> getDevice db user dId
@@ -3573,7 +3625,18 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
       Right (DCMAbandoned acIds) -> whenMember $ do
         withStore' $ \db -> setConnsHolder db dId acIds
         void . forkIO $ takeForgotten user acIds `catchAllErrors` eToView
+      -- The sending device leaves and gave these connections to the device with the uid (see DeviceGave): this
+      -- device has them as on that device (those that it had as on the sending device), so it does not take them
+      -- when "left" comes, and waits for that device to say that it has them (gaveLater).
+      Right (DCMGave DeviceGave {gaveTo, gaveConns}) -> whenMember $
+        withStore' (\db -> getDeviceByUid db user gaveTo) >>= mapM_ (\Device {deviceId = toId} -> do
+          theirs <- withStore' $ \db -> do
+            onLeaver <- filterConnsHeldBy db dId gaveConns
+            setConnsHolder db toId onLeaver
+            pure onLeaver
+          gaveLater user toId theirs)
       Right (DCMHolds acIds) -> whenActive $ do
+        clientKey >>= \ck -> liftIO $ atomically $ modifyTVar' deviceGaveWaiting $ \w -> foldr (\hc -> S.delete (ck, hc)) w acIds
         withStore' $ \db -> setConnsHolder db dId acIds
         toView $ CEvtDeviceHolds user
         requestWaiting user
