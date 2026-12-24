@@ -54,6 +54,7 @@ import Data.Time (NominalDiffTime, addUTCTime, defaultTimeLocale, formatTime)
 import Data.Word (Word32)
 import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime, nominalDay)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
+import Data.Traversable (mapAccumL)
 import Data.Type.Equality
 import qualified Data.UUID as UUID
 import qualified Data.UUID.V4 as V4
@@ -919,8 +920,8 @@ processChatCommand cxt nm = \case
     CTDirect -> withContactLock "deleteChatItem" chatId $ do
       (ct, items) <- getCommandDirectChatItems user chatId itemIds
       deletions <- case mode of
-        CIDMInternal -> deleteDirectCIs user ct items
-        CIDMInternalMark -> markDirectCIsDeleted user ct items =<< liftIO getCurrentTime
+        CIDMInternal -> deleteDirectCIs user ct items <* sendSndFileCancels user (DirectChat ct) (sndFileInProgressMsgIds items)
+        CIDMInternalMark -> (markDirectCIsDeleted user ct items =<< liftIO getCurrentTime) <* sendSndFileCancels user (DirectChat ct) (sndFileInProgressMsgIds items)
         CIDMHistory -> throwChatError CEInvalidChatItemDelete
         CIDMBroadcast -> do
           assertDeletable (userEditTimeLimit $ DirectChat ct) items
@@ -940,9 +941,9 @@ processChatCommand cxt nm = \case
       deletions <- case mode of
         CIDMInternal
           | publicGroupEditor gInfo (membership gInfo) -> throwChatError CEInvalidChatItemDelete
-          | otherwise -> deleteGroupCIs user gInfo chatScopeInfo items Nothing =<< liftIO getCurrentTime
+          | otherwise -> (deleteGroupCIs user gInfo chatScopeInfo items Nothing =<< liftIO getCurrentTime) <* sendSndFileCancels user (GroupChat gInfo chatScopeInfo) (sndFileInProgressMsgIds items)
         CIDMInternalMark -> do
-          markGroupCIsDeleted user gInfo chatScopeInfo items Nothing =<< liftIO getCurrentTime
+          (markGroupCIsDeleted user gInfo chatScopeInfo items Nothing =<< liftIO getCurrentTime) <* sendSndFileCancels user (GroupChat gInfo chatScopeInfo) (sndFileInProgressMsgIds items)
         CIDMBroadcast -> do
           recipients <- getGroupRecipients cxt user gInfo chatScopeInfo groupKnockingVersion
           assertDeletable (userEditTimeLimit $ GroupChat gInfo chatScopeInfo) items
@@ -1047,6 +1048,8 @@ processChatCommand cxt nm = \case
           ChatItem {meta = CIMeta {itemSharedMsgId = Just itemSharedMId}} -> do
             unless (groupFeatureAllowed SGFReactions g) $
               throwCmdError $ "feature not allowed " <> T.unpack (chatFeatureNameText CFReactions)
+            when (add && not (groupReactionAllowed g reaction)) $
+              throwCmdError $ "feature not allowed " <> T.unpack (groupFeatureNameText GFAnyEmojiReactions)
             unless (ciReactionAllowed ci) $
               throwCmdError "reaction not allowed - chat item has no content"
             let itemMemberId = memberId' <$> chatItemMember g ci
@@ -1495,14 +1498,16 @@ processChatCommand cxt nm = \case
     CTDirect -> do
       ct <- withFastStore $ \db -> getContact db cxt user chatId
       filesInfo <- withFastStore' $ \db -> getContactFileInfo db user ct
-      deleteCIFiles user filesInfo
-      withFastStore' $ \db -> deleteContactCIs db user ct
+      withSndFileCancels user filesInfo $ do
+        deleteCIFiles user filesInfo
+        withFastStore' $ \db -> deleteContactCIs db user ct
       pure $ CRChatCleared user (AChatInfo SCTDirect $ DirectChat ct)
     CTGroup | isNothing scope -> do
       gInfo <- withFastStore $ \db -> getGroupInfo db cxt user chatId
       filesInfo <- withFastStore' $ \db -> getGroupFileInfo db user gInfo
-      deleteCIFiles user filesInfo
-      withFastStore' $ \db -> deleteGroupChatItemsMessages db user gInfo
+      withSndFileCancels user filesInfo $ do
+        deleteCIFiles user filesInfo
+        withFastStore' $ \db -> deleteGroupChatItemsMessages db user gInfo
       membersToDelete <- withFastStore' $ \db -> getGroupMembersForExpiration db cxt user gInfo
       forM_ membersToDelete $ \m -> withFastStore' $ \db -> deleteGroupMember db user m
       pure $ CRChatCleared user (AChatInfo SCTGroup $ GroupChat gInfo Nothing)
@@ -2778,7 +2783,7 @@ processChatCommand cxt nm = \case
       combineResults _ _ (Left e) = Left e
       createCI :: DB.Connection -> User -> Bool -> UTCTime -> (Contact, SndMessage) -> IO ()
       createCI db user hasLink createdAt (ct, sndMsg) =
-        void $ createNewSndChatItem db user (CDDirectSnd ct) False sndMsg (CISndMsgContent mc) Nothing Nothing Nothing False MPNormal hasLink (roundDownToSecond createdAt) createdAt
+        void $ createNewSndChatItem db user (CDDirectSnd ct) False sndMsg (CISndMsgContent mc) Nothing Nothing Nothing False MPNormal Nothing hasLink (roundDownToSecond createdAt) createdAt
   SendMessageQuote cName (AMsgDirection msgDir) quotedMsg msg -> withUser $ \user@User {userId} -> do
     contactId <- withFastStore $ \db -> getContactIdByName db user cName
     quotedItemId <- withFastStore $ \db -> getDirectChatItemIdByText db userId contactId msgDir quotedMsg
@@ -3171,7 +3176,7 @@ processChatCommand cxt nm = \case
             sndItemData GroupMember {groupMemberId, memberProfile} msg =
               let content = CISndGroupEvent $ SGEMemberRole groupMemberId (fromLocalProfile memberProfile) newRole
                   ts = ciContentTexts content
-               in NewSndChatItemData msg content ts M.empty Nothing Nothing Nothing MPNormal
+               in NewSndChatItemData msg content ts M.empty Nothing Nothing Nothing MPNormal Nothing
             updMember db m = do
               updateGroupMemberRole db user m newRole
               pure (m :: GroupMember) {memberRole = newRole}
@@ -3226,7 +3231,7 @@ processChatCommand cxt nm = \case
           sndItemData GroupMember {groupMemberId, memberProfile} msg =
             let content = CISndGroupEvent $ SGEMemberBlocked groupMemberId (fromLocalProfile memberProfile) blockFlag
                 ts = ciContentTexts content
-             in NewSndChatItemData msg content ts M.empty Nothing Nothing Nothing MPNormal
+             in NewSndChatItemData msg content ts M.empty Nothing Nothing Nothing MPNormal Nothing
   APIRemoveMembers {groupId, groupMemberIds, withMessages, notice} -> withUser $ \user ->
     withGroupLock "removeMembers" groupId $ do
       -- TODO [relays] possible optimization is to read only required members + relays
@@ -3329,7 +3334,7 @@ processChatCommand cxt nm = \case
               | otherwise =
                   let content = CISndGroupEvent $ SGEMemberDeleted groupMemberId (fromLocalProfile memberProfile)
                       ts = ciContentTexts content
-                   in Just $ NewSndChatItemData msg content ts M.empty Nothing Nothing Nothing MPNormal
+                   in Just $ NewSndChatItemData msg content ts M.empty Nothing Nothing Nothing MPNormal Nothing
             delMember db m = do
               -- We're in a function used in batch member deletion, and since we're passing same gInfo for each member,
               -- voided result (updated group info) may have incorrect state of membersRequireAttention.
@@ -5076,9 +5081,10 @@ processChatCommand cxt nm = \case
         processComposedMessages ct = do
           (fInvs_, ciFiles_) <- L.unzip <$> setupSndFileTransfers
           timed_ <- sndContactCITimed live ct itemTTL
-          (msgContainers, quotedItems_) <- L.unzip <$> prepareMsgs (L.zip cmrs' fInvs_) timed_
+          cmrsAlbums <- L.zip cmrs' <$> batchAlbums cmrs
+          (msgContainers, quotedItems_) <- L.unzip <$> prepareMsgs (L.zip cmrsAlbums fInvs_) timed_
           msgs_ <- sendDirectContactMessages user ct $ L.map XMsgNew msgContainers
-          let itemsData = prepareSndItemsData (L.toList cmrs') (L.toList ciFiles_) (L.toList quotedItems_) msgs_
+          let itemsData = prepareSndItemsData (L.toList cmrsAlbums) (L.toList ciFiles_) (L.toList quotedItems_) msgs_
           when (length itemsData /= length cmrs) $ logError "sendContactContentMessages: cmrs and itemsData length mismatch"
           r@(_, cis) <- partitionEithers <$> saveSndChatItems user (CDDirectSnd ct) False itemsData timed_ live
           processSendErrs r
@@ -5098,9 +5104,9 @@ processChatCommand cxt nm = \case
                   (fInv, ciFile) <- xftpSndFileTransfer user file fileSize 1 (CGContact ct) binding_
                   pure (Just fInv, Just ciFile)
                 Nothing -> pure (Nothing, Nothing)
-            prepareMsgs :: NonEmpty (ComposedMessageReq, Maybe FileInvitation) -> Maybe CITimed -> CM (NonEmpty (MsgContainer, Maybe (CIQuote 'CTDirect)))
+            prepareMsgs :: NonEmpty ((ComposedMessageReq, Maybe MsgAlbum), Maybe FileInvitation) -> Maybe CITimed -> CM (NonEmpty (MsgContainer, Maybe (CIQuote 'CTDirect)))
             prepareMsgs cmsFileInvs timed_ = withFastStore $ \db ->
-              forM cmsFileInvs $ \((ComposedMessage {quotedItemId, msgContent = mc, priority}, itemForwarded, _, _), fInv_) -> do
+              forM cmsFileInvs $ \(((ComposedMessage {quotedItemId, msgContent = mc, priority}, itemForwarded, _, _), album), fInv_) -> do
                 (mc', quotedItem_) <- case (quotedItemId, itemForwarded) of
                   (Nothing, Nothing) -> pure (mcSimple mc, Nothing)
                   (Nothing, Just ciff) -> do
@@ -5115,7 +5121,7 @@ processChatCommand cxt nm = \case
                         quotedItem = mkCIQuote qd (Just qiId) itemSharedMsgId itemTs qmc
                     pure (mcQuote QuotedMsg {msgRef, content = qmc} mc, Just quotedItem)
                   (Just _, Just _) -> throwError SEInvalidQuote
-                pure (mc' {file = fInv_, ttl = ttl' <$> timed_, live = justTrue live, priority}, quotedItem_)
+                pure (mc' {file = fInv_, ttl = ttl' <$> timed_, live = justTrue live, priority, album}, quotedItem_)
               where
                 quoteData :: ChatItem c d -> ExceptT StoreError IO (MsgContent, CIQDirection 'CTDirect, Bool)
                 quoteData ChatItem {meta = CIMeta {itemDeleted = Just _}} = throwError SEInvalidQuote
@@ -5161,9 +5167,10 @@ processChatCommand cxt nm = \case
           -- TODO [relays] single description for all recipients
           (fInvs_, ciFiles_) <- L.unzip <$> setupSndFileTransfers (length recipients)
           timed_ <- sndGroupCITimed live gInfo itemTTL
-          (chatMsgEvents, quotedItems_) <- L.unzip <$> prepareMsgs (L.zip cmrs' fInvs_) timed_
+          cmrsAlbums <- L.zip cmrs' <$> batchAlbums cmrs
+          (chatMsgEvents, quotedItems_) <- L.unzip <$> prepareMsgs (L.zip cmrsAlbums fInvs_) timed_
           (msgs_, gsr) <- sendGroupMessages user g Nothing showGroupAsSender recipients signMsgs chatMsgEvents
-          let itemsData = prepareSndItemsData (L.toList cmrs') (L.toList ciFiles_) (L.toList quotedItems_) (L.toList msgs_)
+          let itemsData = prepareSndItemsData (L.toList cmrsAlbums) (L.toList ciFiles_) (L.toList quotedItems_) (L.toList msgs_)
           cis_ <- saveSndChatItems user (CDGroupSnd gInfo chatScopeInfo) showGroupAsSender itemsData timed_ live
           when (length cis_ /= length cmrs) $ logError "sendGroupContentMessages: cmrs and cis_ length mismatch"
           createMemberSndStatuses cis_ msgs_ gsr
@@ -5190,12 +5197,12 @@ processChatCommand cxt nm = \case
                       else pure fInv
                   pure (Just fInv', Just ciFile)
                 Nothing -> pure (Nothing, Nothing)
-            prepareMsgs :: NonEmpty (ComposedMessageReq, Maybe FileInvitation) -> Maybe CITimed -> CM (NonEmpty (ChatMsgEvent 'Json, Maybe (CIQuote 'CTGroup)))
+            prepareMsgs :: NonEmpty ((ComposedMessageReq, Maybe MsgAlbum), Maybe FileInvitation) -> Maybe CITimed -> CM (NonEmpty (ChatMsgEvent 'Json, Maybe (CIQuote 'CTGroup)))
             prepareMsgs cmsFileInvs timed_ = withFastStore $ \db ->
-              forM cmsFileInvs $ \((ComposedMessage {quotedItemId, msgContent = mc, priority}, itemForwarded, _, ciMentions), fInv_) ->
+              forM cmsFileInvs $ \(((ComposedMessage {quotedItemId, msgContent = mc, priority}, itemForwarded, _, ciMentions), album), fInv_) ->
                 let msgScope = toMsgScope gInfo <$> chatScopeInfo
                     mentions = M.map (\CIMention {memberId} -> MsgMention {memberId}) ciMentions
-                 in prepareGroupMsg db user gInfo msgScope showGroupAsSender mc mentions quotedItemId itemForwarded fInv_ timed_ live priority
+                 in prepareGroupMsg db user gInfo msgScope showGroupAsSender mc mentions quotedItemId itemForwarded fInv_ timed_ live priority album
             createMemberSndStatuses ::
               [Either ChatError (ChatItem 'CTGroup 'MDSnd)] ->
               NonEmpty (Either ChatError SndMessage) ->
@@ -5257,14 +5264,14 @@ processChatCommand cxt nm = \case
             saveMemberFD _ = pure ()
       pure (fInv, ciFile)
     prepareSndItemsData ::
-      [ComposedMessageReq] ->
+      [(ComposedMessageReq, Maybe MsgAlbum)] ->
       [Maybe (CIFile 'MDSnd)] ->
       [Maybe (CIQuote c)] ->
       [Either ChatError SndMessage] ->
       [Either ChatError (NewSndChatItemData c)]
     prepareSndItemsData =
-      zipWith4 $ \(ComposedMessage {msgContent, priority}, itemForwarded, ts, mm) f q -> \case
-        Right msg -> Right $ NewSndChatItemData msg (CISndMsgContent msgContent) ts mm f q itemForwarded priority
+      zipWith4 $ \((ComposedMessage {msgContent, priority}, itemForwarded, ts, mm), album) f q -> \case
+        Right msg -> Right $ NewSndChatItemData msg (CISndMsgContent msgContent) ts mm f q itemForwarded priority album
         Left e -> Left e -- step over original error
     processSendErrs :: ([ChatError], [ChatItem c d]) -> CM ()
     processSendErrs = \case
@@ -5477,6 +5484,34 @@ composedMessage f mc = ComposedMessage {fileSource = f, quotedItemId = Nothing, 
 
 composedMessageReq :: ComposedMessage -> ComposedMessageReq
 composedMessageReq cm@ComposedMessage {msgContent = mc} = (cm, Nothing, msgContentTexts mc, M.empty)
+
+-- media messages with files sent in one batch are marked as albums of at most maxAlbumSize messages;
+-- forwarded media get a new album, so the forwarded messages are not linked to the source chat
+batchAlbums :: NonEmpty ComposedMessageReq -> CM (NonEmpty (Maybe MsgAlbum))
+batchAlbums cmrs = do
+  albums <- concat <$> mapM newAlbum (albumSizes $ length $ L.filter albumMedia cmrs)
+  pure $ snd $ mapAccumL markAlbum albums cmrs
+  where
+    albumMedia :: ComposedMessageReq -> Bool
+    albumMedia (ComposedMessage {fileSource, msgContent}, _, _, _) =
+      isJust fileSource && case msgContent of
+        MCImage {} -> True
+        MCVideo {} -> True
+        _ -> False
+    albumSizes :: Int -> [Int]
+    albumSizes mediaCount
+      | mediaCount <= 0 = []
+      | otherwise = min mediaCount maxAlbumSize : albumSizes (mediaCount - maxAlbumSize)
+    newAlbum :: Int -> CM [Maybe MsgAlbum]
+    newAlbum albumSize
+      | albumSize < 2 = pure [Nothing]
+      | otherwise = do
+          albumId <- B64UrlByteString <$> drgRandomBytes 12
+          pure [Just MsgAlbum {albumId, albumIdx, albumSize} | albumIdx <- [0 .. albumSize - 1]]
+    markAlbum :: [Maybe MsgAlbum] -> ComposedMessageReq -> ([Maybe MsgAlbum], Maybe MsgAlbum)
+    markAlbum albums' cmr
+      | albumMedia cmr, album : albums'' <- albums' = (albums'', album)
+      | otherwise = (albums', Nothing)
 
 limitSndPriority :: Bool -> ComposedMessageReq -> ComposedMessageReq
 limitSndPriority highAllowed (cm@ComposedMessage {priority}, ciff, ts, mm) = ((cm :: ComposedMessage) {priority = allowedPriority highAllowed priority}, ciff, ts, mm)
@@ -6840,8 +6875,9 @@ expireContactChatItems user cxt globalTTL ctId =
       withExpirationDate globalTTL chatItemTTL $ \expirationDate -> do
         lift waitChatStartedAndActivated
         filesInfo <- withStore' $ \db -> getContactExpiredFileInfo db user ct expirationDate
-        deleteCIFiles user filesInfo
-        withStore' $ \db -> deleteContactExpiredCIs db user ct expirationDate
+        withSndFileCancels user filesInfo $ do
+          deleteCIFiles user filesInfo
+          withStore' $ \db -> deleteContactExpiredCIs db user ct expirationDate
 
 expireGroupChatItems :: User -> StoreCxt -> Int64 -> UTCTime -> GroupId -> CM ()
 expireGroupChatItems user cxt globalTTL createdAtCutoff groupId =
@@ -6851,8 +6887,9 @@ expireGroupChatItems user cxt globalTTL createdAtCutoff groupId =
       withExpirationDate globalTTL chatItemTTL $ \expirationDate -> do
         lift waitChatStartedAndActivated
         filesInfo <- withStore' $ \db -> getGroupExpiredFileInfo db user gInfo expirationDate createdAtCutoff
-        deleteCIFiles user filesInfo
-        withStore' $ \db -> deleteGroupExpiredCIs db user gInfo expirationDate createdAtCutoff
+        withSndFileCancels user filesInfo $ do
+          deleteCIFiles user filesInfo
+          withStore' $ \db -> deleteGroupExpiredCIs db user gInfo expirationDate createdAtCutoff
         membersToDelete <- withStore' $ \db -> getGroupMembersForExpiration db cxt user gInfo
         forM_ membersToDelete $ \m -> withStore' $ \db -> deleteGroupMember db user m
 
@@ -7251,6 +7288,7 @@ chatCommandP =
       "/set disappear @" *> (SetContactTimedMessages <$> displayNameP <*> optional (A.space *> timedMessagesEnabledP)),
       "/set disappear " *> (SetUserTimedMessages <$> (("yes" $> True) <|> ("no" $> False))),
       "/set reports #" *> (SetGroupFeature (AGFNR SGFReports) <$> displayNameP <*> _strP),
+      "/set emoji #" *> (SetGroupFeature (AGFNR SGFAnyEmojiReactions) <$> displayNameP <*> _strP),
       "/set signatures #" *> (SetGroupFeature (AGFNR SGFSignMessages) <$> displayNameP <*> _strP),
       "/set support #" *> (SetGroupFeature (AGFNR SGFSupport) <$> displayNameP <*> (A.space *> strP)),
       "/set links #" *> (SetGroupFeatureRole (AGFR SGFSimplexLinks) <$> displayNameP <*> _strP <*> optional memberRole),
@@ -7331,15 +7369,15 @@ chatCommandP =
         notifyP = " notify=" *> onOffP <|> pure True
     sendMsgQuote msgDir = SendMessageQuote <$> displayNameP <* A.space <*> pure msgDir <*> quotedMsg <*> msgTextP
     quotedMsg = safeDecodeUtf8 <$> (A.char '(' *> A.takeTill (== ')') <* A.char ')') <* optional A.space
-    reactionP = MREmoji <$> (mrEmojiChar <$?> (toEmoji <$> A.anyChar))
+    reactionP = MREmoji <$> (mrEmojiChar <$?> (toEmoji . safeDecodeUtf8 <$> A.takeTill (== ' ')))
     toEmoji = \case
-      '1' -> '👍'
-      '+' -> '👍'
-      '-' -> '👎'
-      ')' -> '😀'
-      ',' -> '😢'
-      '*' -> head "❤️"
-      '^' -> '🚀'
+      "1" -> "👍"
+      "+" -> "👍"
+      "-" -> "👎"
+      ")" -> "😀"
+      "," -> "😢"
+      "*" -> "❤"
+      "^" -> "🚀"
       c -> c
     composedMessagesTextP = do
       text <- mcTextP

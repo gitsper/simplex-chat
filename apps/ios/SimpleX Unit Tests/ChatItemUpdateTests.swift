@@ -254,6 +254,44 @@ final class ChatItemUpdateTests: XCTestCase {
         try? await waitFor { counts() == [unread, mentions, userUnread] }
         XCTAssertEqual(counts(), [unread, mentions, userUnread], file: file, line: line)
     }
+
+    private func albumItem(_ id: Int64, _ album: MsgAlbum?) -> ChatItem {
+        var ci = ChatItem.getSample(id, .directRcv, .now, "", file: CIFile.getSample(fileId: id))
+        ci.content = .rcvMsgContent(msgContent: .image(text: "", image: ""))
+        ci.meta.album = album
+        return ci
+    }
+
+    @MainActor
+    func testAlbumItemsShareOneRow() {
+        let im = ItemsModel()
+        // newest first, as reversedChatItems
+        im.reversedChatItems = [
+            ChatItem.getSample(10, .directRcv, .now, "hi"),
+            albumItem(9, MsgAlbum(albumId: "a", albumIdx: 2, albumSize: 3)),
+            albumItem(8, MsgAlbum(albumId: "a", albumIdx: 1, albumSize: 3)),
+            albumItem(7, MsgAlbum(albumId: "a", albumIdx: 0, albumSize: 3)),
+            albumItem(6, MsgAlbum(albumId: "b", albumIdx: 1, albumSize: 2)),
+            albumItem(5, nil),
+        ]
+        let rows = MergedItems.create(im, []).items
+        XCTAssertEqual(rows.count, 4)
+        XCTAssertEqual(rows[1].albumItems?.map { $0.id }, [7, 8, 9])
+        XCTAssertEqual(rows[1].newest().item.id, 9)
+        XCTAssertEqual(rows[1].lastIndexInReversed(), 3)
+        XCTAssertNil(rows[2].albumItems)
+        XCTAssertNil(rows[3].albumItems)
+    }
+
+    func testAlbumGridRows() {
+        XCTAssertEqual(albumRows(2), [2])
+        XCTAssertEqual(albumRows(3), [3])
+        XCTAssertEqual(albumRows(4), [2, 2])
+        XCTAssertEqual(albumRows(5), [2, 3])
+        XCTAssertEqual(albumRows(7), [2, 2, 3])
+        XCTAssertEqual(albumRows(10), [2, 2, 3, 3])
+        for n in 2...10 { XCTAssertEqual(albumRows(n).reduce(0, +), n) }
+    }
 }
 
 func recordedEvents(_ fixture: String) throws -> [ChatEvent] {
