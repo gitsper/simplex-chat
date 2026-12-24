@@ -34,6 +34,7 @@ module Simplex.Chat.Devices
     deviceWindow,
     deviceTakeWait,
     deviceGaveWait,
+    deviceLeavePause,
     helloDevices,
     contactLeaseChanged,
     contactSubscriptionEnded,
@@ -476,30 +477,42 @@ deviceGaveWait :: TVar Int
 deviceGaveWait = unsafePerformIO $ newTVarIO 60
 {-# NOINLINE deviceGaveWait #-}
 
--- The connections that a device that left gave to another device, which did not say yet that it has them (by
--- client): see gaveLater. Not kept: after a restart of the chat nothing is taken for them.
-deviceGaveWaiting :: TVar (S.Set (String, AgentConnId))
-deviceGaveWaiting = unsafePerformIO $ newTVarIO S.empty
-{-# NOINLINE deviceGaveWaiting #-}
+-- A pause of a device that leaves the profile before it gives its conversations, in seconds, for the tests only:
+-- a test gives it a conversation in that time (see leaveUserDevices: what it gets while it leaves is in its DeviceGave).
+deviceLeavePause :: TVar Int
+deviceLeavePause = unsafePerformIO $ newTVarIO 0
+{-# NOINLINE deviceLeavePause #-}
 
 -- | The device with this id got these connections from a device that left (DeviceGave). When it did not say that
 -- it has one of them in time (DCMHolds takes it from the list), and this device still has it as being there, this
 -- device takes it by force: the device refused the grant, or is lost, and no device has the conversation.
 -- The takeover is safe whoever has the connection (E8, F7): it only costs the device that has it the conversation
 -- for the time of the takeover.
+-- The list is kept in the database (device_gave_waiting): when the chat was stopped in that time, the wait starts
+-- again when it starts (recoverGave). In memory only, a conversation whose device refused the grant had no device
+-- and nothing that took it after a restart (E8, F8).
 gaveLater :: User -> Int64 -> [AgentConnId] -> CM ()
 gaveLater user toId acIds = unless (null acIds) $ do
-  ck <- clientKey
-  liftIO $ atomically $ modifyTVar' deviceGaveWaiting $ S.union $ S.fromList $ map (\acId -> (ck, acId)) acIds
+  withStore' $ \db -> addGaveWaiting db user toId acIds
+  gaveTimer user toId acIds
+
+gaveTimer :: User -> Int64 -> [AgentConnId] -> CM ()
+gaveTimer user toId acIds = do
   thisRun <- fmap fst <$> chatReadVar agentAsync
   wait <- liftIO $ readTVarIO deviceGaveWait
   void . forkIO $ (`catchAllErrors` eToView) $ do
     liftIO $ threadDelay $ wait * 1000000
-    waiting <- liftIO $ atomically $ stateTVar deviceGaveWaiting $ \w -> (filter (\acId -> S.member (ck, acId) w) acIds, foldr (\acId -> S.delete (ck, acId)) w acIds)
+    -- a chat that was stopped leaves the list as it is
     running <- (== thisRun) . fmap fst <$> chatReadVar agentAsync
     when running $ do
-      notThere <- withStore' $ \db -> filterConnsHeldBy db toId waiting
+      notThere <- withStore' $ \db -> takeGaveWaiting db toId acIds >>= filterConnsHeldBy db toId
       unless (null notThere) $ takeForgotten user notThere
+
+-- | When the chat starts: the wait for the devices that got connections of a device that left starts again.
+recoverGave :: User -> CM ()
+recoverGave user = do
+  waiting <- withStore' (`getGaveWaiting` user)
+  forM_ (M.toList $ M.fromListWith (<>) [(toId, [acId]) | (toId, acId) <- waiting]) $ \(toId, acIds) -> gaveTimer user toId acIds
 
 setDeviceTakeWait :: Int -> CM ()
 setDeviceTakeWait = liftIO . atomically . writeTVar deviceTakeWait
@@ -2085,6 +2098,7 @@ ackDeviceLater dId acId resend = do
 helloDevices :: User -> CM ()
 helloDevices user = when devicesSupported $ do
   recoverMembershipChange user `catchAllErrors` \_ -> pure ()
+  recoverGave user `catchAllErrors` \_ -> pure ()
   devices <- withStore' (`getActiveUserDevices` user)
   -- an acknowledgement that a thread of the chat that was stopped did not send is not waited for
   liftIO $ atomically $ modifyTVar' deviceAcksDue $ \m -> foldr (\Device {agentConnId = AgentConnId acId} -> M.delete acId) m devices
@@ -3230,8 +3244,8 @@ leaveUserDevices user = when devicesSupported $ do
       let Device {deviceId = targetId, agentConnId = AgentConnId targetConn} = fromMaybe d0 $ find (\Device {deviceId} -> Just deviceId == mainId) devices
           deviceConns = [acId | Device {agentConnId = AgentConnId acId} <- devices]
       when (mainId /= Just targetId) $ void $ setProfileMainDevice_ user targetId
-      heldBefore <- withStore' (`getUserConnsHeld` user)
-      left <- give targetConn (15 :: Int)
+      liftIO $ readTVarIO deviceLeavePause >>= \pause -> when (pause > 0) $ threadDelay (pause * 1000000)
+      (gave, left) <- give targetConn (15 :: Int)
       unless (null left) $
         throwCmdError "this device has conversations of the profile that it could not give to your other device: both devices have to be online. The profile was not deleted, try again later"
       handOverPendings user targetConn
@@ -3240,23 +3254,31 @@ leaveUserDevices user = when devicesSupported $ do
       -- the other devices learn which device got the conversations before they learn that this device left (see
       -- DeviceGave): a device that gave one of them to this device does not take it by force then
       targetUid <- withStore' (`getDeviceUid` targetId)
-      forM_ targetUid $ \targetUid' -> unless (null heldBefore) $
+      -- what this device gave in all the rounds: also a connection that it got from a device while it was leaving
+      -- and gave on (what it had before the rounds is not all of it: E8, F8)
+      forM_ targetUid $ \targetUid' -> unless (null gave) $
         forM_ devices $ \Device {deviceId = i, agentConnId = AgentConnId acId} ->
-          when (i /= targetId) $ sendDeviceChatMsg acId (DCMGave DeviceGave {gaveTo = targetUid', gaveConns = heldBefore}) `catchAllErrors` \_ -> pure ()
+          when (i /= targetId) $ sendDeviceChatMsg acId (DCMGave DeviceGave {gaveTo = targetUid', gaveConns = gave}) `catchAllErrors` \_ -> pure ()
       -- the other devices forget this device; the profile is deleted here also when they do not get it
       forM_ deviceConns $ \acId -> sendDeviceChatMsg acId (DCMIntro DeviceIntro {introStep = "left", introId = 0, introLink = Nothing}) `catchAllErrors` eToView
       void $ waitSent deviceConns (100 :: Int)
   where
+    -- what was given in all the rounds, and what could not be given
+    give :: ConnId -> Int -> CM ([AgentConnId], [AgentConnId])
     give targetConn tries = do
       connIds <- withStore' (`getUserConnsHeld` user)
       if null connIds
-        then pure []
+        then pure ([], [])
         else do
           given <- withAgent $ \a -> releaseConnections a targetConn [cId | AgentConnId cId <- connIds]
           withStore' $ \db -> forM_ given $ \cId -> setConnHeld db (AgentConnId cId) False
+          let givenNow = map AgentConnId given
           if length given < length connIds
-            then if tries > 1 then liftIO (threadDelay 700000) >> give targetConn (tries - 1) else withStore' (`getUserConnsHeld` user)
-            else pure []
+            then
+              if tries > 1
+                then liftIO (threadDelay 700000) >> (\(g, l) -> (givenNow <> g, l)) <$> give targetConn (tries - 1)
+                else (\l -> (givenNow, l)) <$> withStore' (`getUserConnsHeld` user)
+            else pure (givenNow, [])
     waitSent deviceConns n = do
       work <- or <$> mapM (\acId -> withAgent (`connectionHasWork` acId) `catchAllErrors` \_ -> pure True) deviceConns
       if not work
@@ -3383,7 +3405,10 @@ receiveDeviceIntro :: User -> Device -> DeviceIntro -> CM ()
 receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fromConnId} DeviceIntro {introStep, introId, introLink} = case (introStep, introLink) of
   -- One invitation for a new device: the main device can send its "ask" twice (it does not know whether the first
   -- reached this device, see retryNotices), and the second is dropped (E9m, F6).
-  ("ask", _) -> fromMain $ unlessM (isJust <$> withStore' (\db -> getIntroDevice db user fromId introId)) $ do
+  -- Not for a device that the main device said it removed (device_intro_removed): this "ask" is processed after the
+  -- "removed" then (it failed before and is tried again, see askLater, or it was sent twice), and its invitation
+  -- would stay for a device that never uses it (E8, F8). It is dropped, and so acknowledged.
+  ("ask", _) -> fromMain $ unlessM (withStore' $ \db -> (||) <$> isIntroRemoved db user fromId introId <*> (isJust <$> getIntroDevice db user fromId introId)) $ do
     ck <- clientKey
     failNow <- liftIO $ atomically $ stateTVar deviceAskFails $ \m -> case M.lookup ck m of
       Just k | k > 0 -> (True, M.insert ck (k - 1) m)
@@ -3392,11 +3417,18 @@ receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fro
     subMode <- chatReadVar subscriptionMode
     (acId, CCLink cReq _) <- withAgent $ \a -> createConnection a NRMBackground (aUserId user) True False SCMInvitation Nothing Nothing IKPQOn True subMode
     withAgent (`prepareDeviceConnection` acId)
-    withStore' $ \db -> do
-      invited@Device {deviceId = invitedId} <- createDevice db user (AgentConnId acId) DSInvited
-      setDeviceIntroduced db invited
-      setDeviceIntro db invitedId fromId introId
-    sendDeviceChatMsg fromConnId $ DCMIntro DeviceIntro {introStep = "link", introId, introLink = Just $ safeDecodeUtf8 $ strEncode cReq}
+    -- the "removed" can be processed while the invitation is made (the router answers late): checked again where
+    -- the invitation is recorded, and the connection that was made for it is deleted
+    made <- withStore' $ \db ->
+      ifM
+        (isIntroRemoved db user fromId introId)
+        (pure False)
+        $ do
+          invited@Device {deviceId = invitedId} <- createDevice db user (AgentConnId acId) DSInvited
+          setDeviceIntroduced db invited
+          setDeviceIntro db invitedId fromId introId
+          pure True
+    if not made then deleteAgentConnectionAsync' acId True else sendDeviceChatMsg fromConnId $ DCMIntro DeviceIntro {introStep = "link", introId, introLink = Just $ safeDecodeUtf8 $ strEncode cReq}
   ("link", Just _) -> atMain $ do
     -- the new device can be removed by now
     withStore' (\db -> runExceptT $ getDevice db user introId) >>= \case
@@ -3449,7 +3481,9 @@ receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fro
     -- The invitation that this device made for the removed device (introId: its number on the main device) and that
     -- was not used: it is deleted. The removed device cannot use it later, and the agent of this device does not
     -- wait for it with a forced takeover (E9m, F6). An invitation that was used has the uid: see above.
-    when (introId /= 0) $
+    when (introId /= 0) $ do
+      -- kept: an "ask" for this device that is processed after this makes no invitation (see "ask")
+      withStore' $ \db -> addIntroRemoved db user fromId introId
       withStore' (\db -> getIntroDevice db user fromId introId >>= fmap join . mapM (\i -> either (const Nothing) Just <$> runExceptT (getDevice db user i))) >>= \case
         Just invited@Device {agentConnId = AgentConnId invConnId, deviceStatus = DSInvited} -> do
           deleteAgentConnectionAsync' invConnId True
@@ -3636,8 +3670,7 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
             pure onLeaver
           gaveLater user toId theirs)
       Right (DCMHolds acIds) -> whenActive $ do
-        clientKey >>= \ck -> liftIO $ atomically $ modifyTVar' deviceGaveWaiting $ \w -> foldr (\hc -> S.delete (ck, hc)) w acIds
-        withStore' $ \db -> setConnsHolder db dId acIds
+        withStore' $ \db -> deleteGaveWaiting db acIds >> setConnsHolder db dId acIds
         toView $ CEvtDeviceHolds user
         requestWaiting user
       Right (DCMAck n resend) -> whenActive $ do

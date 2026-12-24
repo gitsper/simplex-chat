@@ -35,7 +35,7 @@ import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Control.Concurrent.STM (atomically, writeTVar)
 import Simplex.Chat.Controller (ChatConfig)
-import Simplex.Chat.Devices (deviceGaveWait, deviceTakeWait, deviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
+import Simplex.Chat.Devices (deviceGaveWait, deviceLeavePause, deviceTakeWait, deviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Store.Profiles (getUsers)
@@ -100,6 +100,9 @@ chatDeviceStressTests = do
     longIt 300 "should not acknowledge the ask for a new device until its invitation is made" testDeviceAskFails
     longIt 300 "should not take by force what a device that left gave to another device" $ testDeviceLeftGave False
     longIt 400 "should take by force what a device that left gave to a device that does not say that it has it" $ testDeviceLeftGave True
+    longIt 300 "should say that it gave a conversation that it got while it was leaving" testDeviceLeftGaveLate
+    longIt 400 "should take by force what a device that left gave after the chat was started again" testDeviceLeftGaveRestart
+    longIt 300 "should make no invitation for a device that was removed while its ask was tried again" testDeviceRemovedWhileAsk
   describe "idle" $ do
     longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
     longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
@@ -2339,6 +2342,115 @@ testDeviceLeftGave fallback = withDevicesK 3 3 id [cathProfile] withCath $ \Devs
     -- the forced takeovers that the agent of the device started
     forcings :: TestCC -> IO [Only Int]
     forcings cc = withCCAgentTransaction cc (`DB.query_` "SELECT COUNT(1) FROM lease_log WHERE log_event = 'forcing'")
+
+-- the forced takeovers that the agent of the device started
+forcedTakeovers :: TestCC -> IO [Only Int]
+forcedTakeovers cc = withCCAgentTransaction cc (`DB.query_` "SELECT COUNT(1) FROM lease_log WHERE log_event = 'forcing'")
+
+-- the connections that a device that left gave to another device, which did not say yet that it has them
+gaveWaiting :: TestCC -> IO [Only Int]
+gaveWaiting cc = query_' cc "SELECT COUNT(1) FROM device_gave_waiting"
+
+-- | E9m (E8, F8, point 1): a device that leaves says what it gave, also a conversation that it got from a device
+-- while it was leaving. The third device makes itself the main device while the second device, which has the
+-- conversation, is offline; it deletes the profile and waits before it gives (20 s, set in the test and taken back
+-- at its end, as the wait of the second device, 600 s). In that time the second device is back, reads which device
+-- is the main device and gives it the conversation. The third device gives it on to the first device, which is
+-- offline, and names the conversation in what it says before it left: the second device waits for the first device
+-- and does not take the conversation by force.
+-- (With the conversations that the device had before it began to give, it named nothing, and the second device
+-- took by force what it had given.)
+testDeviceLeftGaveLate :: HasCallStack => TestParams -> IO ()
+testDeviceLeftGaveLate = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d3 <- dev 3
+  dev 2 >>= \d2 -> do
+    dev 1 >>= \d1 -> forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+    d2 `send` "@cath from the second"
+    labelled 2 (rcvd cath "from the second") [Only 1]
+    labelled 3 (held d2) [Only 1]
+  atomically $ writeTVar deviceGaveWait 600 >> writeTVar deviceLeavePause 20
+  (`finally` atomically (writeTVar deviceGaveWait 60 >> writeTVar deviceLeavePause 0)) $ do
+    stopDev 2
+    d3 `send` "/device main 0"
+    threadDelay 1000000
+    stopDev 1
+    d3 `send` "/user dev3"
+    threadDelay 500000
+    d3 `send` "/_delete user 2 del_smp=on"
+    startDev 2
+    d2 <- dev 2
+    -- it gave the conversation to the third device, which waits before it gives
+    labelledFor 15 4 (held d2) [Only 0]
+    labelledFor 90 5 (activeDevices d2) [Only 1]
+    labelled 6 (gaveWaiting d2) [Only 1]
+    threadDelay 8000000
+    labelled 7 (forcedTakeovers d2) [Only 0]
+
+-- | E9m (E8, F8, point 2): as testDeviceLeftGave with the fallback, and the chat of the second device is stopped and
+-- started while it waits for the first device (20 s here, set in the test and taken back at its end). The wait
+-- starts again, and the second device takes the conversation by force.
+-- (With the list in memory only, nothing took the conversation after the chat started.)
+testDeviceLeftGaveRestart :: HasCallStack => TestParams -> IO ()
+testDeviceLeftGaveRestart = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d3 <- dev 3
+  dev 2 >>= \d2 -> do
+    dev 1 >>= \d1 -> forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+    d2 `send` "@cath from the second"
+    labelled 2 (rcvd cath "from the second") [Only 1]
+  d3 `send` "@cath from the third"
+  labelled 3 (rcvd cath "from the third") [Only 1]
+  labelled 4 (held d3) [Only 1]
+  atomically $ writeTVar deviceGaveWait 20
+  (`finally` atomically (writeTVar deviceGaveWait 60)) $ do
+    stopDev 1
+    d3 `send` "/user dev3"
+    threadDelay 500000
+    d3 `send` "/_delete user 2 del_smp=on"
+    dev 2 >>= \d2 -> do
+      labelledFor 60 5 (activeDevices d2) [Only 1]
+      labelled 6 (gaveWaiting d2) [Only 1]
+    stopDev 2
+    startDev 2
+    d2 <- dev 2
+    labelled 7 (gaveWaiting d2) [Only 1]
+    labelledFor 60 8 (forcedTakeovers d2) [Only 1]
+    labelled 9 (gaveWaiting d2) [Only 0]
+    labelledFor 120 10 (held d2) [Only 1]
+
+-- | E9m (E8, F8, point 3): the main device removes the new device while the second device still tries to make the
+-- invitation for it (it fails there, set in the test and taken back at its end). The second device keeps that the
+-- device was removed, by the number of its "ask"; when the invitation can be made, the "ask" is dropped and
+-- acknowledged, and no invitation is made.
+-- (Without it the invitation was made for a device that was removed, and stayed.)
+testDeviceRemovedWhileAsk :: HasCallStack => TestParams -> IO ()
+testDeviceRemovedWhileAsk = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev} _ -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  labelled 1 (activeDevices d2) [Only 1]
+  setDeviceAging (chatController d1) (Just 5)
+  setDeviceAskFails (chatController d2) (Just 1000)
+  (`finally` (setDeviceAging (chatController d1) Nothing >> setDeviceAskFails (chatController d2) Nothing)) $ do
+    pairDeviceNoWait d1 2 d3
+    -- the "ask" to the second device aged: the add is complete
+    labelledFor 60 2 (joinGate d3) [Only 0]
+    labelledFor 30 3 (pendingChanges d1) [Only 0]
+    uid3 <- ownDeviceUid d3
+    labelled 4 (unackedMsgs d2) [Only 1]
+    d1 `send` "/device remove 2"
+    labelledFor 90 5 (removedDeviceUids d2) uid3
+    labelled 6 (query_' d2 "SELECT COUNT(1) FROM device_intro_removed") [Only 1]
+    -- the invitation can be made now: the "ask" is dropped
+    setDeviceAskFails (chatController d2) Nothing
+    labelledFor 30 7 (unackedMsgs d2) [Only 0]
+    threadDelay 6000000
+    labelled 8 (deviceRecords d2) [Only 1]
+  where
+    -- the messages of the devices that the client did not acknowledge to its agent
+    unackedMsgs :: TestCC -> IO [Only Int]
+    unackedMsgs cc = withCCAgentTransaction cc (`DB.query_` "SELECT COUNT(1) FROM rcv_messages WHERE user_ack = 0 AND conn_id IN (SELECT conn_id FROM device_conns)")
 
 activeDevices :: TestCC -> IO [Only Int]
 activeDevices cc = query_' cc "SELECT COUNT(1) FROM devices d JOIN users u ON u.user_id = d.user_id WHERE u.local_display_name = 'alice' AND d.device_status = 'active'"

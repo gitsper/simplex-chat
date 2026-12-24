@@ -161,6 +161,12 @@ module Simplex.Chat.Devices.Store
     getIntroAsked,
     setDeviceIntro,
     getIntroDevice,
+    addIntroRemoved,
+    isIntroRemoved,
+    addGaveWaiting,
+    deleteGaveWaiting,
+    takeGaveWaiting,
+    getGaveWaiting,
     createNotice,
     setNoticeMsg,
     noticeMsgSent,
@@ -272,7 +278,16 @@ deviceMigrations_ =
     -- added ("ask"): the main device, and its number of the new device. A second "ask" for the same device makes no
     -- second invitation, and the invitation is deleted when the main device says that it removed the device before
     -- the invitation was used (E9m, F6).
-    Migration {name = "d20270104_device_intro_ids", up = "ALTER TABLE devices ADD COLUMN intro_from_id INTEGER;\nALTER TABLE devices ADD COLUMN intro_new_id INTEGER;", down = Just "ALTER TABLE devices DROP COLUMN intro_from_id;\nALTER TABLE devices DROP COLUMN intro_new_id;"}
+    Migration {name = "d20270104_device_intro_ids", up = "ALTER TABLE devices ADD COLUMN intro_from_id INTEGER;\nALTER TABLE devices ADD COLUMN intro_new_id INTEGER;", down = Just "ALTER TABLE devices DROP COLUMN intro_from_id;\nALTER TABLE devices DROP COLUMN intro_new_id;"},
+    -- device_intro_removed: on a device, the devices that its main device (from_device_id: its record here) said it
+    -- removed, by their number on the main device (see "removed" of DeviceIntro). An "ask" for such a device that
+    -- is processed later (it failed and is tried again, or the main device sent it twice) makes no invitation: the
+    -- invitation would be for a device that is removed, and would stay (E9m; E8, F8).
+    Migration {name = "d20270105_device_intro_removed", up = "CREATE TABLE device_intro_removed(user_id INTEGER NOT NULL, from_device_id INTEGER NOT NULL, intro_id INTEGER NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (user_id, from_device_id, intro_id));", down = Just "DROP TABLE device_intro_removed;"},
+    -- device_gave_waiting: the connections that a device that left gave to another device (to_device_id), which did
+    -- not say yet that it has them (see DeviceGave): this device takes them by force when it does not say so in
+    -- time. Kept, so that the wait starts again when the chat starts (E8, F8).
+    Migration {name = "d20270106_device_gave_waiting", up = "CREATE TABLE device_gave_waiting(agent_conn_id BLOB NOT NULL PRIMARY KEY, user_id INTEGER NOT NULL, to_device_id INTEGER NOT NULL, created_at TEXT NOT NULL);", down = Just "DROP TABLE device_gave_waiting;"}
   ]
 
 -- The messages of this device to its other devices that change who is in the profile and which device is its main
@@ -814,6 +829,8 @@ deleteUserDevices db User {userId} = do
   DB.execute db "DELETE FROM device_profiles WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_removed_uids WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_notices WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_intro_removed WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_gave_waiting WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_join_uids WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM devices WHERE user_id = ?" (Only userId)
 
@@ -1480,6 +1497,40 @@ getIntroDevice :: DB.Connection -> User -> Int64 -> Int64 -> IO (Maybe Int64)
 getIntroDevice db User {userId} fromId newId =
   maybeFirstRow fromOnly $
     DB.query db "SELECT device_id FROM devices WHERE user_id = ? AND intro_from_id = ? AND intro_new_id = ? AND device_status NOT IN (?,?,?) ORDER BY device_id LIMIT 1" (userId, fromId, newId, DSRemoving, DSRemoved, DSForgotten)
+
+-- | The main device (its record here) said that it removed the device with this number there (see
+-- d20270105_device_intro_removed).
+addIntroRemoved :: DB.Connection -> User -> Int64 -> Int64 -> IO ()
+addIntroRemoved db User {userId} fromId newId = do
+  ts <- getCurrentTime
+  DB.execute db "INSERT INTO device_intro_removed (user_id, from_device_id, intro_id, created_at) VALUES (?,?,?,?) ON CONFLICT (user_id, from_device_id, intro_id) DO NOTHING" (userId, fromId, newId, ts)
+
+isIntroRemoved :: DB.Connection -> User -> Int64 -> Int64 -> IO Bool
+isIntroRemoved db User {userId} fromId newId =
+  not . null <$> (DB.query db "SELECT 1 FROM device_intro_removed WHERE user_id = ? AND from_device_id = ? AND intro_id = ?" (userId, fromId, newId) :: IO [Only Int])
+
+-- | The device got these connections from a device that left, and did not say yet that it has them (see
+-- d20270106_device_gave_waiting).
+addGaveWaiting :: DB.Connection -> User -> Int64 -> [AgentConnId] -> IO ()
+addGaveWaiting db User {userId} toId acIds = do
+  ts <- getCurrentTime
+  forM_ acIds $ \acId ->
+    DB.execute db "INSERT INTO device_gave_waiting (agent_conn_id, user_id, to_device_id, created_at) VALUES (?,?,?,?) ON CONFLICT (agent_conn_id) DO UPDATE SET to_device_id = EXCLUDED.to_device_id, created_at = EXCLUDED.created_at" (acId, userId, toId, ts)
+
+-- | A device said that it has these connections.
+deleteGaveWaiting :: DB.Connection -> [AgentConnId] -> IO ()
+deleteGaveWaiting db acIds = forM_ acIds $ \acId -> DB.execute db "DELETE FROM device_gave_waiting WHERE agent_conn_id = ?" (Only acId)
+
+-- | The time is over: those of the connections that the device did not say it has. They do not wait any more.
+takeGaveWaiting :: DB.Connection -> Int64 -> [AgentConnId] -> IO [AgentConnId]
+takeGaveWaiting db toId acIds = do
+  waiting <- filterM (\acId -> not . null <$> (DB.query db "SELECT 1 FROM device_gave_waiting WHERE agent_conn_id = ? AND to_device_id = ?" (acId, toId) :: IO [Only Int])) acIds
+  forM_ waiting $ \acId -> DB.execute db "DELETE FROM device_gave_waiting WHERE agent_conn_id = ?" (Only acId)
+  pure waiting
+
+getGaveWaiting :: DB.Connection -> User -> IO [(Int64, AgentConnId)]
+getGaveWaiting db User {userId} =
+  DB.query db "SELECT to_device_id, agent_conn_id FROM device_gave_waiting WHERE user_id = ? ORDER BY to_device_id" (Only userId)
 
 -- | A message without a number for the device (see d20270103_device_notices), before it is given to the agent.
 createNotice :: DB.Connection -> User -> Int64 -> Text -> Maybe Int64 -> Maybe ByteString -> IO Int64
