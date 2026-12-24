@@ -198,6 +198,10 @@ data ChatConfig = ChatConfig
     deviceNameForRemote :: Text,
     remoteCompression :: Bool,
     updateGroupLinksFromApp :: Bool,
+    -- | experimental (simplex-protocol E9i, R-IDLE): a device that is not the main device of a profile gives a
+    -- conversation that it did not use for this time (seconds; up to half of it more, at random) back to the
+    -- main device, when the main device answers. 0: never. See giveIdleChats in Simplex.Chat.Devices.
+    deviceIdleAfter :: Int,
     chatHooks :: ChatHooks
   }
 
