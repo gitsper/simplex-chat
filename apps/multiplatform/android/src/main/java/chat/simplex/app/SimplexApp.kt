@@ -139,6 +139,16 @@ class SimplexApp: Application(), LifecycleEventObserver {
             SimplexService.start()
           }
         }
+        Lifecycle.Event.ON_STOP -> {
+          isAppOnForeground = false
+          // experimental (simplex-protocol E9): the user left the app, the chats that this device has go to the
+          // main devices of their profiles. After a moment, not exactly timed: a short visit to another app does
+          // not move them, and the time of the move does not tell an observer when the user left.
+          delay(4000L + (0L..4000L).random())
+          if (!isAppOnForeground) {
+            kotlin.runCatching { DeviceState.giveAllToMain() }
+          }
+        }
         else -> isAppOnForeground = false
       }
     }
@@ -200,6 +210,7 @@ class SimplexApp: Application(), LifecycleEventObserver {
       override fun cancelNotificationsForChat(chatId: String) = NtfManager.cancelNotificationsForChat(chatId)
       override fun cancelNotificationsForUser(userId: Long) = NtfManager.cancelNotificationsForUser(userId)
       override fun displayNotification(user: UserLike, chatId: String, displayName: String, msgText: String, image: String?, actions: List<Pair<NotificationAction, () -> Unit>>) = NtfManager.displayNotification(user, chatId, displayName, msgText, image, actions.map { it.first })
+      override fun displayMessageNotification(user: UserLike, chatId: String, displayName: String, msgText: String, chatActions: List<NotificationAction>) = NtfManager.displayNotification(user, chatId, displayName, msgText, chatActions = chatActions)
       override fun androidCreateNtfChannelsMaybeShowAlert() = NtfManager.createNtfChannelsMaybeShowAlert()
       override fun cancelCallNotification() = NtfManager.cancelCallNotification()
       override fun cancelAllNotifications() = NtfManager.cancelAllNotifications()

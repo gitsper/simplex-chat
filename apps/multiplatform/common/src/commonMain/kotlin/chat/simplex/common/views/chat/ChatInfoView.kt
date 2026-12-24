@@ -632,6 +632,28 @@ fun ChatInfoLayout(
       SectionDividerSpaced()
     }
 
+    // experimental (simplex-protocol E9): where the chat is, for a profile with other devices
+    if (contact.ready && contact.active && DeviceState.activeDevices.value > 0) {
+      val chatId = "@${contact.contactId}"
+      val here = chatId !in DeviceState.elsewhere.value
+      SectionView(title = "YOUR DEVICES") {
+        InfoRow("Active on", if (here) "This device" else (DeviceState.holderName(chatId) ?: "Another device"))
+        if (!here) {
+          SectionItemView({
+            withBGApi {
+              DeviceState.cmd("/_device take @${contact.contactId}")
+              showToast("Asked the other device for this chat.")
+            }
+          }) { Text("Move here", color = MaterialTheme.colors.primary) }
+        }
+      }
+      SectionTextFooter(
+        if (here) "Messages in this chat are sent and received by this device. Your other devices show them too."
+        else "Another device of yours sends and receives in this chat now. The chat moves here when you write in it."
+      )
+      SectionDividerSpaced()
+    }
+
     if (contact.ready && contact.active) {
       SectionView(title = stringResource(MR.strings.conn_stats_section_title_servers)) {
         val chatSubStatus = chatModel.chatSubStatus.value

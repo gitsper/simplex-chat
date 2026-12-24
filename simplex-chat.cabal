@@ -19,6 +19,7 @@ extra-source-files:
     PRIVACY.md
     cabal.project
     src/Simplex/Chat/Image/DisplayP3-v4.icc
+    src/Simplex/Chat/Protocol/reaction-emoji.txt
 
 flag swift
   description: Enable swift JSON format
@@ -35,12 +36,21 @@ flag client_postgres
   manual: True
   default: False
 
+flag image
+  description: Build image processing (resizing pictures for profile images and previews); bots can build without it.
+  manual: True
+  default: True
+
+flag remote
+  description: Build remote control (a desktop app using a mobile app's profiles); bots can build without it.
+  manual: True
+  default: True
+
 library
   exposed-modules:
       Simplex.Chat
       Simplex.Chat.AppSettings
       Simplex.Chat.Badges
-      Simplex.Chat.Badges.CLI
       Simplex.Chat.Badges.Code
       Simplex.Chat.Badges.Ledger
       Simplex.Chat.Badges.StorePlan
@@ -49,9 +59,12 @@ library
       Simplex.Chat.Call
       Simplex.Chat.ChainAddress
       Simplex.Chat.Controller
+      Simplex.Chat.Devices
+      Simplex.Chat.Devices.Groups
+      Simplex.Chat.Devices.Store
+      Simplex.Chat.Devices.Types
       Simplex.Chat.Delivery
       Simplex.Chat.Files
-      Simplex.Chat.Image
       Simplex.Chat.Library.Commands
       Simplex.Chat.Library.Internal
       Simplex.Chat.Library.Subscriber
@@ -74,12 +87,7 @@ library
       Simplex.Chat.PaymentService.Types
       Simplex.Chat.ProfileGenerator
       Simplex.Chat.Protocol
-      Simplex.Chat.Remote
       Simplex.Chat.Remote.AppVersion
-      Simplex.Chat.Remote.Multicast
-      Simplex.Chat.Remote.Protocol
-      Simplex.Chat.Remote.RevHTTP
-      Simplex.Chat.Remote.Transport
       Simplex.Chat.Remote.Types
       Simplex.Chat.Stats
       Simplex.Chat.Store
@@ -95,7 +103,6 @@ library
       Simplex.Chat.Store.NoteFolders
       Simplex.Chat.Store.Profiles
       Simplex.Chat.Store.RelayRequests
-      Simplex.Chat.Store.Remote
       Simplex.Chat.Store.Shared
       Simplex.Chat.StoreService
       Simplex.Chat.Styled
@@ -108,17 +115,22 @@ library
       Simplex.Chat.Web
   if !flag(client_library)
       exposed-modules:
+          Simplex.Chat.Badges.CLI
           Simplex.Chat.Bot
           Simplex.Chat.Bot.KnownContacts
           Simplex.Chat.Bot.Store
           Simplex.Chat.Core
           Simplex.Chat.Help
+          Simplex.Chat.Options.CLI
           Simplex.Chat.Terminal
           Simplex.Chat.Terminal.Input
           Simplex.Chat.Terminal.Main
           Simplex.Chat.Terminal.Notification
           Simplex.Chat.Terminal.Output
           Simplex.Chat.View
+      build-depends:
+          optparse-applicative >=0.15 && <0.17
+        , terminal ==0.2.*
   if flag(client_postgres)
       exposed-modules:
           Simplex.Chat.Options.Postgres
@@ -181,6 +193,7 @@ library
           Simplex.Chat.Store.Postgres.Migrations.M20261107_link_notices
           Simplex.Chat.Store.Postgres.Migrations.M20261113_item_priority
           Simplex.Chat.Store.Postgres.Migrations.M20261124_chat_list_indexes
+          Simplex.Chat.Store.Postgres.Migrations.M20261213_item_album
   else
       exposed-modules:
           Simplex.Chat.Archive
@@ -368,6 +381,7 @@ library
           Simplex.Chat.Store.SQLite.Migrations.M20261107_link_notices
           Simplex.Chat.Store.SQLite.Migrations.M20261113_item_priority
           Simplex.Chat.Store.SQLite.Migrations.M20261124_chat_list_indexes
+          Simplex.Chat.Store.SQLite.Migrations.M20261213_item_album
   other-modules:
       Paths_simplex_chat
   hs-source-dirs:
@@ -377,17 +391,15 @@ library
   ghc-options: -O2 -Weverything -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-missing-kind-signatures -Wno-missing-deriving-strategies -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-unused-packages -Wno-implicit-prelude -Wno-missing-safe-haskell-mode -Wno-missing-export-lists -Wno-partial-fields -Wcompat -Werror=incomplete-record-updates -Werror=incomplete-patterns -Werror=missing-methods -Werror=incomplete-uni-patterns -Werror=tabs -Wredundant-constraints -Wincomplete-record-updates -Wunused-type-patterns -Werror=name-shadowing
   build-depends:
       aeson ==2.2.*
-    , ansi-terminal >=0.10 && <0.12
+    , ansi-terminal-types ==0.11.*
     , async ==2.2.*
     , attoparsec ==0.14.*
     , base >=4.7 && <5
     , base64-bytestring >=1.0 && <1.3
-    , composition ==1.0.*
     , constraints >=0.12 && <0.14
     , containers ==0.6.*
     , crypton ==0.34.*
     , crypton-x509 ==1.7.*
-    , data-default ==0.7.*
     , directory ==1.3.*
     , email-validate ==2.3.*
     , exceptions ==0.10.*
@@ -395,24 +407,15 @@ library
     , filepath ==1.4.*
     , http-types ==0.12.*
     , http2 >=4.2.2 && <4.3
-    , JuicyPixels ==3.3.*
-    , JuicyPixels-jpeg-turbo ==0.1.*
-    , JuicyPixels-spng ==0.1.*
-    , JuicyPixels-stbir ==0.1.*
     , memory ==0.18.*
     , mtl >=2.3.1 && <3.0
     , network >=3.1.2.7 && <3.2
-    , network-transport ==0.5.6
-    , optparse-applicative >=0.15 && <0.17
     , random >=1.1 && <1.3
     , record-hasfield ==1.0.*
     , simple-logger ==0.1.*
     , simplexmq >=6.3
-    , socks ==0.6.*
     , stm ==2.5.*
-    , terminal ==0.2.*
     , time ==1.12.*
-    , tls >=1.9.0 && <1.10
     , unliftio ==0.2.*
     , unliftio-core ==0.2.*
     , uri-bytestring >=0.3.3.1 && <0.4
@@ -425,6 +428,28 @@ library
     cpp-options: -DswiftJSON
   if flag(swift) || os(android)
     cpp-options: -DmobileBuild
+  if flag(image)
+    exposed-modules:
+        Simplex.Chat.Image
+    build-depends:
+        JuicyPixels ==3.3.*
+      , JuicyPixels-jpeg-turbo ==0.1.*
+      , JuicyPixels-spng ==0.1.*
+      , JuicyPixels-stbir ==0.1.*
+  else
+    cpp-options: -DnoImage
+  if flag(remote)
+    exposed-modules:
+        Simplex.Chat.Remote
+        Simplex.Chat.Remote.Multicast
+        Simplex.Chat.Remote.Protocol
+        Simplex.Chat.Remote.RevHTTP
+        Simplex.Chat.Remote.Transport
+        Simplex.Chat.Store.Remote
+    build-depends:
+        network-transport ==0.5.6
+  else
+    cpp-options: -DnoRemote
   if flag(client_postgres)
     build-depends:
         postgresql-libpq >=0.10.0.0
@@ -762,6 +787,8 @@ test-suite simplex-chat-test
       ChatTests
       ChatTests.ChatList
       ChatTests.ChatRelays
+      ChatTests.Devices
+      ChatTests.DeviceStress
       ChatTests.Direct
       ChatTests.DBUtils
       ChatTests.Files
@@ -771,7 +798,6 @@ test-suite simplex-chat-test
       ChatTests.Names
       ChatTests.Profiles
       ChatTests.Utils
-      ImageTests
       JSONFixtures
       JSONTests
       MarkdownTests
@@ -781,7 +807,6 @@ test-suite simplex-chat-test
       OperatorTests
       ProtocolTests
       RandomServers
-      RemoteTests
       ValidNames
       ViewTests
       API.Docs.Commands
@@ -926,11 +951,9 @@ test-suite simplex-chat-test
   -- add -fhpc to ghc-options below to run tests with coverage
   ghc-options: -O2 -Weverything -Wno-missing-exported-signatures -Wno-missing-import-lists -Wno-missed-specialisations -Wno-all-missed-specialisations -Wno-unsafe -Wno-safe -Wno-missing-local-signatures -Wno-missing-kind-signatures -Wno-missing-deriving-strategies -Wno-monomorphism-restriction -Wno-prepositive-qualified-module -Wno-unused-packages -Wno-implicit-prelude -Wno-missing-safe-haskell-mode -Wno-missing-export-lists -Wno-partial-fields -Wcompat -Werror=incomplete-record-updates -Werror=incomplete-patterns -Werror=missing-methods -Werror=incomplete-uni-patterns -Werror=tabs -Wredundant-constraints -Wincomplete-record-updates -Wunused-type-patterns -Werror=name-shadowing -threaded -rtsopts "-with-rtsopts=-N"
   build-depends:
-      JuicyPixels ==3.3.*
-    , JuicyPixels-jpeg-turbo ==0.1.*
-    , QuickCheck ==2.14.*
+      QuickCheck ==2.14.*
     , aeson ==2.2.*
-    , ansi-terminal >=0.10 && <0.12
+    , ansi-terminal-types ==0.11.*
     , async ==2.2.*
     , attoparsec ==0.14.*
     , base >=4.7 && <5
@@ -968,6 +991,19 @@ test-suite simplex-chat-test
     , wai ==3.2.*
     , warp ==3.3.*
   default-language: Haskell2010
+  if flag(image)
+    other-modules:
+        ImageTests
+    build-depends:
+        JuicyPixels ==3.3.*
+      , JuicyPixels-jpeg-turbo ==0.1.*
+  else
+    cpp-options: -DnoImage
+  if flag(remote)
+    other-modules:
+        RemoteTests
+  else
+    cpp-options: -DnoRemote
   if flag(client_postgres)
     other-modules:
         StoreService.Store.Postgres.Migrations

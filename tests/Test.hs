@@ -45,7 +45,6 @@ import ChatTests.DBUtils
 import Control.Logger.Simple
 import Data.Time.Clock.System
 import BadgeTests
-import ImageTests
 import JSONTests
 import MarkdownTests
 import MemberRelationsTests
@@ -53,7 +52,6 @@ import MessageBatching
 import ProtocolTests
 import OperatorTests
 import RandomServers
-import RemoteTests
 import Test.Hspec hiding (it)
 #if !MIN_VERSION_hspec(2,10,10)
 import Test.Hspec.Core.Spec (sequential)
@@ -61,6 +59,12 @@ import Test.Hspec.Core.Spec (sequential)
 import UnliftIO.Temporary (withTempDirectory)
 import ValidNames
 import ViewTests
+#if !defined(noImage)
+import ImageTests
+#endif
+#if !defined(noRemote)
+import RemoteTests
+#endif
 #if defined(dbPostgres)
 import Control.Exception (bracket_, finally)
 import PostgresSchemaDump
@@ -174,7 +178,9 @@ main = do
       describe "Message batching" batchingTests
       describe "Operators" operatorTests
       describe "Random servers" randomServersTests
+#if !defined(noImage)
       describe "Image resize" imageTests
+#endif
 #if !defined(dbPostgres)
       around (tmpTestBracket chatQueryStats agentQueryStats portBases) $ describe "names tests" chatNamesTests
       around (tmpTestBracket chatQueryStats agentQueryStats portBases) $ describe "SimpleX Directory names" directoryNameTests
@@ -199,7 +205,9 @@ main = do
           namesCodesChatTests
           namesRefundChatTests
           namesProfilesChatTests
+#if !defined(noRemote)
           describe "Remote session" remoteTests
+#endif
 #if !defined(dbPostgres)
           sequential $ (if os == "linux" then describe else xdescribe) "Save query plans" saveQueryPlans
 #endif

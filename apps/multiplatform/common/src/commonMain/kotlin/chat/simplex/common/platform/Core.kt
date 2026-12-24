@@ -195,6 +195,7 @@ suspend fun initChatController(useKey: String? = null, confirmMigrations: Migrat
       }
       chatController.startChat(user)
       platform.androidChatInitializedAndStarted()
+      scheduleAutoBackup()
     } else {
       chatController.getUserChatData(null)
       chatModel.localUserCreated.value = currentUser.value != null

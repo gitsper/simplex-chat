@@ -32,10 +32,12 @@ import Data.String
 import qualified Data.Text as T
 import Data.Time.Clock (NominalDiffTime, addUTCTime, getCurrentTime)
 import Simplex.Chat.Badges (BadgeProof (..), BadgeStatus, LocalBadge (..), ProofPresHeader (..))
-import Simplex.Chat.Controller (ChatConfig (..), ChatController (..), ChatError, ChatEvent (CEvtChatItemUpdated, CEvtNameMoved, CEvtNewChatItems, CEvtSndFileCompleteXFTP, CEvtSndFileError), storeCxt)
+import Simplex.Chat.Controller (ChatConfig (..), ChatController (..), ChatError, ChatEvent (CEvtChatItemUpdated, CEvtNameMoved, CEvtNewChatItems, CEvtSndFileCompleteXFTP, CEvtSndFileError), ChatResponse (CRApiChat), storeCxt)
+import Simplex.Chat.Core (sendChatCmdStr)
 import Simplex.Chat.Library.Commands (maxProfileImageSize)
 import Simplex.Chat.Markdown (viewName)
 import Simplex.Chat.Mobile (chatParseMarkdown, chatParseUri, chatSendCmd, eitherToResult)
+import Simplex.Chat.Messages (AChat (..), CChatItem (..), CIMeta (CIMeta, album), Chat (Chat, chatItems), ChatItem (ChatItem, meta))
 import Simplex.Chat.Messages.CIContent (e2eInfoNoPQText, e2eInfoPQText)
 import Simplex.Chat.Protocol
 import Simplex.Chat.Store.Direct (getContact, getContactIdByName, getContactRequest, getContactRequestIdByName)
@@ -803,6 +805,27 @@ proofHeaderTag (BadgeProof _ (BBSPresHeader ph) _ _) = case strDecode ph of
   Right (PHLink _) -> "L"
   Right (PHTest _) -> "T"
   _ -> "?"
+
+chatItemAlbums :: HasCallStack => TestCC -> String -> IO [Maybe MsgAlbum]
+chatItemAlbums TestCC {chatController = cc} getChatCmd =
+  sendChatCmdStr cc getChatCmd >>= \case
+    Right (CRApiChat _ (AChat _ Chat {chatItems}) _) -> pure $ map (\(CChatItem _ ChatItem {meta = CIMeta {album}}) -> album) chatItems
+    r -> fail $ show r
+
+composedMediaJson :: String -> FilePath -> String -> String
+composedMediaJson mediaType filePath text =
+  "{\"filePath\": \"" <> filePath <> "\", \"msgContent\": {\"type\": \"" <> mediaType <> "\", \"text\": \"" <> text <> "\", \"image\": \"" <> preview <> "\"" <> duration <> "}}"
+  where
+    preview = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAIAQMAAAD+wSzIAAAABlBMVEX///+/v7+jQ3Y5AAAADklEQVQI12P4AIX8EAgALgAD/aNpbtEAAAAASUVORK5CYII="
+    duration = if mediaType == "video" then ", \"duration\": 5" else ""
+
+-- checks that the items are one album of the given size, in order, and returns its ID
+albumOf :: HasCallStack => Int -> [Maybe MsgAlbum] -> IO B64UrlByteString
+albumOf albumSize albums = case albums of
+  Just MsgAlbum {albumId} : _ -> do
+    albums `shouldBe` [Just MsgAlbum {albumId, albumIdx, albumSize} | albumIdx <- [0 .. albumSize - 1]]
+    pure albumId
+  _ -> fail $ "not an album: " <> show albums
 
 lastItemId :: HasCallStack => TestCC -> IO String
 lastItemId cc = do

@@ -422,6 +422,7 @@ fun ChatPreviewView(
           }
           Spacer(Modifier.width(8.sp.toDp()))
           val ts = getTimestampText(chat.chatItems.lastOrNull()?.takeIf { it.content !is CIContent.ChatBanner }?.meta?.itemTs ?: chat.chatInfo.chatTs)
+          DeviceMarkIcon(chat.id)
           ChatListTimestampView(ts)
         }
         Row(Modifier.heightIn(min = 46.sp.toDp()).fillMaxWidth()) {
@@ -559,6 +560,27 @@ private fun SmallContentPreviewFile(content: @Composable () -> Unit) {
   Box(Modifier.padding(top = 3.sp.toDp(), end = 8.sp.toDp()).offset(x = -8.sp.toDp(), y = -4.sp.toDp()).height(41.sp.toDp())) {
     content()
   }
+}
+
+// Experimental (simplex-protocol E9): where the chat is, for a profile with other devices. See DeviceState.mark.
+@Composable
+fun DeviceMarkIcon(chatId: String) {
+  val mark = DeviceState.mark(chatId) ?: return
+  val (icon, tint) = when (mark) {
+    DeviceMark.Waiting -> painterResource(MR.images.ic_schedule) to WarningOrange
+    DeviceMark.Elsewhere -> painterResource(MR.images.ic_desktop) to MaterialTheme.colors.secondary
+    DeviceMark.Here -> painterResource(MR.images.ic_smartphone) to MaterialTheme.colors.primary
+  }
+  Icon(
+    icon,
+    contentDescription = when (mark) {
+      DeviceMark.Waiting -> "A message waits for another device of yours"
+      DeviceMark.Elsewhere -> "This chat is on another device of yours"
+      DeviceMark.Here -> "This chat is on this device"
+    },
+    tint = tint,
+    modifier = Modifier.padding(end = 4.sp.toDp()).size(14.sp.toDp()).offset(y = 2.sp.toDp())
+  )
 }
 
 @Composable

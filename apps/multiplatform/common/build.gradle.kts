@@ -12,7 +12,7 @@ group = "chat.simplex"
 version = extra["android.version_name"] as String
 
 val simplexAssetsDir = rootProject.findProperty("simplex.assets.dir") as String?
-val simplexAssetsLocal = file("src/commonMain/resources/assets/simplex")
+val simplexAssetsLocal = layout.buildDirectory.dir("simplex-assets").get().asFile
 val hasSimplexAssets = simplexAssetsDir != null
 
 if (simplexAssetsDir != null) {
@@ -66,7 +66,6 @@ kotlin {
         api("com.charleskorn.kaml:kaml:0.59.0")
         api("org.jetbrains.compose.ui:ui-text:${rootProject.extra["compose.version"] as String}")
         implementation("org.jetbrains.compose.material:material-icons-core:1.7.3")
-        implementation("org.jetbrains.compose.material:material-icons-extended:1.7.3")
         //Barcode
         api("org.boofcv:boofcv-core:1.1.3")
         implementation("com.godaddy.android.colorpicker:compose-color-picker-jvm:0.7.0")
@@ -117,7 +116,7 @@ kotlin {
         implementation("io.coil-kt:coil-gif:2.6.0")
 
         // Emojis
-        implementation("androidx.emoji2:emoji2-emojipicker:1.4.0")
+        implementation("androidx.emoji2:emoji2-emojipicker:1.6.0")
 
         implementation("com.jakewharton:process-phoenix:3.0.0")
 

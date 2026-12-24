@@ -28,8 +28,9 @@ members](#adding-members) later.
 
 On the group page, in "Group preferences", group owners can choose whether to
 allow disappearing messages, direct messages, deleting for everyone, message
-reactions, voice messages, files and media, SimpleX links, and visible history
-for new members.
+reactions, any emoji as reactions, voice messages, files and media, SimpleX
+links, and visible history for new members. Any emoji reactions are off by
+default: members can then react with the 8 emoji of the reaction menu.
 
 ## Adding members
 

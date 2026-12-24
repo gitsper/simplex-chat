@@ -35,6 +35,7 @@ import chat.simplex.common.views.chat.item.openBrowserAlert
 import chat.simplex.common.views.chat.item.showContentBlockedAlert
 import chat.simplex.common.views.chat.item.showQuotedItemDoesNotExistAlert
 import chat.simplex.common.views.chatlist.openGroupChat
+import chat.simplex.common.views.chatlist.openChat
 import chat.simplex.common.views.database.deleteDatabaseBackups
 import chat.simplex.common.views.migration.MigrationFileLinkData
 import chat.simplex.common.views.newchat.LinkNoticeTarget
@@ -159,6 +160,12 @@ class AppPreferences {
   val chatArchiveTime = mkDatePreference(SHARED_PREFS_CHAT_ARCHIVE_TIME, null)
   val chatLastStart = mkDatePreference(SHARED_PREFS_CHAT_LAST_START, null)
   val chatStopped = mkBoolPreference(SHARED_PREFS_CHAT_STOPPED, false)
+  val autoBackupEnabled = mkBoolPreference(SHARED_PREFS_AUTO_BACKUP_ENABLED, false)
+  val autoBackupFolder = mkStrPreference(SHARED_PREFS_AUTO_BACKUP_FOLDER, null)
+  val autoBackupLastFile = mkStrPreference(SHARED_PREFS_AUTO_BACKUP_LAST_FILE, null)
+  val autoBackupLastTime = mkDatePreference(SHARED_PREFS_AUTO_BACKUP_LAST_TIME, null)
+  val autoBackupLastAttempt = mkDatePreference(SHARED_PREFS_AUTO_BACKUP_LAST_ATTEMPT, null)
+  val autoBackupLastError = mkStrPreference(SHARED_PREFS_AUTO_BACKUP_LAST_ERROR, null)
   val developerTools = mkBoolPreference(SHARED_PREFS_DEVELOPER_TOOLS, false)
   val logLevel = mkEnumPreference(SHARED_PREFS_LOG_LEVEL, LogLevel.WARNING) { LogLevel.entries.firstOrNull { it.name == this } }
   val showInternalErrors = mkBoolPreference(SHARED_PREFS_SHOW_INTERNAL_ERRORS, false)
@@ -277,6 +284,7 @@ class AppPreferences {
   val offerRemoteMulticast = mkBoolPreference(SHARED_PREFS_OFFER_REMOTE_MULTICAST, true)
 
   val desktopWindowState = mkStrPreference(SHARED_PREFS_DESKTOP_WINDOW_STATE, null)
+  val emojiSkinTone = mkIntPreference(SHARED_PREFS_EMOJI_SKIN_TONE, 0)
 
   val showDeleteConversationNotice = mkBoolPreference(SHARED_PREFS_SHOW_DELETE_CONVERSATION_NOTICE, true)
   val showDeleteContactNotice = mkBoolPreference(SHARED_PREFS_SHOW_DELETE_CONTACT_NOTICE, true)
@@ -452,6 +460,12 @@ class AppPreferences {
     private const val SHARED_PREFS_MARKDOWN_FILE_TEXT_VIEW = "MarkdownFileTextView"
     private const val SHARED_PREFS_CHAT_ARCHIVE_NAME = "ChatArchiveName"
     private const val SHARED_PREFS_CHAT_ARCHIVE_TIME = "ChatArchiveTime"
+    private const val SHARED_PREFS_AUTO_BACKUP_ENABLED = "AutoBackupEnabled"
+    private const val SHARED_PREFS_AUTO_BACKUP_FOLDER = "AutoBackupFolder"
+    private const val SHARED_PREFS_AUTO_BACKUP_LAST_FILE = "AutoBackupLastFile"
+    private const val SHARED_PREFS_AUTO_BACKUP_LAST_TIME = "AutoBackupLastTime"
+    private const val SHARED_PREFS_AUTO_BACKUP_LAST_ATTEMPT = "AutoBackupLastAttempt"
+    private const val SHARED_PREFS_AUTO_BACKUP_LAST_ERROR = "AutoBackupLastError"
     private const val SHARED_PREFS_APP_LANGUAGE = "AppLanguage"
     private const val SHARED_PREFS_APP_UPDATE_CHANNEL = "AppUpdateChannel"
     private const val SHARED_PREFS_APP_SKIPPED_UPDATE = "AppSkippedUpdate"
@@ -540,6 +554,7 @@ class AppPreferences {
     private const val SHARED_PREFS_CONNECT_REMOTE_VIA_MULTICAST_AUTO = "ConnectRemoteViaMulticastAuto"
     private const val SHARED_PREFS_OFFER_REMOTE_MULTICAST = "OfferRemoteMulticast"
     private const val SHARED_PREFS_DESKTOP_WINDOW_STATE = "DesktopWindowState"
+    private const val SHARED_PREFS_EMOJI_SKIN_TONE = "EmojiSkinTone"
     private const val SHARED_PREFS_DESKTOP_CLOSE_BEHAVIOR = "DesktopCloseBehavior"
     private const val SHARED_PREFS_SHOW_DELETE_CONVERSATION_NOTICE = "showDeleteConversationNotice"
     private const val SHARED_PREFS_SHOW_DELETE_CONTACT_NOTICE = "showDeleteContactNotice"
@@ -3016,6 +3031,7 @@ object ChatController {
     fun active(user: UserLike): Boolean = activeUser(rhId, user)
     chatModel.addTerminalItem(TerminalItem.resp(rhId, msg))
     val r = msg.result
+    if (rhId == null && r != null) DeviceState.onEvent(r)
     when (r) {
       is CR.ContactDeletedByContact -> {
         if (active(r.user) && r.contact.directOrUsed) {
@@ -3041,6 +3057,62 @@ object ChatController {
         }
         if (r.contact.directOrUsed) {
           ntfManager.notifyContactConnected(r.user, r.contact)
+        }
+      }
+      is CR.DeviceContact -> {
+        // a contact that another device of the user gave: it is shown, without a notification
+        if (active(r.user)) {
+          withContext(Dispatchers.Main) {
+            chatModel.chatsContext.updateContact(rhId, r.contact)
+          }
+        }
+      }
+      is CR.DeviceChatsChanged -> {
+        // the user changed, cleared or deleted conversations on another device: the chats are read again,
+        // and the conversation that is open is read again or closed
+        if (active(r.user)) {
+          val openId = chatModel.chatId.value
+          getUserChatData(rhId, openId)
+          if (openId != null) {
+            val chat = chatModel.getChat(openId)
+            if (chat == null) {
+              withContext(Dispatchers.Main) { chatModel.chatId.value = null }
+            } else {
+              openChat(secondaryChatsCtx = null, rhId, chat.chatInfo)
+            }
+          }
+        }
+      }
+      is CR.DeviceTags -> {
+        // the user changed the lists of chats on another device: the chats and the lists are read again
+        if (active(r.user)) {
+          getUserChatData(rhId, chatModel.chatId.value)
+        }
+      }
+      is CR.DeviceItemsRead -> {
+        // the user read the messages on another device: they are read here too
+        if (active(r.user)) {
+          withContext(Dispatchers.Main) {
+            if (r.unread == 0) {
+              chatModel.chatsContext.markChatItemsRead(rhId, r.chatInfo.id)
+            } else {
+              chatModel.chatsContext.markChatItemsRead(rhId, r.chatInfo.id, r.itemIds)
+              val chat = chatModel.getChat(r.chatInfo.id)
+              if (chat != null) chatModel.chatsContext.updateChatStats(rhId, r.chatInfo.id, chat.chatStats.copy(unreadCount = r.unread))
+            }
+          }
+        }
+        // The notification goes also for a profile that is not active. When the user reads on the other device as the
+        // message comes, the message and "read" come one after the other, and the notification of the message can
+        // be shown after it was cancelled here: it is cancelled once more a moment later, if nothing new came.
+        val readChatId = r.chatInfo.id
+        ntfManager.cancelNotificationsForChat(readChatId)
+        if (r.unread == 0) {
+          withBGApi {
+            delay(2000)
+            val unread = chatModel.getChat(readChatId)?.chatStats?.unreadCount ?: 0
+            if (!active(r.user) || unread == 0) ntfManager.cancelNotificationsForChat(readChatId)
+          }
         }
       }
       is CR.ContactConnecting -> {
@@ -6267,7 +6339,8 @@ enum class GroupFeature: Feature {
   @SerialName("reports") Reports,
   @SerialName("history") History,
   @SerialName("support") Support,
-  @SerialName("signMessages") SignMessages;
+  @SerialName("signMessages") SignMessages,
+  @SerialName("anyEmojiReactions") AnyEmojiReactions;
 
   override val hasParam: Boolean get() = when(this) {
     TimedMessages -> true
@@ -6287,6 +6360,7 @@ enum class GroupFeature: Feature {
       History -> false
       Support -> false
       SignMessages -> false
+      AnyEmojiReactions -> false
     }
 
   override val text: String get() = text(isChannel = false)
@@ -6303,6 +6377,7 @@ enum class GroupFeature: Feature {
       History -> generalGetString(MR.strings.recent_history)
       Support -> generalGetString(MR.strings.chat_with_admins)
       SignMessages -> generalGetString(MR.strings.sign_messages)
+      AnyEmojiReactions -> generalGetString(MR.strings.any_emoji_reactions)
     }
 
   val icon: Painter
@@ -6318,6 +6393,7 @@ enum class GroupFeature: Feature {
       History -> painterResource(MR.images.ic_schedule)
       Support -> painterResource(MR.images.ic_help)
       SignMessages -> painterResource(MR.images.ic_verified)
+      AnyEmojiReactions -> painterResource(MR.images.ic_add_reaction)
     }
 
   @Composable
@@ -6333,6 +6409,7 @@ enum class GroupFeature: Feature {
     History -> painterResource(MR.images.ic_schedule_filled)
     Support -> painterResource(MR.images.ic_help_filled)
     SignMessages -> painterResource(MR.images.ic_verified_filled)
+    AnyEmojiReactions -> painterResource(MR.images.ic_add_reaction_filled)
   }
 
   fun enableDescription(enabled: GroupFeatureEnabled, canEdit: Boolean, isChannel: Boolean = false): String =
@@ -6382,6 +6459,10 @@ enum class GroupFeature: Feature {
           GroupFeatureEnabled.ON -> generalGetString(MR.strings.require_message_signatures)
           GroupFeatureEnabled.OFF -> generalGetString(MR.strings.do_not_require_message_signatures)
         }
+        AnyEmojiReactions -> when(enabled) {
+          GroupFeatureEnabled.ON -> generalGetString(MR.strings.allow_any_emoji_reactions)
+          GroupFeatureEnabled.OFF -> generalGetString(MR.strings.prohibit_any_emoji_reactions)
+        }
       }
     } else {
       when(this) {
@@ -6428,6 +6509,10 @@ enum class GroupFeature: Feature {
         SignMessages -> when(enabled) {
           GroupFeatureEnabled.ON -> generalGetString(MR.strings.message_signatures_are_required)
           GroupFeatureEnabled.OFF -> generalGetString(MR.strings.message_signatures_are_not_required)
+        }
+        AnyEmojiReactions -> when(enabled) {
+          GroupFeatureEnabled.ON -> generalGetString(MR.strings.group_members_can_add_any_emoji_reactions)
+          GroupFeatureEnabled.OFF -> generalGetString(MR.strings.any_emoji_reactions_are_prohibited)
         }
       }
     }
@@ -6557,6 +6642,7 @@ data class FullGroupPreferences(
   val support: GroupPreference,
   val signMessages: GroupPreference,
   val msgPriority: RoleGroupPreference = RoleGroupPreference(GroupFeatureEnabled.ON, role = GroupMemberRole.Admin),
+  val anyEmojiReactions: GroupPreference = GroupPreference(GroupFeatureEnabled.OFF),
   val commands: List<ChatBotCommand>,
 ) {
   fun toGroupPreferences(): GroupPreferences =
@@ -6573,6 +6659,7 @@ data class FullGroupPreferences(
       support = support,
       signMessages = signMessages,
       msgPriority = msgPriority,
+      anyEmojiReactions = anyEmojiReactions,
       commands = commands,
     )
 
@@ -6608,6 +6695,7 @@ data class GroupPreferences(
   val support: GroupPreference? = null,
   val signMessages: GroupPreference? = null,
   val msgPriority: RoleGroupPreference? = null,
+  val anyEmojiReactions: GroupPreference? = null,
   val commands: List<ChatBotCommand>? = null
 ) {
   companion object {
@@ -6970,6 +7058,10 @@ sealed class CR {
   @Serializable @SerialName("userContactLinkUpdated") class UserContactLinkUpdated(val user: User, val contactLink: UserContactLinkRec): CR()
   @Serializable @SerialName("userContactLinkCreated") class UserContactLinkCreated(val user: User, val connLinkContact: CreatedConnLink): CR()
   @Serializable @SerialName("userContactLinkDeleted") class UserContactLinkDeleted(val user: User): CR()
+  @Serializable @SerialName("deviceContact") class DeviceContact(val user: UserRef, val contact: Contact): CR()
+  @Serializable @SerialName("deviceTags") class DeviceTags(val user: UserRef, val userTags: List<ChatTag>): CR()
+  @Serializable @SerialName("deviceChatsChanged") class DeviceChatsChanged(val user: UserRef): CR()
+  @Serializable @SerialName("deviceItemsRead") class DeviceItemsRead(val user: UserRef, val chatInfo: ChatInfo, val itemIds: List<Long>, val unread: Int): CR()
   @Serializable @SerialName("contactConnected") class ContactConnected(val user: UserRef, val contact: Contact, val userCustomProfile: Profile? = null): CR()
   @Serializable @SerialName("contactConnecting") class ContactConnecting(val user: UserRef, val contact: Contact): CR()
   @Serializable @SerialName("contactSndReady") class ContactSndReady(val user: UserRef, val contact: Contact): CR()
@@ -7178,6 +7270,10 @@ sealed class CR {
     is UserContactLinkCreated -> "userContactLinkCreated"
     is UserContactLinkDeleted -> "userContactLinkDeleted"
     is ContactConnected -> "contactConnected"
+    is DeviceContact -> "deviceContact"
+    is DeviceItemsRead -> "deviceItemsRead"
+    is DeviceTags -> "deviceTags"
+    is DeviceChatsChanged -> "deviceChatsChanged"
     is ContactConnecting -> "contactConnecting"
     is ContactSndReady -> "contactSndReady"
     is ReceivedContactRequest -> "receivedContactRequest"
@@ -7375,6 +7471,10 @@ sealed class CR {
     is UserContactLinkCreated -> withUser(user, json.encodeToString(connLinkContact))
     is UserContactLinkDeleted -> withUser(user, noDetails())
     is ContactConnected -> withUser(user, json.encodeToString(contact))
+    is DeviceContact -> withUser(user, json.encodeToString(contact))
+    is DeviceTags -> withUser(user, json.encodeToString(userTags))
+    is DeviceChatsChanged -> withUser(user, noDetails())
+    is DeviceItemsRead -> withUser(user, "chat: ${chatInfo.id}\nitemIds: $itemIds")
     is ContactConnecting -> withUser(user, json.encodeToString(contact))
     is ContactSndReady -> withUser(user, json.encodeToString(contact))
     is ReceivedContactRequest -> withUser(user, "contactRequest: ${json.encodeToString(contactRequest)}\nchat_: ${json.encodeToString(chat_)}")
