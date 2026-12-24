@@ -682,7 +682,7 @@ viewHostEvent p h = map toUpper (B.unpack $ strEncode p) <> " host " <> B.unpack
 viewChats :: CurrentTime -> TimeZone -> [AChat] -> [StyledString]
 viewChats ts tz = concatMap chatPreview . reverse
   where
-    chatPreview (AChat _ (Chat chat items _)) = case items of
+    chatPreview (AChat _ (Chat chat items _ _)) = case items of
       CChatItem _ ci : _ -> case viewChatItem chat ci True ts tz of
         s : _ -> [let s' = sTake 120 s in if sLength s' < sLength s then s' <> "..." else s']
         _ -> chatName
