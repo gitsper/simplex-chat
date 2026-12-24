@@ -99,6 +99,7 @@ module Simplex.Chat.Devices
     setDeviceBundleUploadWait,
     setDeviceBundleLimit,
     setDeviceAging,
+    setDeviceAskFails,
     syncDeviceContact,
     processDeviceMessage,
   )
@@ -2593,6 +2594,15 @@ deviceAging = unsafePerformIO $ newTVarIO M.empty
 setDeviceAging :: ChatController -> Maybe Int -> IO ()
 setDeviceAging = setBundleSetting deviceAging
 
+-- How many times the invitation for a new device fails on a client, for the tests only (see the "ask" of
+-- receiveDeviceIntro: the router of the invitation cannot be made to fail once from a test).
+deviceAskFails :: TVar (M.Map String Int)
+deviceAskFails = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceAskFails #-}
+
+setDeviceAskFails :: ChatController -> Maybe Int -> IO ()
+setDeviceAskFails = setBundleSetting deviceAskFails
+
 -- What is known of a notice to a device, for its aging.
 data NoticeState
   = -- | there is nothing to wait for any more (the change ended in another way, the device is gone)
@@ -3330,6 +3340,11 @@ receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fro
   -- One invitation for a new device: the main device can send its "ask" twice (it does not know whether the first
   -- reached this device, see retryNotices), and the second is dropped (E9m, F6).
   ("ask", _) -> fromMain $ unlessM (isJust <$> withStore' (\db -> getIntroDevice db user fromId introId)) $ do
+    ck <- clientKey
+    failNow <- liftIO $ atomically $ stateTVar deviceAskFails $ \m -> case M.lookup ck m of
+      Just k | k > 0 -> (True, M.insert ck (k - 1) m)
+      _ -> (False, m)
+    when failNow $ throwCmdError "the invitation for the new device could not be made (set by a test)"
     subMode <- chatReadVar subscriptionMode
     (acId, CCLink cReq _) <- withAgent $ \a -> createConnection a NRMBackground (aUserId user) True False SCMInvitation Nothing Nothing IKPQOn True subMode
     withAgent (`prepareDeviceConnection` acId)
@@ -3517,6 +3532,8 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
   -- nobody holds these conversations (the forget-while-removed test, check 52).
   DEV_REMOVED abandoned -> whenMember $ leaveProfile (map AgentConnId abandoned)
   MSG MsgMeta {recipient = (msgId, _)} _msgFlags msgBody -> do
+    -- an "ask" that failed: the message is not acknowledged yet (see askLater)
+    askHeld <- liftIO $ newTVarIO False
     withStore' (`setDeviceSeen` dId) `catchAllErrors` \_ -> pure ()
     liftIO $ getCurrentTime >>= \ts -> atomically $ modifyTVar' deviceSeenTimes $ M.insert acId ts
     -- A numbered message is accepted when its number is the next one. A message that this device has is dropped;
@@ -3636,6 +3653,19 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
         tags <- withStore' $ \db -> importDeviceTags db user ts >> getUserChatTags db user
         toView $ CEvtDeviceTags user tags
       Right (DCMChange ch) -> whenActive $ receiveDeviceChange user ch
+      -- E9m (E8, F7, gap B): the invitation for a new device could not be made (it needs the router). The "ask" is
+      -- not acknowledged to the agent until the invitation is made: an "ask" that was read without an invitation
+      -- left this device with a new device that it knew of and that its agent did not, and a forced takeover of
+      -- this device ended without that device. The agent ends no forced takeover while the client did not
+      -- acknowledge a message of a device (simplexmq, wip/e9m-agent-2; the agent before it does not wait for the
+      -- client). The later messages of the main device come as usual: the agent acknowledges a message of a device
+      -- to the router when it stores it. The invitation is tried again every 5 seconds, see askLater; after a
+      -- restart the agent gives the message again.
+      Right (DCMIntro i@DeviceIntro {introStep = "ask"}) -> whenActive $
+        receiveDeviceIntro user device i `catchAllErrors` \e -> do
+          liftIO $ atomically $ writeTVar askHeld True
+          askLater i msgId
+          throwError e
       Right (DCMIntro i) -> whenActive $ receiveDeviceIntro user device i
       Right (DCMCall c) -> whenActive $ receiveDeviceCall user c
       -- The list of the main device (see DeviceList), in the copy of the profile: the removed uids are kept, and a
@@ -3659,6 +3689,7 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
       Right (DCMUnknown _) -> pure ()
       Left _ -> pure ()
     requestWaiting user
+    askWaits <- liftIO $ readTVarIO askHeld
     forM_ seq_ $ \n -> do
       withStore' $ \db -> setDeviceRcvSeq db dId n
       -- at once after some messages: a device that sends many messages (the copy of a profile) does not wait
@@ -3669,7 +3700,7 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
           then sendDeviceChatMsg acId (DCMAck n False) `catchAllErrors` \_ -> pure ()
           else ackDeviceLater dId acId False
     -- unless the message removed the device, with its connection
-    whenM ((fromAgent &&) . isRight <$> withStore' (\db -> runExceptT $ getDevice db user dId)) $
+    whenM (((fromAgent && not askWaits) &&) . isRight <$> withStore' (\db -> runExceptT $ getDevice db user dId)) $
       withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
   -- the agent could not send a numbered message (the queue of the device was full for a week, no network for two
   -- days): it is given again with the next messages, or when the device acknowledges
@@ -3685,6 +3716,22 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
   where
     User {userId} = user
     giveLater = void . forkIO $ withOutboxLock acId (giveOutbox dId acId) `catchAllErrors` \_ -> pure ()
+    -- The "ask" that failed is processed again every 5 seconds until the invitation is made; then the message is
+    -- acknowledged. Also when the device is not a device of the profile any more (the "ask" is dropped, as a
+    -- message of such a device is). Until the chat is stopped.
+    askLater :: DeviceIntro -> AgentMsgId -> CM ()
+    askLater i askMsgId = do
+      thisRun <- fmap fst <$> chatReadVar agentAsync
+      let done = when fromAgent $ withAgent $ \a -> ackMessageAsync a "" acId askMsgId Nothing
+          go = do
+            liftIO $ threadDelay 5000000
+            running <- (== thisRun) . fmap fst <$> chatReadVar agentAsync
+            when running $
+              withStore' (\db -> runExceptT $ getDevice db user dId) >>= \case
+                Right Device {deviceStatus = DSActive} -> tryAllErrors (receiveDeviceIntro user device i) >>= either (const go) (const done)
+                Right _ -> done
+                Left _ -> pure ()
+      void . forkIO $ go `catchAllErrors` \_ -> pure ()
     -- The agent could not deliver messages. A notice among them (see sendNotice) is not accepted and is given
     -- again, see waitNoticeAged; only when the router refused it because the device deleted its queue (AUTH: the
     -- device left) it counts as accepted (E9m, F5, condition 4).

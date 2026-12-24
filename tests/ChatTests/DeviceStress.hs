@@ -35,7 +35,7 @@ import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Control.Concurrent.STM (atomically, writeTVar)
 import Simplex.Chat.Controller (ChatConfig)
-import Simplex.Chat.Devices (deviceTakeWait, deviceWindow, setDeviceAging, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
+import Simplex.Chat.Devices (deviceTakeWait, deviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Store.Profiles (getUsers)
@@ -97,6 +97,7 @@ chatDeviceStressTests = do
     it "should keep a removed uid and an aged uid when the list of the main device comes after them" testDeviceJoinListOrder
     longIt 300 "should delete the invitation for a device that was removed before it used it" testDeviceRemovedBeforeJoin
     longIt 300 "should make one invitation for a new device when the main device asks twice" testDeviceAskTwice
+    longIt 300 "should not acknowledge the ask for a new device until its invitation is made" testDeviceAskFails
   describe "idle" $ do
     longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
     longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
@@ -2253,6 +2254,42 @@ testDeviceAskTwice = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev, st
   where
     askNotices :: TestCC -> Bool -> IO [Only Int]
     askNotices cc accepted = query_' cc $ if accepted then "SELECT COUNT(1) FROM device_notices WHERE kind = 'ask' AND sent = 1" else "SELECT COUNT(1) FROM device_notices WHERE kind = 'ask' AND sent = 0"
+
+-- | E9m (E8, F7, gap B): the second device cannot make the invitation for the new device at first (4 times, set in
+-- the test and taken back at its end: about 20 seconds). It does not acknowledge the "ask" of the main device to
+-- its agent until it made it (the agent ends no forced takeover in that time): a message of a device stays
+-- unacknowledged in the store of its agent. Then it makes the invitation and acknowledges the message, and the new
+-- device is connected to it.
+testDeviceAskFails :: HasCallStack => TestParams -> IO ()
+testDeviceAskFails = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  labelled 1 (activeDevices d2) [Only 1]
+  -- the "ask" does not age in this test
+  setDeviceAging (chatController d1) (Just 300)
+  setDeviceAskFails (chatController d2) (Just 4)
+  (`finally` (setDeviceAging (chatController d1) Nothing >> setDeviceAskFails (chatController d2) Nothing)) $ do
+    pairDeviceNoWait d1 2 d3
+    labelled 2 (activeDevices d3) [Only 1]
+    d1 `send` "@cath while the ask waits"
+    labelled 3 (rcvd cath "while the ask waits") [Only 1]
+    -- the later messages of the main device come
+    labelled 4 (sent d2 "while the ask waits") [Only 1]
+    threadDelay 3000000
+    -- the "ask" failed and is not acknowledged: there is no invitation
+    labelled 5 (deviceRecords d2) [Only 1]
+    labelled 51 (unackedDeviceMsgs d2) [Only 1]
+    -- the invitation is made and the "ask" is acknowledged: the new device is connected to the second device
+    labelledFor 60 6 (deviceRecords d2) [Only 2]
+    labelledFor 30 7 (unackedDeviceMsgs d2) [Only 0]
+    forM_ [d2, d3] $ \d -> labelledFor 90 8 (activeDevices d) [Only 2]
+    labelledFor 60 9 (pendingChanges d1) [Only 0]
+  where
+    -- the messages of the devices that the client did not acknowledge to its agent
+    unackedDeviceMsgs :: TestCC -> IO [Only Int]
+    unackedDeviceMsgs cc = withCCAgentTransaction cc (`DB.query_` "SELECT COUNT(1) FROM rcv_messages WHERE user_ack = 0 AND conn_id IN (SELECT conn_id FROM device_conns)")
 
 activeDevices :: TestCC -> IO [Only Int]
 activeDevices cc = query_' cc "SELECT COUNT(1) FROM devices d JOIN users u ON u.user_id = d.user_id WHERE u.local_display_name = 'alice' AND d.device_status = 'active'"
