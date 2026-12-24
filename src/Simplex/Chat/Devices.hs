@@ -93,7 +93,9 @@ module Simplex.Chat.Devices
     deviceFileReceived,
     deviceBundleSndEvent,
     deviceBundleRcvEvent,
+    setDeviceBundleWait,
     setDeviceBundleUploadWait,
+    setDeviceBundleLimit,
     syncDeviceContact,
     processDeviceMessage,
   )
@@ -152,7 +154,7 @@ import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Simplex.Chat.Store.Messages (setDirectChatItemsDeleteAt, setGroupChatItemsDeleteAt, updateDirectChatItemsReadList, updateGroupChatItemsReadList, getChatItemByFileId, getDirectCIReactions, getDirectChat, getDirectChatItem, getDirectChatItemBySharedMsgId, updateDirectChatItem', updateDirectChatItemStatus)
 import Simplex.Chat.Store.NoteFolders (createNoteFolder, getNoteFolder, getUserNoteFolderId)
 import Simplex.Chat.Store.Messages (getGroupCIReactions, getGroupMemberCIBySharedMsgId, updateGroupChatItem, getLocalChat, getGroupChatItem, getGroupChatItemBySharedMsgId, updateGroupChatItemStatus)
-import Simplex.Chat.Store.Files (createRcvStandaloneFileTransfer, createSndFileTransferXFTP, getFileTransferMeta, updateFileCancelled, createRcvGroupFileTransfer, updateCIFileStatus, updateRcvFileAgentId, updateRcvFileStatus, appendRcvFD, createRcvFileTransfer, getRcvFileDescrByRcvFileId, getRcvFileTransfer)
+import Simplex.Chat.Store.Files (createRcvStandaloneFileTransfer, createSndFileTransferXFTP, getFileTransferMeta, setSndFTPrivateSndDescr, createRcvGroupFileTransfer, updateCIFileStatus, updateRcvFileAgentId, updateRcvFileStatus, appendRcvFD, createRcvFileTransfer, getRcvFileDescrByRcvFileId, getRcvFileTransfer)
 import Simplex.Chat.Store.Profiles (createCall, deleteCalls, getUser, getUsers, updateUserProfile)
 import Simplex.Chat.Types
 import Simplex.FileTransfer.Description (FileDigest)
@@ -1598,36 +1600,78 @@ setDeviceWindow = liftIO . atomically . writeTVar deviceWindow
 deviceBundleMsgs :: Int
 deviceBundleMsgs = 1000
 
--- For how long (seconds) the messages of a bundle are not given as messages after the device said that it
--- downloads the bundle. A variable for the tests.
-deviceBundleWait :: TVar Int
-deviceBundleWait = unsafePerformIO $ newTVarIO 300
+-- A bundle is made for a device that has more messages waiting than this (four windows of 48): fewer are there
+-- as messages before a file is uploaded and downloaded (run 169: 323 messages were), and the upload would only
+-- show a file server that a device is back. A number, not the windows of deviceWindow: the tests that make the
+-- window small have no file server, and make no bundle.
+deviceBundleAfter :: Int
+deviceBundleAfter = 192
+
+-- The times of the bundles in seconds, for a client (clientKey) when a test set them, and their values otherwise.
+--
+-- deviceBundleWait (300): for how long the messages of a bundle are not given as messages after the device said
+-- that it downloads the bundle.
+deviceBundleWait :: TVar (M.Map String Int)
+deviceBundleWait = unsafePerformIO $ newTVarIO M.empty
 {-# NOINLINE deviceBundleWait #-}
 
--- For how long (seconds) the messages of a bundle that the agent does not have yet are not given as messages
--- while the bundle is uploaded, for a client (clientKey); 0 without an entry: the messages and the upload race, and
--- the bundle carries what the messages did not (nothing, when few messages wait: they are faster than an upload).
--- A variable for the tests: an upload to a server that cannot be reached does not end and does not fail, and holds
--- the messages for all of this time.
+-- deviceBundleUploadWait (10): for how long the messages of a bundle that the agent does not have yet are not given
+-- as messages while the bundle is uploaded. Without it the messages and the upload race, and the bundle carries
+-- only what the messages did not. An upload to a server that cannot be reached does not end and does not fail (the
+-- agent tries again and reports nothing), so it holds the messages for all of this time: see deviceBundleNoHold.
 deviceBundleUploadWait :: TVar (M.Map String Int)
 deviceBundleUploadWait = unsafePerformIO $ newTVarIO M.empty
 {-# NOINLINE deviceBundleUploadWait #-}
 
-setDeviceBundleUploadWait :: ChatController -> Int -> IO ()
+-- deviceBundleLimit (900): the time of a bundle. A bundle that the device did not acknowledge in this time from
+-- its start is ended and forgotten: an upload that did not end is stopped (the device may be offline again, and
+-- the agent would try for a day), a file that was uploaded is deleted from the file servers, and nothing of the
+-- bundle is kept. Its messages stay in the outbox; the next acknowledgement of the device can start another bundle.
+deviceBundleLimit :: TVar (M.Map String Int)
+deviceBundleLimit = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceBundleLimit #-}
+
+-- The clients (clientKey) whose last upload of a bundle did not end while it held the messages, or failed, or was
+-- stopped: the file servers do not answer. Their next bundles hold no messages while they are uploaded, until an
+-- upload of a bundle ends: the servers that cannot be reached cost deviceBundleUploadWait once, not for each bundle.
+deviceBundleNoHold :: TVar (S.Set String)
+deviceBundleNoHold = unsafePerformIO $ newTVarIO S.empty
+{-# NOINLINE deviceBundleNoHold #-}
+
+bundleSetting :: TVar (M.Map String Int) -> Int -> CM Int
+bundleSetting setting dflt = M.findWithDefault dflt <$> clientKey <*> liftIO (readTVarIO setting)
+
+-- For the tests: Nothing is the value without a setting.
+setDeviceBundleWait :: ChatController -> Maybe Int -> IO ()
+setDeviceBundleWait = setBundleSetting deviceBundleWait
+
+setDeviceBundleUploadWait :: ChatController -> Maybe Int -> IO ()
+setDeviceBundleUploadWait = setBundleSetting deviceBundleUploadWait
+
+setDeviceBundleLimit :: ChatController -> Maybe Int -> IO ()
+setDeviceBundleLimit = setBundleSetting deviceBundleLimit
+
+setBundleSetting :: TVar (M.Map String Int) -> ChatController -> Maybe Int -> IO ()
 #if defined(dbPostgres)
-setDeviceBundleUploadWait _ _ = pure ()
+setBundleSetting _ _ _ = pure ()
 #else
-setDeviceBundleUploadWait ChatController {chatStore = DBStore {dbFilePath}} secs = atomically $ modifyTVar' deviceBundleUploadWait $ M.insert dbFilePath secs
+setBundleSetting setting ChatController {chatStore = DBStore {dbFilePath}} secs = atomically $ modifyTVar' setting $ M.alter (const secs) dbFilePath
 #endif
 
--- | Makes a bundle (see DeviceBundle) of the messages that wait for the device when they are more than a window:
--- the device is back after a long time. The file is uploaded, and the device gets its description when the upload
--- ends (deviceBundleSndEvent). The messages go as messages until the device says that it downloads the file
--- (but see deviceBundleUploadWait): an upload that fails or does not end holds nothing. With the lock (withOutboxLock).
+bundleUploadFailed :: CM ()
+bundleUploadFailed = clientKey >>= \key -> liftIO $ atomically $ modifyTVar' deviceBundleNoHold $ S.insert key
+
+-- | Makes a bundle (see DeviceBundle) of the messages that wait for the device when they are more than
+-- deviceBundleAfter: the device is back after a long time. The file is uploaded, and the device gets its
+-- description when the upload ends (deviceBundleSndEvent). The messages that the agent does not have yet wait for
+-- the upload for deviceBundleUploadWait at most, and then until the device acknowledges the bundle once it said
+-- that it downloads the file (deviceBundleWait); in all other cases they go as messages: an upload that fails or
+-- does not end, or a device that does not know bundles, holds them for deviceBundleUploadWait at most.
+-- With the lock (withOutboxLock).
 startDeviceBundle :: User -> Int64 -> ConnId -> CM ()
 startDeviceBundle user dId acId = do
-  window <- liftIO $ readTVarIO deviceWindow
-  whenM (withStore' $ \db -> bundleDue db dId window) $ do
+  endStaleSndBundles user `catchAllErrors` \_ -> pure ()
+  whenM (withStore' $ \db -> bundleDue db dId deviceBundleAfter) $ do
     -- the length of a body has two bytes in the file; a longer body does not fit a message of the agent either
     msgs <- takeWhile ((<= 65535) . B.length . snd) <$> withStore' (\db -> outboxForBundle db dId deviceBundleMsgs)
     case msgs of
@@ -1643,38 +1687,78 @@ startDeviceBundle user dId acId = do
         liftIO (runExceptT $ CF.writeFile srcFile $ LB.fromStrict bundleBody) >>= either (throwChatError . CEInternalError . show) pure
         aFileId <- withAgent $ \a -> xftpPrepareSendFile a (aUserId user) srcFile (roundedFDCount 1) Nothing
         chSize <- asks $ fileChunkSize . config
-        -- the row of the bundle is there before the upload starts: the event that ends the upload finds it
-        uploadWait <- M.findWithDefault 0 <$> clientKey <*> liftIO (readTVarIO deviceBundleUploadWait)
+        noHold <- S.member <$> clientKey <*> liftIO (readTVarIO deviceBundleNoHold)
+        uploadWait <- if noHold then pure 0 else bundleSetting deviceBundleUploadWait 10
+        bundleSecs <- bundleSetting deviceBundleLimit 900
         holdUntil <- if uploadWait > 0 then Just . addUTCTime (fromIntegral uploadWait) <$> liftIO getCurrentTime else pure Nothing
-        withStore' $ \db -> do
+        -- the row of the bundle is there before the upload starts: the event that ends the upload finds it
+        bundleFileId <- withStore' $ \db -> do
           FileTransferMeta {fileId} <- createSndFileTransferXFTP db user Nothing srcFile (xftpFileInvitation "device-bundle" bundleSize dummyFileDescr) (AgentSndFileId aFileId) Nothing chSize
           createSndBundle db dId fileId fromSeq (fst $ last msgs) holdUntil
+          pure fileId
         withAgent (`xftpStartSendFile` aFileId)
-        when (uploadWait > 0) $ void . forkIO $ (liftIO (threadDelay $ (uploadWait + 1) * 1000000) >> withOutboxLock acId (giveOutbox dId acId)) `catchAllErrors` \_ -> pure ()
+        -- the messages are given as messages when the upload did not end in its time
+        when (uploadWait > 0) $ void . forkIO $ (`catchAllErrors` \_ -> pure ()) $ do
+          liftIO $ threadDelay $ (uploadWait + 1) * 1000000
+          whenM (withStore' $ \db -> sndBundleUnsent db bundleFileId) bundleUploadFailed
+          withOutboxLock acId $ giveOutbox dId acId
+        -- and the bundle is ended when the device did not acknowledge it in the time of a bundle
+        void . forkIO $ (`catchAllErrors` \_ -> pure ()) $ do
+          liftIO $ threadDelay $ (bundleSecs + 1) * 1000000
+          endStaleSndBundles user
+          withOutboxLock acId $ giveOutbox dId acId
 
--- | The device acknowledged, as messages, all the messages of a bundle that is not uploaded yet: the upload is of no
--- use, and it is stopped (an upload to a server that cannot be reached is tried for as long as its file is there).
--- The file of the bundle and the file of the agent are deleted; the event that ends the upload finds the file cancelled.
-cancelSndBundles :: User -> Int64 -> Int64 -> CM ()
-cancelSndBundles user dId n = do
-  fileIds <- withStore' $ \db -> getUnsentSndBundles db dId n
-  forM_ fileIds $ \fileId -> do
-    FileTransferMeta {filePath, xftpSndFile} <- withStore $ \db -> do
-      liftIO $ deleteSndBundle db fileId
-      liftIO $ updateFileCancelled db user fileId CIFSSndCancelled
-      getFileTransferMeta db user fileId
+-- | Ends the file of a bundle that this device made: the file that was uploaded is deleted from the file servers
+-- (they keep a file for two days otherwise, and its key is in the description that this device keeps to delete
+-- it), an upload that did not end is stopped (the agent tries for as long as its file is there), and the file of
+-- the bundle and its record (files, with the description) are deleted. True: the row of the bundle too, another
+-- bundle can be made for the device; False: the row stays without its file (see setSndBundleEnded).
+endSndBundle :: User -> Int64 -> Bool -> CM ()
+endSndBundle user fileId forgetRow = do
+  ft_ <- withStore' $ \db -> runExceptT $ getFileTransferMeta db user fileId
+  forM_ ft_ $ \FileTransferMeta {filePath, xftpSndFile} -> do
     removeFile filePath `catchAllErrors` \_ -> pure ()
-    forM_ xftpSndFile $ \XFTPSndFile {agentSndFileId = AgentSndFileId aFileId} ->
-      withAgent $ \a -> liftIO $ xftpDeleteSndFileInternal a aFileId
+    forM_ xftpSndFile $ \XFTPSndFile {agentSndFileId = AgentSndFileId aFileId, privateSndFileDescr} -> (`catchAllErrors` \_ -> pure ()) $ do
+      sfd_ <- maybe (pure Nothing) (\t -> either (const Nothing) Just <$> tryAllErrors (parseFileDescription t)) privateSndFileDescr
+      case sfd_ of
+        Just sfd -> withAgent $ \a -> liftIO $ xftpDeleteSndFileRemote a (aUserId user) aFileId sfd
+        Nothing -> withAgent $ \a -> liftIO $ xftpDeleteSndFileInternal a aFileId
+  withStore' $ \db -> do
+    deleteBundleFileRow db fileId
+    if forgetRow then deleteSndBundle db fileId else setSndBundleEnded db fileId
+
+-- | The device acknowledged all the messages of these bundles (as messages of a bundle, or as messages while the
+-- bundle was uploaded: the upload is of no use then): they are done, and nothing of them is kept.
+endAckedSndBundles :: User -> Int64 -> Int64 -> CM ()
+endAckedSndBundles user dId n = do
+  fileIds <- withStore' $ \db -> getAckedSndBundles db dId n
+  forM_ fileIds $ \fileId -> endSndBundle user fileId True
+
+-- | Ends the bundles that the devices did not acknowledge in the time of a bundle (deviceBundleLimit).
+endStaleSndBundles :: User -> CM ()
+endStaleSndBundles user@User {userId} = do
+  bundleSecs <- bundleSetting deviceBundleLimit 900
+  ts <- liftIO getCurrentTime
+  staleBundles <- withStore' $ \db -> getStaleSndBundles db userId $ addUTCTime (negate $ fromIntegral bundleSecs) ts
+  forM_ staleBundles $ \(fileId, bundleState) -> do
+    when (bundleState == 0) bundleUploadFailed
+    endSndBundle user fileId True
 
 -- | The event of the agent for the upload of a bundle; False for any other file. When the upload ends the device
 -- gets the description of the file, unless it acknowledged the messages of the bundle already.
-deviceBundleSndEvent :: FileTransferMeta -> AEvent 'AESndFile -> CM Bool
-deviceBundleSndEvent FileTransferMeta {fileId, filePath} = \case
-  SFDONE _ rfds _ -> sndEnded $ \(AgentConnId acId) bundleFrom bundleTo acked -> case rfds of
-    rfd : _ | acked < bundleTo -> sendDeviceChatMsg acId $ DCMBundle DeviceBundle {bundleFrom, bundleTo, bundleDescr = safeDecodeUtf8 $ strEncode rfd}
-    _ -> pure ()
-  SFERR _ -> sndEnded $ \_ _ _ _ -> withStore' $ \db -> clearSndBundleHold db fileId
+deviceBundleSndEvent :: User -> FileTransferMeta -> AEvent 'AESndFile -> CM Bool
+deviceBundleSndEvent user FileTransferMeta {fileId, filePath} = \case
+  SFDONE sndDescr rfds _ -> sndEnded $ \(AgentConnId acId) bundleFrom bundleTo acked -> do
+    -- the file servers answer
+    clientKey >>= \key -> liftIO $ atomically $ modifyTVar' deviceBundleNoHold $ S.delete key
+    -- the description of the sender: the file is deleted from the file servers with it (see endSndBundle)
+    withStore' $ \db -> setSndFTPrivateSndDescr db user fileId (safeDecodeUtf8 $ strEncode sndDescr) Nothing
+    case rfds of
+      rfd : _ | acked < bundleTo -> do
+        withStore' $ \db -> setSndBundleSent db fileId
+        sendDeviceChatMsg acId $ DCMBundle DeviceBundle {bundleFrom, bundleTo, bundleDescr = safeDecodeUtf8 $ strEncode rfd}
+      _ -> endSndBundle user fileId (acked >= bundleTo)
+  SFERR _ -> sndEnded $ \_ _ _ _ -> bundleUploadFailed >> endSndBundle user fileId False
   _ -> isJust <$> withStore' (\db -> getSndBundle db fileId)
   where
     sndEnded :: (AgentConnId -> Int64 -> Int64 -> Int64 -> CM ()) -> CM Bool
@@ -1683,7 +1767,6 @@ deviceBundleSndEvent FileTransferMeta {fileId, filePath} = \case
         Nothing -> pure False
         Just (dId, acId, bundleFrom, bundleTo, acked) -> do
           removeFile filePath `catchAllErrors` \_ -> pure ()
-          withStore' $ \db -> setSndBundleSent db fileId >> sndBundleAcked db dId acked
           a acId bundleFrom bundleTo acked `catchAllErrors` eToView
           let AgentConnId acId' = acId
           void . forkIO $ withOutboxLock acId' (giveOutbox dId acId') `catchAllErrors` \_ -> pure ()
@@ -1718,6 +1801,8 @@ receiveDeviceBundle user@User {userId} Device {deviceId = dId, agentConnId = Age
 -- | The event of the agent for the download of a bundle; False for any other file. The messages of the bundle are
 -- processed as the messages of the device are, by their numbers: the messages that came as messages too are
 -- dropped. The device is told when the bundle did not give this device all its messages, and gives them as messages.
+-- The file of the agent (with the key of the file) and the record of the file are deleted when the download ends
+-- in any way; the row of a bundle that was processed stays for a while (see createRcvBundle).
 deviceBundleRcvEvent :: User -> RcvFileTransfer -> RcvFileId -> AEvent 'AERcvFile -> CM Bool
 deviceBundleRcvEvent user RcvFileTransfer {fileId, cryptoArgs} aFileId rcvEvent =
   withStore' (\db -> getRcvBundle db fileId) >>= \case
@@ -1735,20 +1820,31 @@ deviceBundleRcvEvent user RcvFileTransfer {fileId, cryptoArgs} aFileId rcvEvent 
             let meta = MsgMeta {integrity = MsgOk, recipient = (0, ts), broker = (unsafeMsgId $ B.replicate 24 '\0', ts), sndMsgId = 0, pqEncryption = PQEncOff, redelivered = False}
             forM_ msgs $ \(n, body) -> processDeviceEvent False user device $ MSG meta MsgFlags {notification = False} ("Q" <> B.pack (show n) <> " " <> body)
           seqAfter <- withStore' (`getDeviceRcvSeq` dId)
-          withStore' $ \db -> do
-            setRcvBundleApplied db fileId (seqAfter - seqBefore)
-            updateRcvFileStatus db fileId FSComplete
-            updateCIFileStatus db user fileId CIFSRcvComplete
-          agentXFTPDeleteRcvFile aFileId fileId
+          withStore' $ \db -> setRcvBundleApplied db fileId (seqAfter - seqBefore)
+          endRcvBundleFile `catchAllErrors` eToView
           sendDeviceChatMsg acId $ DCMAck seqAfter False
           when (seqAfter < bundleTo) $ sendDeviceChatMsg acId $ DCMBundleRcv bundleTo False
         RFERR _ -> do
-          withStore' $ \db -> updateFileCancelled db user fileId CIFSRcvCancelled
-          agentXFTPDeleteRcvFile aFileId fileId
+          endRcvBundleFile `catchAllErrors` eToView
+          withStore' $ \db -> deleteRcvBundle db fileId
           Device {agentConnId = AgentConnId acId} <- withStore $ \db -> getDevice db user dId
           sendDeviceChatMsg acId $ DCMBundleRcv bundleTo False
         _ -> pure ()
       pure True
+  where
+    endRcvBundleFile = do
+      agentXFTPDeleteRcvFile aFileId fileId
+      withStore' $ \db -> deleteBundleFileRow db fileId
+
+-- | This device has all the messages of these bundles from the device already (they came as messages while the
+-- file was downloaded, or the file servers do not give the file): the downloads are stopped, and nothing of them
+-- is kept.
+endOvertakenRcvBundles :: Int64 -> Int64 -> CM ()
+endOvertakenRcvBundles dId n = do
+  overtaken <- withStore' $ \db -> getOpenRcvBundles db dId n
+  forM_ overtaken $ \(fileId, aFileId_) -> do
+    forM_ aFileId_ $ \(AgentRcvFileId aFileId) -> withAgent (\a -> liftIO $ xftpDeleteRcvFile a aFileId) `catchAllErrors` \_ -> pure ()
+    withStore' $ \db -> deleteBundleFileRow db fileId >> deleteRcvBundle db fileId
 
 -- A lock for each connection to a device: the messages of one device are given in their order, a device that is
 -- slow (or a client of a test that was stopped: the clients are in one process) is not in the way of the others.
@@ -1805,6 +1901,13 @@ helloDevices user = when devicesSupported $ do
     n <- withStore' (`getDeviceRcvSeq` dId)
     sendDeviceChatMsg acId $ DCMAck n False
     withOutboxLock acId $ giveOutbox dId acId
+  -- the bundles that this device made before the chat was stopped: the threads that end them in their time are gone
+  (`catchAllErrors` \_ -> pure ()) $ do
+    endStaleSndBundles user
+    bundleSecs <- bundleSetting deviceBundleLimit 900
+    let User {userId = uId} = user
+    whenM (withStore' $ \db -> anySndBundles db uId) $
+      void . forkIO $ (liftIO (threadDelay $ (bundleSecs + 1) * 1000000) >> endStaleSndBundles user) `catchAllErrors` \_ -> pure ()
   syncHeld `catchAllErrors` \_ -> pure ()
   requestWaiting user
   where
@@ -2723,17 +2826,16 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
           behind <- outboxBehind db dId window
           setDeviceFlow db dId
           outboxAcked db dId n
-          sndBundleAcked db dId n
           when resend $ outboxUnhand db dId
           pure (known, behind)
-        cancelSndBundles user dId n `catchAllErrors` eToView
+        endAckedSndBundles user dId n `catchAllErrors` eToView
         -- the device learns that this device numbers and acknowledges too
         unless known $ do
           rcvd <- withStore' (`getDeviceRcvSeq` dId)
           sendDeviceChatMsg acId $ DCMAck rcvd False
         -- not in the thread that processes the messages of the agent: a thread that gives messages has the lock
         -- for long, and a message of a device that is not acknowledged closes the fence of the agent.
-        -- The device is here: when more than a window waits for it, it gets a bundle (see startDeviceBundle).
+        -- The device is here: when much waits for it, it gets a bundle (see startDeviceBundle).
         void . forkIO $ withOutboxLock acId ((startDeviceBundle user dId acId `catchAllErrors` \_ -> pure ()) >> giveOutbox dId acId) `catchAllErrors` \_ -> pure ()
         -- the device was behind: it did not get what this device has now (see sendDeviceChatMsg)
         when behind $ void . forkIO $ tellAllHolds user `catchAllErrors` \_ -> pure ()
@@ -2766,14 +2868,21 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
       Right (DCMPending p) -> whenMember $ receivePending user device p
       Right (DCMPendingDone u) -> whenActive $ receivePendingDone user u
       Right (DCMBundle b) -> whenActive $ receiveDeviceBundle user device b
-      Right (DCMBundleRcv bundleTo ok) -> whenActive $ do
-        wait <- liftIO $ readTVarIO deviceBundleWait
-        holdUntil <- if ok then Just . addUTCTime (fromIntegral wait) <$> liftIO getCurrentTime else pure Nothing
-        withStore' $ \db -> setSndBundleHold db dId bundleTo holdUntil
-        -- when the device does not acknowledge the bundle in this time, its messages are given as messages
+      Right (DCMBundleRcv bundleTo ok) -> whenActive $
         if ok
-          then void . forkIO $ (liftIO (threadDelay $ (wait + 1) * 1000000) >> withOutboxLock acId (giveOutbox dId acId)) `catchAllErrors` \_ -> pure ()
-          else giveLater
+          then do
+            wait <- bundleSetting deviceBundleWait 300
+            holdUntil <- addUTCTime (fromIntegral wait) <$> liftIO getCurrentTime
+            withStore' $ \db -> setSndBundleHold db dId bundleTo holdUntil
+            -- when the device does not acknowledge the bundle in this time, its messages are given as messages
+            void . forkIO $ (liftIO (threadDelay $ (wait + 1) * 1000000) >> withOutboxLock acId (giveOutbox dId acId)) `catchAllErrors` \_ -> pure ()
+          else do
+            -- The device could not get the file (it is not on the file servers, or it is damaged): the file is
+            -- deleted there, and the messages are given as messages. The row of the bundle stays, so that no
+            -- other bundle is made for these messages.
+            fileId_ <- withStore' $ \db -> getSentSndBundle db dId bundleTo
+            forM_ fileId_ $ \fileId -> endSndBundle user fileId False `catchAllErrors` eToView
+            giveLater
       Right (DCMGroupItem i) -> whenActive $ receiveDeviceGroupItem user i
       Right (DCMNote n) -> whenActive $ receiveDeviceNote user n
       Right (DCMFile f) -> whenActive $ receiveDeviceFile user f
@@ -2799,7 +2908,9 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
     forM_ seq_ $ \n -> do
       withStore' $ \db -> setDeviceRcvSeq db dId n
       -- at once after some messages: a device that sends many messages (the copy of a profile) does not wait
-      when fromAgent $
+      when fromAgent $ do
+        -- a bundle that this device downloads and has all the messages of is of no use (see endOvertakenRcvBundles)
+        endOvertakenRcvBundles dId n `catchAllErrors` \_ -> pure ()
         if n `mod` 16 == 0
           then sendDeviceChatMsg acId (DCMAck n False) `catchAllErrors` \_ -> pure ()
           else ackDeviceLater dId acId False

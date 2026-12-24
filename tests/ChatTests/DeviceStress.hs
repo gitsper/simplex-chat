@@ -27,14 +27,14 @@ import Data.Maybe (catMaybes, isNothing)
 import qualified Simplex.Messaging.Crypto as C
 import Simplex.Messaging.Crypto.File (CryptoFile (..), CryptoFileArgs (..))
 import qualified Simplex.Messaging.Crypto.File as CF
-import System.Directory (createDirectoryIfMissing)
+import System.Directory (createDirectoryIfMissing, listDirectory, removeFile)
 import System.FilePath ((</>))
 import Data.List (transpose, isInfixOf, isPrefixOf)
 import qualified Data.Text as T
 import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Control.Concurrent.STM (atomically, writeTVar)
-import Simplex.Chat.Devices (deviceTakeWait, deviceWindow, setDeviceBundleUploadWait)
+import Simplex.Chat.Devices (deviceTakeWait, deviceWindow, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Types (Profile)
 import System.Timeout (timeout)
@@ -75,6 +75,10 @@ chatDeviceStressTests = do
     it "should not give the conversation to a device that was removed while it asked for it" testDeviceRemovedWithRequest
     it "should keep what is over the window for a device that is offline, and give it when it is back" testDeviceAwayPastWindow
     longIt 600 "should give a device that is back what waits for it, several windows, as a bundle from the file server" testDeviceBundleCatchUp
+    longIt 600 "should give the messages of a bundle as messages when its file is not on the file server any more" testDeviceBundleFileLost
+    longIt 600 "should give the messages of a bundle as messages when the device does not get the file in the time it is waited for" testDeviceBundleHoldEnds
+    longIt 600 "should stop the upload of a bundle that does not end when the device is offline again, and keep nothing of it" testDeviceBundleUploadStopped
+    longIt 600 "should give the messages as messages after a short time when the bundle cannot be uploaded: no file server" testDeviceBundleNoFileServer
     longIt 600 "should send and sync when the network of the device with the conversation changes, with the other device online and offline" testDeviceNetworkSwitch
   describe "groups, files, restarts" $ do
     it "should keep a group message while the device with the group is offline, and send it when it is back" testDeviceGroupWaits
@@ -447,8 +451,10 @@ testDeviceAwayPastWindow = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev
         labelledFor 90 10 (sent d3' ("away-" <> show i)) [Only 1]
         when (i `mod` 4 == 0) $ labelledFor 90 11 (rcvd d3' ("back-" <> show i)) [Only 1]
       forM_ [d1, d2] $ \d -> labelledFor 60 12 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
-      -- There is no file server here: the upload of a bundle for the device that was back (see DeviceBundle) cannot
-      -- end. It is stopped when the device has acknowledged its messages, and nothing of it is kept.
+      -- No bundle (see DeviceBundle) is made for the device that was back: fewer messages waited than a bundle is
+      -- made for (deviceBundleAfter is a number of messages, not of the windows that this test made small), so the
+      -- tests without a file server do not wait for an upload. testDeviceBundleNoFileServer has a bundle that
+      -- cannot be uploaded.
       forM_ [d1, d2] $ \d -> do
         labelledFor 60 15 (query_' d "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
         labelledFor 60 16 (query_' d "SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle' AND COALESCE(cancelled, 0) = 0") [Only 0]
@@ -472,8 +478,8 @@ testDeviceBundleCatchUp ps = withXFTPServer ps $ flip (withDevicesX 2 id [cathPr
   -- The messages that the agent does not have are not given as messages while the bundle is uploaded: without it
   -- the messages and the upload race, and the messages were faster when the tests ran in parallel (run 169: no
   -- message came in the bundle). Only for this client: the other tests have no file server.
-  setDeviceBundleUploadWait (chatController d1) 240
-  (`finally` setDeviceBundleUploadWait (chatController d1) 0) $ do
+  setDeviceBundleUploadWait (chatController d1) (Just 240)
+  (`finally` setDeviceBundleUploadWait (chatController d1) Nothing) $ do
     d1 `send` "@cath before"
     labelled 3 (rcvd cath "before") [Only 1]
     labelled 4 (sent d2 "before") [Only 1]
@@ -493,10 +499,166 @@ testDeviceBundleCatchUp ps = withXFTPServer ps $ flip (withDevicesX 2 id [cathPr
       labelled 10 (query_' d2' "SELECT COUNT(1) FROM chat_items a JOIN chat_items b ON b.chat_item_id > a.chat_item_id WHERE a.item_text LIKE 'away-%' AND b.item_text LIKE 'away-%' AND CAST(substr(b.item_text, 6) AS INTEGER) < CAST(substr(a.item_text, 6) AS INTEGER)") [Only 0]
       labelledFor 60 11 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
       labelledFor 60 12 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+      -- nothing of the bundle is kept on the devices, and its file is deleted from the file server
+      bundleNothingLeft d1 d2'
+      labelledFor 60 15 (null <$> listDirectory (xftpServerFiles ps)) True
     -- and the device that was offline goes on
     d2' `send` "@cath after"
     labelledFor 60 13 (rcvd cath "after") [Only 1]
     labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- The start of the tests of the bundles that fail: the second device is offline while the first one has more
+-- messages for it than a bundle is made for.
+bundleAway :: HasCallStack => TestCC -> TestCC -> TestCC -> (Int -> IO ()) -> Int -> IO ()
+bundleAway cath d1 d2 stopDev n = do
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  forM_ [d1, d2] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+  d1 `send` "@cath before"
+  labelled 3 (rcvd cath "before") [Only 1]
+  labelled 4 (sent d2 "before") [Only 1]
+  stopDev 2
+  forM_ [1 .. n] $ \i -> d1 `send` ("@cath away-" <> show i)
+  labelledFor 120 5 (rcvd cath ("away-" <> show n)) [Only 1]
+  -- more than deviceBundleAfter
+  labelled 6 (map (\(Only w) -> w > 192) <$> query_' d1 "SELECT COUNT(1) FROM device_outbox") [True]
+  labelled 7 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+
+-- The second device comes back while there is no file server, and goes offline again: the first device made a
+-- bundle for it, and the upload cannot end. The first device holds the messages while it uploads (the test set
+-- deviceBundleUploadWait), so the second device has only the messages that were in its queue.
+bundleMadeDeviceGone :: HasCallStack => TestCC -> (Int -> IO ()) -> (Int -> IO ()) -> IO ()
+bundleMadeDeviceGone d1 startDev stopDev = do
+  startDev 2
+  labelledFor 60 20 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 0") [Only 1]
+  stopDev 2
+
+-- All the messages came, in their order, and none in a bundle.
+bundleAllAsMessages :: HasCallStack => TestCC -> Int -> IO ()
+bundleAllAsMessages d2 n = do
+  forM_ [1 .. n] $ \i -> labelledFor 120 8 (sent d2 ("away-" <> show i)) [Only 1]
+  labelled 9 (query_' d2 "SELECT COALESCE(SUM(applied), 0) FROM device_rcv_bundles") [Only 0]
+  labelled 10 (query_' d2 "SELECT COUNT(1) FROM chat_items a JOIN chat_items b ON b.chat_item_id > a.chat_item_id WHERE a.item_text LIKE 'away-%' AND b.item_text LIKE 'away-%' AND CAST(substr(b.item_text, 6) AS INTEGER) < CAST(substr(a.item_text, 6) AS INTEGER)") [Only 0]
+
+-- Nothing waits for the second device, and nothing of a bundle is kept on the two devices: no row of a bundle that
+-- is made or downloaded, no record of a file (with the description of the file, that has its key), and no file that
+-- an agent uploads or downloads.
+bundleNothingLeft :: HasCallStack => TestCC -> TestCC -> IO ()
+bundleNothingLeft d1 d2 = do
+  labelledFor 60 30 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
+  labelledFor 60 31 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+  labelledFor 60 32 (query_' d2 "SELECT COUNT(1) FROM device_rcv_bundles WHERE applied IS NULL") [Only 0]
+  forM_ [d1, d2] $ \d -> labelledFor 60 33 (query_' d "SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle'") [Only 0]
+  labelledFor 60 34 (agentQuery_' d1 "SELECT COUNT(1) FROM snd_files WHERE deleted = 0") [Only 0]
+  labelledFor 60 35 (agentQuery_' d2 "SELECT COUNT(1) FROM rcv_files WHERE deleted = 0") [Only 0]
+
+agentQuery_' :: TestCC -> Query -> IO [Only Int]
+agentQuery_' cc q = withCCAgentTransaction cc (`DB.query_` q)
+
+-- | The file of a bundle is not on the file server when the device asks for it (the server deleted it, or it
+-- expired: a server keeps a file for two days): the device says that it could not get the file, and the messages
+-- come as messages at once, not after the time that the download is waited for.
+testDeviceBundleFileLost :: HasCallStack => TestParams -> IO ()
+testDeviceBundleFileLost ps = flip (withDevicesX 2 id [cathProfile] withCath) ps $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 160 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  setDeviceBundleUploadWait (chatController d1) (Just 240)
+  (`finally` setDeviceBundleUploadWait (chatController d1) Nothing) $ do
+    bundleAway cath d1 d2 stopDev n
+    bundleMadeDeviceGone d1 startDev stopDev
+    withXFTPServer ps $ do
+      -- the upload ends, and the description waits in the queue of the device
+      labelledFor 120 21 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 1") [Only 1]
+      chunkFiles <- listDirectory (xftpServerFiles ps)
+      labelled 22 (pure $ null chunkFiles) False
+      forM_ chunkFiles $ \f -> removeFile (xftpServerFiles ps </> f)
+      startDev 2
+      d2' <- dev 2
+      (`onException` outboxDiag [d1, d2']) $ do
+        bundleAllAsMessages d2' n
+        bundleNothingLeft d1 d2'
+      d2' `send` "@cath after"
+      labelledFor 60 13 (rcvd cath "after") [Only 1]
+      labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- | The device says that it downloads a bundle, and does not get it (the file server is not there any more): the
+-- messages come as messages when the time that the download is waited for ends (deviceBundleWait, 5 seconds for the
+-- first device here), and the device stops the download that is of no use.
+testDeviceBundleHoldEnds :: HasCallStack => TestParams -> IO ()
+testDeviceBundleHoldEnds ps = flip (withDevicesX 2 id [cathProfile] withCath) ps $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 160 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  setDeviceBundleUploadWait (chatController d1) (Just 240)
+  setDeviceBundleWait (chatController d1) (Just 5)
+  (`finally` (setDeviceBundleUploadWait (chatController d1) Nothing >> setDeviceBundleWait (chatController d1) Nothing)) $ do
+    bundleAway cath d1 d2 stopDev n
+    bundleMadeDeviceGone d1 startDev stopDev
+    -- the upload ends, and the description waits in the queue of the device; then the file server is stopped
+    withXFTPServer ps $ labelledFor 120 21 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 1") [Only 1]
+    startDev 2
+    d2' <- dev 2
+    (`onException` outboxDiag [d1, d2']) $ do
+      -- the device downloads the bundle
+      labelledFor 60 22 (query_' d2' "SELECT COUNT(1) FROM device_rcv_bundles WHERE applied IS NULL") [Only 1]
+      bundleAllAsMessages d2' n
+      bundleNothingLeft d1 d2'
+    d2' `send` "@cath after"
+    labelledFor 60 13 (rcvd cath "after") [Only 1]
+    labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- | The upload of a bundle does not end (no file server), and the device goes offline again before it has the
+-- messages: the upload is stopped after the time of a bundle (deviceBundleLimit, 10 seconds for the first device
+-- here) and nothing of the bundle is kept, the messages wait as before. When the device is back it gets them.
+testDeviceBundleUploadStopped :: HasCallStack => TestParams -> IO ()
+testDeviceBundleUploadStopped = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 160 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  setDeviceBundleUploadWait (chatController d1) (Just 240)
+  setDeviceBundleLimit (chatController d1) (Just 10)
+  (`finally` (setDeviceBundleUploadWait (chatController d1) Nothing >> setDeviceBundleLimit (chatController d1) Nothing)) $ do
+    bundleAway cath d1 d2 stopDev n
+    bundleMadeDeviceGone d1 startDev stopDev
+    (`onException` outboxDiag [d1]) $ do
+      labelledFor 60 21 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+      labelledFor 60 22 (query_' d1 "SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle'") [Only 0]
+      labelledFor 60 23 (agentQuery_' d1 "SELECT COUNT(1) FROM snd_files WHERE deleted = 0") [Only 0]
+      -- the messages are kept
+      labelled 24 (map (\(Only w) -> w > 192) <$> query_' d1 "SELECT COUNT(1) FROM device_outbox") [True]
+    startDev 2
+    d2' <- dev 2
+    (`onException` outboxDiag [d1, d2']) $ do
+      bundleAllAsMessages d2' n
+      bundleNothingLeft d1 d2'
+    d2' `send` "@cath after"
+    labelledFor 60 13 (rcvd cath "after") [Only 1]
+    labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- | There is no file server, and the device stays: the messages that the agent does not have wait while the bundle
+-- is uploaded, for the time that is set without a test (deviceBundleUploadWait, 10 seconds), and come as messages
+-- then. The upload is stopped when the device has acknowledged them, and nothing of the bundle is kept.
+testDeviceBundleNoFileServer :: HasCallStack => TestParams -> IO ()
+testDeviceBundleNoFileServer = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 160 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  bundleAway cath d1 d2 stopDev n
+  startDev 2
+  d2' <- dev 2
+  (`onException` outboxDiag [d1, d2']) $ do
+    labelledFor 60 21 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 0") [Only 1]
+    -- the last message waits for the upload
+    labelled 22 (sent d2' ("away-" <> show n)) [Only 0]
+    bundleAllAsMessages d2' n
+    bundleNothingLeft d1 d2'
+  d2' `send` "@cath after"
+  labelledFor 60 13 (rcvd cath "after") [Only 1]
+  labelledFor 60 14 (sent d1 "after") [Only 1]
 
 -- | The device that has the conversation changes its network many times (a phone between Wi-Fi and mobile data):
 -- all its connections to the routers end and are made again. It sends and receives after each change, while the

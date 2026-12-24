@@ -262,7 +262,7 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
       (ft@FileTransferMeta {xftpRedirectFor, cancelled}, sfts) <- withStore $ \db -> getSndFileTransfer db user fileId
       cxt <- chatStoreCxt
       -- a bundle for another device of the user is not a file of a conversation, and it is not shown
-      isBundle <- deviceBundleSndEvent ft msg
+      isBundle <- deviceBundleSndEvent user ft msg
       unless (cancelled || isBundle) $ case msg of
         SFPROG sndProgress sndTotal -> do
           let status = CIFSSndTransfer {sndProgress, sndTotal}
