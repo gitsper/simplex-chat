@@ -72,6 +72,7 @@ module Simplex.Chat.Devices
     setProfileMainDevice,
     giveChatsToMain,
     giveAllChatsToMain,
+    deviceIdleWorker,
     mirrorGroupEventItem,
     syncDeviceGroupResponse,
     mirrorGroupSndItems,
@@ -108,7 +109,7 @@ import Data.Either (isLeft, isRight, rights)
 import qualified Data.List.NonEmpty as L
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
-import Data.List (find)
+import Data.List (find, partition)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.UUID as UUID
 import qualified Data.UUID.V4 as V4
@@ -117,8 +118,9 @@ import qualified Simplex.Messaging.TMap as TM
 import Simplex.Messaging.Version (pattern Compatible, compatibleVersion)
 import Simplex.Chat.Types.Preferences
 import System.IO.Unsafe (unsafePerformIO)
+import System.Random (randomRIO)
 import UnliftIO.Concurrent (forkIO)
-import Data.Time.Clock (UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
+import Data.Time.Clock (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import qualified Data.Aeson as J
 import qualified Data.Aeson.KeyMap as JM
 import qualified Data.ByteString.Char8 as B
@@ -209,7 +211,10 @@ requestContactConnection user Contact {activeConn} = do
   checkDevicesSupported
   case activeConn of
     -- the devices of this profile only are asked
-    Just Connection {agentConnId = AgentConnId acId} -> withAgent (\a -> requestConnection a (aUserId user) acId)
+    Just Connection {agentConnId = acId'@(AgentConnId acId)} -> do
+      -- the user starts to write (the apps ask then, R-TYPE): the idle time starts again also when this device has it
+      connsUsed [acId']
+      withAgent (\a -> requestConnection a (aUserId user) acId)
     Nothing -> throwCmdError "the contact has no connection"
 
 checkDevicesSupported :: CM ()
@@ -296,6 +301,8 @@ takeContactForSend cxt user contactId = do
   case activeConn of
     Nothing -> pure True
     Just Connection {agentConnId} -> do
+      -- the user uses the conversation on this device: it stays here for the idle time from now (R-IDLE)
+      connsUsed [agentConnId]
       r <- ifM (held agentConnId) (pure True) $ do
         checkNotRemoved user
         requestContactConnection user ct
@@ -1056,6 +1063,8 @@ takeGroupNow user groupId =
 takeGroupForSend :: User -> GroupId -> CM Bool
 takeGroupForSend user groupId = do
   takeForgotten user []
+  -- the user uses the group on this device: its connections stay here for the idle time from now (R-IDLE)
+  withFastStore' (`getGroupMemberConns` groupId) >>= connsUsed
   -- a group has many connections, and its members write when they want: it gets two times the wait of a contact
   wait <- liftIO $ (* 2) <$> readTVarIO deviceTakeWait
   waitHeld wait
@@ -1082,6 +1091,7 @@ memberLeaseChanged :: User -> GroupInfo -> Connection -> Bool -> CM ()
 memberLeaseChanged user gInfo@GroupInfo {groupId} Connection {agentConnId} held = do
   leaseMoved agentConnId
   n <- withStore' $ \db -> setConnHeld db agentConnId held >> length <$> getGroupConnsNotHeld db groupId
+  when held $ connsUsed [agentConnId]
   when held $ tellHolds user [agentConnId]
   when (held && n == 0) $ do
     toView $ CEvtGroupLease user gInfo True
@@ -1413,6 +1423,8 @@ contactLeaseChanged :: User -> Contact -> Bool -> CM ()
 contactLeaseChanged user ct@Contact {activeConn} held = do
   forM_ activeConn $ \Connection {agentConnId} -> do
     leaseMoved agentConnId >> withStore' (\db -> setConnHeld db agentConnId held)
+    -- the idle time of a conversation that this device got starts when it gets it (R-IDLE)
+    when held $ connsUsed [agentConnId]
     when held $ tellHolds user [agentConnId]
   toView $ CEvtContactLease user ct held
   -- not in the thread that processes the messages from the agent: sending takes the lock of the contact;
@@ -2239,6 +2251,165 @@ giveAllChatsToMain
       users <- withStore' getUsers
       sum <$> forM users (\u -> giveChatsToMain u `catchAllErrors` \e -> eToView e $> 0)
 
+-- | R-IDLE in the core (E9i; Kacper, 2026-12-23, Vikunja #224: with the dogfood build the conversations stayed on
+-- the laptop, and the phone, the main device, did not have them when the laptop slept). A device that is not the
+-- main device of a profile gives a conversation that the user did not use on it for the idle time back to the main
+-- device, by itself, whatever the app shows: each conversation at its own time, in all apps (the timer of the
+-- desktop app gave all conversations at once, after minutes, and only while its window was not used).
+--
+-- "Used": the user sent to the conversation from this device (a message, an edit, a deletion, a reaction, a call),
+-- the app asked for it because the user started to write, or this device got it. A message that the user is
+-- writing does not count: the core does not know of it. A send after the conversation went back asks for it, as
+-- any send on a device that does not have a conversation.
+--
+-- Only while the main device answers: a grant is final when it is made (this device stops holding and receiving,
+-- the main device holds when it reads the grant), so a conversation given to a main device that is offline is
+-- with nobody until that device is back, and this device, which the user may be using, cannot send in it or
+-- receive in it. That is worse than keeping it. So this device first sends the main device a numbered message and
+-- gives only when the main device acknowledged that number in the seconds after it was sent (an acknowledgement
+-- of a number is not older than the message with the number: an old acknowledgement that the router kept while
+-- this device was offline or asleep does not count). The devices that stop (the app is closed, suspended or goes
+-- to the background) give without asking, as before: they cannot keep the conversation anyway.
+--
+-- Not given: a conversation with a message to deliver or to acknowledge, a call, or a closed fence (the agent
+-- refuses, as for any grant; it is tried again later, less and less often), and a conversation with a file that
+-- this device is sending (the description of the file is sent to the contact when the upload ends).
+-- A few conversations at a time, and the next ones when the grants of the ones before were sent: a device that
+-- starts with many conversations does not fill the queue of the main device.
+deviceIdleWorker :: CM ()
+deviceIdleWorker = do
+  idleSecs <- asks $ deviceIdleAfter . config
+  started <- chatReadVar agentAsync
+  when (devicesSupported && idleSecs > 0) $ forM_ started $ \(a, _) -> go idleSecs a
+  where
+    go idleSecs a = do
+      liftIO $ threadDelay $ max 1 (min 5 (idleSecs `div` 6)) * 1000000
+      -- until the chat is stopped (this is started again when the chat starts again)
+      running <- maybe False ((== a) . fst) <$> chatReadVar agentAsync
+      when running $ do
+        (withStore' getUsers >>= mapM_ (\u -> giveIdleChats idleSecs u `catchAllErrors` \_ -> pure ())) `catchAllErrors` \_ -> pure ()
+        go idleSecs a
+
+-- When this device gives a connection that it has back to the main device, and how many times the agent refused
+-- to give it. With the client: the connection of a contact has the same ID on all devices of the user, and the
+-- clients of a test are in one process.
+deviceIdleDue :: TVar (M.Map (String, AgentConnId) (UTCTime, Int))
+deviceIdleDue = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceIdleDue #-}
+
+-- The numbered message that this device sent to its main device to learn that it answers, and when: by the
+-- connection to the device (see mainReachable).
+deviceIdleAsked :: TVar (M.Map ConnId (Int64, UTCTime))
+deviceIdleAsked = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceIdleAsked #-}
+
+-- When the last message of a device came, in this run of the app: by the connection to the device.
+deviceSeenTimes :: TVar (M.Map ConnId UTCTime)
+deviceSeenTimes = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceSeenTimes #-}
+
+-- The connections that this device gives to the main device at one time.
+deviceIdleBatch :: Int
+deviceIdleBatch = 8
+
+-- | The user used the conversations of these connections on this device: they stay here for the idle time from now.
+connsUsed :: [AgentConnId] -> CM ()
+connsUsed acIds = do
+  idleSecs <- asks $ deviceIdleAfter . config
+  when (devicesSupported && idleSecs > 0 && not (null acIds)) $ do
+    ck <- clientKey
+    dueTs <- liftIO $ idleDueTime idleSecs 0
+    liftIO $ atomically $ modifyTVar' deviceIdleDue $ \m -> foldr (\acId -> M.insert (ck, acId) (dueTs, 0)) m acIds
+
+-- The time is not exact (R-IDLE: a fixed time can be measured by who sees the traffic of the devices): between
+-- the idle time and one and a half of it. After the agent refused to give the connection: three times soon again
+-- (a message of a device that is not acknowledged yet closes the fence for a moment, as in giveChatsToMain), then
+-- two times as long with each refusal, up to 32 times the idle time.
+idleDueTime :: Int -> Int -> IO UTCTime
+idleDueTime idleSecs refused = do
+  nowTs <- getCurrentTime
+  extra <- randomRIO (0, idleSecs * 500)
+  let ms
+        | refused <= 0 = idleSecs * 1000 + extra
+        | refused <= 3 = 2000 * refused
+        | otherwise = (idleSecs * 1000 + extra) * (2 ^ min 5 (refused - 3))
+  pure $ addUTCTime (fromIntegral ms / 1000) nowTs
+
+-- | One round for a profile: the conversations that this device has and did not use for the idle time go to the
+-- main device of the profile, when it is another device and answers.
+giveIdleChats :: Int -> User -> CM ()
+giveIdleChats idleSecs user =
+  withStore' (`getMainDevice` user) >>= \case
+    Just dId | dId > 0 -> do
+      devices <- withStore' (`getActiveUserDevices` user)
+      forM_ (find (\Device {deviceId} -> deviceId == dId) devices) $ \Device {agentConnId = AgentConnId mainConn} -> do
+        ck <- clientKey
+        heldConns <- withStore' (`getUserConnsHeld` user)
+        nowTs <- liftIO getCurrentTime
+        newDue <- liftIO $ idleDueTime idleSecs 0
+        -- a connection that this device has without a time (it had it when the app started): its time starts now
+        dueConns <- liftIO $ atomically $ stateTVar deviceIdleDue $ \m ->
+          let m' = foldr (\acId -> M.insertWith (\_ old -> old) (ck, acId) (newDue, 0)) m heldConns
+           in ([(acId, n) | acId <- heldConns, Just (t, n) <- [M.lookup (ck, acId) m'], t <= nowTs], m')
+        unless (null dueConns) $ do
+          -- a conversation with a file that this device is sending (in the last day) stays until the file is sent
+          sending <- S.fromList <$> withStore' (\db -> getConnsSendingFiles db user (addUTCTime (-86400) nowTs))
+          let (busy, idle) = partition ((`S.member` sending) . fst) dueConns
+              conns = take deviceIdleBatch idle
+          later ck busy
+          -- not while what was given before is on its way to the main device (its queue is not filled with grants)
+          sentAll <- not <$> withAgent (`connectionHasWork` mainConn)
+          reachable <- if null conns || not sentAll then pure False else mainReachable dId mainConn
+          when reachable $ do
+            given <- withAgent $ \a -> releaseConnections a mainConn [cId | (AgentConnId cId, _) <- conns]
+            -- the chat learns of it from the events of the agent too: recorded here so that the next round does not repeat
+            withStore' $ \db -> forM_ given $ \cId -> setConnHeld db (AgentConnId cId) False
+            later ck [c | c@(AgentConnId cId, _) <- conns, cId `notElem` given]
+    _ -> pure ()
+  where
+    -- the agent refused (a message to deliver or to acknowledge, a call, the fence), or a file is being sent
+    later ck conns = forM_ conns $ \(acId, n) -> liftIO $ do
+      dueTs <- idleDueTime idleSecs (n + 1)
+      atomically $ modifyTVar' deviceIdleDue $ M.insert (ck, acId) (dueTs, n + 1)
+
+-- How long after this device sent its numbered message the acknowledgement of the main device counts, and after
+-- how long without any message of the main device this device sends such a message again (seconds).
+idleAnswerTime, idleAskAgain :: NominalDiffTime
+idleAnswerTime = 20
+idleAskAgain = 600
+
+-- | The main device of the profile processes what this device sends it now: it acknowledged the numbered message
+-- that this device sent it less than idleAnswerTime ago. Without such a message this device sends one (an empty
+-- DCMHolds: every version that numbers and acknowledges takes it, and it changes nothing there) and the answer is
+-- seen in one of the next rounds. A main device that did not answer is asked again when a message comes from it
+-- (it is online again), or after idleAskAgain: its queue is not filled with these messages while it is offline.
+-- Not asked, and so not reachable: a main device that does not number and acknowledge (an older version), and one
+-- that is a whole window of messages behind.
+mainReachable :: Int64 -> ConnId -> CM Bool
+mainReachable dId mainConn = do
+  nowTs <- liftIO getCurrentTime
+  asked <- M.lookup mainConn <$> liftIO (readTVarIO deviceIdleAsked)
+  seenTs <- M.lookup mainConn <$> liftIO (readTVarIO deviceSeenTimes)
+  (_, ackedN) <- withStore' (`getDeviceSndSeqs` dId)
+  case asked of
+    Just (n, askedTs)
+      | diffUTCTime nowTs askedTs <= idleAnswerTime -> pure $ ackedN >= n
+      | maybe False (> askedTs) seenTs || diffUTCTime nowTs askedTs > idleAskAgain -> ask
+      | otherwise -> pure False
+    Nothing -> ask
+  where
+    ask = do
+      window <- liftIO $ readTVarIO deviceWindow
+      flow <- withStore' $ \db -> getDeviceFlow db (AgentConnId mainConn)
+      behind <- withStore' $ \db -> outboxBehind db dId window
+      when (maybe False snd flow && not behind) $ do
+        sendDeviceChatMsg mainConn (DCMHolds [])
+        -- the number of this message, or of one after it: an acknowledgement of that number has this one too
+        (n, _) <- withStore' (`getDeviceSndSeqs` dId)
+        ts <- liftIO getCurrentTime
+        liftIO $ atomically $ modifyTVar' deviceIdleAsked $ M.insert mainConn (n, ts)
+      pure False
+
 -- | The user deletes the profile on this device, and other devices have it: before the profile is deleted here,
 -- this device gives the conversations that it has to another device of the profile (the main device, or the
 -- first one), makes that device the main device if this one was, and waits until the grants are sent to the
@@ -2502,6 +2673,7 @@ processDeviceMessage user device@Device {deviceId = dId, agentConnId = AgentConn
   DEV_REMOVED abandoned -> whenMember $ leaveProfile (map AgentConnId abandoned)
   MSG MsgMeta {recipient = (msgId, _)} _msgFlags msgBody -> do
     withStore' (`setDeviceSeen` dId) `catchAllErrors` \_ -> pure ()
+    liftIO $ getCurrentTime >>= \ts -> atomically $ modifyTVar' deviceSeenTimes $ M.insert acId ts
     -- A numbered message is accepted when its number is the next one. A message that this device has is dropped;
     -- after a gap (the router did not keep the messages before it) this device asks for the messages again.
     (seq_, accepted) <- case deviceMsgSeq msgBody of

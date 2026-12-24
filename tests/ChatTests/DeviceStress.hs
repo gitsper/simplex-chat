@@ -34,6 +34,7 @@ import qualified Data.Text as T
 import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Control.Concurrent.STM (atomically, writeTVar)
+import Simplex.Chat.Controller (ChatConfig)
 import Simplex.Chat.Devices (deviceTakeWait, deviceWindow)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Types (Profile)
@@ -75,6 +76,10 @@ chatDeviceStressTests = do
     it "should not give the conversation to a device that was removed while it asked for it" testDeviceRemovedWithRequest
     it "should keep what is over the window for a device that is offline, and give it when it is back" testDeviceAwayPastWindow
     longIt 600 "should send and sync when the network of the device with the conversation changes, with the other device online and offline" testDeviceNetworkSwitch
+  describe "idle" $ do
+    longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
+    longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
+    longIt 300 "should keep the conversations while the main device is offline, and give them when it is back" testDeviceIdleMainOffline
   describe "groups, files, restarts" $ do
     it "should keep a group message while the device with the group is offline, and send it when it is back" testDeviceGroupWaits
     longIt 1800 "should keep all messages of a group, once and in order: 3 devices, 2 members, about 540 messages" $ testDeviceGroupTraffic 3 18 10
@@ -141,9 +146,13 @@ withDevicesX n = withDevicesK n n
 
 -- | As withDevicesX, with only the first k of the n devices in the profile at the start: the test adds the others.
 withDevicesK :: HasCallStack => Int -> Int -> (ChatOpts -> ChatOpts) -> [Profile] -> (HasCallStack => TestCC -> [TestCC] -> IO ()) -> (HasCallStack => Devs -> [TestCC] -> IO ()) -> TestParams -> IO ()
-withDevicesK k n setOpts others setup test ps =
+withDevicesK = withDevicesC (const testCfg)
+
+-- | As withDevicesK, with the configuration of each client by its number (the devices from 1, then the others).
+withDevicesC :: HasCallStack => (Int -> ChatConfig) -> Int -> Int -> (ChatOpts -> ChatOpts) -> [Profile] -> (HasCallStack => TestCC -> [TestCC] -> IO ()) -> (HasCallStack => Devs -> [TestCC] -> IO ()) -> TestParams -> IO ()
+withDevicesC cfgOf k n setOpts others setup test ps =
   bracket
-    (mapM (\(p, i) -> createTestChat ps testCfg opts (show i) False p) (zip (deviceProfiles n <> others) [1 :: Int ..]) >>= newIORef . map Just)
+    (mapM (\(p, i) -> createTestChat ps (cfgOf i) opts (show i) False p) (zip (deviceProfiles n <> others) [1 :: Int ..]) >>= newIORef . map Just)
     (\ref -> readIORef ref >>= mapConcurrently_ (mapM_ (stopTestChat ps)))
     $ \ref -> do
       ccs <- catMaybes <$> readIORef ref
@@ -153,7 +162,7 @@ withDevicesK k n setOpts others setup test ps =
           setAt i v = modifyIORef ref $ \l -> take (i - 1) l <> [v] <> drop i l
           stopDev i = dev i >>= stopTestChat ps >> setAt i Nothing
           -- a device that is not stopped stays as it is
-          startDev i = readIORef ref >>= \l -> when (isNothing (l !! (i - 1))) $ startTestChat ps testCfg opts (show i) >>= setAt i . Just
+          startDev i = readIORef ref >>= \l -> when (isNothing (l !! (i - 1))) $ startTestChat ps (cfgOf i) opts (show i) >>= setAt i . Just
           devs = catMaybes . take n <$> readIORef ref
       setup (head ds) os
       pairDevices (take k ds)
@@ -408,6 +417,102 @@ testDeviceRemovedWithRequest = withDevicesX 3 id [cathProfile] withCath $ \Devs 
   labelled 11 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
   threadDelay 3000000
   labelled 12 (rcvd cath "waits on the second") [Only 1]
+
+-- | Two devices and cath: the second device, which is not the main device, gives a conversation that it did not
+-- use for 8 to 12 seconds back to the first one (R-IDLE in the core, E9i; in the apps it is 60 to 90 seconds).
+withIdleDevices :: HasCallStack => (HasCallStack => Devs -> [TestCC] -> IO ()) -> TestParams -> IO ()
+withIdleDevices = withDevicesC (\i -> if i == 2 then testCfgIdle 8 else testCfg) 2 2 id [cathProfile] withCath
+
+-- the devices number and acknowledge for each other (the second device asks the main device with a numbered
+-- message), and the second device knows that the first one is the main device
+idleReady :: HasCallStack => TestCC -> TestCC -> IO ()
+idleReady d1 d2 = do
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  forM_ [d1, d2] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+  labelledFor 30 2 (query_' d2 "SELECT COUNT(1) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice' AND p.main_device_id = 1") [Only 1]
+
+-- | The laptop of Kacper kept the conversations in which he had written, and the phone, the main device, did not
+-- have them when the laptop slept (2026-12-23, Vikunja #224). The second device takes the conversation with a send
+-- and does nothing more: the conversation goes back to the main device by itself. Then the second device stops
+-- without a word (no hand-back of a device that stops), and the main device sends at once: it has the
+-- conversation, nothing waits and nothing is taken by force.
+testDeviceIdleGives :: HasCallStack => TestParams -> IO ()
+testDeviceIdleGives = withIdleDevices $ \Devs {dev, stopDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  idleReady d1 d2
+  d2 `send` "@cath from the second"
+  labelled 3 (rcvd cath "from the second") [Only 1]
+  labelled 4 (held d2) [Only 1]
+  labelled 5 (held d1) [Only 0]
+  (`onException` (outboxDiag [d1, d2] >> leaseDiag [d1, d2])) $ do
+    labelledFor 60 6 (held d1) [Only 1]
+    labelled 7 (held d2) [Only 0]
+    -- the main device receives for the conversation, and the second device gets the message from it
+    cath `send` "@alice to the main device"
+    labelled 8 (rcvd d1 "to the main device") [Only 1]
+    labelled 9 (rcvd d2 "to the main device") [Only 1]
+  stopDev 2
+  d1 `send` "@cath from the main device"
+  (`onException` leaseDiag [d1]) $ do
+    labelledFor 15 10 (rcvd cath "from the main device") [Only 1]
+    labelledFor 0 11 (query_' d1 "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+    forcedN <- withCCAgentTransaction d1 (\db -> DB.query_ db "SELECT COUNT(1) FROM lease_log WHERE log_event IN ('forced', 'forcing')") :: IO [Only Int]
+    forcedN `shouldBe` [Only 0]
+
+-- | The user writes on the second device every 2 seconds for 20 seconds, more than the idle time: the conversation
+-- stays there all that time (it is checked before every send), and goes back when the user stops.
+testDeviceIdleUsed :: HasCallStack => TestParams -> IO ()
+testDeviceIdleUsed = withIdleDevices $ \Devs {dev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  idleReady d1 d2
+  d2 `send` "@cath used-0"
+  labelled 3 (rcvd cath "used-0") [Only 1]
+  labelled 4 (held d2) [Only 1]
+  (`onException` (outboxDiag [d1, d2] >> leaseDiag [d1, d2])) $ do
+    forM_ [1 .. 10 :: Int] $ \i -> do
+      threadDelay 2000000
+      labelledFor 0 5 (held d2) [Only 1]
+      labelledFor 0 6 (held d1) [Only 0]
+      d2 `send` ("@cath used-" <> show i)
+    labelled 7 (rcvd cath "used-10") [Only 1]
+    labelledFor 60 8 (held d1) [Only 1]
+    labelled 9 (held d2) [Only 0]
+
+-- | The main device is offline: a grant to it would leave the conversation with no device until it is back, and
+-- the second device, which the user has, could not send or receive in it. The second device keeps the
+-- conversation and uses it, and gives it when the main device is back and answers.
+testDeviceIdleMainOffline :: HasCallStack => TestParams -> IO ()
+testDeviceIdleMainOffline = withIdleDevices $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  idleReady d1 d2
+  d2 `send` "@cath before"
+  labelled 3 (rcvd cath "before") [Only 1]
+  labelled 4 (held d2) [Only 1]
+  labelled 4 (sent d1 "before") [Only 1]
+  stopDev 1
+  -- more than the idle time (12 seconds at most) and the time to ask the main device
+  threadDelay 20000000
+  (`onException` (outboxDiag [d2] >> leaseDiag [d2])) $ do
+    labelledFor 0 5 (held d2) [Only 1]
+    d2 `send` "@cath while the main device is offline"
+    labelledFor 15 6 (rcvd cath "while the main device is offline") [Only 1]
+    labelledFor 0 7 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+    cath `send` "@alice and back"
+    labelled 8 (rcvd d2 "and back") [Only 1]
+  startDev 1
+  d1' <- dev 1
+  (`onException` (outboxDiag [d1', d2] >> leaseDiag [d1', d2])) $ do
+    labelledFor 90 9 (held d1') [Only 1]
+    labelled 10 (held d2) [Only 0]
+    labelledFor 30 11 (rcvd d1' "and back") [Only 1]
+    d1' `send` "@cath from the main device"
+    labelled 12 (rcvd cath "from the main device") [Only 1]
 
 -- | A device is offline while the other devices have more for it than the window (a device that is offline for
 -- long is the usual case): the other devices give the agent a window of messages and keep the rest, the device

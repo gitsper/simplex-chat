@@ -38,6 +38,9 @@ module Simplex.Chat.Devices.Store
     getMainDevice,
     setMainDevice,
     getUserConnsHeld,
+    getGroupMemberConns,
+    getConnsSendingFiles,
+    getDeviceSndSeqs,
     getUserLeasedConns,
     setConnsHolder,
     filterConnsHeldBy,
@@ -1063,3 +1066,22 @@ setDevicePeerVerified db d@Device {deviceId} verified = do
   ts <- getCurrentTime
   DB.execute db "UPDATE devices SET peer_verified = ?, updated_at = ? WHERE device_id = ?" (BI verified, ts, deviceId)
   pure (d :: Device) {peerVerified = verified}
+
+-- | The connections of the members of the group, whoever has them (R-IDLE: the user sent to the group).
+getGroupMemberConns :: DB.Connection -> Int64 -> IO [AgentConnId]
+getGroupMemberConns db groupId =
+  map fromOnly <$> DB.query db "SELECT c.agent_conn_id FROM connections c JOIN group_members m ON m.group_member_id = c.group_member_id WHERE m.group_id = ?" (Only groupId)
+
+-- | The connections of the conversations of the profile with a file that this device is sending (it is stored or
+-- being uploaded, since the time): when the upload ends this device sends the description of the file to the
+-- contact or to the members, so it keeps the conversation until then (R-IDLE).
+getConnsSendingFiles :: DB.Connection -> User -> UTCTime -> IO [AgentConnId]
+getConnsSendingFiles db User {userId} since = do
+  cts <- DB.query db "SELECT c.agent_conn_id FROM files f JOIN connections c ON c.contact_id = f.contact_id WHERE f.user_id = ? AND f.created_at > ? AND (f.ci_file_status = 'snd_stored' OR f.ci_file_status LIKE 'snd_transfer%')" (userId, since)
+  gs <- DB.query db "SELECT c.agent_conn_id FROM files f JOIN group_members m ON m.group_id = f.group_id JOIN connections c ON c.group_member_id = m.group_member_id WHERE f.user_id = ? AND f.created_at > ? AND (f.ci_file_status = 'snd_stored' OR f.ci_file_status LIKE 'snd_transfer%')" (userId, since)
+  pure $ map fromOnly cts <> map fromOnly gs
+
+-- | The number of the last numbered message for the device, and the number that the device acknowledged.
+getDeviceSndSeqs :: DB.Connection -> Int64 -> IO (Int64, Int64)
+getDeviceSndSeqs db dId =
+  fromMaybe (0, 0) <$> maybeFirstRow id (DB.query db "SELECT snd_seq, snd_acked FROM devices WHERE device_id = ?" (Only dId))

@@ -142,6 +142,7 @@ defaultChatConfig =
       deviceNameForRemote = "",
       remoteCompression = True,
       updateGroupLinksFromApp = False,
+      deviceIdleAfter = 60,
       chatHooks = defaultChatHooks
     }
 
