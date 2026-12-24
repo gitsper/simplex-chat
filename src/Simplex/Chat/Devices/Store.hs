@@ -243,7 +243,7 @@ deviceMigrations_ =
     -- DeviceHistoryState). The place in this list does not matter, the name does (see deviceMigrations).
     Migration {name = "d20261231_device_history", up = d20261231_device_history, down = Just "DROP TABLE device_history;"},
     -- asked_at: the user asked for the older messages of the conversation: the background copy does it first.
-    Migration {name = "d20261231_device_history_sync", up = "ALTER TABLE device_history ADD COLUMN asked_at TEXT;", down = Just "ALTER TABLE device_history DROP COLUMN asked_at;"},
+    Migration {name = "d20270103_device_history_sync", up = "ALTER TABLE device_history ADD COLUMN asked_at TEXT;", down = Just "ALTER TABLE device_history DROP COLUMN asked_at;"},
     -- Another device removed this device from the profile, and it left: it takes no conversation of the profile
     -- by force any more (see takeForgotten), until it is a device of the profile again.
     Migration {name = "d20261228_device_removed", up = "ALTER TABLE device_profiles ADD COLUMN removed_at TEXT;", down = Just "ALTER TABLE device_profiles DROP COLUMN removed_at;"},
@@ -1179,13 +1179,15 @@ setDeviceHistory db User {userId} contactId DeviceHistoryState {hsBeforeMsgId, h
     ((userId, contactId, hsBeforeMsgId, hsBeforeTs, BI hsComplete, hsReqId) :. (hsReqDeviceId, hsReqCount, ts <$ hsReqId, hsTried, ts))
 
 -- | The conversations of the profile that this device has now can have older messages on another device: the
--- background copy asks for them (see getIncompleteHistoryChats). For the conversations without a row.
+-- background copy asks for them (see getIncompleteHistoryChats). For the conversations without a row: the
+-- contacts with a connection, as countUserChats counts them (not the contact of the user, not a contact that
+-- has no connection).
 createDeviceHistoryRows :: DB.Connection -> User -> IO ()
 createDeviceHistoryRows db User {userId} = do
   ts <- getCurrentTime
   DB.execute
     db
-    "INSERT INTO device_history (user_id, contact_id, complete, tried, updated_at) SELECT c.user_id, c.contact_id, 0, '', ? FROM contacts c WHERE c.user_id = ? AND c.deleted = 0 AND NOT EXISTS (SELECT 1 FROM device_history h WHERE h.user_id = c.user_id AND h.contact_id = c.contact_id)"
+    "INSERT INTO device_history (user_id, contact_id, complete, tried, updated_at) SELECT c.user_id, c.contact_id, 0, '', ? FROM contacts c WHERE c.user_id = ? AND c.deleted = 0 AND c.is_user = 0 AND EXISTS (SELECT 1 FROM connections n WHERE n.user_id = c.user_id AND n.contact_id = c.contact_id AND n.conn_status IN ('ready', 'snd-ready')) AND NOT EXISTS (SELECT 1 FROM device_history h WHERE h.user_id = c.user_id AND h.contact_id = c.contact_id)"
     (ts, userId)
 
 -- | The conversations that this device does not have the whole history of, in the order in which the background

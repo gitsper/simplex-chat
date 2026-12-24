@@ -772,7 +772,9 @@ historySyncComplete :: HasCallStack => TestCC -> Int -> IO ()
 historySyncComplete d n = do
   forM_ [1 .. 3] $ \c -> labelledFor 150 (210 + c) (historySyncCount d c) n
   forM_ [1 .. 3] $ \c -> labelled (220 + c) (historySyncTexts d c) (historySyncExpected c n)
-  labelledFor 60 230 (historyDone d) [Only 3]
+  labelledFor 60 230 (historyDone d) [Only 3] `onException` do
+    rows <- withCCTransaction d (\db -> DB.query_ db "SELECT c.local_display_name, c.is_user, h.complete, (SELECT COUNT(1) FROM connections n WHERE n.contact_id = c.contact_id) FROM device_history h JOIN contacts c ON c.contact_id = h.contact_id") :: IO [(String, Int, Int, Int)]
+    putStrLn $ "DIAG history rows (contact, is the user, complete, connections): " <> show rows
   labelled 231 (historyWaiting d) [Only 0]
 
 -- the settings of the background copy of a client, for the time of the test

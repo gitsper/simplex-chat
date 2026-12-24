@@ -546,6 +546,8 @@ chatEventToView hu ChatConfig {logLevel, showReactions, showReceipts, testView} 
   CEvtDeviceItemsRead {} -> []
   CEvtDeviceChatsChanged u -> ttyUser u ["the chats changed on another device"]
   CEvtDeviceHolds _ -> []
+  -- an answer without messages is not shown: the background copy asks every conversation of a device that joined
+  CEvtDeviceHistory _ _ 0 _ _ -> []
   CEvtDeviceHistory u ct n more_ done -> ttyUser u [ttyContact' ct <> ": " <> sShow n <> " earlier message(s) from another device" <> (if more_ then ", it has more" else if done then ", no device has more" else "")]
   CEvtDeviceTags u tags -> ttyUser u [plain $ "the lists of chats changed on another device: " <> T.unpack (T.intercalate ", " [t | ChatTag {chatTagText = t} <- tags])]
   CEvtGroupLease u g held ->
