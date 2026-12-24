@@ -284,6 +284,7 @@ startChatController mainApp enableSndFiles serviceRequests = do
           startXFTP xftpStartWorkers
           void $ forkIO $ startFilesToReceive users
           void $ forkIO $ void $ runExceptT $ forM_ users helloDevices
+          void $ forkIO $ void $ runExceptT deviceIdleWorker
           startDeliveryWorkers
           startRelayRequestWorker_
           startCleanupManager
@@ -3912,6 +3913,8 @@ processChatCommand_ cxt nm = \case
   TakeContact cName -> withContactName cName APITakeContact
   ListDevices -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIListDevices userId
   APIDeviceChats userId -> withUserId userId deviceChats
+  APIDeviceHistory contactId count_ -> withUser $ \user -> requestDeviceHistory user contactId count_
+  DeviceHistory cName count_ -> withContactName cName $ \ctId -> APIDeviceHistory ctId count_
   APISetMainDevice userId deviceId -> withUserId userId $ \user -> setProfileMainDevice user deviceId
   SetMainDevice deviceId -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetMainDevice userId deviceId
   APIGiveDeviceChats userId -> withUserId userId $ \user -> CRDeviceChatsGiven user <$> giveChatsToMain user
@@ -7408,6 +7411,8 @@ chatCommandP =
       "/_device verify " *> (APIVerifyDevice <$> A.decimal <* A.space <*> A.decimal <*> optional (A.space *> textP)),
       "/_devices " *> (APIListDevices <$> A.decimal),
       "/_device chats " *> (APIDeviceChats <$> A.decimal),
+      "/_device history @" *> (APIDeviceHistory <$> A.decimal <*> optional (A.space *> A.decimal)),
+      "/device history " *> char_ '@' *> (DeviceHistory <$> displayNameP <*> optional (A.space *> A.decimal)),
       "/_device main " *> (APISetMainDevice <$> A.decimal <* A.space <*> A.decimal),
       "/device main " *> (SetMainDevice <$> A.decimal),
       "/_device give " *> (APIGiveDeviceChats <$> A.decimal),
