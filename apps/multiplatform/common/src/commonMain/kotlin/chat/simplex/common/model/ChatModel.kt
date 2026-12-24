@@ -707,6 +707,7 @@ object ChatModel {
               decreaseCounterInPrimaryContext(rhId, cInfo.id, pItem)
             }
           }
+          updateLastReactionItem(i, cItem)
         } else {
           addChat(Chat(remoteHostId = rhId, chatInfo = cInfo, chatItems = arrayListOf(cItem)))
           itemAdded = true
@@ -753,6 +754,7 @@ object ChatModel {
             changeUnreadCounterInPrimaryContext(rhId, currentUser.value!!, userChange)
             updateChatTagReadInPrimaryContext(chats[i], wasUnread)
           }
+          updateLastReactionItem(i, cItem)
           if (asNew) {
             popChatCollector.throttlePopChat(chat.remoteHostId, chat.id, currentPosition = i)
           }
@@ -803,6 +805,37 @@ object ChatModel {
       }
     }
 
+    // In groups, only the user's reactions and the reactions to the user's items, as in the core's chat previews.
+    fun updateLastReaction(rhId: Long?, cInfo: ChatInfo, r: CIReaction, added: Boolean) {
+      if (cInfo.groupChatScope() != null) return
+      val i = getChatIndex(rhId, cInfo.id)
+      if (i < 0) return
+      val chat = chats[i]
+      val last = chat.lastReaction
+      if (added) {
+        val ci = r.chatItem
+        val shown = cInfo !is ChatInfo.Group || r.chatDir.sent || (ci.chatDir is CIDirection.GroupSnd && !ci.meta.showGroupAsSender)
+        if (shown && (last == null || r.sentAt >= last.sentAt)) {
+          chats[i] = chat.copy(lastReaction = r)
+        }
+      } else if (last != null && last.chatItem.id == r.chatItem.id && last.reaction.text == r.reaction.text && sameReactionSender(last.chatDir, r.chatDir)) {
+        chats[i] = chat.copy(lastReaction = null)
+      }
+    }
+
+    private fun sameReactionSender(d1: CIDirection, d2: CIDirection): Boolean =
+      if (d1 is CIDirection.GroupRcv && d2 is CIDirection.GroupRcv) d1.groupMember.groupMemberId == d2.groupMember.groupMemberId
+      else d1.sent == d2.sent
+
+    // the item of the last reaction follows the updates of the item, so that the chat list does not show its old text
+    private fun updateLastReactionItem(i: Int, cItem: ChatItem, removed: Boolean = false) {
+      val chat = chats[i]
+      val r = chat.lastReaction
+      if (r != null && r.chatItem.id == cItem.id) {
+        chats[i] = chat.copy(lastReaction = if (removed) null else CIReaction(r.chatDir, cItem, r.sentAt, r.reaction))
+      }
+    }
+
     fun removeChatItem(rhId: Long?, cInfo: ChatInfo, cItem: ChatItem) {
       // update chat list
       if (cInfo.groupChatScope() == null) {
@@ -818,6 +851,7 @@ object ChatModel {
           if (pItem?.id == cItem.id) {
             chats[i] = chat.copy(chatItems = arrayListOf(ChatItem.deletedItemDummy))
           }
+          updateLastReactionItem(i, cItem, removed = true)
         }
       }
       // remove from current scope
@@ -906,7 +940,7 @@ object ChatModel {
       if (i >= 0) {
         decreaseUnreadCounter(rhId, currentUser.value!!, chats[i].chatInfo.countedForUser(chats[i].chatStats.unreadCount, chats[i].chatStats.unreadSilent))
         val chatBefore = chats[i]
-        chats[i] = chats[i].copy(chatItems = arrayListOf(), chatStats = Chat.ChatStats(), chatInfo = cInfo)
+        chats[i] = chats[i].copy(chatItems = arrayListOf(), chatStats = Chat.ChatStats(), chatInfo = cInfo, lastReaction = null)
         markChatTagRead(chatBefore)
       }
       // clear current chat
@@ -1580,10 +1614,18 @@ data class Chat(
   val remoteHostId: Long?,
   val chatInfo: ChatInfo,
   val chatItems: List<ChatItem>,
-  val chatStats: ChatStats = ChatStats()
+  val chatStats: ChatStats = ChatStats(),
+  val lastReaction: CIReaction? = null
 ) {
   @Transient
   var popTs: Instant? = null
+
+  // the reaction that the chat list shows in place of the last item: only one sent after that item
+  val previewReaction: CIReaction? get() {
+    val r = lastReaction ?: return null
+    val ci = chatItems.lastOrNull() ?: return null
+    return if (r.chatItem.meta.itemDeleted == null && r.sentAt > ci.meta.itemTs) r else null
+  }
 
   val nextSendGrpInv: Boolean
     get() = when (chatInfo) {

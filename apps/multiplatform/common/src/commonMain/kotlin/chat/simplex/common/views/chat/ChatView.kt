@@ -707,7 +707,7 @@ fun ChatView(
             },
             setReaction = { cInfo, cItem, add, reaction ->
               withBGApi {
-                val updatedCI = chatModel.controller.apiChatItemReaction(
+                val chatReaction = chatModel.controller.apiChatItemReaction(
                   rh = chatRh,
                   type = cInfo.chatType,
                   id = cInfo.apiId,
@@ -716,9 +716,11 @@ fun ChatView(
                   add = add,
                   reaction = reaction
                 )
-                if (updatedCI != null) {
+                val updatedCI = chatReaction?.chatItem
+                if (chatReaction != null && updatedCI != null) {
                   withContext(Dispatchers.Main) {
                     chatModel.chatsContext.updateChatItem(cInfo, updatedCI)
+                    chatModel.chatsContext.updateLastReaction(chatRh, cInfo, chatReaction, add)
                   }
                   withContext(Dispatchers.Main) {
                     chatModel.secondaryChatsContext.value?.updateChatItem(cInfo, updatedCI)
