@@ -139,6 +139,7 @@ module Simplex.Chat.Devices.Store
     getAllDevices,
     pendingSentMessage,
     pendingItemSent,
+    setPendingNotTaken,
     pendingUnrecordedMessage,
     agentMsgRecorded,
     messageRecorded,
@@ -914,6 +915,13 @@ pendingSentMessage db pendingId =
 pendingItemSent :: DB.Connection -> Int64 -> IO Bool
 pendingItemSent db itemId =
   not . null <$> (DB.query db "SELECT 1 FROM chat_item_messages WHERE chat_item_id = ? LIMIT 1" (Only itemId) :: IO [Only Int64])
+
+-- | The try to send the waiting message ended and the agent took nothing (it refused the message: another device
+-- has the conversation): the messages that the try made are not looked at any more (pendingUnrecordedMessage).
+-- Only the mark of the messages moves: the mark of the items stays where the try put it.
+setPendingNotTaken :: DB.Connection -> Int64 -> IO ()
+setPendingNotTaken db pendingId =
+  DB.execute db "UPDATE device_pending_sends SET sending_after_msg = (SELECT COALESCE(MAX(message_id), 0) FROM messages) WHERE pending_id = ? AND sending_after_msg IS NOT NULL" (Only pendingId)
 
 -- | The message that the last try to send the waiting message made, when the chat has no record that the agent took
 -- it (E9d2). The chat makes the message, the agent takes it (sendMessages, in the database of the agent), and only

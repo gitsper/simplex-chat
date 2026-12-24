@@ -446,7 +446,19 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
     sendInOrder [] = watchTaken False `catchAllErrors` \_ -> pure ()
     sendInOrder ((pendingId, itemId, text, composed_) : rest) = do
       sent <- sendOne pendingId itemId text composed_ `catchAllErrors` \_ -> pure False
-      when sent $ sendInOrder rest
+      if sent then sendInOrder rest else notSent pendingId `catchAllErrors` \_ -> pure ()
+    -- The try ended, the chat runs, and the message was not sent. When the agent took nothing in the try (it refused
+    -- the message), the message that the try made is forgotten now: a message without a record must mean that the
+    -- chat stopped in the try. Otherwise another message to the contact that the agent takes later without a record
+    -- (a reaction, a part of a file: the chat stops right after) would be taken for the waiting message, which
+    -- would never be sent (E9d2). When the agent took a message, or cannot be asked, all stays for the next try.
+    notSent pendingId =
+      withStore' (`pendingUnrecordedMessage` pendingId) >>= mapM_ (\(cId, AgentConnId acId, _, afterId) -> do
+        taken <- withAgent $ \a -> getSentMsgIdsAfter a acId afterId
+        withStore' $ \db -> do
+          unknown <- filterM (fmap not . agentMsgRecorded db cId) taken
+          sentMsg <- pendingSentMessage db pendingId
+          when (null unknown && isNothing sentMsg) $ setPendingNotTaken db pendingId)
     sendOne pendingId itemId text composed_ =
       withStore' (\db -> runExceptT $ getDirectChatItem db user contactId itemId) >>= \case
         Left _ -> True <$ pendingSent user False pendingId
