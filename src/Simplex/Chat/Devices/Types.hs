@@ -16,7 +16,9 @@ import qualified Data.Aeson.Types as JT
 import qualified Data.Aeson as J
 import qualified Data.Aeson.Encoding as JE
 import qualified Data.Aeson.TH as JQ
+import Control.Applicative (many)
 import Data.ByteString.Char8 (ByteString)
+import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Base64 as B64
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
@@ -30,6 +32,7 @@ import Simplex.Chat.Types (FileDescr, MemberId, AgentConnId, LocalAlias, Profile
 import Simplex.Chat.Types.Preferences (Preferences)
 import Simplex.Messaging.Crypto.Ratchet (PQSupport)
 import Simplex.Messaging.Agent.Store.DB (fromTextField_)
+import Simplex.Messaging.Encoding (Encoding (..), Large (..))
 import Simplex.Messaging.Encoding.String
 import Simplex.Messaging.Parsers (defaultJSON)
 #if defined(dbPostgres)
@@ -175,6 +178,11 @@ data DeviceChatMsg
     DCMPending DevicePending
   | -- | the message that waited (by its uid) was sent, or the user deleted it: the receiving device removes its copy
     DCMPendingDone Text
+  | -- | a range of the numbered messages of the sending device as a file on the file servers (see DeviceBundle)
+    DCMBundle DeviceBundle
+  | -- | The receiving device downloads the bundle that ends with this number (True): the sending device does not
+    -- give its messages as messages for a while. False: it could not get the bundle.
+    DCMBundleRcv Int64 Bool
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -195,6 +203,24 @@ data DevicePending = DevicePending
     pendingTake :: Maybe Bool
   }
   deriving (Eq, Show)
+
+-- | The numbered messages of the sending device from bundleFrom to bundleTo, for a device that is far behind, as
+-- one file: the description of the file for a recipient (the file has the messages as DeviceBundleMsgs). The
+-- receiving device accepts them by their numbers and acknowledges them as it does the messages (see DCMAck).
+-- Not numbered itself.
+data DeviceBundle = DeviceBundle
+  { bundleFrom :: Int64,
+    bundleTo :: Int64,
+    bundleDescr :: Text
+  }
+  deriving (Eq, Show)
+
+-- | The file of a bundle: the numbers and the bodies of the messages, in their order.
+newtype DeviceBundleMsgs = DeviceBundleMsgs [(Int64, ByteString)]
+
+instance Encoding DeviceBundleMsgs where
+  smpEncode (DeviceBundleMsgs ms) = B.concat $ map (\(n, body) -> smpEncode (n, Large body)) ms
+  smpP = DeviceBundleMsgs <$> many ((\(n, Large body) -> (n, body)) <$> smpP)
 
 -- | A contact as one device gives it to another. The connection of the agent is not in it:
 -- the device asks for the connection when it needs it, and the device that holds it gives it.
@@ -491,6 +517,8 @@ $(JQ.deriveJSON defaultJSON ''DeviceGroupMember)
 
 $(JQ.deriveJSON defaultJSON ''DevicePending)
 
+$(JQ.deriveJSON defaultJSON ''DeviceBundle)
+
 instance ToJSON DeviceChatMsg where
   toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m)
   toEncoding m = J.pairs $ ("event" .= deviceChatMsgTag m) <> maybe mempty ("params" .=) (deviceChatMsgParams m)
@@ -523,6 +551,8 @@ instance FromJSON DeviceChatMsg where
       "ack" -> uncurry DCMAck <$> o .: "params"
       "pending" -> DCMPending <$> o .: "params"
       "pendingDone" -> DCMPendingDone <$> o .: "params"
+      "bundle" -> DCMBundle <$> o .: "params"
+      "bundleRcv" -> uncurry DCMBundleRcv <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -552,6 +582,8 @@ deviceChatMsgTag = \case
   DCMCall _ -> "call"
   DCMPending _ -> "pending"
   DCMPendingDone _ -> "pendingDone"
+  DCMBundle _ -> "bundle"
+  DCMBundleRcv _ _ -> "bundleRcv"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
@@ -579,6 +611,8 @@ deviceChatMsgParams = \case
   DCMMain m -> Just $ toJSON m
   DCMPending p -> Just $ toJSON p
   DCMPendingDone u -> Just $ toJSON u
+  DCMBundle b -> Just $ toJSON b
+  DCMBundleRcv n ok -> Just $ toJSON (n, ok)
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)

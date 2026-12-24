@@ -284,6 +284,7 @@ startChatController mainApp enableSndFiles serviceRequests = do
           startXFTP xftpStartWorkers
           void $ forkIO $ startFilesToReceive users
           void $ forkIO $ void $ runExceptT $ forM_ users helloDevices
+          void $ forkIO $ void $ runExceptT deviceIdleWorker
           startDeliveryWorkers
           startRelayRequestWorker_
           startCleanupManager
