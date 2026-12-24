@@ -136,25 +136,28 @@ testPairDevices =
     cath #> "#team hey team"
     d1 <#~ "#team cath> hey team"
     d2 <#~ "#team cath> hey team"
-    -- a send on the second device takes the group
+    -- a send on the second device takes the group: the message is shown at once and waits (E9o), and it is sent,
+    -- and the item that waited removed, when the group comes; the first device shows the message that waits too
     d2 `send` "#team hello"
-    taken2 <- (\l1 l2 -> [l1, l2]) <$> skipSubscribed d2 <*> skipSubscribed d2
+    taken2 <- replicateM 4 (skipSubscribed d2)
     taken2 `shouldSatisfy` any (isInfixOf "#team: this device has the group now")
-    taken2 `shouldSatisfy` any (isInfixOf "#team hello")
+    length (filter (isInfixOf "#team hello") taken2) `shouldBe` 2
     cath <# "#team alice> hello"
-    d1 <##~ "#team: another device of yours has the group now"
-    d1 <#~ "#team hello"
+    given1 <- replicateM 4 (skipSubscribed d1)
+    given1 `shouldSatisfy` any (isInfixOf "#team: another device of yours has the group now")
+    length (filter (isInfixOf "#team hello") given1) `shouldBe` 2
     cath #> "#team got it"
     d2 <#~ "#team cath> got it"
     d1 <#~ "#team cath> got it"
     -- and a send on the first device takes it back
     d1 `send` "#team back"
-    taken1 <- (\l1 l2 -> [l1, l2]) <$> skipSubscribed d1 <*> skipSubscribed d1
+    taken1 <- replicateM 4 (skipSubscribed d1)
     taken1 `shouldSatisfy` any (isInfixOf "#team: this device has the group now")
-    taken1 `shouldSatisfy` any (isInfixOf "#team back")
+    length (filter (isInfixOf "#team back") taken1) `shouldBe` 2
     cath <# "#team alice> back"
-    d2 <##~ "#team: another device of yours has the group now"
-    d2 <#~ "#team back"
+    given2 <- replicateM 4 (skipSubscribed d2)
+    given2 `shouldSatisfy` any (isInfixOf "#team: another device of yours has the group now")
+    length (filter (isInfixOf "#team back") given2) `shouldBe` 2
     -- a reaction on the second device takes the group too
     d2 ##> "+1 #team back"
     reacted2 <- (\l1 l2 -> [l1, l2]) <$> skipSubscribed d2 <*> skipSubscribed d2
@@ -167,11 +170,12 @@ testPairDevices =
     cath <## "    + 👍"
     -- the first device takes it back to make the next group
     d1 `send` "#team again"
-    again1 <- (\l1 l2 -> [l1, l2]) <$> skipSubscribed d1 <*> skipSubscribed d1
-    again1 `shouldSatisfy` any (isInfixOf "#team again")
+    again1 <- replicateM 4 (skipSubscribed d1)
+    length (filter (isInfixOf "#team again") again1) `shouldBe` 2
     cath <# "#team alice> again"
-    d2 <##~ "#team: another device of yours has the group now"
-    d2 <#~ "#team again"
+    again2 <- replicateM 4 (skipSubscribed d2)
+    again2 `shouldSatisfy` any (isInfixOf "#team: another device of yours has the group now")
+    length (filter (isInfixOf "#team again") again2) `shouldBe` 2
     -- an edit, a reaction of a member and a deletion in the group are on the second device too
     d1 `send` "! #team again (edited)"
     d1 <##~ "! #team again (edited)"
@@ -281,12 +285,15 @@ testPairDevices =
     d2 <#~ "cath> hello"
     d1 <#~ "cath> hello"
     -- the first device takes it back by sending
+    -- (the message is shown at once and waits for the conversation, E9o: as "it waited" below)
     d1 `send` "@cath back on the first device"
-    d1 <##~ "cath: this device has the conversation now"
     d1 <#~ "@cath back on the first device"
-    d2 <##~ "cath: another device of yours has the conversation now"
+    d1 <##~ "cath: this device has the conversation now"
+    d1 <##~ "message deleted"
+    d1 <#~ "@cath back on the first device"
     cath <# "alice> back on the first device"
-    d2 <#~ "@cath back on the first device"
+    back2 <- replicateM 4 (skipSubscribed d2)
+    sort (map (\l -> fromMaybe l $ dropTime_ l) back2) `shouldBe` sort ["@cath back on the first device", "cath: another device of yours has the conversation now", "@cath back on the first device", "message deleted"]
     cath #> "@alice good"
     d1 <#~ "cath> good"
     d2 <#~ "cath> good"
@@ -332,11 +339,13 @@ testPairDevices =
     cath <## "Disappearing messages: enabled (you allow: yes (2 sec), contact allows: yes (2 sec))"
     threadDelay 1000000
     d1 `send` "@cath gone soon"
-    d1 <##~ "cath: this device has the conversation now"
     d1 <#~ "@cath gone soon"
-    d2 <##~ "cath: another device of yours has the conversation now"
+    d1 <##~ "cath: this device has the conversation now"
+    d1 <##~ "message deleted"
+    d1 <#~ "@cath gone soon"
     cath <# "alice> gone soon"
-    d2 <#~ "@cath gone soon"
+    gone2 <- replicateM 4 (skipSubscribed d2)
+    sort (map (\l -> fromMaybe l $ dropTime_ l) gone2) `shouldBe` sort ["@cath gone soon", "cath: another device of yours has the conversation now", "@cath gone soon", "message deleted"]
     threadDelay 4000000
     d1 <##~ "timed message deleted: gone soon"
     d2 <##~ "timed message deleted: gone soon"

@@ -82,6 +82,11 @@ chatDeviceStressTests = do
     longIt 1800 "should send and receive files while the conversation moves: 3 devices, 24 files" $ testDeviceFileTraffic 3 6
     longIt 1800 "should give a device that was offline all that it missed: 600 messages" $ testDeviceOffline 30 10
     longIt 3600 "should lose nothing when a device restarts while the conversation moves: 3 devices, 18 restarts" $ testDeviceRestarts 18
+  describe "sends without waiting" $ do
+    it "should keep and show a message at once on a device without the conversation, and send the messages once and in order when it comes" testDeviceSendReturns
+    it "should send a kept message once when the device stops right after the send and starts again" testDeviceSendReturnsRestart
+    it "should keep and show a group message at once on a device without the group, and send the messages once and in order" testDeviceGroupSendReturns
+    it "should show the error of a kept message that can never be sent, and send the message after it" testDeviceSendNeverSent
   describe "traffic" $ do
     longIt 600 "should keep all messages, once and in order: 3 devices, about 170 messages" $ testDeviceTraffic 3 15 5
     longIt 3600 "should keep all messages, once and in order: 5 devices, short rounds, about 500 messages" $ testDeviceTraffic 5 60 3
@@ -225,6 +230,115 @@ testDeviceGroupWaits = withDevicesX 2 id [cathProfile, danProfile] (\d1 os -> cr
     threadDelay 2000000
     forM_ [cath, dan] $ \c -> labelled 7 (rcvd c t) [Only 1]
     noErrors [d1, d2, cath, dan]
+
+-- | E9o: a send on a device without the conversation does not wait for the device that has it (before, 15 seconds):
+-- the message is on the device, waiting, at once; the contact gets nothing and the device shows no error while the
+-- other device is offline; when it is back, the contact gets every message once, in the order of sending.
+testDeviceSendReturns :: HasCallStack => TestParams -> IO ()
+testDeviceSendReturns = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      texts = ["o-first", "o-second", "o-third"]
+      waiting d = query_' d "SELECT COUNT(1) FROM device_pending_sends"
+      rcvdOrder = withCCTransaction cath (\db -> map fromOnly <$> DB.query_ db "SELECT item_text FROM chat_items WHERE item_sent = 0 AND item_text LIKE 'o-%' ORDER BY chat_item_id") :: IO [String]
+  d2 <- dev 2
+  labelled 1 (held d2) [Only 0]
+  stopDev 1
+  forM_ (zip [1 ..] texts) $ \(k, t) -> do
+    d2 `send` ("@cath " <> t)
+    labelledFor 5 2 (sent d2 t) [Only 1]
+    labelledFor 5 3 (waiting d2) [Only k]
+  threadDelay 2000000
+  forM_ texts $ \t -> labelled 4 (rcvd cath t) [Only 0]
+  noErrors [d2]
+  startDev 1
+  d1 <- dev 1
+  forM_ texts $ \t -> labelledFor 90 5 (rcvd cath t) [Only 1]
+  labelled 6 rcvdOrder texts
+  labelledFor 60 7 (waiting d2) [Only 0]
+  forM_ texts $ \t -> forM_ [d1, d2] $ \d -> labelledFor 60 8 (sent d t) [Only 1]
+  threadDelay 3000000
+  forM_ texts $ \t -> labelled 9 (rcvd cath t) [Only 1]
+  noErrors [d1, d2, cath]
+
+-- | E9o: the device stops as soon as the message that waits is on it (the command returned), and starts again: the
+-- message still waits there, and the contact gets it once when the device with the conversation is back.
+testDeviceSendReturnsRestart :: HasCallStack => TestParams -> IO ()
+testDeviceSendReturnsRestart = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      t = "o-kept"
+      waiting d = query_' d "SELECT COUNT(1) FROM device_pending_sends"
+  d2 <- dev 2
+  labelled 1 (held d2) [Only 0]
+  stopDev 1
+  d2 `send` ("@cath " <> t)
+  labelledFor 5 2 (waiting d2) [Only 1]
+  stopDev 2
+  startDev 2
+  d2' <- dev 2
+  labelled 3 (sent d2' t) [Only 1]
+  labelled 4 (waiting d2') [Only 1]
+  startDev 1
+  d1 <- dev 1
+  labelledFor 90 5 (rcvd cath t) [Only 1]
+  labelledFor 60 6 (waiting d2') [Only 0]
+  forM_ [d1, d2'] $ \d -> labelledFor 60 7 (sent d t) [Only 1]
+  threadDelay 3000000
+  labelled 8 (rcvd cath t) [Only 1]
+  noErrors [d1, d2', cath]
+
+-- | E9o, for a group (before, a send waited 30 seconds for the connections of the group): as testDeviceSendReturns.
+testDeviceGroupSendReturns :: HasCallStack => TestParams -> IO ()
+testDeviceGroupSendReturns = withDevicesX 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      dan = os !! 1
+      texts = ["g-first", "g-second"]
+      waiting d = query_' d "SELECT COUNT(1) FROM device_pending_group_sends"
+      rcvdOrder c = withCCTransaction c (\db -> map fromOnly <$> DB.query_ db "SELECT item_text FROM chat_items WHERE item_sent = 0 AND item_text LIKE 'g-%' ORDER BY chat_item_id") :: IO [String]
+  d2 <- dev 2
+  labelled 1 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only (2 :: Int)]
+  stopDev 1
+  forM_ (zip [1 ..] texts) $ \(k, t) -> do
+    d2 `send` ("#team " <> t)
+    labelledFor 5 2 (sent d2 t) [Only 1]
+    labelledFor 5 3 (waiting d2) [Only k]
+  threadDelay 2000000
+  forM_ texts $ \t -> labelled 4 (rcvd cath t) [Only 0]
+  noErrors [d2]
+  startDev 1
+  d1 <- dev 1
+  forM_ [cath, dan] $ \c -> forM_ texts $ \t -> labelledFor 90 5 (rcvd c t) [Only 1]
+  forM_ [cath, dan] $ \c -> labelled 6 (rcvdOrder c) texts
+  labelledFor 60 7 (waiting d2) [Only 0]
+  forM_ texts $ \t -> forM_ [d1, d2] $ \d -> labelledFor 60 8 (sent d t) [Only 1]
+  noErrors [d1, d2, cath, dan]
+
+-- | E9o: a message that is too large is kept as any message on a device without the conversation (the size is
+-- checked when it is sent). When the conversation comes, its item shows the error and the device shows the error,
+-- and the message after it is sent: it does not wait for ever behind the message that cannot be sent.
+testDeviceSendNeverSent :: HasCallStack => TestParams -> IO ()
+testDeviceSendNeverSent = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      large = "o-large " <> replicate 20000 'x'
+      next = "o-after-large"
+      waiting d = query_' d "SELECT COUNT(1) FROM device_pending_sends"
+      failed d = withCCTransaction d (\db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text = ? AND item_sent = 1 AND item_status LIKE 'snd_error%'" (Only large)) :: IO [Only Int]
+  d2 <- dev 2
+  labelled 1 (held d2) [Only 0]
+  stopDev 1
+  d2 `send` ("@cath " <> large)
+  labelledFor 5 2 (waiting d2) [Only 1]
+  d2 `send` ("@cath " <> next)
+  labelledFor 5 3 (waiting d2) [Only 2]
+  startDev 1
+  d1 <- dev 1
+  labelledFor 90 4 (rcvd cath next) [Only 1]
+  labelledFor 60 5 (waiting d2) [Only 0]
+  labelled 6 (failed d2) [Only 1]
+  labelled 7 (rcvd cath large) [Only 0]
+  forM_ [d1, d2] $ \d -> labelledFor 60 8 (sent d next) [Only 1]
+  errs <- filter (\l -> "error" `isInfixOf` l) <$> allLines d2
+  errs `shouldSatisfy` (not . null)
+  noErrors [d1, cath]
 
 -- | A device is removed while a third device, which has the conversation, is offline: the device that is removed
 -- is online and has no conversation, so it is removed; the conversation stays with the device that is offline.

@@ -825,7 +825,15 @@ processChatCommand_ cxt nm = \case
       -- the messages of the contact that wait are sent first: this message waits after them
       if mode == PSWait && not (live || isJust itemTTL)
         then queue <* sendPendingWhenHeld cxt user chatId
-        else sendHeld (3 :: Int)
+        else
+          -- E9o: a message that can wait does not make the command wait for another device. On a device without the
+          -- conversation it is kept and shown at once, as a message after the waiting ones is (above), and the
+          -- conversation is asked for in another thread, which sends the waiting messages when it comes. What a send
+          -- checks without the conversation is checked first: the user gets these errors from the command, as before.
+          ifM
+            (if mode == PSSend && not (live || isJust itemTTL) then not <$> contactHeld cxt user chatId else pure False)
+            (assertContactSendable user chatId live (L.map composedMessageReq cms) >> checkNotRemoved user >> (queue <* takeContactForPending cxt user chatId))
+            (sendHeld (3 :: Int))
     SRGroup chatId gsScope asGroup -> do
       case gsScope of
         Just (GCSMemberSupport _) -> when asGroup $ throwCmdError "cannot send as group in support scope"
@@ -841,9 +849,21 @@ processChatCommand_ cxt nm = \case
               gik@(GIK g _) <- getGroupInfoKeys db cxt user chatId
               (gik,) <$> mapM (composedMessageReqMentions db user g) cms
             sendGroupContentMessages user gInfo gsScope asGroup live itemTTL sign cmrs
+          -- what a send to the group checks without its connections, for a message that is kept to wait (E9o)
+          assertSendable = do
+            (GIK grp _, cmrs) <- withFastStore $ \db -> do
+              gik@(GIK g _) <- getGroupInfoKeys db cxt user chatId
+              (gik,) <$> mapM (composedMessageReqMentions db user g) cms
+            assertMultiSendable live cmrs
+            assertGroupSendable grp Nothing Nothing cmrs
       if mode == PSWait && canWait
         then queue <* sendPendingGroupWhenHeld cxt user chatId
-        else ifM (takeGroupForSend user chatId) sendHeld queue'
+        else
+          -- E9o: as for a contact, the command does not wait for another device with a message that can wait
+          ifM
+            (if mode == PSSend && canWait then not <$> groupHeld chatId else pure False)
+            (assertSendable >> checkNotRemoved user >> (queue <* takeGroupForPending cxt user chatId))
+            (ifM (takeGroupForSend user chatId) sendHeld queue')
   APICreateChatTag (ChatTagData emoji text) -> withUser $ \user -> tagsChanged user $ withFastStore' $ \db -> do
     _ <- createChatTag db user emoji text
     CRChatTags user <$> getUserChatTags db user
@@ -5200,16 +5220,9 @@ processChatCommand_ cxt nm = \case
       | otherwise = throwCmdError "mentions are not supported in this chat"
     sendContactContentMessages :: User -> ContactId -> Bool -> Maybe Int -> NonEmpty ComposedMessageReq -> CM ChatResponse
     sendContactContentMessages user contactId live itemTTL cmrs = do
-      assertMultiSendable live cmrs
-      ct <- withFastStore $ \db -> getContact db cxt user contactId
-      assertDirectAllowed user MDSnd ct XMsgNew_
-      assertVoiceAllowed ct
+      ct <- assertContactSendable user contactId live cmrs
       processComposedMessages ct
       where
-        assertVoiceAllowed :: Contact -> CM ()
-        assertVoiceAllowed ct =
-          when (not (featureAllowed SCFVoice forUser ct) && any (\(ComposedMessage {msgContent}, _, _, _) -> isVoice msgContent) cmrs) $
-            throwCmdError $ "feature not allowed " <> T.unpack (chatFeatureNameText CFVoice)
         processComposedMessages :: Contact -> CM ChatResponse
         processComposedMessages ct = do
           (fInvs_, ciFiles_) <- L.unzip <$> setupSndFileTransfers
@@ -5261,6 +5274,15 @@ processChatCommand_ cxt nm = \case
                 quoteData ChatItem {content = CISndMsgContent qmc} = pure (qmc, CIQDirectSnd, True)
                 quoteData ChatItem {content = CIRcvMsgContent qmc} = pure (qmc, CIQDirectRcv, False)
                 quoteData _ = throwError SEInvalidQuote
+    -- what a send to the contact checks before it sends: also before a message is kept to wait for the conversation
+    assertContactSendable :: User -> ContactId -> Bool -> NonEmpty ComposedMessageReq -> CM Contact
+    assertContactSendable user contactId live cmrs = do
+      assertMultiSendable live cmrs
+      ct <- withFastStore $ \db -> getContact db cxt user contactId
+      assertDirectAllowed user MDSnd ct XMsgNew_
+      when (not (featureAllowed SCFVoice forUser ct) && any (\(ComposedMessage {msgContent}, _, _, _) -> isVoice msgContent) cmrs) $
+        throwCmdError $ "feature not allowed " <> T.unpack (chatFeatureNameText CFVoice)
+      pure ct
     sendGroupContentMessages :: User -> GroupInfoKeys -> Maybe GroupChatScope -> ShowGroupAsSender -> Bool -> Maybe Int -> Bool -> NonEmpty ComposedMessageReq -> CM ChatResponse
     sendGroupContentMessages user gInfo@(GIK g _) scope showGroupAsSender live itemTTL sign cmrs = do
       assertMultiSendable live cmrs
@@ -5272,29 +5294,10 @@ processChatCommand_ cxt nm = \case
           modsCompatVersion = if hasReport then contentReportsVersion else groupKnockingVersion
     sendGroupContentMessages_ :: User -> GroupInfoKeys -> Maybe GroupChatScope -> ShowGroupAsSender -> Maybe GroupChatScopeInfo -> [GroupMember] -> Bool -> Maybe Int -> Bool -> NonEmpty ComposedMessageReq -> CM ChatResponse
     sendGroupContentMessages_ user g@(GIK gInfo@GroupInfo {groupId, membership} _) scope showGroupAsSender chatScopeInfo recipients live itemTTL sign cmrs = do
-      forM_ allowedRole $ assertUserGroupRole gInfo
-      assertGroupContentAllowed
+      assertGroupSendable gInfo scope chatScopeInfo cmrs
       processComposedMessages
       where
         signMsgs = sign || groupFeatureAllowed SGFSignMessages gInfo || any (\(_, _, (_, ParsedMarkdown ft _), _) -> maybe False hasChainAddress ft) cmrs
-        allowedRole :: Maybe GroupMemberRole
-        allowedRole = case scope of
-          Nothing -> Just GRAuthor
-          Just (GCSMemberSupport Nothing)
-            | memberPending membership -> Nothing
-            | otherwise -> Just GRObserver
-          Just (GCSMemberSupport (Just _gmId)) -> Just GRModerator
-        assertGroupContentAllowed :: CM ()
-        assertGroupContentAllowed =
-          case findProhibited (L.toList cmrs) of
-            Just f -> throwCmdError $ "feature not allowed " <> T.unpack (groupFeatureNameText f)
-            Nothing -> pure ()
-          where
-            findProhibited :: [ComposedMessageReq] -> Maybe GroupFeature
-            findProhibited =
-              foldr'
-                (\(ComposedMessage {fileSource, msgContent = mc}, _, (_, ParsedMarkdown ft _), _) acc -> prohibitedGroupContent gInfo membership chatScopeInfo mc ft fileSource True <|> acc)
-                Nothing
         processComposedMessages ::  CM ChatResponse
         processComposedMessages = do
           -- TODO [relays] single description for all recipients
@@ -5373,6 +5376,30 @@ processChatCommand_ cxt nm = \case
                         Right _ -> GSSInactive
                         Left e -> GSSError $ SndErrOther $ tshow e
                   forM_ ciId_ $ \ciId -> createGroupSndStatus db ciId mId status
+    -- what a send to the group checks before it sends: also before a message is kept to wait for the group
+    assertGroupSendable :: GroupInfo -> Maybe GroupChatScope -> Maybe GroupChatScopeInfo -> NonEmpty ComposedMessageReq -> CM ()
+    assertGroupSendable gInfo@GroupInfo {membership} scope chatScopeInfo cmrs = do
+      forM_ allowedRole $ assertUserGroupRole gInfo
+      assertGroupContentAllowed
+      where
+        allowedRole :: Maybe GroupMemberRole
+        allowedRole = case scope of
+          Nothing -> Just GRAuthor
+          Just (GCSMemberSupport Nothing)
+            | memberPending membership -> Nothing
+            | otherwise -> Just GRObserver
+          Just (GCSMemberSupport (Just _gmId)) -> Just GRModerator
+        assertGroupContentAllowed :: CM ()
+        assertGroupContentAllowed =
+          case findProhibited (L.toList cmrs) of
+            Just f -> throwCmdError $ "feature not allowed " <> T.unpack (groupFeatureNameText f)
+            Nothing -> pure ()
+          where
+            findProhibited :: [ComposedMessageReq] -> Maybe GroupFeature
+            findProhibited =
+              foldr'
+                (\(ComposedMessage {fileSource, msgContent = mc}, _, (_, ParsedMarkdown ft _), _) acc -> prohibitedGroupContent gInfo membership chatScopeInfo mc ft fileSource True <|> acc)
+                Nothing
     assertMultiSendable :: Bool -> NonEmpty ComposedMessageReq -> CM ()
     assertMultiSendable live cmrs
       | length cmrs == 1 = pure ()

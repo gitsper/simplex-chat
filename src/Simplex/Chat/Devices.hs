@@ -24,6 +24,9 @@ module Simplex.Chat.Devices
     requestContactConnection,
     setProfileDeviceMode,
     takeContactForSend,
+    contactHeld,
+    takeContactForPending,
+    checkNotRemoved,
     queueContactSends,
     PendingSend (..),
     pendingSendMode,
@@ -58,6 +61,8 @@ module Simplex.Chat.Devices
     keepCallConnection,
     takeGroupNow,
     takeGroupForSend,
+    groupHeld,
+    takeGroupForPending,
     queueGroupSends,
     pendingGroupSendMode,
     sendPendingGroupWhenHeld,
@@ -141,7 +146,7 @@ import Simplex.Chat.Protocol (ChatMsgEvent (..), GrpMemDel (..), ConnectionEntit
 import Simplex.Chat.Store.Connections (getConnectionEntity)
 import Simplex.Chat.Store.Direct (getContact, getUserContacts)
 import Simplex.Chat.Store.Groups (getGroupMemberByMemberId)
-import Simplex.Chat.Store.Shared (StoreError, getGroupInfo, getProfileById, getUserChatTags)
+import Simplex.Chat.Store.Shared (StoreError (SEInvalidQuote, SELargeMsg), getGroupInfo, getProfileById, getUserChatTags)
 import Control.Monad.Except (ExceptT (..), catchError, throwError)
 import qualified UnliftIO.Exception as UE
 import qualified Simplex.Messaging.Agent.Store.DB as DB
@@ -315,6 +320,22 @@ takeContactForSend cxt user contactId = do
           when (n < wait && (wait - n) `mod` 110 == 0) $ requestContactConnection user ct'
           ifM (held acId) (pure True) (waitHeld ct' acId wait (n - 1))
 
+-- | This device has the conversation with the contact, as its database says (the agent is not asked, nothing waits).
+contactHeld :: StoreCxt -> User -> ContactId -> CM Bool
+contactHeld cxt user contactId = do
+  Contact {activeConn} <- withFastStore $ \db -> getContact db cxt user contactId
+  maybe (pure True) (\Connection {agentConnId} -> withFastStore' (`getConnHeld` agentConnId)) activeConn
+
+-- | After a message was kept for a conversation that this device does not have (queueContactSends): the conversation
+-- is asked for as a send asked for it before (takeContactForSend), in its own thread: the command of the user does
+-- not wait for another device (E9o). The messages that wait are sent when this device has the conversation; this
+-- also sends them when the conversation came between the check of the command and the row of the message.
+-- When it does not come in time, they stay, and it is asked for again as queueContactSends and requestWaiting do.
+takeContactForPending :: StoreCxt -> User -> ContactId -> CM ()
+takeContactForPending cxt user contactId = void . forkIO $ (`catchAllErrors` eToView) $
+  whenM (takeContactForSend cxt user contactId) $
+    withStore (\db -> getContact db cxt user contactId) >>= sendPendingMessages user
+
 -- How long a send waits for the conversation, in tenths of a second. A variable for the tests only
 -- (`/_device wait`): with 0 every send on a device without the conversation goes to the pending messages.
 deviceTakeWait :: TVar Int
@@ -418,8 +439,9 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
             Just cm -> liftIO (readTVarIO deviceCommand) >>= \case
               Nothing -> pure False
               Just runCommand ->
-                runCommand (APISendMessages (SRDirect contactId) False Nothing False (cm L.:| [])) >>= \case
-                  CRNewChatItems _ cis -> do
+                tryPendingCommand (runCommand (APISendMessages (SRDirect contactId) False Nothing False (cm L.:| []))) >>= \case
+                  Left e -> neverSent pendingId itemId e
+                  Right (CRNewChatItems _ cis) -> do
                     -- the item first: when the chat stops between the two, the next time finds the row without
                     -- its item and deletes it (the other way round the item stayed beside the message that was sent)
                     deletions <- deleteDirectCIs user ct [placeholder]
@@ -443,6 +465,14 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
                   toView $ CEvtNewChatItems user $ map (AChatItem SCTDirect SMDSnd (DirectChat ct)) cis
                   mirrorSndItems user ct cis
                   pure True
+    -- The message can never be sent (pendingNeverSent): its item shows the error, the user sees the error as when the
+    -- command refused the message, and the messages after it are sent (before, it and they waited for ever).
+    neverSent pendingId itemId e = do
+      ci <- withStore $ \db -> updateDirectChatItemStatus db user ct itemId (CISSndError $ SndErrOther $ T.pack $ show e)
+      pendingSent user False pendingId
+      toView $ CEvtChatItemsStatusesUpdated user [AChatItem SCTDirect SMDSnd (DirectChat ct) ci]
+      eToView e
+      pure True
     -- The chat stopped after the message was sent and before the item that waited was deleted: it is not sent again
     -- (the schedules of the tests: a message came to the contact twice).
     sentBefore pendingId placeholder = do
@@ -539,9 +569,17 @@ sendPendingGroupMessages user@User {userId = pendingUserId} gInfo@GroupInfo {gro
             Just cm -> liftIO (readTVarIO deviceCommand) >>= \case
               Nothing -> pure False
               Just runCommand ->
-                runCommand (APISendMessages (SRGroup groupId Nothing asGroup) False Nothing sign (cm L.:| [])) >>= \case
-                  CRNewChatItems _ cis -> replaced pendingId placeholder cis
+                tryPendingCommand (runCommand (APISendMessages (SRGroup groupId Nothing asGroup) False Nothing sign (cm L.:| []))) >>= \case
+                  Left e -> neverSent pendingId itemId e
+                  Right (CRNewChatItems _ cis) -> replaced pendingId placeholder cis
                   _ -> pure False
+    -- as neverSent of sendPendingMessages
+    neverSent pendingId itemId e = do
+      ci <- withStore $ \db -> updateGroupChatItemStatus db user gInfo itemId (CISSndError $ SndErrOther $ T.pack $ show e)
+      pendingSent user True pendingId
+      toView $ CEvtChatItemsStatusesUpdated user [AChatItem SCTGroup SMDSnd (GroupChat gInfo Nothing) ci]
+      eToView e
+      pure True
     -- the item first, then the row (see sendPendingMessages)
     replaced pendingId placeholder cis = do
       ts <- liftIO getCurrentTime
@@ -551,6 +589,20 @@ sendPendingGroupMessages user@User {userId = pendingUserId} gInfo@GroupInfo {gro
       unless (null cis) $ toView $ CEvtNewChatItems user cis
       pure True
     activeProfile = maybe False (\User {userId} -> userId == pendingUserId) <$> chatReadVar currentUser
+
+-- | The errors of a message that waits that no later attempt can change: the message is too large, or the message
+-- that it answers cannot be answered. Since E9o every message that can wait is kept on a device without the
+-- conversation before the command tries to send it, so these errors come when the waiting messages are sent.
+pendingNeverSent :: ChatError -> Bool
+pendingNeverSent = \case
+  ChatErrorStore SELargeMsg -> True
+  ChatErrorStore SEInvalidQuote -> True
+  _ -> False
+
+-- | The command that sends a message that waited: Left with an error of pendingNeverSent; any other error is thrown
+-- as before (the message stays, and it is sent again later).
+tryPendingCommand :: CM ChatResponse -> CM (Either ChatError ChatResponse)
+tryPendingCommand a = (Right <$> a) `catchError` \e -> if pendingNeverSent e then pure (Left e) else throwError e
 
 -- | The other devices of the profile show the message that waits here (see DevicePending).
 sharePending :: User -> Either Int64 Int64 -> Text -> Text -> Text -> Bool -> Bool -> CM ()
@@ -1074,6 +1126,16 @@ takeGroupForSend user groupId = do
             [] -> pure True
             -- as for a contact: the holder tries for 10 seconds to grant a request that it cannot grant yet
             conns -> when (n < wait && (wait - n) `mod` 110 == 0) (request conns) >> go wait (n - 1)
+
+-- | This device has all connections of the group, as its database says (see contactHeld).
+groupHeld :: GroupId -> CM Bool
+groupHeld groupId = null <$> withFastStore' (`getGroupConnsNotHeld` groupId)
+
+-- | As takeContactForPending, for a group.
+takeGroupForPending :: StoreCxt -> User -> GroupId -> CM ()
+takeGroupForPending cxt user groupId = void . forkIO $ (`catchAllErrors` eToView) $
+  whenM (takeGroupForSend user groupId) $
+    withStore (\db -> getGroupInfo db cxt user groupId) >>= sendPendingGroupMessages user
 
 -- | This device got the connection of a member from another device of the user, or gave it.
 -- When it gives the first connection of the group, it gives the members that the group has now too:
