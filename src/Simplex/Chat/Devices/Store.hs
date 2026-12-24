@@ -112,6 +112,8 @@ module Simplex.Chat.Devices.Store
     createPendingCopy,
     pendingUidExists,
     takePendingCopy,
+    getPendingCopy,
+    deletePendingCopy,
     getPendingCopiesOf,
     PendingCopy,
     getReadTime,
@@ -136,6 +138,11 @@ module Simplex.Chat.Devices.Store
     getDevices,
     getAllDevices,
     pendingSentMessage,
+    pendingItemSent,
+    pendingUnrecordedMessage,
+    connUnrecordedMessage,
+    agentMsgRecorded,
+    messageRecorded,
     setPendingItemMessage,
     setProfileRemoved,
     getProfileRemoved,
@@ -902,6 +909,43 @@ pendingSentMessage db pendingId =
       "SELECT m.message_id, m.shared_msg_id FROM device_pending_sends p JOIN connections c ON c.contact_id = p.contact_id AND c.user_id = p.user_id JOIN msg_deliveries d ON d.connection_id = c.connection_id JOIN messages m ON m.message_id = d.message_id WHERE p.pending_id = ? AND p.sending_after_msg IS NOT NULL AND m.message_id > p.sending_after_msg AND m.msg_sent = 1 AND m.chat_msg_event = 'x.msg.new' AND d.agent_msg_id IS NOT NULL AND m.message_id NOT IN (SELECT message_id FROM chat_item_messages) ORDER BY m.message_id LIMIT 1"
       (Only pendingId)
 
+-- | The item that waited is the item of a message already (setPendingItemMessage): the chat stopped after that and
+-- before the row of the waiting message was removed. pendingSentMessage does not find the message any more (it has
+-- an item), and the message was sent again (E9d2).
+pendingItemSent :: DB.Connection -> Int64 -> IO Bool
+pendingItemSent db itemId =
+  not . null <$> (DB.query db "SELECT 1 FROM chat_item_messages WHERE chat_item_id = ? LIMIT 1" (Only itemId) :: IO [Only Int64])
+
+-- | The message that the last try to send the waiting message made, when the chat has no record that the agent took
+-- it (E9d2). The chat makes the message, the agent takes it (sendMessages, in the database of the agent), and only
+-- then the chat records the number that the agent gave it (createSndMsgDelivery). A chat that stopped between the
+-- two had no record, and sent the waiting message again while the agent delivered the first one: the contact got
+-- the message twice. The agent is asked (getSentMsgIdsAfter).
+-- (connection, connection of the agent, message, the largest number of a message of the agent that the chat had a
+-- record of for the connection when the try began: a message that the agent took in the try has a larger one)
+pendingUnrecordedMessage :: DB.Connection -> Int64 -> IO (Maybe (Int64, AgentConnId, Int64, Int64))
+pendingUnrecordedMessage db pendingId =
+  maybeFirstRow id $ DB.query db (unrecordedMessageQuery <> " AND p.pending_id = ? ORDER BY m.message_id DESC LIMIT 1") (Only pendingId)
+
+-- | As pendingUnrecordedMessage, for the waiting messages of the contact of the connection.
+connUnrecordedMessage :: DB.Connection -> Int64 -> IO (Maybe (Int64, AgentConnId, Int64, Int64))
+connUnrecordedMessage db connId =
+  maybeFirstRow id $ DB.query db (unrecordedMessageQuery <> " AND c.connection_id = ? ORDER BY m.message_id DESC LIMIT 1") (Only connId)
+
+unrecordedMessageQuery :: Query
+unrecordedMessageQuery =
+  "SELECT c.connection_id, c.agent_conn_id, m.message_id, (SELECT COALESCE(MAX(d.agent_msg_id), 0) FROM msg_deliveries d WHERE d.connection_id = c.connection_id AND d.message_id <= p.sending_after_msg) FROM device_pending_sends p JOIN connections c ON c.contact_id = p.contact_id AND c.user_id = p.user_id JOIN messages m ON m.connection_id = c.connection_id WHERE p.sending_after_msg IS NOT NULL AND m.message_id > p.sending_after_msg AND m.msg_sent = 1 AND m.chat_msg_event = 'x.msg.new' AND NOT EXISTS (SELECT 1 FROM msg_deliveries d2 WHERE d2.message_id = m.message_id)"
+
+-- | The chat has a record of the message of the agent with this number for the connection.
+agentMsgRecorded :: DB.Connection -> Int64 -> Int64 -> IO Bool
+agentMsgRecorded db connId agentMsgId =
+  not . null <$> (DB.query db "SELECT 1 FROM msg_deliveries WHERE connection_id = ? AND agent_msg_id = ? LIMIT 1" (connId, agentMsgId) :: IO [Only Int64])
+
+-- | The chat has a record that the agent took the message.
+messageRecorded :: DB.Connection -> Int64 -> IO Bool
+messageRecorded db messageId =
+  not . null <$> (DB.query db "SELECT 1 FROM msg_deliveries WHERE message_id = ? LIMIT 1" (Only messageId) :: IO [Only Int64])
+
 -- | The item that waited is the item of the message that was sent (see pendingSentMessage).
 setPendingItemMessage :: DB.Connection -> Int64 -> Int64 -> Maybe SharedMsgId -> IO ()
 setPendingItemMessage db itemId messageId sharedMsgId_ = do
@@ -954,6 +998,15 @@ takePendingCopy db uid = do
   r <- maybeFirstRow pendingCopy $ DB.query db "SELECT pending_uid, contact_id, group_id, chat_item_id, msg_text, composed_msg, as_group, sign FROM device_pending_copies WHERE pending_uid = ?" (Only uid)
   DB.execute db "DELETE FROM device_pending_copies WHERE pending_uid = ?" (Only uid)
   pure r
+
+-- | The copy, which stays (see receivePendingDone, receivePending: a device that stops between two steps finds it
+-- when the message of the other device comes again).
+getPendingCopy :: DB.Connection -> Text -> IO (Maybe PendingCopy)
+getPendingCopy db uid =
+  maybeFirstRow pendingCopy $ DB.query db "SELECT pending_uid, contact_id, group_id, chat_item_id, msg_text, composed_msg, as_group, sign FROM device_pending_copies WHERE pending_uid = ?" (Only uid)
+
+deletePendingCopy :: DB.Connection -> Text -> IO ()
+deletePendingCopy db uid = DB.execute db "DELETE FROM device_pending_copies WHERE pending_uid = ?" (Only uid)
 
 -- | The copies of the messages that wait on a device, in their order; they are removed.
 getPendingCopiesOf :: DB.Connection -> Int64 -> IO [PendingCopy]

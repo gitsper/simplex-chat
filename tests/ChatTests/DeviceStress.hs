@@ -37,7 +37,7 @@ import Control.Concurrent.STM (atomically, writeTVar)
 import Simplex.Chat.Controller (ChatConfig)
 import Simplex.Chat.Devices (deviceTakeWait, deviceWindow, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
 import Simplex.Chat.Options (ChatOpts (..))
-import Simplex.Chat.Types (Profile)
+import Simplex.Chat.Types (AgentConnId (..), Profile)
 import System.Timeout (timeout)
 import Test.Hspec hiding (it)
 import qualified Test.Hspec as Hspec
@@ -93,6 +93,9 @@ chatDeviceStressTests = do
     longIt 1800 "should send and receive files while the conversation moves: 3 devices, 24 files" $ testDeviceFileTraffic 3 6
     longIt 1800 "should give a device that was offline all that it missed: 600 messages" $ testDeviceOffline 30 10
     longIt 3600 "should lose nothing when a device restarts while the conversation moves: 3 devices, 18 restarts" $ testDeviceRestarts 18
+  describe "stop after the agent took a message" $ do
+    longIt 600 "should not send a waiting message twice when the device stops before it records that the agent took it" $ testDeviceStopAfterTaken False
+    longIt 600 "should not send a waiting message twice when its receipt comes before the device starts again" $ testDeviceStopAfterTaken True
   describe "traffic" $ do
     longIt 600 "should keep all messages, once and in order: 3 devices, about 170 messages" $ testDeviceTraffic 3 15 5
     longIt 3600 "should keep all messages, once and in order: 5 devices, short rounds, about 500 messages" $ testDeviceTraffic 5 60 3
@@ -920,6 +923,12 @@ testDeviceSchedule n seed steps = withDevicesX n id [cathProfile] withCath $ \De
           atCath <- rcvd cath t
           waits <- forM ds $ \d -> withCCTransaction d (\db -> DB.query db "SELECT COUNT(1) FROM device_pending_sends p JOIN chat_items i ON i.chat_item_id = p.chat_item_id WHERE i.item_text = ?" (Only t)) :: IO [Only Int]
           putStrLn $ "DIAG " <> t <> ": on the devices (sent, received) " <> show at <> ", waits " <> show waits <> ", at the contact " <> show atCath
+          -- E9d2: a message that the agent took and the chat did not record has no delivery; two messages mean that it was sent twice
+          forM_ (zip [1 :: Int ..] ds) $ \(j, d') -> do
+            sndMsgs <- withCCTransaction d' (\db -> DB.query db "SELECT m.message_id, (SELECT COUNT(1) FROM msg_deliveries dl WHERE dl.message_id = m.message_id), (SELECT COUNT(1) FROM chat_item_messages cm WHERE cm.message_id = m.message_id) FROM messages m WHERE m.msg_sent = 1 AND m.chat_msg_event = 'x.msg.new' AND instr(m.msg_body, ?) > 0 ORDER BY m.message_id" (Only (B.pack t))) :: IO [(Int, Int, Int)]
+            items <- withCCTransaction d' (\db -> DB.query db "SELECT chat_item_id, item_sent, CAST(item_status AS TEXT), hex(shared_msg_id) FROM chat_items WHERE item_text = ? ORDER BY chat_item_id" (Only t)) :: IO [(Int, Int, String, String)]
+            copies <- withCCTransaction d' (\db -> DB.query db "SELECT chat_item_id FROM device_pending_copies WHERE msg_text = ?" (Only t)) :: IO [Only Int]
+            putStrLn $ "DIAG " <> t <> " device " <> show j <> ": sent messages (id, deliveries, items) " <> show sndMsgs <> ", items (id, sent, status, shared id) " <> show items <> ", items of copies " <> show copies
     forM_ sentMsgs $ \(_, t) -> (`onException` have t) $ do
       labelledFor 180 4 (rcvd cath t) [Only 1]
       forM_ ds $ \d -> labelledFor 120 5 (sent d t) [Only 1]
@@ -936,6 +945,81 @@ testDeviceSchedule n seed steps = withDevicesX n id [cathProfile] withCath $ \De
       labelledFor 60 9 (query_' d "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
       labelledFor 60 10 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
     labelledFor 30 11 (sum . map (\(Only h) -> h) . concat <$> mapM held ds) 1
+
+-- | E9d2. The chat gives a message to the agent and then records the number that the agent gave it, in two databases.
+-- A device that stops between the two sent a waiting message again when it started: the contact got it twice.
+-- The stop is made at this exact point: a trigger of the connection of the chat database of the device (a temporary
+-- one, it is gone when the device stops) fails the record of a new message, as a stop before it does.
+-- The contact is offline meanwhile: its receipt makes the agent forget the message. With receiptFirst the contact
+-- comes back before the device starts again, so the receipt comes to the device that has no record.
+testDeviceStopAfterTaken :: HasCallStack => Bool -> TestParams -> IO ()
+testDeviceStopAfterTaken receiptFirst = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} _ -> do
+  ds0 <- devs
+  forM_ ds0 $ \d -> labelled 1 (activeDevices d) [Only 1]
+  forM_ ds0 $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+  -- a short wait for a conversation: the message of the device without it waits
+  atomically $ writeTVar deviceTakeWait 20
+  (`finally` atomically (writeTVar deviceTakeWait 150)) $ do
+    d1 <- dev 1
+    d2 <- dev 2
+    cath <- dev 3
+    d1 `send` "@cath m0"
+    labelledFor 30 3 (rcvd cath "m0") [Only 1]
+    labelledFor 30 4 (sent d2 "m0") [Only 1]
+    -- the device with the conversation is offline: the message of the other device waits
+    stopDev 1
+    d2 `send` "@cath m1"
+    labelledFor 30 5 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 1]
+    stopDev 3
+    acIds <- withCCTransaction d2 (`DB.query_` "SELECT c.agent_conn_id FROM connections c JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath'") :: IO [Only AgentConnId]
+    acId <- case acIds of
+      [Only (AgentConnId a)] -> pure a
+      _ -> error $ "expected one connection of cath, got " <> show (length acIds)
+    -- the messages of the user that the agent of a device has for the contact
+    let takenBy :: TestCC -> IO Int
+        takenBy d = do
+          rows <- withCCAgentTransaction d (\db -> DB.query db "SELECT COUNT(1) FROM messages WHERE conn_id = ? AND internal_snd_id IS NOT NULL AND msg_type = x'4D'" (Only acId)) :: IO [Only Int]
+          pure $ sum $ map fromOnly rows
+        unrecorded :: TestCC -> IO Int
+        unrecorded d = sum . map fromOnly <$> query_' d "SELECT COUNT(1) FROM messages m WHERE m.msg_sent = 1 AND m.chat_msg_event = 'x.msg.new' AND NOT EXISTS (SELECT 1 FROM msg_deliveries dl WHERE dl.message_id = m.message_id)"
+    n0 <- takenBy d2
+    u0 <- unrecorded d2
+    withCCTransaction d2 (`DB.execute_` "CREATE TEMP TRIGGER e9d2_stop BEFORE INSERT ON msg_deliveries WHEN (SELECT chat_msg_event FROM messages WHERE message_id = NEW.message_id) = 'x.msg.new' BEGIN SELECT RAISE(ABORT, 'E9d2: the chat stops here'); END")
+    -- the other device comes back and gives the conversation: the waiting message is sent, the agent takes it, and
+    -- the chat does not record it
+    startDev 1
+    waitFor 120 (takenBy d2) (n0 + 1)
+    threadDelay 1000000
+    labelled 6 (unrecorded d2) (u0 + 1)
+    if receiptFirst
+      then do
+        -- no other device says that it is online meanwhile (the device would try to send the waiting message)
+        stopDev 1
+        withCCTransaction d2 (`DB.execute_` "DROP TRIGGER e9d2_stop")
+        startDev 3
+        cath' <- dev 3
+        labelledFor 120 7 (rcvd cath' "m1") [Only 1]
+        -- the receipt came: the message is recorded before the agent forgets it
+        labelledFor 60 8 (unrecorded d2) u0
+        stopDev 2
+        startDev 2
+        startDev 1
+      else do
+        stopDev 2
+        startDev 2
+    d2' <- dev 2
+    labelledFor 120 9 (query_' d2' "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+    -- the agent was not given the message again (the contact is offline: the agent has all that it was given)
+    unless receiptFirst $ labelled 10 (takenBy d2') (n0 + 1)
+    startDev 3
+    cath' <- dev 3
+    labelledFor 120 11 (rcvd cath' "m1") [Only 1]
+    -- a second message would come right after the first
+    threadDelay 3000000
+    labelled 12 (rcvd cath' "m1") [Only 1]
+    d1' <- dev 1
+    forM_ [d1', d2'] $ \d -> labelledFor 120 13 (sent d "m1") [Only 1]
+    forM_ [d1', d2'] $ \d -> labelledFor 60 14 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
 
 -- the numbered messages between the devices, for a test that failed
 outboxDiag :: [TestCC] -> IO ()

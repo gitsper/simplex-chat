@@ -41,6 +41,7 @@ module Simplex.Chat.Devices
     leaveUserDevices,
     forgetDevice,
     mirrorSndItems,
+    receiptOfUnrecorded,
     mirrorRcvItem,
     deviceItemExists,
     deviceRcvItemTs,
@@ -155,6 +156,7 @@ import Control.Monad.Except (ExceptT (..), catchError, throwError)
 import qualified UnliftIO.Exception as UE
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Simplex.Chat.Store.Messages (setDirectChatItemsDeleteAt, setGroupChatItemsDeleteAt, updateDirectChatItemsReadList, updateGroupChatItemsReadList, getChatItemByFileId, getDirectCIReactions, getDirectChat, getDirectChatItem, getDirectChatItemBySharedMsgId, updateDirectChatItem', updateDirectChatItemStatus)
+import Simplex.Chat.Store.Messages (createSndMsgDelivery)
 import Simplex.Chat.Store.NoteFolders (createNoteFolder, getNoteFolder, getUserNoteFolderId)
 import Simplex.Chat.Store.Messages (getGroupCIReactions, getGroupMemberCIBySharedMsgId, updateGroupChatItem, getLocalChat, getGroupChatItem, getGroupChatItemBySharedMsgId, updateGroupChatItemStatus)
 import Simplex.Chat.Store.Files (createRcvStandaloneFileTransfer, createSndFileTransferXFTP, getFileTransferMeta, setSndFTPrivateSndDescr, createRcvGroupFileTransfer, updateCIFileStatus, updateRcvFileAgentId, updateRcvFileStatus, appendRcvFD, createRcvFileTransfer, getRcvFileDescrByRcvFileId, getRcvFileTransfer)
@@ -215,6 +217,9 @@ sendDeviceRemoved _ _ = pure ()
 
 connectionLeases :: AgentClient -> UserId -> AE [(ConnId, Bool)]
 connectionLeases _ _ = pure []
+
+getSentMsgIdsAfter :: AgentClient -> ConnId -> AgentMsgId -> AE [AgentMsgId]
+getSentMsgIdsAfter _ _ _ = pure []
 #endif
 
 -- | Asks the other devices of the user for the connection of the contact. The device that has it gives it
@@ -441,6 +446,13 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
       withStore' (\db -> runExceptT $ getDirectChatItem db user contactId itemId) >>= \case
         Left _ -> True <$ pendingSent user False pendingId
         Right placeholder -> ifM (withStore' $ \db -> pendingWasSent db user contactId pendingId) (sentBefore pendingId placeholder) $
+         -- E9d2, before the message is sent again. The item that waited is the item of the message already: the row
+         -- of the waiting message is all that is left to remove (sentRecorded). And a message of the last try that
+         -- the chat has no record of is looked for in the agent (recordTakenMessage): when the agent has it, it is
+         -- recorded, and pendingSentMessage finds it. When the agent cannot be asked, the error ends this try:
+         -- the message is not sent again without the answer.
+         ifM (withStore' (`pendingItemSent` itemId)) (sentRecorded pendingId placeholder) $
+         (withStore' (`pendingUnrecordedMessage` pendingId) >>= mapM_ recordTakenMessage) >>
          withStore' (`pendingSentMessage` pendingId) >>= \case
           Just (messageId, sharedMsgId_) -> sentNotRecorded pendingId itemId messageId sharedMsgId_
           Nothing -> do
@@ -489,12 +501,55 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
       ci <- withStore $ \db -> do
         liftIO $ setPendingItemMessage db itemId messageId sharedMsgId_
         updateDirectChatItemStatus db user ct itemId (CISSndSent SSPComplete)
+      -- the other devices get the message before the row is removed: when the chat stops between the two, the next
+      -- time gives the message again (sentRecorded; a device that has it does not record it twice)
+      mirrorSndItems user ct [ci]
       pendingSent user False pendingId
       toView $ CEvtChatItemsStatusesUpdated user [AChatItem SCTDirect SMDSnd (DirectChat ct) ci]
-      mirrorSndItems user ct [ci]
+      pure True
+    -- The chat stopped in sentNotRecorded, after the item that waited became the item of the message and before the
+    -- row of the waiting message was removed: the message is not sent again (E9d2: pendingSentMessage does not find
+    -- a message that has an item, so it was).
+    sentRecorded pendingId placeholder = do
+      case placeholder of
+        CChatItem SMDSnd ci -> mirrorSndItems user ct [ci]
+        _ -> pure ()
+      pendingSent user False pendingId
       pure True
     -- the command that sends works in the active profile: for another profile the messages wait until it is active
     activeProfile = maybe False (\User {userId} -> userId == pendingUserId) <$> chatReadVar currentUser
+
+-- | E9d2. The last try to send a waiting message made a message that the chat has no record of with the agent
+-- (pendingUnrecordedMessage): the chat stopped, or failed, after sendMessages returned and before the record was made
+-- (deliverMessagesB: the two are in two databases). The agent says which messages of the client it took for the
+-- connection since the try began; the newest one that the chat has no record of is this message (the waiting
+-- messages of a contact are sent one at a time, and each try makes its mark after the tries before it), and its
+-- record is made now. The caller then finds the message as one that was sent (pendingSentMessage).
+-- When the agent took nothing, the message is sent again.
+recordTakenMessage :: (Int64, AgentConnId, Int64, Int64) -> CM ()
+recordTakenMessage (cId, AgentConnId acId, chatMsgId, afterId) = do
+  taken <- withAgent $ \a -> getSentMsgIdsAfter a acId afterId
+  recordUnrecorded cId chatMsgId $ reverse taken
+
+-- The record of the message with the first of these numbers that the chat has no record of; in one transaction.
+recordUnrecorded :: Int64 -> Int64 -> [Int64] -> CM ()
+recordUnrecorded cId chatMsgId aMsgIds =
+  withStore' $ \db -> do
+    unknown <- filterM (fmap not . agentMsgRecorded db cId) aMsgIds
+    recorded <- messageRecorded db chatMsgId
+    case unknown of
+      aId : _ | not recorded -> void $ createSndMsgDelivery db SndMsgDelivery {connId = cId, agentMsgId = aId} chatMsgId
+      _ -> pure ()
+
+-- | The receipt of a message that this device sent to the contact came. The agent keeps a message that was
+-- delivered until its receipt is acknowledged, so this is the last moment to learn from the agent that it took a
+-- message that the chat has no record of (recordTakenMessage: after it, the agent would say that it took nothing, and
+-- the waiting message would be sent again). The receipt has the number of the message: when the chat has no record
+-- with it, and a try to send a waiting message of the contact left a message without a record, it is this message.
+receiptOfUnrecorded :: Int64 -> AgentMsgId -> CM ()
+receiptOfUnrecorded cId aMsgId = when devicesSupported $ (`catchAllErrors` \_ -> pure ()) $
+  withStore' (`connUnrecordedMessage` cId) >>= mapM_ (\(_, _, chatMsgId, afterId) ->
+    when (aMsgId > afterId) $ recordUnrecorded cId chatMsgId [aMsgId])
 
 -- | The other device did not give the connections of the group in time: as for a contact (queueContactSends),
 -- the messages are kept and shown, and they are sent when this device has all the connections of the group.
@@ -617,10 +672,13 @@ pendingSent user isGroup pendingId = do
 receivePending :: User -> Device -> DevicePending -> CM ()
 receivePending user Device {deviceId = dId} DevicePending {pendingUid, pendingContact, pendingGroup, pendingMsg, pendingText, pendingAsGroup, pendingSign, pendingTake} = do
   cxt <- asks storeCxt
-  old <- withStore' (`takePendingCopy` pendingUid)
+  -- the copy stays until the new one replaces it (createPendingCopy): when the chat stopped between the two, the
+  -- message that came again found no copy and made a second item, which nothing removed (E9o, run n2-1)
+  old <- withStore' (`getPendingCopy` pendingUid)
   -- the same message again (the device stopped after it took the message, before it counted it, and the agent
   -- gave it again when it started): this device has it to send already, and a second item is not made
   adopted <- withStore' (`pendingUidExists` pendingUid)
+  when adopted $ withStore' (`deletePendingCopy` pendingUid)
   chat_ <- if adopted then pure Nothing else case (pendingContact, pendingGroup) of
     (Just acId, _) -> fmap Left <$> withStore' (\db -> getContactIdByConn db user acId)
     (_, Just key) -> fmap Right <$> withStore' (\db -> localGroupId db user key)
@@ -642,7 +700,11 @@ receivePending user Device {deviceId = dId} DevicePending {pendingUid, pendingCo
 
 -- | The device that sent the message sent it, or the user deleted it there.
 receivePendingDone :: User -> Text -> CM ()
-receivePendingDone user uid = withStore' (`takePendingCopy` uid) >>= mapM_ (\(_, chat, itemId, _, _, _, _) -> deletePlaceholder user chat itemId)
+receivePendingDone user uid =
+  -- the item first, then the copy (as sendPendingMessages does): when the chat stopped after the copy was removed and
+  -- before the item was, the item stayed beside the message for ever (E9o, run n2-1: a message twice on a device that
+  -- was stopped and started while another device sent). The message comes again then, and finds the copy.
+  withStore' (`getPendingCopy` uid) >>= mapM_ (\(_, chat, itemId, _, _, _, _) -> deletePlaceholder user chat itemId >> withStore' (`deletePendingCopy` uid))
 
 deletePlaceholder :: User -> Either Int64 Int64 -> Int64 -> CM ()
 deletePlaceholder user chat itemId = (`catchAllErrors` \_ -> pure ()) $ do
