@@ -178,7 +178,7 @@ abstract class NtfManager {
   abstract fun cancelNotificationsForChat(chatId: String)
   abstract fun cancelNotificationsForUser(userId: Long)
   abstract fun displayNotification(user: UserLike, chatId: String, displayName: String, msgText: String, image: String? = null, actions: List<Pair<NotificationAction, () -> Unit>> = emptyList())
-  // Android only: message notifications with reply and mark read actions
+  // Message notifications with reply and mark read actions on Android, and with reply on Linux
   open fun displayMessageNotification(user: UserLike, chatId: String, displayName: String, msgText: String, chatActions: List<NotificationAction>) =
     displayNotification(user = user, chatId = chatId, displayName = displayName, msgText = msgText)
   abstract fun cancelCallNotification()
