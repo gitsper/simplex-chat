@@ -355,8 +355,20 @@ testPairDevices =
     info2 <- skipSubscribed d2
     info2 `shouldContain` "contact ID:"
     quiet d2
+    -- Only the main device of a profile removes a device (E9m): the second device does not remove the first one,
+    -- the main device.
+    d2 `send` "/device remove 1"
+    until' d2 "bad chat command: remove devices on the main device of the profile"
+    quiet d1
+    quiet d2
+    -- The first device makes the second device the main device. Then
     -- the second device removes the first device from the profile: it takes the conversation and the groups first
-    d2 ##> "/device remove 1"
+    d1 `send` "/device main 1"
+    until' d1 "device 1 is the main device of the profile"
+    until' d2 "this device is the main device of the profile"
+    quiet d1
+    quiet d2
+    d2 `send` "/device remove 1"
     until' d2 "removed, its conversations are on this device"
     until' d1 "the other device removed this device from the profile"
     quiet d1
@@ -453,10 +465,15 @@ testTwoProfiles =
     quiet d2
     withCCTransaction d1 (\db -> DB.query_ db "SELECT COUNT(*) FROM chat_items WHERE item_text LIKE '%dan%'") `shouldReturn` [Only (0 :: Int)]
     withCCTransaction d3 (\db -> DB.query_ db "SELECT COUNT(*) FROM chat_items WHERE item_text LIKE '%alice%'") `shouldReturn` [Only (0 :: Int)]
-    -- the second device removes the third device from the profile of dan: the pairing of the profile of alice stays
+    -- Only the main device of a profile removes a device (E9m): the second device does not remove the third
+    -- device, the main device of the profile of dan.
     cmd d2 "/device remove 2"
-    until' d2 "removed, its conversations are on this device"
-    until' d3 "the other device removed this device from the profile"
+    d2 <##~ "bad chat command: remove devices on the main device of the profile"
+    quiet d2 >> quiet d3
+    -- the third device removes the second device from the profile of dan: the pairing of the profile of alice stays
+    cmd d3 "/device remove 1"
+    until' d3 "removed, its conversations are on this device"
+    until' d2 "the other device removed this device from the profile"
     quiet d2 >> quiet d3
     none d1
     withCCTransaction d1 (\db -> DB.query_ db "SELECT COUNT(*) FROM devices") `shouldReturn` [Only (1 :: Int)]

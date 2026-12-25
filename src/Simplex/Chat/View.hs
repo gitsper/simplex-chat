@@ -306,6 +306,7 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
   CRDevices u ds _ _ _ _ links -> ttyUser u $ if null ds then ["no other devices"] else map (viewDeviceWithLink links) ds
   CRDeviceChats u _ _ elsewhere waiting holders -> ttyUser u [plain $ "on other devices: " <> T.unpack (T.unwords [c <> maybe "" (\d -> " (" <> d <> ")") (M.lookup c holders) | c <- elsewhere]), plain $ "messages wait: " <> T.unpack (T.unwords waiting)]
   CRDeviceMain u mainId -> ttyUser u [viewMainDevice mainId]
+  CRDeviceHistory u ct d_ done -> ttyUser u [ttyContact' ct <> ": " <> maybe (if done then "no device has earlier messages" else "no device to ask for earlier messages") (\d -> "earlier messages asked from " <> viewDeviceName d) d_]
   CRDeviceChatsGiven u n -> ttyUser u [plain $ show n <> " connection(s) given to the main device"]
   CRDeviceRemoved u d@Device {deviceStatus} -> ttyUser u [viewDeviceName d <> case deviceStatus of
     DSRemoving -> ": it is removed when it is online, the conversations that it has stay with it until then"
@@ -545,6 +546,9 @@ chatEventToView hu ChatConfig {logLevel, showReactions, showReceipts, testView} 
   CEvtDeviceItemsRead {} -> []
   CEvtDeviceChatsChanged u -> ttyUser u ["the chats changed on another device"]
   CEvtDeviceHolds _ -> []
+  -- an answer without messages is not shown: the background copy asks every conversation of a device that joined
+  CEvtDeviceHistory _ _ 0 _ _ -> []
+  CEvtDeviceHistory u ct n more_ done -> ttyUser u [ttyContact' ct <> ": " <> sShow n <> " earlier message(s) from another device" <> (if more_ then ", it has more" else if done then ", no device has more" else "")]
   CEvtDeviceTags u tags -> ttyUser u [plain $ "the lists of chats changed on another device: " <> T.unpack (T.intercalate ", " [t | ChatTag {chatTagText = t} <- tags])]
   CEvtGroupLease u g held ->
     ttyUser u [ttyGroup' g <> (if held then ": this device has the group now" else ": another device of yours has the group now")]

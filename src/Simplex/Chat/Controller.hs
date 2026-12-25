@@ -198,6 +198,10 @@ data ChatConfig = ChatConfig
     deviceNameForRemote :: Text,
     remoteCompression :: Bool,
     updateGroupLinksFromApp :: Bool,
+    -- | experimental (simplex-protocol E9i, R-IDLE): a device that is not the main device of a profile gives a
+    -- conversation that it did not use for this time (seconds; up to half of it more, at random) back to the
+    -- main device, when the main device answers. 0: never. See giveIdleChats in Simplex.Chat.Devices.
+    deviceIdleAfter :: Int,
     chatHooks :: ChatHooks
   }
 
@@ -701,6 +705,9 @@ data ChatCommand
   | VerifyDevice Int64 (Maybe Text)
   | APIListDevices {userId :: UserId}
   | APIDeviceChats {userId :: UserId}
+  | APIDeviceHistory {contactId :: ContactId, count :: Maybe Int}
+  | DeviceHistory ContactName (Maybe Int)
+  | APIDeviceHistorySync {userId :: UserId}
   | APISetMainDevice {userId :: UserId, deviceId :: Int64}
   | SetMainDevice Int64
   | APIGiveDeviceChats {userId :: UserId}
@@ -965,6 +972,9 @@ data ChatResponse
   | CRDevices {user :: User, devices :: [Device], enabled :: Bool, mainDeviceId :: Maybe Int64, chatCount :: Int, chatsElsewhere :: Int, deviceLinks :: [DeviceLink]}
   | CRDeviceChats {user :: User, activeDevices :: Int, mainDeviceId :: Maybe Int64, elsewhere :: [Text], waiting :: [Text], holders :: Map Text Text}
   | CRDeviceMain {user :: User, mainDeviceId :: Maybe Int64}
+  | -- | the older messages of the conversation were asked from another device of the user (CEvtDeviceHistory follows),
+    -- or (without a device) no device has older messages
+    CRDeviceHistory {user :: User, contact :: Contact, device_ :: Maybe Device, historyComplete :: Bool}
   | CRDeviceChatsGiven {user :: User, given :: Int}
   | CRDeviceRemoved {user :: User, device :: Device}
   | -- | the connection to another device of the user: its routers, and the change of the receiving address
@@ -1126,6 +1136,9 @@ data ChatEvent
     CEvtDeviceTags {user :: User, userTags :: [ChatTag]}
   | -- | the user changed, cleared or deleted conversations of the profile on another device: the apps read the chats again
     CEvtDeviceChatsChanged {user :: User}
+  | -- | another device gave older messages of the conversation (historyItems of them, not as new messages: the apps
+    -- read the conversation again), historyMore: it has more of them; historyComplete: no device has older messages
+    CEvtDeviceHistory {user :: User, contact :: Contact, historyItems :: Int, historyMore :: Bool, historyComplete :: Bool}
   | -- | another device said which conversations it has: the apps read where the conversations are again
     CEvtDeviceHolds {user :: User}
   | CEvtDeviceProfileCopied {user :: User, device :: Device, contactCount :: Int, sent :: Bool}

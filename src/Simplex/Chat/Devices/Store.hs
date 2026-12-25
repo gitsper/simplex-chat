@@ -37,7 +37,22 @@ module Simplex.Chat.Devices.Store
     createDeviceAction,
     getMainDevice,
     setMainDevice,
+    DeviceHistoryState (..),
+    getDeviceHistory,
+    getDeviceHistoryByReq,
+    setDeviceHistory,
+    getOldestHistoryItem,
+    createDeviceHistoryRows,
+    getIncompleteHistoryChats,
+    clearDeviceHistoryReq,
+    touchDeviceHistoryReqs,
+    setDeviceHistoryAsked,
+    setDeviceHistoryComplete,
+    getHistoryItemIds,
     getUserConnsHeld,
+    getGroupMemberConns,
+    getConnsSendingFiles,
+    getDeviceSndSeqs,
     getUserLeasedConns,
     setConnsHolder,
     filterConnsHeldBy,
@@ -53,6 +68,26 @@ module Simplex.Chat.Devices.Store
     outboxUnhand,
     outboxUnhandMsg,
     outboxBehind,
+    outboxForBundle,
+    bundleDue,
+    createSndBundle,
+    getSndBundle,
+    setSndBundleSent,
+    setSndBundleEnded,
+    sndBundleUnsent,
+    getAckedSndBundles,
+    getStaleSndBundles,
+    anySndBundles,
+    getSentSndBundle,
+    deleteSndBundle,
+    setSndBundleHold,
+    clearSndBundleHolds,
+    deleteBundleFileRow,
+    createRcvBundle,
+    getRcvBundle,
+    setRcvBundleApplied,
+    getOpenRcvBundles,
+    deleteRcvBundle,
     getChatHolders,
     getConnsOfHolder,
     getChatsElsewhere,
@@ -89,6 +124,8 @@ module Simplex.Chat.Devices.Store
     createPendingCopy,
     pendingUidExists,
     takePendingCopy,
+    getPendingCopy,
+    deletePendingCopy,
     getPendingCopiesOf,
     PendingCopy,
     getReadTime,
@@ -113,6 +150,11 @@ module Simplex.Chat.Devices.Store
     getDevices,
     getAllDevices,
     pendingSentMessage,
+    pendingItemSent,
+    setPendingNotTaken,
+    pendingUnrecordedMessage,
+    agentMsgRecorded,
+    messageRecorded,
     setPendingItemMessage,
     setProfileRemoved,
     getProfileRemoved,
@@ -123,6 +165,44 @@ module Simplex.Chat.Devices.Store
     setDeviceName,
     setDeviceLocalVerified,
     setDevicePeerVerified,
+    getPendingChange,
+    reservePendingChange,
+    setPendingChangeDevice,
+    clearPendingChange,
+    setIntroPending,
+    getIntroPending,
+    countIntroPending,
+    addRemovedUid,
+    getRemovedUids,
+    isRemovedUid,
+    setRemovalUid,
+    getRemovalUid,
+    getIntroAsked,
+    setDeviceIntro,
+    getIntroDevice,
+    addIntroRemoved,
+    isIntroRemoved,
+    addGaveWaiting,
+    deleteGaveWaiting,
+    takeGaveWaiting,
+    getGaveWaiting,
+    createNotice,
+    setNoticeMsg,
+    noticeMsgSent,
+    noticeMsgFailed,
+    noticesUnhand,
+    getNoticesToSend,
+    getNoticeSent,
+    deleteNotices,
+    setJoinPending,
+    getJoinPending,
+    getJoinGate,
+    startJoinGate,
+    setJoinUids,
+    ageJoinUid,
+    joinGateReady,
+    endJoinGate,
+    setJoinMain,
   )
 where
 
@@ -140,7 +220,7 @@ import Control.Monad (filterM, forM, forM_, join, when)
 import Simplex.Chat.Store.Direct (createDirectContact, getContact, updateContactUserPreferences)
 import Simplex.Chat.Store.Shared (StoreError (..), createConnection_, createIncognitoProfile_, insertedRowId)
 import Simplex.Chat.Protocol (MsgReaction)
-import Simplex.Chat.Types (MemberId, AgentConnId (..), ConnStatus (..), ConnType (..), Connection (..), Contact (..), SecurityCode (..), SharedMsgId, StoreCxt, User (..))
+import Simplex.Chat.Types (MemberId, AgentConnId (..), AgentRcvFileId, ConnStatus (..), ConnType (..), Connection (..), Contact (..), SecurityCode (..), SharedMsgId, StoreCxt, User (..))
 import Simplex.Messaging.Protocol (SubscriptionMode (..))
 import Simplex.Messaging.Agent.Protocol (UserId)
 import Simplex.Messaging.Agent.Store.AgentStore (firstRow, maybeFirstRow)
@@ -204,12 +284,135 @@ deviceMigrations_ =
     Migration {name = "d20261225_device_pending_sending", up = "ALTER TABLE device_pending_sends ADD COLUMN sending_after INTEGER;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN sending_after;"},
     Migration {name = "d20261226_device_pending_group_sends", up = d20261226_device_pending_group_sends, down = Just "DROP INDEX idx_device_pending_group_sends_group;\nDROP TABLE device_pending_group_sends;"},
     Migration {name = "d20261227_device_pending_copies", up = d20261227_device_pending_copies, down = Just down_d20261227_device_pending_copies},
+    -- How far back this device has the history of a conversation, and what it asked another device for (see
+    -- DeviceHistoryState). The place in this list does not matter, the name does (see deviceMigrations).
+    Migration {name = "d20261231_device_history", up = d20261231_device_history, down = Just "DROP TABLE device_history;"},
+    -- asked_at: the user asked for the older messages of the conversation: the background copy does it first.
+    Migration {name = "d20270103_device_history_sync", up = "ALTER TABLE device_history ADD COLUMN asked_at TEXT;", down = Just "ALTER TABLE device_history DROP COLUMN asked_at;"},
     -- Another device removed this device from the profile, and it left: it takes no conversation of the profile
     -- by force any more (see takeForgotten), until it is a device of the profile again.
     Migration {name = "d20261228_device_removed", up = "ALTER TABLE device_profiles ADD COLUMN removed_at TEXT;", down = Just "ALTER TABLE device_profiles DROP COLUMN removed_at;"},
     -- The last message (messages.message_id) when this device began to send the waiting message: see pendingSentMessage.
-    Migration {name = "d20261229_device_pending_sending_msg", up = "ALTER TABLE device_pending_sends ADD COLUMN sending_after_msg INTEGER;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN sending_after_msg;"}
+    Migration {name = "d20261229_device_pending_sending_msg", up = "ALTER TABLE device_pending_sends ADD COLUMN sending_after_msg INTEGER;", down = Just "ALTER TABLE device_pending_sends DROP COLUMN sending_after_msg;"},
+    Migration {name = "d20261230_device_bundles", up = d20261230_device_bundles, down = Just "DROP INDEX idx_device_snd_bundles_device;\nDROP TABLE device_snd_bundles;\nDROP TABLE device_rcv_bundles;"},
+    Migration {name = "d20261231_device_membership", up = d20261231_device_membership, down = Just down_d20261231_device_membership},
+    Migration {name = "d20270102_device_join_gate", up = d20270102_device_join_gate, down = Just down_d20270102_device_join_gate},
+    Migration {name = "d20270103_device_notices", up = d20270103_device_notices, down = Just "ALTER TABLE device_join_uids DROP COLUMN aged;\nDROP INDEX idx_device_notices_device;\nDROP TABLE device_notices;"},
+    -- devices.intro_from_id, intro_new_id: on a device that made an invitation for a device that its main device
+    -- added ("ask"): the main device, and its number of the new device. A second "ask" for the same device makes no
+    -- second invitation, and the invitation is deleted when the main device says that it removed the device before
+    -- the invitation was used (E9m, F6).
+    Migration {name = "d20270104_device_intro_ids", up = "ALTER TABLE devices ADD COLUMN intro_from_id INTEGER;\nALTER TABLE devices ADD COLUMN intro_new_id INTEGER;", down = Just "ALTER TABLE devices DROP COLUMN intro_from_id;\nALTER TABLE devices DROP COLUMN intro_new_id;"},
+    -- device_intro_removed: on a device, the devices that its main device (from_device_id: its record here) said it
+    -- removed, by their number on the main device (see "removed" of DeviceIntro). An "ask" for such a device that
+    -- is processed later (it failed and is tried again, or the main device sent it twice) makes no invitation: the
+    -- invitation would be for a device that is removed, and would stay (E9m; E8, F8).
+    Migration {name = "d20270105_device_intro_removed", up = "CREATE TABLE device_intro_removed(user_id INTEGER NOT NULL, from_device_id INTEGER NOT NULL, intro_id INTEGER NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (user_id, from_device_id, intro_id));", down = Just "DROP TABLE device_intro_removed;"},
+    -- device_gave_waiting: the connections that a device that left gave to another device (to_device_id), which did
+    -- not say yet that it has them (see DeviceGave): this device takes them by force when it does not say so in
+    -- time. Kept, so that the wait starts again when the chat starts (E8, F8).
+    Migration {name = "d20270106_device_gave_waiting", up = "CREATE TABLE device_gave_waiting(agent_conn_id BLOB NOT NULL PRIMARY KEY, user_id INTEGER NOT NULL, to_device_id INTEGER NOT NULL, created_at TEXT NOT NULL);", down = Just "DROP TABLE device_gave_waiting;"}
   ]
+
+-- The messages of this device to its other devices that change who is in the profile and which device is its main
+-- device, and are sent without a number (E9m, F5): "ask", "removed" and the main device (kind 'ask', 'removed',
+-- 'main'), and the notice of the agent to a device that is removed (kind 'lm-removed', no body). They are not in
+-- the outbox of numbered messages: a device that is offline for long has a full window there, and they would never
+-- reach its router. The agent delivers the messages of a connection in the order it got them, so these messages
+-- come to a device in the order they were sent.
+-- agent_msg_id: the message of the agent (NULL: it is to be given to the agent, again after a failure). sent: the
+-- router accepted it, or refused it for good because the device deleted its queue (the SENT and MERR events of the
+-- agent): an 'ask' and an 'lm-removed' age from then (ref_id: the new device of an 'ask'); the other kinds are
+-- deleted then.
+-- device_join_uids.aged: the main device said that its "ask" to this device aged (it can come before the list).
+-- devices.intro_seq is not used any more.
+d20270103_device_notices :: Text
+d20270103_device_notices =
+  T.unlines
+    [ "CREATE TABLE device_notices(",
+      "  notice_id INTEGER PRIMARY KEY AUTOINCREMENT,",
+      "  user_id INTEGER NOT NULL,",
+      "  device_id INTEGER NOT NULL,",
+      "  kind TEXT NOT NULL,",
+      "  ref_id INTEGER,",
+      "  body BLOB,",
+      "  agent_msg_id INTEGER,",
+      "  sent INTEGER NOT NULL DEFAULT 0,",
+      "  created_at TEXT NOT NULL",
+      ");",
+      "CREATE INDEX idx_device_notices_device ON device_notices(device_id, agent_msg_id);",
+      "ALTER TABLE device_join_uids ADD COLUMN aged INTEGER;"
+    ]
+
+-- A removal is told to the devices after its notice aged, and a new device holds itself until the devices of the
+-- profile know it (E9m, A2 and A4).
+-- device_profiles.pending_uid: the uid of the device of the removal that is not completed (its record can be gone
+-- before the other devices are told).
+-- device_profiles.join_gate: on a device that was added to the profile, while it does not ask for conversations,
+-- takes none and is not the main device: 1 from the confirmation until the list of the main device came (see
+-- DeviceList), 2 while a device of the list is awaited (device_join_uids). NULL or 0: the device takes part.
+-- device_profiles.join_main: another device made this device the main device while join_gate was not 0.
+-- devices.intro_seq: on the main device, the number of the message with its "ask" for the new device
+-- (intro_pending), or of one after it; 0: the message was sent without a number.
+-- devices.join_pending: on the main device, 1 from the confirmation of the device that it added until that device
+-- said that it takes part ("joined").
+d20270102_device_join_gate :: Text
+d20270102_device_join_gate =
+  T.unlines
+    [ "ALTER TABLE device_profiles ADD COLUMN pending_uid TEXT;",
+      "ALTER TABLE device_profiles ADD COLUMN join_gate INTEGER;",
+      "ALTER TABLE device_profiles ADD COLUMN join_main INTEGER;",
+      "ALTER TABLE devices ADD COLUMN intro_seq INTEGER;",
+      "ALTER TABLE devices ADD COLUMN join_pending INTEGER;",
+      "CREATE TABLE device_join_uids(",
+      "  user_id INTEGER NOT NULL,",
+      "  device_uid TEXT NOT NULL,",
+      "  PRIMARY KEY (user_id, device_uid)",
+      ");"
+    ]
+
+down_d20270102_device_join_gate :: Text
+down_d20270102_device_join_gate =
+  T.unlines
+    [ "DROP TABLE device_join_uids;",
+      "ALTER TABLE devices DROP COLUMN join_pending;",
+      "ALTER TABLE devices DROP COLUMN intro_seq;",
+      "ALTER TABLE device_profiles DROP COLUMN join_main;",
+      "ALTER TABLE device_profiles DROP COLUMN join_gate;",
+      "ALTER TABLE device_profiles DROP COLUMN pending_uid;"
+    ]
+
+-- Only the main device of a profile adds and removes its devices, one change at a time (E9m).
+-- device_profiles.pending_change: the change that this device, the main device, has not completed: 'add' or
+-- 'remove', of the device pending_device_id (0 while the command that adds makes the invitation), since pending_at.
+-- devices.intro_pending: the main device asked the device for an invitation for the new device with this id (see
+-- DeviceIntro), and the device did not answer yet.
+-- device_removed_uids: the uids of the devices that were removed from the profile (see DeviceList): of the devices
+-- that the main device removed, as this device did it or learnt it, and of the list that a new device got.
+d20261231_device_membership :: Text
+d20261231_device_membership =
+  T.unlines
+    [ "ALTER TABLE device_profiles ADD COLUMN pending_change TEXT;",
+      "ALTER TABLE device_profiles ADD COLUMN pending_device_id INTEGER;",
+      "ALTER TABLE device_profiles ADD COLUMN pending_at TEXT;",
+      "ALTER TABLE devices ADD COLUMN intro_pending INTEGER;",
+      "CREATE TABLE device_removed_uids(",
+      "  user_id INTEGER NOT NULL,",
+      "  device_uid TEXT NOT NULL,",
+      "  created_at TEXT NOT NULL,",
+      "  PRIMARY KEY (user_id, device_uid)",
+      ");"
+    ]
+
+down_d20261231_device_membership :: Text
+down_d20261231_device_membership =
+  T.unlines
+    [ "DROP TABLE device_removed_uids;",
+      "ALTER TABLE devices DROP COLUMN intro_pending;",
+      "ALTER TABLE device_profiles DROP COLUMN pending_at;",
+      "ALTER TABLE device_profiles DROP COLUMN pending_device_id;",
+      "ALTER TABLE device_profiles DROP COLUMN pending_change;"
+    ]
 
 -- pending_uid: the name of a waiting message on all devices of the profile (see DevicePending).
 -- device_pending_copies: the messages that wait on other devices (device_id: the device that sends it), shown here by
@@ -365,6 +568,58 @@ down_d20261215_devices =
       "DROP TABLE devices;"
     ]
 
+-- The bundles (see DeviceBundle). device_snd_bundles: a bundle that this device made for the device, by its file.
+-- sent: 0 while the file is uploaded; 1 when the upload ended and the device got the description; 2 when the bundle
+-- ended without its file (the upload failed, or the device could not get the file). The row stays until the device
+-- acknowledges to_seq or for the time of a bundle (see deviceBundleLimit), and no other bundle is made for the
+-- device until then: the messages of a bundle that failed go as messages. hold_until: the messages up to to_seq are
+-- not given to the agent until this time (the bundle is uploaded, see deviceBundleUploadWait, or the device said
+-- that it downloads it). device_rcv_bundles: a bundle that this device downloads from the device, and the number of
+-- its messages that were new here (applied) once they are processed.
+d20261230_device_bundles :: Text
+d20261230_device_bundles =
+  T.unlines
+    [ "CREATE TABLE device_snd_bundles(",
+      "  file_id INTEGER PRIMARY KEY,",
+      "  device_id INTEGER NOT NULL,",
+      "  from_seq INTEGER NOT NULL,",
+      "  to_seq INTEGER NOT NULL,",
+      "  sent INTEGER NOT NULL DEFAULT 0,",
+      "  hold_until TEXT,",
+      "  created_at TEXT NOT NULL",
+      ");",
+      "CREATE INDEX idx_device_snd_bundles_device ON device_snd_bundles(device_id);",
+      "CREATE TABLE device_rcv_bundles(",
+      "  file_id INTEGER PRIMARY KEY,",
+      "  device_id INTEGER NOT NULL,",
+      "  to_seq INTEGER NOT NULL,",
+      "  applied INTEGER,",
+      "  created_at TEXT NOT NULL",
+      ");"
+    ]
+
+-- before_msg_id, before_ts: the oldest message of the conversation that this device has from the other devices or
+-- asked the older messages before. complete: no device of the profile has older messages. req_id, req_device_id,
+-- req_count, req_at: the request that is not answered. tried: the devices that have nothing before the message.
+d20261231_device_history :: Text
+d20261231_device_history =
+  T.unlines
+    [ "CREATE TABLE device_history(",
+      "  user_id INTEGER NOT NULL,",
+      "  contact_id INTEGER NOT NULL,",
+      "  before_msg_id BLOB,",
+      "  before_ts TEXT,",
+      "  complete INTEGER NOT NULL DEFAULT 0,",
+      "  req_id TEXT,",
+      "  req_device_id INTEGER,",
+      "  req_count INTEGER,",
+      "  req_at TEXT,",
+      "  tried TEXT NOT NULL DEFAULT '',",
+      "  updated_at TEXT NOT NULL,",
+      "  PRIMARY KEY (user_id, contact_id)",
+      ");"
+    ]
+
 -- | Runs the device migrations on a store that has the main schema. Closes the store on error.
 -- No backup and no vacuum here: both belong to the main list.
 migrateDeviceSchema :: DBOpts -> MigrationConfig -> DBStore -> IO (Either MigrationError DBStore)
@@ -416,8 +671,8 @@ outboxToHand db dId window = do
   map (\(n, DB.Binary body) -> (n, body))
     <$> DB.query
       db
-      "SELECT o.seq, o.body FROM device_outbox o JOIN devices d ON d.device_id = o.device_id WHERE o.device_id = ? AND o.seq <= d.snd_acked + ? AND (o.agent_msg_id IS NULL OR o.handed_at < ?) ORDER BY o.seq"
-      (dId, window, addUTCTime (-outboxHandedTtl) ts)
+      "SELECT o.seq, o.body FROM device_outbox o JOIN devices d ON d.device_id = o.device_id WHERE o.device_id = ? AND o.seq <= d.snd_acked + ? AND (o.agent_msg_id IS NULL OR o.handed_at < ?) AND NOT EXISTS (SELECT 1 FROM device_snd_bundles b WHERE b.device_id = o.device_id AND o.seq <= b.to_seq AND b.hold_until > ?) ORDER BY o.seq"
+      (dId, window, addUTCTime (-outboxHandedTtl) ts, ts)
 
 outboxHandedTtl :: NominalDiffTime
 outboxHandedTtl = 20 * 86400
@@ -446,6 +701,121 @@ outboxUnhandMsg db dId agentMsgId =
 outboxBehind :: DB.Connection -> Int64 -> Int -> IO Bool
 outboxBehind db dId window =
   maybe False (>= (fromIntegral window :: Int64)) <$> maybeFirstRow fromOnly (DB.query db "SELECT snd_seq - snd_acked FROM devices WHERE device_id = ?" (Only dId))
+
+-- | The first messages that wait for the device, for a bundle.
+outboxForBundle :: DB.Connection -> Int64 -> Int -> IO [(Int64, ByteString)]
+outboxForBundle db dId limit =
+  map (\(n, DB.Binary body) -> (n, body))
+    <$> DB.query db "SELECT seq, body FROM device_outbox WHERE device_id = ? ORDER BY seq LIMIT ?" (dId, limit)
+
+-- | More messages than the number wait for the device, and this device has no bundle for it: one that is uploaded
+-- or that the device downloads, or one that ended without its messages acknowledged (no other bundle is made for
+-- them: they go as messages). A bundle that is older than the time of a bundle is removed before this is asked
+-- (see getStaleSndBundles).
+bundleDue :: DB.Connection -> Int64 -> Int -> IO Bool
+bundleDue db dId waiting =
+  isJust
+    <$> maybeFirstRow
+      (fromOnly :: Only Int -> Int)
+      ( DB.query
+          db
+          "SELECT 1 FROM devices d WHERE d.device_id = ? AND d.snd_seq - d.snd_acked > ? AND NOT EXISTS (SELECT 1 FROM device_snd_bundles b WHERE b.device_id = d.device_id)"
+          (dId, waiting)
+      )
+
+createSndBundle :: DB.Connection -> Int64 -> Int64 -> Int64 -> Int64 -> Maybe UTCTime -> IO ()
+createSndBundle db dId fileId fromSeq toSeq holdUntil = do
+  ts <- getCurrentTime
+  DB.execute db "INSERT INTO device_snd_bundles (file_id, device_id, from_seq, to_seq, hold_until, created_at) VALUES (?,?,?,?,?,?)" (fileId, dId, fromSeq, toSeq, holdUntil, ts)
+
+-- | The bundle of the file: the device and its connection, the first and the last number, and the last number
+-- that the device acknowledged.
+getSndBundle :: DB.Connection -> Int64 -> IO (Maybe (Int64, AgentConnId, Int64, Int64, Int64))
+getSndBundle db fileId =
+  maybeFirstRow id $ DB.query db "SELECT b.device_id, d.agent_conn_id, b.from_seq, b.to_seq, d.snd_acked FROM device_snd_bundles b JOIN devices d ON d.device_id = b.device_id WHERE b.file_id = ?" (Only fileId)
+
+-- | The upload ended, and the device gets the description of the file.
+setSndBundleSent :: DB.Connection -> Int64 -> IO ()
+setSndBundleSent db fileId = DB.execute db "UPDATE device_snd_bundles SET sent = 1 WHERE file_id = ?" (Only fileId)
+
+-- | The bundle ended without its file (the upload failed, or the device could not get the file): its messages are
+-- given as messages. The row stays until the device acknowledges them, or for the time of a bundle.
+setSndBundleEnded :: DB.Connection -> Int64 -> IO ()
+setSndBundleEnded db fileId = DB.execute db "UPDATE device_snd_bundles SET sent = 2, hold_until = NULL WHERE file_id = ?" (Only fileId)
+
+-- | The upload of the bundle of the file did not end yet.
+sndBundleUnsent :: DB.Connection -> Int64 -> IO Bool
+sndBundleUnsent db fileId =
+  isJust <$> maybeFirstRow (fromOnly :: Only Int -> Int) (DB.query db "SELECT 1 FROM device_snd_bundles WHERE file_id = ? AND sent = 0" (Only fileId))
+
+-- | The files of the bundles for the device with all their messages acknowledged, in any state.
+getAckedSndBundles :: DB.Connection -> Int64 -> Int64 -> IO [Int64]
+getAckedSndBundles db dId n =
+  map fromOnly <$> DB.query db "SELECT file_id FROM device_snd_bundles WHERE device_id = ? AND to_seq <= ?" (dId, n)
+
+-- | The files of the bundles of the user that were made before the time, with the state of each (sent).
+getStaleSndBundles :: DB.Connection -> UserId -> UTCTime -> IO [(Int64, Int)]
+getStaleSndBundles db userId before =
+  DB.query db "SELECT b.file_id, b.sent FROM device_snd_bundles b JOIN devices d ON d.device_id = b.device_id WHERE d.user_id = ? AND b.created_at < ?" (userId, before)
+
+-- | This device has a bundle for a device of the user.
+anySndBundles :: DB.Connection -> UserId -> IO Bool
+anySndBundles db userId =
+  isJust <$> maybeFirstRow (fromOnly :: Only Int -> Int) (DB.query db "SELECT 1 FROM device_snd_bundles b JOIN devices d ON d.device_id = b.device_id WHERE d.user_id = ? LIMIT 1" (Only userId))
+
+-- | The file of the bundle for the device that ends with the number and that the device has the description of.
+getSentSndBundle :: DB.Connection -> Int64 -> Int64 -> IO (Maybe Int64)
+getSentSndBundle db dId toSeq =
+  maybeFirstRow fromOnly $ DB.query db "SELECT file_id FROM device_snd_bundles WHERE device_id = ? AND to_seq = ? AND sent = 1" (dId, toSeq)
+
+deleteSndBundle :: DB.Connection -> Int64 -> IO ()
+deleteSndBundle db fileId = DB.execute db "DELETE FROM device_snd_bundles WHERE file_id = ?" (Only fileId)
+
+-- | The device downloads the bundle that ends with the number: its messages are not given as messages until the time.
+setSndBundleHold :: DB.Connection -> Int64 -> Int64 -> UTCTime -> IO ()
+setSndBundleHold db dId toSeq holdUntil =
+  DB.execute db "UPDATE device_snd_bundles SET hold_until = ? WHERE device_id = ? AND to_seq = ? AND sent = 1" (holdUntil, dId, toSeq)
+
+-- | The bundles of the user hold no messages any more (when the chat starts: see helloDevices).
+clearSndBundleHolds :: DB.Connection -> UserId -> IO ()
+clearSndBundleHolds db userId =
+  DB.execute db "UPDATE device_snd_bundles SET hold_until = NULL WHERE hold_until IS NOT NULL AND device_id IN (SELECT device_id FROM devices WHERE user_id = ?)" (Only userId)
+
+-- | The record of the file of a bundle (files, and with it rcv_files and the descriptions that are kept with a
+-- file): a bundle is not a file of a conversation, and nothing of it is kept when it is done. The numbers of files
+-- are not used again (AUTOINCREMENT), so a row of a bundle that stays without its file names no other file.
+deleteBundleFileRow :: DB.Connection -> Int64 -> IO ()
+deleteBundleFileRow db fileId = DB.execute db "DELETE FROM files WHERE file_id = ?" (Only fileId)
+
+-- | A bundle that this device downloads from the device. The rows of the bundles that were processed are kept for
+-- two days (the number of their messages is what shows that a bundle carried messages), without their files. A
+-- download that did not end in that time (the agent does not try for longer) is forgotten here, with its file.
+createRcvBundle :: DB.Connection -> Int64 -> Int64 -> Int64 -> IO ()
+createRcvBundle db dId fileId toSeq = do
+  ts <- getCurrentTime
+  let old = addUTCTime (-rcvBundleRecordTtl) ts
+  DB.execute db "DELETE FROM files WHERE file_id IN (SELECT file_id FROM device_rcv_bundles WHERE applied IS NULL AND created_at < ?)" (Only old)
+  DB.execute db "DELETE FROM device_rcv_bundles WHERE created_at < ?" (Only old)
+  DB.execute db "INSERT INTO device_rcv_bundles (file_id, device_id, to_seq, created_at) VALUES (?,?,?,?)" (fileId, dId, toSeq, ts)
+
+rcvBundleRecordTtl :: NominalDiffTime
+rcvBundleRecordTtl = 2 * 86400
+
+getRcvBundle :: DB.Connection -> Int64 -> IO (Maybe (Int64, Int64))
+getRcvBundle db fileId =
+  maybeFirstRow id $ DB.query db "SELECT device_id, to_seq FROM device_rcv_bundles WHERE file_id = ?" (Only fileId)
+
+setRcvBundleApplied :: DB.Connection -> Int64 -> Int64 -> IO ()
+setRcvBundleApplied db fileId n = DB.execute db "UPDATE device_rcv_bundles SET applied = ? WHERE file_id = ?" (n, fileId)
+
+-- | The files of the bundles from the device that are not downloaded yet and end with the number or before it,
+-- with the file of the agent of each: this device has their messages already.
+getOpenRcvBundles :: DB.Connection -> Int64 -> Int64 -> IO [(Int64, Maybe AgentRcvFileId)]
+getOpenRcvBundles db dId n =
+  DB.query db "SELECT b.file_id, r.agent_rcv_file_id FROM device_rcv_bundles b LEFT JOIN rcv_files r ON r.file_id = b.file_id WHERE b.device_id = ? AND b.to_seq <= ? AND b.applied IS NULL" (dId, n)
+
+deleteRcvBundle :: DB.Connection -> Int64 -> IO ()
+deleteRcvBundle db fileId = DB.execute db "DELETE FROM device_rcv_bundles WHERE file_id = ?" (Only fileId)
 
 -- | A message came from the device. Written once in a minute at most.
 setDeviceSeen :: DB.Connection -> Int64 -> IO ()
@@ -503,6 +873,12 @@ deleteUserDevices db User {userId} = do
   DB.execute db "DELETE FROM device_pending_group_sends WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_pending_copies WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_profiles WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_removed_uids WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_history WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_notices WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_intro_removed WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_gave_waiting WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_join_uids WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM devices WHERE user_id = ?" (Only userId)
 
 -- | The device and the profile that it belongs to.
@@ -733,6 +1109,46 @@ pendingSentMessage db pendingId =
       "SELECT m.message_id, m.shared_msg_id FROM device_pending_sends p JOIN connections c ON c.contact_id = p.contact_id AND c.user_id = p.user_id JOIN msg_deliveries d ON d.connection_id = c.connection_id JOIN messages m ON m.message_id = d.message_id WHERE p.pending_id = ? AND p.sending_after_msg IS NOT NULL AND m.message_id > p.sending_after_msg AND m.msg_sent = 1 AND m.chat_msg_event = 'x.msg.new' AND d.agent_msg_id IS NOT NULL AND m.message_id NOT IN (SELECT message_id FROM chat_item_messages) ORDER BY m.message_id LIMIT 1"
       (Only pendingId)
 
+-- | The item that waited is the item of a message already (setPendingItemMessage): the chat stopped after that and
+-- before the row of the waiting message was removed. pendingSentMessage does not find the message any more (it has
+-- an item), and the message was sent again (E9d2).
+pendingItemSent :: DB.Connection -> Int64 -> IO Bool
+pendingItemSent db itemId =
+  not . null <$> (DB.query db "SELECT 1 FROM chat_item_messages WHERE chat_item_id = ? LIMIT 1" (Only itemId) :: IO [Only Int64])
+
+-- | The try to send the waiting message ended and the agent took nothing (it refused the message: another device
+-- has the conversation): the messages that the try made are not looked at any more (pendingUnrecordedMessage).
+-- Only the mark of the messages moves: the mark of the items stays where the try put it.
+setPendingNotTaken :: DB.Connection -> Int64 -> IO ()
+setPendingNotTaken db pendingId =
+  DB.execute db "UPDATE device_pending_sends SET sending_after_msg = (SELECT COALESCE(MAX(message_id), 0) FROM messages) WHERE pending_id = ? AND sending_after_msg IS NOT NULL" (Only pendingId)
+
+-- | The message that the last try to send the waiting message made, when the chat has no record that the agent took
+-- it (E9d2). The chat makes the message, the agent takes it (sendMessages, in the database of the agent), and only
+-- then the chat records the number that the agent gave it (createSndMsgDelivery). A chat that stopped between the
+-- two had no record, and sent the waiting message again while the agent delivered the first one: the contact got
+-- the message twice. The agent is asked (getSentMsgIdsAfter). A message without a record is not a sign that the
+-- agent took it: the agent refuses a message when another device has the conversation, and the message stays too.
+-- (connection, connection of the agent, message, the largest number of a message of the agent that the chat had a
+-- record of for the connection when the try began: a message that the agent took in the try has a larger one)
+pendingUnrecordedMessage :: DB.Connection -> Int64 -> IO (Maybe (Int64, AgentConnId, Int64, Int64))
+pendingUnrecordedMessage db pendingId =
+  maybeFirstRow id $ DB.query db (unrecordedMessageQuery <> " AND p.pending_id = ? ORDER BY m.message_id DESC LIMIT 1") (Only pendingId)
+
+unrecordedMessageQuery :: Query
+unrecordedMessageQuery =
+  "SELECT c.connection_id, c.agent_conn_id, m.message_id, (SELECT COALESCE(MAX(d.agent_msg_id), 0) FROM msg_deliveries d WHERE d.connection_id = c.connection_id AND d.message_id <= p.sending_after_msg) FROM device_pending_sends p JOIN connections c ON c.contact_id = p.contact_id AND c.user_id = p.user_id JOIN messages m ON m.connection_id = c.connection_id WHERE p.sending_after_msg IS NOT NULL AND m.message_id > p.sending_after_msg AND m.msg_sent = 1 AND m.chat_msg_event = 'x.msg.new' AND NOT EXISTS (SELECT 1 FROM msg_deliveries d2 WHERE d2.message_id = m.message_id)"
+
+-- | The chat has a record of the message of the agent with this number for the connection.
+agentMsgRecorded :: DB.Connection -> Int64 -> Int64 -> IO Bool
+agentMsgRecorded db connId agentMsgId =
+  not . null <$> (DB.query db "SELECT 1 FROM msg_deliveries WHERE connection_id = ? AND agent_msg_id = ? LIMIT 1" (connId, agentMsgId) :: IO [Only Int64])
+
+-- | The chat has a record that the agent took the message.
+messageRecorded :: DB.Connection -> Int64 -> IO Bool
+messageRecorded db messageId =
+  not . null <$> (DB.query db "SELECT 1 FROM msg_deliveries WHERE message_id = ? LIMIT 1" (Only messageId) :: IO [Only Int64])
+
 -- | The item that waited is the item of the message that was sent (see pendingSentMessage).
 setPendingItemMessage :: DB.Connection -> Int64 -> Int64 -> Maybe SharedMsgId -> IO ()
 setPendingItemMessage db itemId messageId sharedMsgId_ = do
@@ -785,6 +1201,15 @@ takePendingCopy db uid = do
   r <- maybeFirstRow pendingCopy $ DB.query db "SELECT pending_uid, contact_id, group_id, chat_item_id, msg_text, composed_msg, as_group, sign FROM device_pending_copies WHERE pending_uid = ?" (Only uid)
   DB.execute db "DELETE FROM device_pending_copies WHERE pending_uid = ?" (Only uid)
   pure r
+
+-- | The copy, which stays (see receivePendingDone, receivePending: a device that stops between two steps finds it
+-- when the message of the other device comes again).
+getPendingCopy :: DB.Connection -> Text -> IO (Maybe PendingCopy)
+getPendingCopy db uid =
+  maybeFirstRow pendingCopy $ DB.query db "SELECT pending_uid, contact_id, group_id, chat_item_id, msg_text, composed_msg, as_group, sign FROM device_pending_copies WHERE pending_uid = ?" (Only uid)
+
+deletePendingCopy :: DB.Connection -> Text -> IO ()
+deletePendingCopy db uid = DB.execute db "DELETE FROM device_pending_copies WHERE pending_uid = ?" (Only uid)
 
 -- | The copies of the messages that wait on a device, in their order; they are removed.
 getPendingCopiesOf :: DB.Connection -> Int64 -> IO [PendingCopy]
@@ -913,6 +1338,9 @@ deleteDevice :: DB.Connection -> Device -> IO ()
 deleteDevice db Device {deviceId} = do
   DB.execute db "UPDATE device_profiles SET main_device_id = NULL WHERE main_device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM device_outbox WHERE device_id = ?" (Only deviceId)
+  DB.execute db "DELETE FROM device_notices WHERE device_id = ?" (Only deviceId)
+  DB.execute db "DELETE FROM device_snd_bundles WHERE device_id = ?" (Only deviceId)
+  DB.execute db "DELETE FROM device_rcv_bundles WHERE device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM devices WHERE device_id = ?" (Only deviceId)
 
 -- | The main device of the profile: Nothing is this device.
@@ -923,6 +1351,120 @@ getMainDevice db User {userId} =
 setMainDevice :: DB.Connection -> User -> Maybe Int64 -> IO ()
 setMainDevice db User {userId} mainId =
   DB.execute db "INSERT INTO device_profiles (user_id, enabled, main_device_id) VALUES (?,0,?) ON CONFLICT (user_id) DO UPDATE SET main_device_id = EXCLUDED.main_device_id" (userId, mainId)
+
+-- | The history of the conversation with a contact on this device (E9h).
+-- hsBeforeMsgId, hsBeforeTs: the message that this device asks the older messages before: the oldest message of the
+-- page that it got last, or its oldest message when it asked first. The messages from it to the newest one are
+-- here (the new device got the last messages when it joined, and every message since).
+-- hsComplete: every device of the profile said that it has nothing older: this device asks no more.
+-- hsReqId, hsReqDeviceId, hsReqCount: the request that waits for its answer, the device that was asked and the
+-- number of messages. hsTried: the devices that have nothing before the message, their ids with commas.
+data DeviceHistoryState = DeviceHistoryState
+  { hsBeforeMsgId :: Maybe SharedMsgId,
+    hsBeforeTs :: Maybe UTCTime,
+    hsComplete :: Bool,
+    hsReqId :: Maybe Text,
+    hsReqDeviceId :: Maybe Int64,
+    hsReqCount :: Maybe Int,
+    hsTried :: Text
+  }
+  deriving (Eq, Show)
+
+type DeviceHistoryRow = (Maybe SharedMsgId, Maybe UTCTime, BoolInt, Maybe Text, Maybe Int64, Maybe Int, Text)
+
+toDeviceHistory :: DeviceHistoryRow -> DeviceHistoryState
+toDeviceHistory (hsBeforeMsgId, hsBeforeTs, BI hsComplete, hsReqId, hsReqDeviceId, hsReqCount, hsTried) =
+  DeviceHistoryState {hsBeforeMsgId, hsBeforeTs, hsComplete, hsReqId, hsReqDeviceId, hsReqCount, hsTried}
+
+getDeviceHistory :: DB.Connection -> User -> Int64 -> IO (Maybe DeviceHistoryState)
+getDeviceHistory db User {userId} contactId =
+  maybeFirstRow toDeviceHistory $ DB.query db "SELECT before_msg_id, before_ts, complete, req_id, req_device_id, req_count, tried FROM device_history WHERE user_id = ? AND contact_id = ?" (userId, contactId)
+
+-- | The conversation (the contact) of the request that waits for its answer.
+getDeviceHistoryByReq :: DB.Connection -> User -> Text -> IO (Maybe (Int64, DeviceHistoryState))
+getDeviceHistoryByReq db User {userId} reqId =
+  maybeFirstRow (\(Only contactId :. row) -> (contactId, toDeviceHistory row)) $
+    DB.query db "SELECT contact_id, before_msg_id, before_ts, complete, req_id, req_device_id, req_count, tried FROM device_history WHERE user_id = ? AND req_id = ?" (userId, reqId)
+
+setDeviceHistory :: DB.Connection -> User -> Int64 -> DeviceHistoryState -> IO ()
+setDeviceHistory db User {userId} contactId DeviceHistoryState {hsBeforeMsgId, hsBeforeTs, hsComplete, hsReqId, hsReqDeviceId, hsReqCount, hsTried} = do
+  ts <- getCurrentTime
+  -- the row stays when it is there: asked_at is not in the state
+  DB.execute
+    db
+    "INSERT INTO device_history (user_id, contact_id, before_msg_id, before_ts, complete, req_id, req_device_id, req_count, req_at, tried, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (user_id, contact_id) DO UPDATE SET before_msg_id = EXCLUDED.before_msg_id, before_ts = EXCLUDED.before_ts, complete = EXCLUDED.complete, req_id = EXCLUDED.req_id, req_device_id = EXCLUDED.req_device_id, req_count = EXCLUDED.req_count, req_at = EXCLUDED.req_at, tried = EXCLUDED.tried, updated_at = EXCLUDED.updated_at"
+    ((userId, contactId, hsBeforeMsgId, hsBeforeTs, BI hsComplete, hsReqId) :. (hsReqDeviceId, hsReqCount, ts <$ hsReqId, hsTried, ts))
+
+-- | The conversations of the profile that this device has now can have older messages on another device: the
+-- background copy asks for them (see getIncompleteHistoryChats). For the conversations without a row: the
+-- contacts with a connection, as countUserChats counts them (not the contact of the user, not a contact that
+-- has no connection).
+createDeviceHistoryRows :: DB.Connection -> User -> IO ()
+createDeviceHistoryRows db User {userId} = do
+  ts <- getCurrentTime
+  DB.execute
+    db
+    "INSERT INTO device_history (user_id, contact_id, complete, tried, updated_at) SELECT c.user_id, c.contact_id, 0, '', ? FROM contacts c WHERE c.user_id = ? AND c.deleted = 0 AND c.is_user = 0 AND EXISTS (SELECT 1 FROM connections n WHERE n.user_id = c.user_id AND n.contact_id = c.contact_id AND n.conn_status IN ('ready', 'snd-ready')) AND NOT EXISTS (SELECT 1 FROM device_history h WHERE h.user_id = c.user_id AND h.contact_id = c.contact_id)"
+    (ts, userId)
+
+-- | The conversations that this device does not have the whole history of, in the order in which the background
+-- copy asks for them: what the user asked for, then the conversation with the newest message first. With the
+-- request that waits for its answer: the device that was asked, and when.
+getIncompleteHistoryChats :: DB.Connection -> User -> IO [(Int64, Maybe Int64, Maybe UTCTime)]
+getIncompleteHistoryChats db User {userId} =
+  DB.query
+    db
+    "SELECT h.contact_id, h.req_device_id, h.req_at FROM device_history h JOIN contacts c ON c.contact_id = h.contact_id WHERE h.user_id = ? AND h.complete = 0 ORDER BY h.asked_at IS NULL, h.asked_at DESC, c.chat_ts DESC, h.contact_id DESC"
+    (Only userId)
+
+-- | The request was not answered in its time: it does not wait any more (the answer, when it comes, is not counted).
+clearDeviceHistoryReq :: DB.Connection -> User -> Int64 -> IO ()
+clearDeviceHistoryReq db User {userId} contactId =
+  DB.execute db "UPDATE device_history SET req_id = NULL, req_device_id = NULL, req_count = NULL, req_at = NULL WHERE user_id = ? AND contact_id = ?" (userId, contactId)
+
+-- | The chat starts: the requests that wait have their time from now (the chat was stopped for any time).
+touchDeviceHistoryReqs :: DB.Connection -> User -> IO ()
+touchDeviceHistoryReqs db User {userId} = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE device_history SET req_at = ? WHERE user_id = ? AND req_id IS NOT NULL" (ts, userId)
+
+setDeviceHistoryAsked :: DB.Connection -> User -> Int64 -> IO ()
+setDeviceHistoryAsked db User {userId} contactId = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE device_history SET asked_at = ? WHERE user_id = ? AND contact_id = ?" (ts, userId, contactId)
+
+setDeviceHistoryComplete :: DB.Connection -> User -> Int64 -> IO ()
+setDeviceHistoryComplete db User {userId} contactId =
+  DB.execute db "UPDATE device_history SET complete = 1, req_id = NULL, req_device_id = NULL, req_count = NULL, req_at = NULL WHERE user_id = ? AND contact_id = ?" (userId, contactId)
+
+-- | The oldest message of the conversation that this device has, in the order of the conversation: its id on all
+-- devices and its time.
+getOldestHistoryItem :: DB.Connection -> User -> Int64 -> IO (Maybe (SharedMsgId, UTCTime))
+getOldestHistoryItem db User {userId} contactId =
+  maybeFirstRow id $ DB.query db "SELECT shared_msg_id, item_ts FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id IS NOT NULL ORDER BY created_at ASC, chat_item_id ASC LIMIT 1" (userId, contactId)
+
+-- | A page of the history of the conversation: the messages (text and the messages of files, not deleted) before
+-- the message with the id, in the order of the conversation on this device, from the newest, n at most. When this
+-- device does not have that message: the messages that were sent before the time. Without both: the last ones.
+-- A message without an id that all devices have (a record of the conversation, a message of a version before the
+-- ids) is not in a page: the device that gets it twice could not tell.
+getHistoryItemIds :: DB.Connection -> User -> Int64 -> Maybe SharedMsgId -> Maybe UTCTime -> Int -> IO [Int64]
+getHistoryItemIds db User {userId} contactId beforeMsgId beforeTs n = do
+  beforeItemId <- case beforeMsgId of
+    Just msgId -> maybeFirstRow fromOnly $ DB.query db "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id = ? ORDER BY chat_item_id LIMIT 1" (userId, contactId, msgId)
+    Nothing -> pure Nothing
+  map fromOnly <$> case (beforeItemId :: Maybe Int64, beforeTs) of
+    (Just itemId, _) ->
+      DB.query
+        db
+        (msgs <> " AND (created_at < (SELECT created_at FROM chat_items WHERE chat_item_id = ?) OR (created_at = (SELECT created_at FROM chat_items WHERE chat_item_id = ?) AND chat_item_id < ?))" <> newestFirst)
+        (userId, contactId, itemId, itemId, itemId, n)
+    (Nothing, Just ts) -> DB.query db (msgs <> " AND item_ts < ?" <> newestFirst) (userId, contactId, ts, n)
+    (Nothing, Nothing) -> DB.query db (msgs <> newestFirst) (userId, contactId, n)
+  where
+    msgs, newestFirst :: Query
+    msgs = "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id IS NOT NULL AND item_deleted = 0 AND item_content_tag IN ('sndMsgContent', 'rcvMsgContent')"
+    newestFirst = " ORDER BY created_at DESC, chat_item_id DESC LIMIT ?"
 
 -- | The connections of the conversations of the profile that this device has.
 -- | All connections of contacts and members of the profile, whoever holds them (a device that leaves stops holding
@@ -1063,3 +1605,266 @@ setDevicePeerVerified db d@Device {deviceId} verified = do
   ts <- getCurrentTime
   DB.execute db "UPDATE devices SET peer_verified = ?, updated_at = ? WHERE device_id = ?" (BI verified, ts, deviceId)
   pure (d :: Device) {peerVerified = verified}
+
+-- | The connections of the members of the group, whoever has them (R-IDLE: the user sent to the group).
+getGroupMemberConns :: DB.Connection -> Int64 -> IO [AgentConnId]
+getGroupMemberConns db groupId =
+  map fromOnly <$> DB.query db "SELECT c.agent_conn_id FROM connections c JOIN group_members m ON m.group_member_id = c.group_member_id WHERE m.group_id = ?" (Only groupId)
+
+-- | The connections of the conversations of the profile with a file that this device is sending (it is stored or
+-- being uploaded, since the time): when the upload ends this device sends the description of the file to the
+-- contact or to the members, so it keeps the conversation until then (R-IDLE).
+getConnsSendingFiles :: DB.Connection -> User -> UTCTime -> IO [AgentConnId]
+getConnsSendingFiles db User {userId} since = do
+  cts <- DB.query db "SELECT c.agent_conn_id FROM files f JOIN connections c ON c.contact_id = f.contact_id WHERE f.user_id = ? AND f.created_at > ? AND (f.ci_file_status = 'snd_stored' OR f.ci_file_status LIKE 'snd_transfer%')" (userId, since)
+  gs <- DB.query db "SELECT c.agent_conn_id FROM files f JOIN group_members m ON m.group_id = f.group_id JOIN connections c ON c.group_member_id = m.group_member_id WHERE f.user_id = ? AND f.created_at > ? AND (f.ci_file_status = 'snd_stored' OR f.ci_file_status LIKE 'snd_transfer%')" (userId, since)
+  pure $ map fromOnly cts <> map fromOnly gs
+
+-- | The number of the last numbered message for the device, and the number that the device acknowledged.
+getDeviceSndSeqs :: DB.Connection -> Int64 -> IO (Int64, Int64)
+getDeviceSndSeqs db dId =
+  fromMaybe (0, 0) <$> maybeFirstRow id (DB.query db "SELECT snd_seq, snd_acked FROM devices WHERE device_id = ?" (Only dId))
+
+-- | The change of the devices of the profile that this device, its main device, has not completed: its kind ("add",
+-- "remove"), the device (0: the invitation is being made) and when it began. See d20261231_device_membership.
+getPendingChange :: DB.Connection -> User -> IO (Maybe (Text, Int64, UTCTime))
+getPendingChange db User {userId} =
+  (>>= pending) <$> maybeFirstRow id (DB.query db "SELECT pending_change, pending_device_id, pending_at FROM device_profiles WHERE user_id = ?" (Only userId))
+  where
+    pending :: (Maybe Text, Maybe Int64, Maybe UTCTime) -> Maybe (Text, Int64, UTCTime)
+    pending (kind_, dId_, ts_) = (,,) <$> kind_ <*> dId_ <*> ts_
+
+-- | Records the change unless the profile has one that is not completed: False when it has. In one transaction:
+-- of two commands at the same time one gets True.
+reservePendingChange :: DB.Connection -> User -> Text -> Int64 -> IO Bool
+reservePendingChange db user@User {userId} kind dId =
+  getPendingChange db user >>= \case
+    Just _ -> pure False
+    Nothing -> do
+      ts <- getCurrentTime
+      DB.execute db "INSERT INTO device_profiles (user_id, enabled) VALUES (?,0) ON CONFLICT (user_id) DO NOTHING" (Only userId)
+      DB.execute db "UPDATE device_profiles SET pending_change = ?, pending_device_id = ?, pending_at = ? WHERE user_id = ?" (kind, dId, ts, userId)
+      pure True
+
+-- | The device of the change that was recorded without it.
+setPendingChangeDevice :: DB.Connection -> User -> Int64 -> IO ()
+setPendingChangeDevice db User {userId} dId =
+  DB.execute db "UPDATE device_profiles SET pending_device_id = ? WHERE user_id = ? AND pending_change IS NOT NULL" (dId, userId)
+
+clearPendingChange :: DB.Connection -> User -> IO ()
+clearPendingChange db User {userId} =
+  DB.execute db "UPDATE device_profiles SET pending_change = NULL, pending_device_id = NULL, pending_at = NULL, pending_uid = NULL WHERE user_id = ?" (Only userId)
+
+setIntroPending :: DB.Connection -> Int64 -> Maybe Int64 -> IO ()
+setIntroPending db dId newId_ = DB.execute db "UPDATE devices SET intro_pending = ? WHERE device_id = ?" (newId_, dId)
+
+getIntroPending :: DB.Connection -> Int64 -> IO (Maybe Int64)
+getIntroPending db dId = (>>= fromOnly) <$> maybeFirstRow id (DB.query db "SELECT intro_pending FROM devices WHERE device_id = ?" (Only dId))
+
+-- | The devices of the profile whose "ask" of the main device for the new device did not age yet (see askAged in
+-- Simplex.Chat.Devices). A device that is not in the profile any more does not count.
+countIntroPending :: DB.Connection -> User -> Int64 -> IO Int
+countIntroPending db User {userId} newId =
+  maybe 0 fromOnly <$> maybeFirstRow id (DB.query db "SELECT COUNT(1) FROM devices WHERE user_id = ? AND intro_pending = ? AND device_status = ?" (userId, newId, DSActive))
+
+addRemovedUid :: DB.Connection -> User -> Text -> IO ()
+addRemovedUid db User {userId} deviceUid = do
+  ts <- getCurrentTime
+  DB.execute db "INSERT INTO device_removed_uids (user_id, device_uid, created_at) VALUES (?,?,?) ON CONFLICT (user_id, device_uid) DO NOTHING" (userId, deviceUid, ts)
+
+getRemovedUids :: DB.Connection -> User -> IO [Text]
+getRemovedUids db User {userId} =
+  map fromOnly <$> DB.query db "SELECT device_uid FROM device_removed_uids WHERE user_id = ? ORDER BY created_at, device_uid" (Only userId)
+
+isRemovedUid :: DB.Connection -> User -> Text -> IO Bool
+isRemovedUid db User {userId} deviceUid =
+  maybe False ((> (0 :: Int)) . fromOnly) <$> maybeFirstRow id (DB.query db "SELECT COUNT(1) FROM device_removed_uids WHERE user_id = ? AND device_uid = ?" (userId, deviceUid))
+
+-- | The uid of the device of the removal that is not completed (see d20270102_device_join_gate).
+setRemovalUid :: DB.Connection -> User -> Maybe Text -> IO ()
+setRemovalUid db User {userId} uid_ =
+  DB.execute db "UPDATE device_profiles SET pending_uid = ? WHERE user_id = ? AND pending_change IS NOT NULL" (uid_, userId)
+
+getRemovalUid :: DB.Connection -> User -> IO (Maybe Text)
+getRemovalUid db User {userId} =
+  (>>= fromOnly) <$> maybeFirstRow id (DB.query db "SELECT pending_uid FROM device_profiles WHERE user_id = ?" (Only userId))
+
+-- | The devices of the profile that the main device asked for an invitation for the new device, and whose "ask"
+-- did not age yet: the device and its connection.
+getIntroAsked :: DB.Connection -> User -> Int64 -> IO [(Int64, AgentConnId)]
+getIntroAsked db User {userId} newId =
+  DB.query db "SELECT device_id, agent_conn_id FROM devices WHERE user_id = ? AND intro_pending = ? AND device_status = ? ORDER BY device_id" (userId, newId, DSActive)
+
+-- | The device is the one that this device invited when its main device (fromId) asked for the device with this
+-- number there (see d20270104_device_intro_ids).
+setDeviceIntro :: DB.Connection -> Int64 -> Int64 -> Int64 -> IO ()
+setDeviceIntro db dId fromId newId =
+  DB.execute db "UPDATE devices SET intro_from_id = ?, intro_new_id = ? WHERE device_id = ?" (fromId, newId, dId)
+
+-- | The device that this device invited for this "ask" of the main device. Not a device that was removed since:
+-- its record can stay until it says that it left.
+getIntroDevice :: DB.Connection -> User -> Int64 -> Int64 -> IO (Maybe Int64)
+getIntroDevice db User {userId} fromId newId =
+  maybeFirstRow fromOnly $
+    DB.query db "SELECT device_id FROM devices WHERE user_id = ? AND intro_from_id = ? AND intro_new_id = ? AND device_status NOT IN (?,?,?) ORDER BY device_id LIMIT 1" (userId, fromId, newId, DSRemoving, DSRemoved, DSForgotten)
+
+-- | The main device (its record here) said that it removed the device with this number there (see
+-- d20270105_device_intro_removed).
+addIntroRemoved :: DB.Connection -> User -> Int64 -> Int64 -> IO ()
+addIntroRemoved db User {userId} fromId newId = do
+  ts <- getCurrentTime
+  DB.execute db "INSERT INTO device_intro_removed (user_id, from_device_id, intro_id, created_at) VALUES (?,?,?,?) ON CONFLICT (user_id, from_device_id, intro_id) DO NOTHING" (userId, fromId, newId, ts)
+
+isIntroRemoved :: DB.Connection -> User -> Int64 -> Int64 -> IO Bool
+isIntroRemoved db User {userId} fromId newId =
+  not . null <$> (DB.query db "SELECT 1 FROM device_intro_removed WHERE user_id = ? AND from_device_id = ? AND intro_id = ?" (userId, fromId, newId) :: IO [Only Int])
+
+-- | The device got these connections from a device that left, and did not say yet that it has them (see
+-- d20270106_device_gave_waiting).
+addGaveWaiting :: DB.Connection -> User -> Int64 -> [AgentConnId] -> IO ()
+addGaveWaiting db User {userId} toId acIds = do
+  ts <- getCurrentTime
+  forM_ acIds $ \acId ->
+    DB.execute db "INSERT INTO device_gave_waiting (agent_conn_id, user_id, to_device_id, created_at) VALUES (?,?,?,?) ON CONFLICT (agent_conn_id) DO UPDATE SET to_device_id = EXCLUDED.to_device_id, created_at = EXCLUDED.created_at" (acId, userId, toId, ts)
+
+-- | A device said that it has these connections.
+deleteGaveWaiting :: DB.Connection -> [AgentConnId] -> IO ()
+deleteGaveWaiting db acIds = forM_ acIds $ \acId -> DB.execute db "DELETE FROM device_gave_waiting WHERE agent_conn_id = ?" (Only acId)
+
+-- | The time is over: those of the connections that the device did not say it has. They do not wait any more.
+takeGaveWaiting :: DB.Connection -> Int64 -> [AgentConnId] -> IO [AgentConnId]
+takeGaveWaiting db toId acIds = do
+  waiting <- filterM (\acId -> not . null <$> (DB.query db "SELECT 1 FROM device_gave_waiting WHERE agent_conn_id = ? AND to_device_id = ?" (acId, toId) :: IO [Only Int])) acIds
+  forM_ waiting $ \acId -> DB.execute db "DELETE FROM device_gave_waiting WHERE agent_conn_id = ?" (Only acId)
+  pure waiting
+
+getGaveWaiting :: DB.Connection -> User -> IO [(Int64, AgentConnId)]
+getGaveWaiting db User {userId} =
+  DB.query db "SELECT to_device_id, agent_conn_id FROM device_gave_waiting WHERE user_id = ? ORDER BY to_device_id" (Only userId)
+
+-- | A message without a number for the device (see d20270103_device_notices), before it is given to the agent.
+createNotice :: DB.Connection -> User -> Int64 -> Text -> Maybe Int64 -> Maybe ByteString -> IO Int64
+createNotice db User {userId} dId kind refId body_ = do
+  ts <- getCurrentTime
+  DB.execute db "INSERT INTO device_notices (user_id, device_id, kind, ref_id, body, created_at) VALUES (?,?,?,?,?,?)" (userId, dId, kind, refId, DB.Binary <$> body_, ts)
+  insertedRowId db
+
+-- | The message of the agent with the notice.
+setNoticeMsg :: DB.Connection -> Int64 -> Int64 -> IO ()
+setNoticeMsg db noticeId agentMsgId =
+  DB.execute db "UPDATE device_notices SET agent_msg_id = ? WHERE notice_id = ?" (agentMsgId, noticeId)
+
+-- | The router of the device accepted the message of the agent, or refused it because the device deleted its
+-- queue: a notice that ages is marked, another one is done.
+noticeMsgSent :: DB.Connection -> Int64 -> Int64 -> IO ()
+noticeMsgSent db dId agentMsgId = do
+  DB.execute db "UPDATE device_notices SET sent = 1 WHERE device_id = ? AND agent_msg_id = ? AND kind IN ('ask','lm-removed')" (dId, agentMsgId)
+  DB.execute db "DELETE FROM device_notices WHERE device_id = ? AND agent_msg_id = ? AND kind NOT IN ('ask','lm-removed')" (dId, agentMsgId)
+
+-- | The agent could not deliver the message: the notice is not accepted, and is given to the agent again.
+noticeMsgFailed :: DB.Connection -> Int64 -> Int64 -> IO ()
+noticeMsgFailed db dId agentMsgId =
+  DB.execute db "UPDATE device_notices SET agent_msg_id = NULL, sent = 0 WHERE device_id = ? AND agent_msg_id = ?" (dId, agentMsgId)
+
+-- | The agent has no message for the device any more, and these notices were neither accepted nor failed: the
+-- event of the agent was lost (the chat was stopped). They are given to the agent again.
+noticesUnhand :: DB.Connection -> Int64 -> IO ()
+noticesUnhand db dId =
+  DB.execute db "UPDATE device_notices SET agent_msg_id = NULL WHERE device_id = ? AND sent = 0 AND agent_msg_id IS NOT NULL" (Only dId)
+
+-- | The notices for the device that the agent does not have, in their order: the notice and its body (Nothing: the
+-- notice of the agent to a device that is removed).
+getNoticesToSend :: DB.Connection -> Int64 -> IO [(Int64, Maybe ByteString)]
+getNoticesToSend db dId =
+  map toSend <$> DB.query db "SELECT notice_id, body FROM device_notices WHERE device_id = ? AND agent_msg_id IS NULL ORDER BY notice_id" (Only dId)
+  where
+    toSend :: (Int64, Maybe (DB.Binary ByteString)) -> (Int64, Maybe ByteString)
+    toSend (noticeId, body_) = (noticeId, (\(DB.Binary body) -> body) <$> body_)
+
+-- | Nothing: there is no such notice for the device. Just True: the router accepted it.
+getNoticeSent :: DB.Connection -> Int64 -> Text -> Maybe Int64 -> IO (Maybe Bool)
+getNoticeSent db dId kind refId =
+  (>>= fmap (> (0 :: Int)) . fromOnly) <$> maybeFirstRow id (DB.query db "SELECT MAX(sent) FROM device_notices WHERE device_id = ? AND kind = ? AND COALESCE(ref_id, 0) = ?" (dId, kind, fromMaybe 0 refId))
+
+deleteNotices :: DB.Connection -> Int64 -> Text -> Maybe Int64 -> IO ()
+deleteNotices db dId kind refId =
+  DB.execute db "DELETE FROM device_notices WHERE device_id = ? AND kind = ? AND COALESCE(ref_id, 0) = ?" (dId, kind, fromMaybe 0 refId)
+
+-- | On the main device: the device that it added did not say yet that it takes part.
+setJoinPending :: DB.Connection -> Int64 -> Bool -> IO ()
+setJoinPending db dId awaited =
+  DB.execute db "UPDATE devices SET join_pending = ? WHERE device_id = ?" (if awaited then Just (1 :: Int) else Nothing, dId)
+
+getJoinPending :: DB.Connection -> Int64 -> IO Bool
+getJoinPending db dId =
+  maybe False ((== Just (1 :: Int)) . fromOnly) <$> maybeFirstRow id (DB.query db "SELECT join_pending FROM devices WHERE device_id = ?" (Only dId))
+
+-- | 0: this device takes part in the profile. See d20270102_device_join_gate.
+getJoinGate :: DB.Connection -> User -> IO Int
+#if defined(dbPostgres)
+getJoinGate _ _ = pure 0
+#else
+getJoinGate db User {userId} =
+  maybe 0 (fromMaybe 0 . fromOnly) <$> maybeFirstRow id (DB.query db "SELECT join_gate FROM device_profiles WHERE user_id = ?" (Only userId))
+#endif
+
+-- | This device was added to the profile: it waits for the list of the main device.
+startJoinGate :: DB.Connection -> User -> IO ()
+startJoinGate db User {userId} = do
+  DB.execute db "DELETE FROM device_join_uids WHERE user_id = ?" (Only userId)
+  DB.execute db "INSERT INTO device_profiles (user_id, enabled) VALUES (?,0) ON CONFLICT (user_id) DO NOTHING" (Only userId)
+  DB.execute db "UPDATE device_profiles SET join_gate = 1, join_main = NULL WHERE user_id = ?" (Only userId)
+
+-- | The devices of the list of the main device: this device waits for them. Only when it waits for the list.
+setJoinUids :: DB.Connection -> User -> [Text] -> IO ()
+setJoinUids db user@User {userId} uids = do
+  gate <- getJoinGate db user
+  when (gate == 1) $ do
+    forM_ uids $ \deviceUid ->
+      DB.execute db "INSERT INTO device_join_uids (user_id, device_uid) VALUES (?,?) ON CONFLICT (user_id, device_uid) DO NOTHING" (userId, deviceUid)
+    DB.execute db "UPDATE device_profiles SET join_gate = 2 WHERE user_id = ?" (Only userId)
+
+-- | The device is not awaited any more: the "ask" of the main device to it aged. Kept also when the list did not
+-- come yet (setJoinUids does not change it). Not on a device that takes part already.
+ageJoinUid :: DB.Connection -> User -> Text -> IO ()
+ageJoinUid db user@User {userId} deviceUid = do
+  gate <- getJoinGate db user
+  when (gate /= 0) $
+    DB.execute db "INSERT INTO device_join_uids (user_id, device_uid, aged) VALUES (?,?,1) ON CONFLICT (user_id, device_uid) DO UPDATE SET aged = 1" (userId, deviceUid)
+
+-- | This device can take part: it has the list of the main device and awaits no device of it. A device is awaited
+-- until this device is connected to it and confirmed it, or it was removed from the profile (the list does not
+-- bring back a uid that this device has as removed), or its "ask" aged (ageJoinUid).
+joinGateReady :: DB.Connection -> User -> IO Bool
+joinGateReady db user@User {userId} = do
+  gate <- getJoinGate db user
+  awaited <- awaitedCount
+  pure $ gate == 2 && awaited == 0
+  where
+    awaitedCount :: IO Int
+    awaitedCount =
+      maybe 0 fromOnly
+        <$> maybeFirstRow
+          id
+          ( DB.query
+              db
+              "SELECT COUNT(1) FROM device_join_uids j WHERE j.user_id = ? AND COALESCE(j.aged, 0) = 0 AND NOT EXISTS (SELECT 1 FROM device_removed_uids r WHERE r.user_id = j.user_id AND r.device_uid = j.device_uid) AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.user_id = j.user_id AND d.device_uid = j.device_uid AND d.device_status = ?)"
+              (userId, DSActive)
+          )
+
+-- | This device takes part from now. Nothing: it took part already. Just True: it was made the main device in the
+-- meantime (setJoinMain).
+endJoinGate :: DB.Connection -> User -> IO (Maybe Bool)
+endJoinGate db user@User {userId} = do
+  gate <- getJoinGate db user
+  if gate == 0
+    then pure Nothing
+    else do
+      mainNamed <- maybe False ((== Just (1 :: Int)) . fromOnly) <$> maybeFirstRow id (DB.query db "SELECT join_main FROM device_profiles WHERE user_id = ?" (Only userId))
+      DB.execute db "DELETE FROM device_join_uids WHERE user_id = ?" (Only userId)
+      DB.execute db "UPDATE device_profiles SET join_gate = 0, join_main = NULL WHERE user_id = ?" (Only userId)
+      pure $ Just mainNamed
+
+-- | Another device made this device the main device while it did not take part yet.
+setJoinMain :: DB.Connection -> User -> IO ()
+setJoinMain db User {userId} = DB.execute db "UPDATE device_profiles SET join_main = 1 WHERE user_id = ?" (Only userId)

@@ -16,7 +16,9 @@ import qualified Data.Aeson.Types as JT
 import qualified Data.Aeson as J
 import qualified Data.Aeson.Encoding as JE
 import qualified Data.Aeson.TH as JQ
+import Control.Applicative (many)
 import Data.ByteString.Char8 (ByteString)
+import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Base64 as B64
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
@@ -30,6 +32,7 @@ import Simplex.Chat.Types (FileDescr, MemberId, AgentConnId, LocalAlias, Profile
 import Simplex.Chat.Types.Preferences (Preferences)
 import Simplex.Messaging.Crypto.Ratchet (PQSupport)
 import Simplex.Messaging.Agent.Store.DB (fromTextField_)
+import Simplex.Messaging.Encoding (Encoding (..), Large (..))
 import Simplex.Messaging.Encoding.String
 import Simplex.Messaging.Parsers (defaultJSON)
 #if defined(dbPostgres)
@@ -112,7 +115,11 @@ data Device = Device
 -- | What a device says about itself when the devices connect. It is sent inside the connection, not in the link.
 -- uid: the random name of the device in this profile, the same for all devices of the profile (a device has
 -- its own number for each other device): to say to a device which other device is the main one or was removed.
-data DeviceInfo = DeviceInfo {name :: Text, uid :: Maybe Text}
+-- copyNumbered: the device numbers and acknowledges the messages of the devices from the first one (see DCMAck),
+-- so the device that hears it numbers the messages for it at once, without waiting for its first acknowledgement:
+-- the copy of the profile is numbered as a whole, and can go as a bundle (see DeviceBundle). A device that does
+-- not say it gets the copy as before.
+data DeviceInfo = DeviceInfo {name :: Text, uid :: Maybe Text, copyNumbered :: Maybe Bool}
   deriving (Eq, Show)
 
 -- | A message of the chat to another device of the user.
@@ -175,6 +182,23 @@ data DeviceChatMsg
     DCMPending DevicePending
   | -- | the message that waited (by its uid) was sent, or the user deleted it: the receiving device removes its copy
     DCMPendingDone Text
+  | -- | a range of the numbered messages of the sending device as a file on the file servers (see DeviceBundle)
+    DCMBundle DeviceBundle
+  | -- | The receiving device downloads the bundle that ends with this number (True): the sending device does not
+    -- give its messages as messages for a while. False: it could not get the bundle.
+    DCMBundleRcv Int64 Bool
+  | -- | the devices of the profile as its main device has them (see DeviceList): in the copy of the profile for a
+    -- new device, before its end
+    DCMDeviceList DeviceList
+  | -- | the sending device asks for a page of the older messages of a conversation (see DeviceHistoryReq)
+    DCMHistoryReq DeviceHistoryReq
+  | -- | messages of the page that the receiving device asked for, one or more messages of this kind for a page
+    DCMHistory DeviceHistoryPage
+  | -- | the end of the answer to a request for a page, after its messages (see DeviceHistoryEnd)
+    DCMHistoryEnd DeviceHistoryEnd
+  | -- | The sending device leaves the profile (the user deleted it there) and gave these connections to the device
+    -- with this uid, before it says that it left (see DeviceGave). Not numbered, as "left" is.
+    DCMGave DeviceGave
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -195,6 +219,50 @@ data DevicePending = DevicePending
     pendingTake :: Maybe Bool
   }
   deriving (Eq, Show)
+
+-- | The devices of the profile by their uids (see DeviceInfo), as the main device of the profile has them, without
+-- the main device and the device that gets the list. Only the main device adds and removes the devices of a profile:
+-- its list is the list of the profile. The device that gets it keeps the removed uids, and does not connect to a
+-- device with such a uid (a device that was removed can still run, and not know that it was removed).
+-- It waits for the active uids: it takes part in the profile when it is connected to each of them, or the main
+-- device said that it does not wait for one ("aged" of DeviceIntro, or it was removed).
+-- A device with an earlier version does not send the list, and ignores it.
+data DeviceList = DeviceList
+  { activeUids :: [Text],
+    removedUids :: [Text]
+  }
+  deriving (Eq, Show)
+
+-- | What a device that leaves the profile gave, and to which device (E9m, task 237; E8, F7). A device that gave a
+-- connection to the leaving device took it by force when it read "left" before the device that got the connection
+-- said that it has it (the two come on different connections): that device lost the conversation for the time of
+-- the takeover. With this the device knows who has the connections when it reads "left", without any timing. When
+-- the named device does not say that it has a connection in time (it refused the grant, or is lost), the device
+-- takes it by force then.
+-- A device with an earlier version does not send it, and ignores it.
+data DeviceGave = DeviceGave
+  { gaveTo :: Text,
+    gaveConns :: [AgentConnId]
+  }
+  deriving (Eq, Show)
+
+-- | The numbered messages of the sending device from bundleFrom to bundleTo, for a device that is far behind, as
+-- one file: the description of the file for a recipient (the file has the messages as DeviceBundleMsgs). The
+-- receiving device accepts them by their numbers and acknowledges them as it does the messages (see DCMAck).
+-- Not numbered itself.
+data DeviceBundle = DeviceBundle
+  { bundleFrom :: Int64,
+    bundleTo :: Int64,
+    bundleDescr :: Text
+  }
+  deriving (Eq, Show)
+
+-- | The file of a bundle: the numbers and the bodies of the messages, in their order.
+newtype DeviceBundleMsgs = DeviceBundleMsgs [(Int64, ByteString)]
+
+instance Encoding DeviceBundleMsgs where
+  smpEncode (DeviceBundleMsgs ms) = B.concat $ map (\(n, body) -> smpEncode (n, Large body)) ms
+  smpP = DeviceBundleMsgs <$> many ((\(n, Large body) -> (n, body)) <$> smpP)
 
 -- | A contact as one device gives it to another. The connection of the agent is not in it:
 -- the device asks for the connection when it needs it, and the device that holds it gives it.
@@ -249,6 +317,54 @@ data DeviceItem = DeviceItem
     -- | a disappearing message: the seconds, and when it is deleted (for a received message, when it was read)
     itemTtl :: Maybe Int,
     itemDeleteAt :: Maybe UTCTime
+  }
+  deriving (Eq, Show)
+
+-- | A request for a page of the history of a conversation: the messages before the message that the asking device
+-- names (its oldest one; by the id that the message has on all devices, and by its time for a device that does not
+-- have that message), the newest of them, histCount at most. Without a message: the last messages. The conversation
+-- is of a contact (the connection, the same on all devices). Any device of the profile answers with what it has:
+-- with DCMHistory messages and then with DCMHistoryEnd, which has the same histReqId.
+-- A device with an earlier version does not know the message and does not answer (see DCMUnknown).
+data DeviceHistoryReq = DeviceHistoryReq
+  { histReqId :: Text,
+    histConnId :: Maybe AgentConnId,
+    histBeforeMsgId :: Maybe SharedMsgId,
+    histBeforeTs :: Maybe UTCTime,
+    histCount :: Int
+  }
+  deriving (Eq, Show)
+
+-- | A message of a page of the history. It is not a new message for the user: the receiving device keeps it at
+-- its place in the conversation (histSortTs: the time that orders the conversation on the sending device) with the
+-- state that it has on the sending device, and notifies of nothing.
+data DeviceHistoryItem = DeviceHistoryItem
+  { histItem :: DeviceItem,
+    histSortTs :: Maybe UTCTime,
+    -- | the contact received the message that the user sent: the receipt is correct (True) or not
+    histRcvd :: Maybe Bool,
+    -- | the user did not read the message of the contact (True)
+    histUnread :: Maybe Bool
+  }
+  deriving (Eq, Show)
+
+-- | Some messages of a page, as many as fit one message between the devices, from the older to the newer.
+data DeviceHistoryPage = DeviceHistoryPage
+  { pageReqId :: Text,
+    pageItems :: [DeviceHistoryItem]
+  }
+  deriving (Eq, Show)
+
+-- | The end of a page: the number of its messages, the oldest of them (what the asking device asks the next page
+-- before), and whether the sending device has messages of the conversation that are older than the page.
+-- endMore = False does not say that the conversation starts there: another device can have more.
+data DeviceHistoryEnd = DeviceHistoryEnd
+  { endReqId :: Text,
+    endConnId :: Maybe AgentConnId,
+    endCount :: Int,
+    endOldestMsgId :: Maybe SharedMsgId,
+    endOldestTs :: Maybe UTCTime,
+    endMore :: Bool
   }
   deriving (Eq, Show)
 
@@ -342,7 +458,13 @@ data DeviceFile = DeviceFile
 -- "link" (the old device to the introducer): the invitation; "join" (introducer to the new device): use it.
 -- Other steps, with the uid of a device (see DeviceInfo) in introLink: "uid" - the uid of the sending device (for
 -- the devices that were connected before the uids); "removed" - the user removed the device with this uid on the
--- sending device; "left" - the sending device was removed from the profile.
+-- sending device; "left" - the sending device was removed from the profile; "uid?" - the sending device, the main
+-- device of the profile, does not have the uid of the receiving device (it was connected before the uids): the
+-- receiving device answers with "uid"; "aged" (the main device to the new device) - the "ask" for the new device to
+-- the device with this uid aged, the new device does not wait for that device before it takes part in the profile;
+-- "joined" (the new device to the devices) - it takes part in the profile from now.
+-- Only the main device of the profile adds and removes its devices: "ask", "join" and "removed" are accepted from
+-- the main device only, as "aged" is, "link" by the main device only (each device by what it has as the main device).
 -- The devices do not show a code for this connection: each of them is confirmed with the introducer, and the
 -- invitation goes via the two confirmed connections.
 data DeviceIntro = DeviceIntro
@@ -467,6 +589,14 @@ $(JQ.deriveJSON defaultJSON ''DeviceItem)
 
 $(JQ.deriveJSON defaultJSON ''DeviceItemChange)
 
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryReq)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryItem)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryPage)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryEnd)
+
 $(JQ.deriveJSON defaultJSON ''DeviceFile)
 
 $(JQ.deriveJSON defaultJSON ''DeviceRead)
@@ -490,6 +620,12 @@ $(JQ.deriveJSON defaultJSON ''DeviceGroupItem)
 $(JQ.deriveJSON defaultJSON ''DeviceGroupMember)
 
 $(JQ.deriveJSON defaultJSON ''DevicePending)
+
+$(JQ.deriveJSON defaultJSON ''DeviceBundle)
+
+$(JQ.deriveJSON defaultJSON ''DeviceList)
+
+$(JQ.deriveJSON defaultJSON ''DeviceGave)
 
 instance ToJSON DeviceChatMsg where
   toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m)
@@ -523,6 +659,13 @@ instance FromJSON DeviceChatMsg where
       "ack" -> uncurry DCMAck <$> o .: "params"
       "pending" -> DCMPending <$> o .: "params"
       "pendingDone" -> DCMPendingDone <$> o .: "params"
+      "bundle" -> DCMBundle <$> o .: "params"
+      "bundleRcv" -> uncurry DCMBundleRcv <$> o .: "params"
+      "deviceList" -> DCMDeviceList <$> o .: "params"
+      "historyReq" -> DCMHistoryReq <$> o .: "params"
+      "history" -> DCMHistory <$> o .: "params"
+      "historyEnd" -> DCMHistoryEnd <$> o .: "params"
+      "gave" -> DCMGave <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -552,6 +695,13 @@ deviceChatMsgTag = \case
   DCMCall _ -> "call"
   DCMPending _ -> "pending"
   DCMPendingDone _ -> "pendingDone"
+  DCMBundle _ -> "bundle"
+  DCMBundleRcv _ _ -> "bundleRcv"
+  DCMDeviceList _ -> "deviceList"
+  DCMHistoryReq _ -> "historyReq"
+  DCMHistory _ -> "history"
+  DCMHistoryEnd _ -> "historyEnd"
+  DCMGave _ -> "gave"
   DCMUnknown tag -> tag
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
@@ -579,6 +729,13 @@ deviceChatMsgParams = \case
   DCMMain m -> Just $ toJSON m
   DCMPending p -> Just $ toJSON p
   DCMPendingDone u -> Just $ toJSON u
+  DCMBundle b -> Just $ toJSON b
+  DCMBundleRcv n ok -> Just $ toJSON (n, ok)
+  DCMDeviceList l -> Just $ toJSON l
+  DCMHistoryReq r -> Just $ toJSON r
+  DCMHistory p -> Just $ toJSON p
+  DCMHistoryEnd e -> Just $ toJSON e
+  DCMGave g -> Just $ toJSON g
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)
