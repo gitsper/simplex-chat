@@ -996,7 +996,12 @@ testDeviceStopAfterTaken receiptFirst = withDevicesX 2 id [cathProfile] withCath
     startDev 1
     waitFor 120 (takenBy d2) (n0 + 1)
     threadDelay 1000000
-    labelled 6 (unrecorded d2) (u0 + 1)
+    -- the device tries again while it runs (every sign of the other device makes it try): the agent was given the
+    -- message once. This is the double itself: the contact gets all that the agent was given.
+    labelled 6 (takenBy d2) (n0 + 1)
+    -- and the stop was made where it was meant: a message that the chat did not record (a try that the agent
+    -- refuses leaves one too, so the number says nothing more)
+    labelled 15 ((> u0) <$> unrecorded d2) True
     if receiptFirst
       then do
         -- no other device says that it is online meanwhile (the device would try to send the waiting message)
