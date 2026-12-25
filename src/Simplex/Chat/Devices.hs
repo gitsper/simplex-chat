@@ -2215,6 +2215,26 @@ endOvertakenRcvBundles dId n = do
     forM_ aFileId_ $ \(AgentRcvFileId aFileId) -> withAgent (\a -> liftIO $ xftpDeleteRcvFile a aFileId) `catchAllErrors` \_ -> pure ()
     withStore' $ \db -> deleteBundleFileRow db fileId >> deleteRcvBundle db fileId
 
+-- | Ends the bundles of a device that is not a device of the profile any more (it is removed or forgotten, it left,
+-- or this device leaves the profile), in any state. The bundles that this device made for it: the file that was
+-- uploaded is deleted from the file servers, an upload that did not end is stopped, and the record of the file,
+-- with the description that has its key, is deleted (endSndBundle). The bundles that this device downloads from
+-- it: the download is stopped and its record is deleted (as endOvertakenRcvBundles, for any number). Without this
+-- the rows of the bundles went with the device (deleteDevice) and their files stayed: the record with the key on
+-- this device for good, and the file on the file servers until they expire it (two days).
+-- The messages that waited for the device are not given in another way: it is not a device of the profile.
+endDeviceBundles :: User -> Int64 -> CM ()
+endDeviceBundles user dId = do
+  endAckedSndBundles user dId maxBound `catchAllErrors` \_ -> pure ()
+  endOvertakenRcvBundles dId maxBound `catchAllErrors` \_ -> pure ()
+
+-- | Deletes the record of the device with all that this device keeps for it. The one place where a device is
+-- deleted: its bundles are ended first (their rows are found by the device).
+deleteDeviceRecord :: User -> Device -> CM ()
+deleteDeviceRecord user device@Device {deviceId = dId} = do
+  endDeviceBundles user dId
+  withStore' $ \db -> deleteDevice db device
+
 -- A lock for each connection to a device: the messages of one device are given in their order, a device that is
 -- slow (or a client of a test that was stopped: the clients are in one process) is not in the way of the others.
 deviceOutboxLocks :: TVar (M.Map ConnId (TMVar ()))
@@ -3366,6 +3386,8 @@ removeDevice_ dId = do
       -- the notice of the agent (LMRemoved), sent so that this device has its message: see sendNotice
       sendNotice user dId acId "lm-removed" Nothing Nothing `catchAllErrors` eToView
       device' <- withStore' $ \db -> updateDeviceStatus db device DSRemoving
+      -- the removal wins over a bundle for the device or from it: nothing of a bundle is kept (see endDeviceBundles)
+      endDeviceBundles user dId
       -- the other devices are told when this notice aged, or the device answered it (see commitRemovalLater)
       when wasMain $ void $ setProfileMainDevice_ user 0
       -- the device answers that it left when it gave its conversations: its record is deleted then
@@ -3375,7 +3397,7 @@ removeDevice_ dId = do
     else do
       -- a device that the user did not confirm has nothing
       deleteAgentConnectionAsync' acId True
-      withStore' $ \db -> deleteDevice db device
+      deleteDeviceRecord user device
       pure $ CRDeviceRemoved user device
   where
     waitTaken :: [AgentConnId] -> Int -> CM ()
@@ -3412,6 +3434,7 @@ forgetDevice_ dId = do
   wasMain <- (== Just dId) <$> withStore' (`getMainDevice` user)
   goneDevicePendings user dId True
   device' <- withStore' $ \db -> updateDeviceStatus db device DSForgotten
+  endDeviceBundles user dId
   -- the other devices are told when the notice above aged, or the device answered it (see commitRemovalLater)
   -- the main device was removed: this device is the main device until the user chooses another
   when wasMain $ void $ setProfileMainDevice_ user 0
@@ -4003,9 +4026,10 @@ receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fro
           then do
             withAgent (`forgetDeviceConnection` acId)
             void $ withStore' $ \db -> updateDeviceStatus db d DSRemoved
+            endDeviceBundles user i
           else do
             deleteAgentConnectionAsync' acId True
-            withStore' $ \db -> deleteDevice db d
+            deleteDeviceRecord user d
         toView $ CEvtDeviceChatsChanged user)
     -- The invitation that this device made for the removed device (introId: its number on the main device) and that
     -- was not used: it is deleted. The removed device cannot use it later, and the agent of this device does not
@@ -4016,7 +4040,7 @@ receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fro
       withStore' (\db -> getIntroDevice db user fromId introId >>= fmap join . mapM (\i -> either (const Nothing) Just <$> runExceptT (getDevice db user i))) >>= \case
         Just invited@Device {agentConnId = AgentConnId invConnId, deviceStatus = DSInvited} -> do
           deleteAgentConnectionAsync' invConnId True
-          withStore' $ \db -> deleteDevice db invited
+          deleteDeviceRecord user invited
         _ -> pure ()
     -- a device that was added does not wait for a device that was removed (see checkJoinGate)
     checkJoinGate user
@@ -4182,7 +4206,7 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
         -- the device that removed it sends what waited there (it got the messages with pendingTake before this)
         Device {deviceStatus = st} <- withStore $ \db -> getDevice db user dId
         goneDevicePendings user dId (st == DSRemoving)
-        withStore' $ \db -> deleteDevice db device
+        deleteDeviceRecord user device
         toView $ CEvtDeviceChatsChanged user
       -- the device leaves (it was removed): it does not hold these any more, and this device takes them
       Right (DCMAbandoned acIds) -> whenMember $ do
@@ -4389,7 +4413,7 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
       sendDeviceChatMsg acId (DCMIntro DeviceIntro {introStep = "left", introId = 0, introLink = Nothing}) `catchAllErrors` \_ -> pure ()
       deleteAgentConnectionAsync' acId True
       goneDevicePendings user dId False
-      withStore' $ \db -> deleteDevice db device
+      deleteDeviceRecord user device
       -- this device is not a device of the profile any more: its connections to the other devices end too
       others <- withStore' (`getAllDevices` user)
       forM_ others $ \d@Device {agentConnId = AgentConnId acId'} -> do
@@ -4399,7 +4423,7 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
         sendDeviceChatMsg acId' (DCMIntro DeviceIntro {introStep = "left", introId = 0, introLink = Nothing}) `catchAllErrors` \_ -> pure ()
         deleteAgentConnectionAsync' acId' True
         goneDevicePendings user ((\Device {deviceId = i} -> i) d) False
-        withStore' $ \db -> deleteDevice db d
+        deleteDeviceRecord user d
       toView $ CEvtDeviceRemoved user device
     whenActive :: CM () -> CM ()
     whenActive a = do
@@ -4420,7 +4444,7 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
         when removed $ do
           logWarn $ "device: no connection with device " <> T.pack (show dId) <> ", it was removed from the profile"
           deleteAgentConnectionAsync' acId True
-          withStore' $ \db -> deleteDevice db device
+          deleteDeviceRecord user device
         pure removed
       _ -> pure False
     -- gives the connections that this device has to the sending device; what it could not give

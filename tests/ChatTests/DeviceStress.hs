@@ -90,6 +90,8 @@ chatDeviceStressTests = do
     longIt 600 "should give the messages of a bundle as messages when the device does not get the file in the time it is waited for" testDeviceBundleHoldEnds
     longIt 600 "should stop the upload of a bundle that does not end when the device is offline again, and keep nothing of it" testDeviceBundleUploadStopped
     longIt 600 "should give the messages as messages after a short time when the bundle cannot be uploaded: no file server" testDeviceBundleNoFileServer
+    longIt 600 "should delete the bundle that it made for a device that the user forgets, also from the file server" testDeviceBundleForgotten
+    longIt 600 "should keep nothing of a bundle that a device downloads when it is removed from the profile" testDeviceBundleRemoved
     longIt 600 "should send and sync when the network of the device with the conversation changes, with the other device online and offline" testDeviceNetworkSwitch
   -- E9m: only the main device of a profile adds and removes its devices, one change at a time
   describe "membership" $ do
@@ -1182,6 +1184,71 @@ testDeviceBundleNoFileServer = withDevicesX 2 id [cathProfile] withCath $ \Devs 
     d2' `send` "@cath after"
     labelledFor 60 13 (rcvd cath "after") [Only 1]
     labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- | The user forgets a device (it is lost) that the first device made a bundle for: the bundle is uploaded, and its
+-- description waits in the queue of the device. The first device deletes the file from the file server and keeps
+-- nothing of the bundle: no row, no record of the file (it has the key of the file), no file in its agent. Before
+-- endDeviceBundles they stayed for the time of a bundle (15 minutes), and when the record of the device was
+-- deleted in that time, the record of the file stayed for good and the file on the server for two days.
+testDeviceBundleForgotten :: HasCallStack => TestParams -> IO ()
+testDeviceBundleForgotten ps = flip (withDevicesX 2 id [cathProfile] withCath) ps $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 160 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  setDeviceBundleUploadWait (chatController d1) (Just 240)
+  (`finally` setDeviceBundleUploadWait (chatController d1) Nothing) $ do
+    bundleAway cath d1 d2 stopDev n
+    bundleMadeDeviceGone d1 startDev stopDev
+    withXFTPServer ps $ (`onException` outboxDiag [d1]) $ do
+      -- the upload ends, and the description waits in the queue of the device
+      labelledFor 120 21 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 1") [Only 1]
+      labelled 22 (null <$> listDirectory (xftpServerFiles ps)) False
+      d1 `send` "/device forget 1"
+      labelledFor 60 23 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+      labelledFor 60 24 (query_' d1 "SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle'") [Only 0]
+      labelledFor 60 25 (agentQuery_' d1 "SELECT COUNT(1) FROM snd_files WHERE deleted = 0") [Only 0]
+      labelledFor 60 26 (null <$> listDirectory (xftpServerFiles ps)) True
+    -- and the first device goes on
+    d1 `send` "@cath after"
+    labelledFor 60 13 (rcvd cath "after") [Only 1]
+
+-- | The main device removes a device while that device downloads a bundle from it (the file server is not there
+-- any more, so the download does not end). The device leaves the profile and deletes its records of the devices:
+-- it stops the download and keeps nothing of the bundle (the record of the file has the key of the file). The main
+-- device keeps nothing of the bundle either, from the moment of the removal.
+testDeviceBundleRemoved :: HasCallStack => TestParams -> IO ()
+testDeviceBundleRemoved ps = flip (withDevicesX 2 id [cathProfile] withCath) ps $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 160 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  setDeviceBundleUploadWait (chatController d1) (Just 240)
+  (`finally` setDeviceBundleUploadWait (chatController d1) Nothing) $ do
+    bundleAway cath d1 d2 stopDev n
+    bundleMadeDeviceGone d1 startDev stopDev
+    -- the upload ends, and the description waits in the queue of the device; then the file server is stopped
+    withXFTPServer ps $ labelledFor 120 21 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 1") [Only 1]
+    startDev 2
+    d2' <- dev 2
+    (`onException` outboxDiag [d1, d2']) $ do
+      -- the device downloads the bundle, and the first device holds its messages (5 minutes without a setting)
+      labelledFor 60 22 (query_' d2' "SELECT COUNT(1) FROM device_rcv_bundles WHERE applied IS NULL") [Only 1]
+      labelled 23 (query_' d2' "SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle'") [Only 1]
+      d1 `send` "/device remove 1"
+      -- the first device keeps nothing of the bundle
+      labelledFor 60 24 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+      labelledFor 60 25 (query_' d1 "SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle'") [Only 0]
+      labelledFor 60 26 (agentQuery_' d1 "SELECT COUNT(1) FROM snd_files WHERE deleted = 0") [Only 0]
+      -- the device left, and keeps nothing of the bundle
+      labelledFor 90 27 (query_' d2' "SELECT COUNT(1) FROM devices") [Only 0]
+      labelledFor 60 28 (query_' d2' "SELECT COUNT(1) FROM device_rcv_bundles") [Only 0]
+      labelledFor 60 29 (query_' d2' "SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle'") [Only 0]
+      labelledFor 60 30 (agentQuery_' d2' "SELECT COUNT(1) FROM rcv_files WHERE deleted = 0") [Only 0]
+      labelledFor 90 31 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
+    -- and the first device goes on
+    d1 `send` "@cath after"
+    labelledFor 60 13 (rcvd cath "after") [Only 1]
 
 -- What the first device has before it gets another device, for the tests of the copy of the profile: the contacts
 -- (the other clients, by their names), in the conversation with each the 20 messages that it sent and the 10 that
