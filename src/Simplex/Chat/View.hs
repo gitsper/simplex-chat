@@ -1030,11 +1030,11 @@ viewItemReaction showReactions chat CIReaction {chatDir, chatItem = CChatItem md
     view from msg
       | showReactions = viewReceivedReaction from msg reactionText ts tz sentAt
       | otherwise = []
-    reactionText = plain $ (if added then "+ " else "- ") <> [emoji]
+    reactionText = plain $ (if added then "+ " else "- ") <> emoji
     emoji = case reaction of
       MREmoji (MREmojiChar c) -> c
-      _ -> '?'
-    sentText = plain $ (if added then "added " else "removed ") <> [emoji]
+      _ -> "?"
+    sentText = plain $ (if added then "added " else "removed ") <> emoji
 
 viewItemReactions :: ChatItem c d -> [StyledString]
 viewItemReactions ChatItem {reactions} = ["      " <> viewReactions reactions | not (null reactions)]
@@ -1042,7 +1042,7 @@ viewItemReactions ChatItem {reactions} = ["      " <> viewReactions reactions | 
     viewReactions = mconcat . intersperse " " . map viewReaction
     viewReaction CIReactionCount {reaction = MRUnknown {}} = "?"
     viewReaction CIReactionCount {reaction = MREmoji (MREmojiChar emoji), userReacted, totalReacted} =
-      plain [emoji, ' '] <> (if userReacted then styled Italic else plain) (show totalReacted)
+      plain (emoji <> " ") <> (if userReacted then styled Italic else plain) (show totalReacted)
 
 viewTestInfo :: Bool -> ChatItem c d -> [StyledString]
 viewTestInfo testView ChatItem {content} = maybe [] (viewMsgTestInfo testView) $ ciMsgContent content
@@ -2213,7 +2213,7 @@ viewGroupUpdated
         | null prefs = []
         | otherwise = bold' "updated group preferences:" : prefs
         where
-          prefs = mapMaybe viewPref ((if useRelays' g' then channelGroupFeatures else regularGroupFeatures) <> [AGF SGFMsgPriority])
+          prefs = mapMaybe viewPref ((if useRelays' g' then channelGroupFeatures else regularGroupFeatures) <> [AGF SGFMsgPriority] <> [AGF SGFAnyEmojiReactions | not (useRelays' g')])
           viewPref (AGF f)
             | pref gps == pref gps' = Nothing
             | otherwise = Just . plain $ groupPreferenceText (pref gps')
@@ -2245,7 +2245,7 @@ viewGroupProfile g@GroupInfo {groupProfile = GroupProfile {shortDescr, descripti
     <> maybe [] (const ["has profile image"]) image
     <> maybe [] ((bold' "welcome message:" :) . map plain . T.lines) description
     <> viewChatLayout chatLayout
-    <> (bold' "group preferences:" : map viewPref ((if useRelays' g then channelGroupFeatures else regularGroupFeatures) <> [AGF SGFMsgPriority]))
+    <> (bold' "group preferences:" : map viewPref ((if useRelays' g then channelGroupFeatures else regularGroupFeatures) <> [AGF SGFMsgPriority] <> [AGF SGFAnyEmojiReactions | not (useRelays' g)]))
   where
     viewPref (AGF f) = plain $ groupPreferenceText (pref gps)
       where

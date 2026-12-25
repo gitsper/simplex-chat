@@ -955,7 +955,7 @@ fun startChatCall(remoteHostId: Long?, chatInfo: ChatInfo, media: CallMediaType)
       activeCall.value?.androidCallState?.close()
       chatModel.activeCall.value = Call(remoteHostId = remoteHostId, contact = chatInfo.contact, callUUID = null, callState = CallState.WaitCapabilities, initialCallType = media, userProfile = profile, androidCallState = platform.androidCreateActiveCallState())
       chatModel.showCallView.value = true
-      chatModel.callCommand.add(WCallCommand.Capabilities(media))
+      chatModel.callCommand.add(WCallCommand.Capabilities(media, iceServers = getIceServers(), relay = chatModel.controller.appPrefs.webrtcPolicyRelay.get()))
     }
   }
 }
@@ -1020,6 +1020,46 @@ fun ChatLayout(
   val chatInfo = remember { derivedStateOf { chat.value?.chatInfo } }
   val scope = rememberCoroutineScope()
   val attachmentDisabled = remember { derivedStateOf { composeState.value.attachmentDisabled } }
+  // The soft keyboard would cover the attachment sheet: hide it while the sheet is shown,
+  // and bring it back when the sheet is dismissed, or after the chosen attachment is shown in compose.
+  val restoreKeyboard = remember { mutableStateOf(false) }
+  val restoreKeyboardAfterPick = remember { mutableStateOf(false) }
+  if (appPlatform.isAndroid) {
+    val view = LocalMultiplatformView()
+    val keyboardState = getKeyboardState()
+    LaunchedEffect(Unit) {
+      snapshotFlow { attachmentBottomSheetState.targetValue != ModalBottomSheetValue.Hidden || attachmentBottomSheetState.isVisible }
+        .distinctUntilChanged()
+        .collect { sheetShown ->
+          if (sheetShown) {
+            restoreKeyboardAfterPick.value = false
+            if (keyboardState.value == KeyboardState.Opened) {
+              hideKeyboard(view)
+              restoreKeyboard.value = true
+            }
+          } else if (restoreKeyboard.value) {
+            restoreKeyboard.value = false
+            showKeyboard(view)
+          }
+        }
+    }
+    LaunchedEffect(Unit) {
+      snapshotFlow { composeState.value.preview }
+        .distinctUntilChanged()
+        .collect { preview ->
+          if (restoreKeyboardAfterPick.value && (preview is ComposePreview.MediaPreview || preview is ComposePreview.FilePreview)) {
+            restoreKeyboardAfterPick.value = false
+            showKeyboard(view)
+          }
+        }
+    }
+    // a cancelled picker shows no preview: the request is dropped once the user opens the keyboard
+    LaunchedEffect(Unit) {
+      snapshotFlow { keyboardState.value }
+        .filter { it == KeyboardState.Opened }
+        .collect { restoreKeyboardAfterPick.value = false }
+    }
+  }
   Box(
     Modifier
       .fillMaxWidth()
@@ -1039,7 +1079,13 @@ fun ChatLayout(
       sheetContent = {
         ChooseAttachmentView(
           attachmentOption,
-          hide = { scope.launch { attachmentBottomSheetState.hide() } }
+          hide = {
+            if (attachmentOption.value != null && restoreKeyboard.value) {
+              restoreKeyboard.value = false
+              restoreKeyboardAfterPick.value = true
+            }
+            scope.launch { attachmentBottomSheetState.hide() }
+          }
         )
       },
       sheetState = attachmentBottomSheetState,
@@ -1973,6 +2019,7 @@ fun BoxScope.ChatItemsList(
     previousItemSeparationLargeGap: Boolean,
     terminalGap: TextUnit,
     revealed: State<Boolean>,
+    album: List<ChatItem>?,
     reveal: (Boolean) -> Unit
   ) {
     val itemScope = rememberCoroutineScope()
@@ -1984,16 +2031,21 @@ fun BoxScope.ChatItemsList(
       // instance per recomposition kills in-flight presses/hover whenever a message is inserted
       LocalViewConfiguration provides remember(viewConfiguration) { viewConfiguration.bigTouchSlop() }
     ) {
-      val provider = {
-        providerForGallery(reversedChatItems.value.asReversed(), cItem.id) { indexInReversed ->
-          itemScope.launch {
-            listState.value.scrollToItem(
-              min(reversedChatItems.value.lastIndex, indexInReversed + 1),
-              -maxHeight.value
-            )
+      val providerFor = { itemId: Long ->
+        {
+          providerForGallery(reversedChatItems.value.asReversed(), itemId) { indexInReversed ->
+            itemScope.launch {
+              listState.value.scrollToItem(
+                min(reversedChatItems.value.lastIndex, indexInReversed + 1),
+                -maxHeight.value
+              )
+            }
           }
         }
       }
+      val provider = providerFor(cItem.id)
+      val albumContext = if (album != null && album.size > 1) AlbumContext(album, providerFor) else null
+      val albumIds = albumContext?.ids
 
       @Composable
       fun ChatItemViewShortHand(cItem: ChatItem, itemSeparation: ItemSeparation, range: State<IntRange?>, fillMaxWidth: Boolean = true, swipeOffset: Float = 0f, highlighted: State<Boolean> = remember { derivedStateOf { highlightedItems.value.contains(cItem.id) } }, bubbleInteractionSource: MutableInteractionSource = remember { MutableInteractionSource() }) {
@@ -2009,7 +2061,7 @@ fun BoxScope.ChatItemsList(
                 highlightedItems.value = setOf()
               }
           }
-          ChatItemView(chatsCtx, remoteHostId, chat, cItem, composeState, provider, useLinkPreviews = useLinkPreviews, linkMode = linkMode, revealed = revealed, highlighted = highlighted, hoveredItemId = hoveredItemId, range = range, searchIsNotBlank = searchValueIsNotBlank, fillMaxWidth = fillMaxWidth, selectedChatItems = selectedChatItems, selectChatItem = { selectUnselectChatItem(true, cItem, revealed, selectedChatItems, reversedChatItems) }, deleteMessage = deleteMessage, deleteMessages = deleteMessages, archiveReports = archiveReports, receiveFile = receiveFile, cancelFile = cancelFile, joinGroup = joinGroup, acceptCall = acceptCall, acceptFeature = acceptFeature, openDirectChat = openDirectChat, forwardItem = forwardItem, updateContactStats = updateContactStats, updateMemberStats = updateMemberStats, syncContactConnection = syncContactConnection, syncMemberConnection = syncMemberConnection, findModelChat = findModelChat, findModelMember = findModelMember, scrollToItem = scrollToItem, scrollToItemId = scrollToItemId, scrollToQuotedItemFromItem = scrollToQuotedItemFromItem, setReaction = setReaction, showItemDetails = showItemDetails, reveal = reveal, showMemberInfo = showMemberInfo, showChatInfo = showChatInfo, showViaProxy = showViaProxy, itemSeparation = itemSeparation, showTimestamp = itemSeparation.timestamp, swipeOffset = swipeOffset, bubbleInteractionSource = bubbleInteractionSource)
+          ChatItemView(chatsCtx, remoteHostId, chat, cItem, composeState, provider, useLinkPreviews = useLinkPreviews, linkMode = linkMode, revealed = revealed, highlighted = highlighted, hoveredItemId = hoveredItemId, range = range, searchIsNotBlank = searchValueIsNotBlank, fillMaxWidth = fillMaxWidth, selectedChatItems = selectedChatItems, selectChatItem = { selectUnselectChatItem(true, cItem, revealed, selectedChatItems, reversedChatItems, albumIds) }, deleteMessage = deleteMessage, deleteMessages = deleteMessages, archiveReports = archiveReports, receiveFile = receiveFile, cancelFile = cancelFile, joinGroup = joinGroup, acceptCall = acceptCall, acceptFeature = acceptFeature, openDirectChat = openDirectChat, forwardItem = forwardItem, updateContactStats = updateContactStats, updateMemberStats = updateMemberStats, syncContactConnection = syncContactConnection, syncMemberConnection = syncMemberConnection, findModelChat = findModelChat, findModelMember = findModelMember, scrollToItem = scrollToItem, scrollToItemId = scrollToItemId, scrollToQuotedItemFromItem = scrollToQuotedItemFromItem, setReaction = setReaction, showItemDetails = showItemDetails, reveal = reveal, showMemberInfo = showMemberInfo, showChatInfo = showChatInfo, showViaProxy = showViaProxy, itemSeparation = itemSeparation, showTimestamp = itemSeparation.timestamp, swipeOffset = swipeOffset, bubbleInteractionSource = bubbleInteractionSource)
         }
       }
 
@@ -2302,7 +2354,7 @@ fun BoxScope.ChatItemsList(
           if (selectionVisible) {
             Box(Modifier.matchParentSize().clickable {
               val checked = selectedChatItems.value?.contains(cItem.id) == true
-              selectUnselectChatItem(select = !checked, cItem, revealed, selectedChatItems, reversedChatItems)
+              selectUnselectChatItem(select = !checked, cItem, revealed, selectedChatItems, reversedChatItems, albumIds)
             })
           }
         }
@@ -2311,7 +2363,9 @@ fun BoxScope.ChatItemsList(
         if (itemSeparation.date != null) {
           DateSeparator(itemSeparation.date)
         }
-        ChatItemView(cItem, range, itemSeparation, previousItemSeparationLargeGap)
+        CompositionLocalProvider(LocalAlbum provides albumContext) {
+          ChatItemView(cItem, range, itemSeparation, previousItemSeparationLargeGap)
+        }
       }
     }
   }
@@ -2514,7 +2568,8 @@ fun BoxScope.ChatItemsList(
           prevItemSeparationLargeGap = false
         }
         CompositionLocalProvider(LocalItemContext provides ItemContext(selectionIndex = index)) {
-          ChatViewListItem(index == 0, rememberUpdatedState(range), showAvatar, item, itemSeparation, prevItemSeparationLargeGap, terminalGap, isRevealed) {
+          val album = if (merged is MergedItem.Album) merged.chatItems else null
+          ChatViewListItem(index == 0, rememberUpdatedState(range), showAvatar, item, itemSeparation, prevItemSeparationLargeGap, terminalGap, isRevealed, album) {
             if (merged is MergedItem.Grouped) merged.reveal(it, revealedItems)
           }
         }
@@ -2523,10 +2578,11 @@ fun BoxScope.ChatItemsList(
           // no using separate item(){} block in order to have total number of items in LazyColumn match number of merged items
           DateSeparator(last.meta.itemTs)
         }
-        if (item.isRcvNew) {
+        if (item.isRcvNew || (merged is MergedItem.Album && merged.hasUnread())) {
           val itemIds = when (merged) {
             is MergedItem.Single -> listOf(merged.item.item.id)
             is MergedItem.Grouped -> merged.items.map { it.item.id }
+            is MergedItem.Album -> merged.items.map { it.item.id }
           }
           MarkItemsReadAfterDelay(keyForItem(item), itemIds, finishedInitialComposition, chatInfo.id, listState, markItemsRead)
         }
@@ -3449,10 +3505,13 @@ private fun selectUnselectChatItem(
   ci: ChatItem,
   revealed: State<Boolean>,
   selectedChatItems: MutableState<Set<Long>?>,
-  reversedChatItems: State<List<ChatItem>>
+  reversedChatItems: State<List<ChatItem>>,
+  albumIds: List<Long>? = null
 ) {
   val itemIds = mutableSetOf<Long>()
-  if (!revealed.value) {
+  if (albumIds != null) {
+    itemIds.addAll(albumIds)
+  } else if (!revealed.value) {
     val currIndex = chatModel.getChatItemIndexOrNull(ci, reversedChatItems.value)
     val ciCategory = ci.mergeCategory
     if (currIndex != null && ciCategory != null) {
@@ -4203,7 +4262,10 @@ private fun defectsPreview(): List<ChatItem> {
     code,
     previewSnd(2, 120, "👍", CIStatus.SndSent(SndCIStatusProgress.Complete)),
     previewSnd(3, 130, "ok", CIStatus.SndSent(SndCIStatusProgress.Complete)),
-    previewRcv(4, bob, 180, previewText("nice")).copy(reactions = listOf(CIReactionCount(MsgReaction.Emoji(MREmojiChar.Heart), userReacted = false, totalReacted = 2))),
+    previewRcv(4, bob, 180, previewText("nice")).copy(reactions = listOf(
+      CIReactionCount(MsgReaction.Emoji(MREmojiChar.Heart), userReacted = false, totalReacted = 2),
+      CIReactionCount(MsgReaction.Emoji(MREmojiChar.ThumbsUp), userReacted = true, totalReacted = 3)
+    )),
     previewRcv(9, bob, 185, previewText("on my way")).let { it.copy(meta = it.meta.copy(itemStatus = CIStatus.RcvNew())) },
     previewRcv(5, bob, 190, previewText("see you there")),
     previewRcv(6, carol, 240, previewText("hello")),

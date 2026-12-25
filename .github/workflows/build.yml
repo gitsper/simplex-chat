@@ -357,7 +357,10 @@ jobs:
           target=ubuntu-${{ matrix.os }}-${{ matrix.arch }}-ghc${{ matrix.ghc }}-$toolchain
           echo "deps=deps-$target" >> "$GITHUB_OUTPUT"
           echo "dist=${{ env.dist_name || 'dist' }}-$target" >> "$GITHUB_OUTPUT"
-          echo "dist_lib=dist-lib-$target" >> "$GITHUB_OUTPUT"
+          # the x86_64 library is built with its own GHC (scripts/desktop/build-ghc-pic.sh) and cabal store
+          pic=${{ matrix.arch == 'x86_64' && hashFiles('scripts/desktop/build-ghc-pic.sh') || '' }}
+          echo "dist_lib=dist-lib-$target${pic:+-pic-${pic::16}}" >> "$GITHUB_OUTPUT"
+          echo "ghc_pic=ghc-pic-$target-${pic::16}" >> "$GITHUB_OUTPUT"
 
       - name: Restore dependencies from cache
         id: restore-deps
@@ -460,6 +463,31 @@ jobs:
             cp "$bin" /out/
           done
           [ ! -f /out/simplex-chat ] || strip /out/simplex-chat
+
+      - name: Restore PIC GHC from cache
+        id: restore-ghc-pic
+        if: env.release != 'true' && matrix.libs && matrix.arch == 'x86_64' && (needs.maybe-release.outputs.libs_tag || steps.restore-build-lib.outcome == 'success')
+        uses: actions/cache/restore@v4
+        with:
+          path: dist-ghc-pic
+          key: ${{ steps.keys.outputs.ghc_pic }}
+
+      # GHC with position-independent static libraries, for one self-contained libsimplex.so; about 30 minutes.
+      - name: Build PIC GHC
+        id: build-ghc-pic
+        if: matrix.libs && matrix.arch == 'x86_64' && (needs.maybe-release.outputs.libs_tag || steps.restore-build-lib.outcome == 'success') && steps.restore-ghc-pic.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          # autoreconf, for the configure script of GHC's binary distribution; not in the image
+          docker exec -u root builder sh -c 'apt-get update --error-on=any && apt-get install -y --no-install-recommends autoconf automake'
+          docker exec -t builder scripts/desktop/build-ghc-pic.sh dist-ghc-pic
+
+      - name: Save PIC GHC to cache
+        if: steps.build-ghc-pic.outcome == 'success' && env.release != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: dist-ghc-pic
+          key: ${{ steps.keys.outputs.ghc_pic }}
 
       # Also for pull requests that change the chat core, for the package tests.
       - name: Build library
