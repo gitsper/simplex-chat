@@ -486,6 +486,11 @@ testDeviceRemovedWithRequest = withDevicesX 3 id [cathProfile] withCath $ \Devs 
   d3 `send` "@cath on the third"
   labelled 2 (rcvd cath "on the third") [Only 1]
   forM_ [d1, d2] $ \d -> labelled 3 (sent d "on the third") [Only 1]
+  -- When the third device did not get the conversation in the time that a send waits for it, its message was shown
+  -- here as a waiting one first. The device is stopped when the other devices know that it was sent (run n2-3: it was
+  -- stopped between the message and that, and check 41 found the copy of this message beside the copy of the next
+  -- one; it goes when the device is back).
+  forM_ [d1, d2] $ \d -> labelled 32 (query_' d "SELECT COUNT(1) FROM device_pending_copies") [Only 0]
   stopDev 3
   d2 `send` "@cath waits on the second"
   labelledFor 40 4 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 1]
@@ -2008,6 +2013,11 @@ testDeviceSync n = withDevices n $ \ds cath -> do
   head ds `send` "@cath to edit"
   everywhere (visible "to edit") [Only 1]
   visible "to edit" cath `shouldEventuallyReturn` [Only 1]
+  -- When the first device does not get the conversation in the time that a send waits for it (the third device
+  -- reacted last), the message is kept and shown, on the other devices too, and its item is replaced when it is
+  -- sent. The item that shows a message that waits cannot be edited (it has no ID of a message yet): the edit is
+  -- made when every device has the one item of the message that was sent (run n2-1).
+  everywhere (\d -> withCCTransaction d (\db -> DB.query db "SELECT COUNT(1), COUNT(shared_msg_id) FROM chat_items WHERE item_text = ?" (Only ("to edit" :: String))) :: IO [(Int, Int)]) [(1, 1)]
   let d2 = ds !! 1
   c2 <- ctId d2
   i2 <- itemOf d2 "to edit"

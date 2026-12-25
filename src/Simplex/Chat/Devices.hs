@@ -1010,6 +1010,25 @@ requestWaiting user = when devicesSupported . void . forkIO $ (`catchAllErrors` 
 requestGroupConnections :: User -> [AgentConnId] -> CM ()
 requestGroupConnections user = mapM_ $ \(AgentConnId acId) -> requestConn user acId `catchAllErrors` eToView
 
+-- | After the chat starts: while messages wait for a conversation, it is asked for again, less and less often, as
+-- queueContactSends does for a message that the user sent in this run of the chat (its thread ended with the chat
+-- that was stopped, and requestWaiting asks only when a device shows that it is online: a request can be dropped
+-- by a device that is busy giving the conversation to another device). It ends when nothing waits, and when the
+-- chat is stopped (the chat that starts next has its own).
+repeatWaiting :: User -> CM ()
+repeatWaiting user = do
+  thisRun <- fmap fst <$> chatReadVar agentAsync
+  let running = (== thisRun) . fmap fst <$> chatReadVar agentAsync
+      again :: [Int] -> CM ()
+      again [] = pure ()
+      again (d : ds) = do
+        liftIO $ threadDelay $ d * 1000000
+        whenM running $ do
+          contactIds <- withStore' (`getPendingSendContactIds` user)
+          groupIds <- withStore' (`getPendingSendGroupIds` user)
+          unless (null contactIds && null groupIds) $ requestWaiting user >> again ds
+  void . forkIO $ again [30, 60, 120, 300, 600, 900, 900, 900, 1800, 1800, 3600, 3600] `catchAllErrors` \_ -> pure ()
+
 -- when this device asked for the conversation last, and that a request after it is to be made
 deviceWaitingAsked :: TVar (M.Map (AgentConnId, [AgentConnId]) (UTCTime, Bool))
 deviceWaitingAsked = unsafePerformIO $ newTVarIO M.empty
@@ -2286,7 +2305,14 @@ helloDevices user = when devicesSupported $ do
     sendDeviceChatMsg acId $ DCMAck n False
     withOutboxLock acId $ giveOutbox dId acId
   syncHeld `catchAllErrors` \_ -> pure ()
+  -- A request that a thread of the chat that was stopped was to make later is not waited for (as the acknowledgements
+  -- above): requestWaiting made none for 8 seconds after the last one of the chat before, and when the devices were
+  -- quiet after that, the messages waited with all devices online (E9o, run n2-3, the schedule of seed 11: two
+  -- messages of a device that was stopped and started stayed for the 3 minutes of the test).
+  let self = map (\Device {agentConnId = dc} -> dc) $ take 1 devices
+  liftIO $ atomically $ modifyTVar' deviceWaitingAsked $ M.filterWithKey (\(_, asker) _ -> asker /= self)
   requestWaiting user
+  repeatWaiting user
   -- the background copy of the history goes on
   startDeviceHistorySync user `catchAllErrors` \_ -> pure ()
   where
