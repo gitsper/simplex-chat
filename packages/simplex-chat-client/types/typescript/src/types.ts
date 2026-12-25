@@ -10,6 +10,7 @@ export interface AChat {
   chatInfo: ChatInfo
   chatItems: ChatItem[]
   chatStats: ChatStats
+  lastReaction?: CIReaction
 }
 
 export interface AChatItem {

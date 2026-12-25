@@ -11,6 +11,7 @@ class AChat(TypedDict):
     chatInfo: "ChatInfo"
     chatItems: list["ChatItem"]
     chatStats: "ChatStats"
+    lastReaction: NotRequired["CIReaction"]
 
 class AChatItem(TypedDict):
     chatInfo: "ChatInfo"

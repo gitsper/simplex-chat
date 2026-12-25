@@ -286,6 +286,7 @@ This file is generated automatically.
 - chatInfo: [ChatInfo](#chatinfo)
 - chatItems: [[ChatItem](#chatitem)]
 - chatStats: [ChatStats](#chatstats)
+- lastReaction: [CIReaction](#cireaction)?
 
 
 ---
