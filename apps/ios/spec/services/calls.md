@@ -134,6 +134,8 @@ Beyond WebRTC's built-in SRTP encryption, SimpleX adds an extra encryption layer
 - Each media frame is encrypted/decrypted with this additional key
 - Provides defense-in-depth even if SRTP is compromised
 
+Video is sent in VP8 or H.264, the codecs whose frames are encrypted: the codec factories create VP8 encoders and decoders, and H.264 encoders and decoders of VideoToolbox, with VP8 first. `CallCapabilities` lists `videoCodecs` `["h264", "vp8"]`, and `setupCodecPreferences` puts H.264 first when the peer's list from the invitation or the offer contains H.264 (docs/rfcs/2026-12-05-call-video-codecs.md). In H.264 frames, `H264Frame` encrypts slices after their first bytes, keeping the NAL units that WebRTC packetizes.
+
 ---
 
 ## 4. Call Flow via SMP

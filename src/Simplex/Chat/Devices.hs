@@ -670,7 +670,7 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
             Nothing -> withContactLock "devicePendingSends" contactId $ do
               let mc = MCText text
               msgs_ <- sendDirectContactMessages user ct $ L.singleton $ XMsgNew $ mcSimple mc
-              let itemsData = map (fmap $ \msg -> NewSndChatItemData msg (CISndMsgContent mc) (msgContentTexts mc) M.empty Nothing Nothing Nothing MPNormal) msgs_
+              let itemsData = map (fmap $ \msg -> NewSndChatItemData msg (CISndMsgContent mc) (msgContentTexts mc) M.empty Nothing Nothing Nothing MPNormal Nothing) msgs_
               cis <- rights <$> saveSndChatItems user (CDDirectSnd ct) False itemsData Nothing False
               -- when it was not sent (this device gave the conversation again), the message stays pending
               if null cis

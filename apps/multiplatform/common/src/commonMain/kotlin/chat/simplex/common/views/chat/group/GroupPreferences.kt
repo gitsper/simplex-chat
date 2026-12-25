@@ -135,6 +135,12 @@ private fun GroupPreferencesLayout(
       applyPrefs(preferences.copy(reactions = GroupPreference(enable = enable)))
     }
   }
+  @Composable fun AnyEmojiReactionsPreference() {
+    val allowAnyEmoji = remember(preferences) { mutableStateOf(preferences.anyEmojiReactions.enable) }
+    FeatureSection(GroupFeature.AnyEmojiReactions, allowAnyEmoji, null, groupInfo, preferences, onTTLUpdated) { enable, _ ->
+      applyPrefs(preferences.copy(anyEmojiReactions = GroupPreference(enable = enable)))
+    }
+  }
   @Composable fun VoicePreference() {
     val allowVoice = remember(preferences) { mutableStateOf(preferences.voice.enable) }
     val voiceRole = remember(preferences) { mutableStateOf(preferences.voice.role) }
@@ -207,6 +213,8 @@ private fun GroupPreferencesLayout(
       FullDeletePreference()
       SectionDividerSpaced()
       ReactionsPreference()
+      SectionDividerSpaced()
+      AnyEmojiReactionsPreference()
       SectionDividerSpaced()
       VoicePreference()
       SectionDividerSpaced()

@@ -17,6 +17,7 @@ import Simplex.Chat.Core
 import Simplex.Chat.Messages
 import Simplex.Chat.Messages.CIContent
 import Simplex.Chat.Options
+import Simplex.Chat.Options.CLI (getChatOpts)
 import Simplex.Chat.Terminal (terminalChatConfig)
 import Simplex.Chat.Types
 import Simplex.Messaging.Util (tshow)

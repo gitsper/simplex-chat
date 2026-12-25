@@ -31,8 +31,9 @@ internal val systemThemeDetector: OsThemeDetector? = try {
 } catch (_: LinkageError) {
   null
 }
+internal val linuxColorScheme: LinuxColorScheme? = if (desktopPlatform.isLinux()) LinuxColorScheme() else null
 actual fun isInNightMode() = try {
-  systemThemeDetector?.isDark ?: false
+  systemIsDark(linuxColorScheme?.scheme) { systemThemeDetector?.isDark ?: false }
 }
 catch (e: Exception) {
   Log.e(TAG, e.stackTraceToString())
