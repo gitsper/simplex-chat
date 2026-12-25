@@ -36,7 +36,7 @@ The hspec suite `simplex-chat-test` of simplex-chat.cabal, with the entry point 
 | `/SimpleX chat client/` | [ChatTests.hs](../../tests/ChatTests.hs) | [chat scenarios](#chat-scenario-tests): direct, forward, group, chat relay, local, file, profile and chat list tests |
 | `/names tests/` | ChatTests/Names.hs | SimpleX names, resolved by a local resolver ([NameResolver.hs](../../tests/NameResolver.hs)); SQLite only |
 | `/SimpleX chat protocol/` | ProtocolTests.hs | chat protocol messages, short link data, batch limits, preferences JSON |
-| `/JSON Tests/` | JSONTests.hs, JSONFixtures.hs | conversion of the Swift JSON form to the tagged form, with QuickCheck; JSON of markdown |
+| `/JSON Tests/` | JSONTests.hs, JSONFixtures.hs | conversion of the Swift JSON form to the tagged form, with QuickCheck (not built with `-f-remote`); JSON of markdown |
 | `/SimpleX chat markdown/` | MarkdownTests.hs | the markdown parser |
 | `/SimpleX chat view/` | ViewTests.hs | functions of the CLI view |
 | `/Mobile API Tests/` | MobileTests.hs | the API of the core library (src/Simplex/Chat/Mobile.hs) and its C functions; SQLite only |
@@ -45,10 +45,10 @@ The hspec suite `simplex-chat-test` of simplex-chat.cabal, with the entry point 
 | `/Random servers/` | RandomServers.hs | the random choice of preset servers |
 | `/Operators/` | OperatorTests.hs | server operators, usage conditions, validation of user servers |
 | `/Member relations/` | MemberRelationsTests.hs | member relation vectors |
-| `/Image resize/` | ImageTests.hs | image resizing |
+| `/Image resize/` | ImageTests.hs | image resizing; not built with `-f-image` |
 | `/Supporter badges/` | BadgeTests.hs | badge credentials and proofs |
 | `/WebRTC encryption/` | WebRTCTests.hs | encryption of call media frames; SQLite only |
-| `/Remote session/` | RemoteTests.hs | a desktop controlling a mobile: handshake, messages, files |
+| `/Remote session/` | RemoteTests.hs | a desktop controlling a mobile: handshake, messages, files; not built with `-f-remote` |
 | `/SimpleX Directory service bot/`<br>`/SimpleX Directory names/` | Bots/DirectoryTests.hs | the directory service with chat clients (`withDirectoryService`); names: SQLite only |
 | `/SimpleX Broadcast bot/` | Bots/BroadcastTests.hs | the broadcast bot; skipped when `CI=true` |
 | `/SimpleX store service/` | Bots/StoreService/*Tests.hs | configuration, web server and schema, catalog, groups, invoice waiters, payment providers, store receipts; the providers are local fakes (`Fake*.hs`) |
@@ -299,11 +299,11 @@ The app built from a branch, its core included, driven on a device by scripts an
 | website | [website/test](../../website/test), `node --test` of src/js/simplex-lib.jsc | `npm test` in website |
 | badge-web | [apps/simplex-store-service/web/test](../../apps/simplex-store-service/web/test), `node --test` of the compiled tests, in UTC | `npm ci`, `npm test` in apps/simplex-store-service/web |
 | ci-scripts | [scripts/ci/test_packages_release.py](../../scripts/ci/test_packages_release.py), unittest of packages_release.py | `python3 scripts/ci/test_packages_release.py` |
+| webrtc | [packages/simplex-chat-webrtc/test](../../packages/simplex-chat-webrtc/test), `node --test`: two Chromium peers with call.js, media through UDP relays of the test<br>fullstack.test.js, signaling via two chat cores: `SIMPLEX_CHAT` and `SMP_SERVER`, the paths of the chat CLI and of smp-server<br>quality measurements, not in CI: `npm run bench` | `scripts/ci/scope-tests.sh webrtc` |
 
 CI of each scope: [CI guide, Scopes](../../scripts/ci/README.md#scopes). Scopes lacking CI tests, with tests run locally:
 
 | Scope | Run | Notes |
 |---|---|---|
 | ts-client | `npm test` in packages/simplex-chat-client/typescript | prettier, eslint and jest; client.test.ts is skipped |
-| webrtc | `npm test` in packages/simplex-chat-webrtc | fullstack.test.js requires `SIMPLEX_CHAT` and `SMP_SERVER`, the paths of the chat CLI and of smp-server |
 | calculator-bot | `npm test` in apps/simplex-calculator-bot | calculatorBot.test.ts: smp-server from `SMP_SERVER` or a download on Linux, and tests/fixtures/tls |

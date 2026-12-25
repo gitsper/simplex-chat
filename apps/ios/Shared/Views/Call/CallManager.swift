@@ -62,7 +62,8 @@ class CallManager {
                 media: invitation.callType.media,
                 aesKey: invitation.sharedKey,
                 iceServers: iceServers,
-                relay: useRelay
+                relay: useRelay,
+                capabilities: invitation.callType.capabilities
                 ))
             }
         }

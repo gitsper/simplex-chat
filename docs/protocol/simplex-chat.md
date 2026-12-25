@@ -184,6 +184,15 @@ See `/definition/msgContent` in [JTD schema](./simplex-chat.schema.json) for mes
 
 Optional `priority` property: -1 is silent (no notification), 0 or absent is normal, 1 is high (notifies as a mention). High priority is accepted only in groups, from the roles allowed by the group preference `msgPriority`; otherwise the message is received as normal.
 
+Optional `album` property marks image and video messages sent together, so that clients can show them as one album.
+`albumId` is a random identifier shared by the messages of the album,
+`albumIdx` is the 0-based position of the message in the album,
+and `albumSize` is the number of messages in it, from 2 to 10.
+Each message of the album is a separate message with its own file,
+so clients that do not support albums show the messages one by one.
+Clients MUST ignore the property when `albumSize` is out of this range or `albumIdx` is not less than `albumSize`.
+Clients send forwarded messages in a new album, with a new `albumId`.
+
 ### x.msg.update - update of the previously sent message
 
 This message is used to update previously created chat item. Its `params` property contains `msgId` of the previously sent message that this one is updating and `content` with the message content that the clients must use to replace the content of the original chat item.
@@ -314,6 +323,8 @@ Call messages have their own version, independent of the chat protocol version. 
 Media frames are encrypted with AES-256-GCM using the key agreed via X25519 DH keys in `x.call.inv` and `x.call.offer`:
 - version 1: the key is the DH shared secret.
 - version 2: the key is 32 bytes of HKDF-SHA512 output, using the DH shared secret as input key material, call ID as salt and `SimpleXCallMediaKey` as info.
+
+Each client lists the video codecs whose frames it can encrypt and decrypt in `videoCodecs` property of `capabilities` in `callType` of `x.call.inv` and `x.call.offer`, in the order of its preference. A missing list means `["vp8"]`. Clients send video in H.264 only when both lists contain `"h264"` and one of them lists it first. The frame format of each codec is described in [the RFC](../rfcs/2026-12-05-call-video-codecs.md).
 
 ## Threat model
 
