@@ -115,6 +115,15 @@ chatDeviceStressTests = do
     longIt 300 "should not answer the hand-over of a device that is not the main device" testDeviceMainNotFromMain
     longIt 400 "should make a device the main device without the main device only when the user says that it is lost" testDeviceMainLost
     longIt 400 "should give the role of the main device before the main device leaves the profile" testDeviceMainLeaves
+    longIt 300 "should give a device the notices in their order when an earlier one was not given to the agent" testDeviceNoticeOrder
+    longIt 300 "should not complete the hand-over of the main device while the router did not accept a notice" testDeviceMainNoticeUnknown
+    longIt 300 "should drop a choice of the main device that comes late" testDeviceMainStale
+    longIt 300 "should keep one main device when two devices were made the main device at the same time" testDeviceMainTwoLost
+    it "should read the choice of the main device without a version, and write it for an earlier version" $ \_ -> do
+      decodeDeviceMsg "{\"event\":\"main\",\"params\":\"me\"}" `shouldBe` Right (DCMMain "me" Nothing)
+      decodeDeviceMsg "{\"event\":\"main\",\"params\":\"uid:abc\",\"v\":3}" `shouldBe` Right (DCMMain "uid:abc" (Just 3))
+      encodeDeviceMsg (DCMMain "me" Nothing) `shouldBe` "{\"event\":\"main\",\"params\":\"me\"}"
+      decodeDeviceMsg (encodeDeviceMsg (DCMMain "you" (Just 2))) `shouldBe` Right (DCMMain "you" (Just 2))
   describe "history" $ do
     it "should read its history messages, and a message of a later version as an unknown message" $ \_ -> do
       decodeDeviceMsg "{\"event\":\"historyReq9\",\"params\":{\"histReqId\":\"r\"}}" `shouldBe` Right (DCMUnknown "historyReq9")
@@ -2925,6 +2934,125 @@ testDeviceLostWindowFull = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {d
     labelledFor 30 11 (pendingChanges d1) [Only 0]
     d3 `send` "@cath after the removal"
     labelledFor 60 12 (rcvd cath "after the removal") [Only 1]
+
+-- the number of the version of the choice of the main device that the device has (E8, F15)
+mainSeqOf :: TestCC -> IO [Only Int]
+mainSeqOf cc = query_' cc "SELECT COALESCE(p.main_seq, 0) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'"
+
+-- The device as one that made itself the main device of the profile of alice with this version, set in its database
+-- on purpose: its messages are not sent by this (see craftMainNotice).
+craftMainVersion :: TestCC -> Int -> IO ()
+craftMainVersion cc n = withCCTransaction cc $ \db -> DB.execute db "UPDATE device_profiles SET main_device_id = NULL, main_seq = ?, main_uid = device_uid WHERE user_id IN (SELECT user_id FROM users WHERE local_display_name = 'alice')" (Only n)
+
+-- A choice of the main device for a device of the device (by its number there), put into its notices on purpose.
+-- Without a message of the agent: the notice was not given to the agent (the agent failed, or the chat was stopped),
+-- and is given when the next notice is sent or the chat starts. With one: what happened to it is not known.
+craftMainNotice :: TestCC -> Int -> DeviceChatMsg -> Maybe Int -> IO ()
+craftMainNotice cc dId msg agentMsgId = do
+  ts <- getCurrentTime
+  withCCTransaction cc $ \db -> DB.execute db "INSERT INTO device_notices (user_id, device_id, kind, body, agent_msg_id, created_at) SELECT user_id, ?, 'main', ?, ?, ? FROM users WHERE local_display_name = 'alice'" (dId, DB.Binary (encodeDeviceMsg msg), agentMsgId, ts)
+
+-- | E8, F15 (fix 1): a device gets the notices of another device in the order they were made, also when the agent
+-- did not take an earlier one. The second device is the main device by a choice that the first device did not get:
+-- its "me" was not given to the agent (both set in its database on purpose: no command makes the agent fail). It
+-- gives its role to the first device: the "handover" is sent after the "me", so the first device has the second
+-- device as the main device when it reads the "handover", answers it, and is the main device again, with the
+-- version of the hand-over.
+-- (Before: only the new notice was given to the agent; the first device dropped the "handover" of a device that
+-- was not its main device, and the hand-over waited.)
+testDeviceNoticeOrder :: HasCallStack => TestParams -> IO ()
+testDeviceNoticeOrder = withDevicesK 2 2 id [cathProfile] withCath $ \Devs {dev} _ -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  craftMainVersion d2 1
+  craftMainNotice d2 1 (DCMMain "me" (Just 1)) Nothing
+  d2 `send` "/device main 1"
+  labelledFor 20 2 (mainSeqOf d1) [Only 2]
+  labelled 3 (mainIsHere d1) [Only 1]
+  labelledFor 30 4 (mainIsHere d2) [Only 0]
+  labelledFor 30 5 (pendingChanges d2) [Only 0]
+  labelledFor 30 6 (query_' d2 "SELECT COUNT(1) FROM device_notices WHERE kind IN ('main', 'handover', 'list')") [Only 0]
+
+-- | E8, F15 (fix 2): the main device does not stop being the main device while what happened to one of its notices
+-- is not known. The first device has a notice for the second device with a message of the agent that the agent
+-- does not have (put into its database on purpose: the event of the agent for it was lost). It gives its role to
+-- the second device: the second device answers, and the first device stays the main device until the notice was
+-- sent again and accepted (retryNotices, after 30 seconds); then the second device is the main device.
+testDeviceMainNoticeUnknown :: HasCallStack => TestParams -> IO ()
+testDeviceMainNoticeUnknown = withDevicesK 2 2 id [cathProfile] withCath $ \Devs {dev} _ -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  craftMainNotice d1 1 (DCMMain "me" (Just 0)) (Just 999999)
+  d1 `send` "/device main 1"
+  labelledFor 20 2 (handoverAnswers d1) [Only 1]
+  threadDelay 5000000
+  labelled 3 (mainIsHere d1) [Only 1]
+  labelled 4 (pendingChanges d1) [Only 1]
+  labelledFor 90 5 (mainIsHere d2) [Only 1]
+  labelled 6 (mainIsHere d1) [Only 0]
+  labelled 7 (query_' d1 "SELECT COUNT(1) FROM device_notices WHERE agent_msg_id = 999999") [Only 0]
+
+-- | E8, F15, the version of the choice of the main device: a "me" that comes late changes nothing. The first device
+-- gives its role to the second device (version 1). Then the third device gets two "me" of the first device, one
+-- without a version (as a device with an earlier version of the app sends it) and one with the version 0 (as the
+-- first device said it before the hand-over): they are put into the notices of the first device on purpose, and
+-- sent when its chat starts again. The third device keeps the second device as the main device.
+-- (Before: "me" was taken from every device of the profile.)
+testDeviceMainStale :: HasCallStack => TestParams -> IO ()
+testDeviceMainStale = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d2 <- dev 2
+  d3 <- dev 3
+  [Only uid2] <- ownDeviceUid d2
+  dev 1 >>= \d1 -> do
+    forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+    d1 `send` "/device main 1"
+    forM_ [d1, d2, d3] $ \d -> labelledFor 30 2 (mainUidOf d) [Only (Just uid2)]
+    labelledFor 30 3 (mainSeqOf d3) [Only 1]
+    -- for its second device, the third device of the test
+    craftMainNotice d1 2 (DCMMain "me" Nothing) Nothing
+    craftMainNotice d1 2 (DCMMain "me" (Just 0)) Nothing
+  stopDev 1
+  startDev 1
+  d1 <- dev 1
+  -- they were sent, and the router of the third device accepted them
+  labelledFor 60 4 (query_' d1 "SELECT COUNT(1) FROM device_notices WHERE kind = 'main'") [Only 0]
+  threadDelay 4000000
+  labelled 5 (mainUidOf d3) [Only (Just uid2)]
+  labelled 6 (mainSeqOf d3) [Only 1]
+  labelled 7 (mainIsHere d2) [Only 1]
+
+-- | E8, F15, the version of the choice of the main device: of two devices that the user made the main device at
+-- the same time (the main device is taken for lost on both), the one with the greater uid stays, on every device.
+-- The second device is in that state by its database, set on purpose, with its "me" not sent yet (two commands
+-- cannot be brought to run before either message comes). The third device is made the main device by the command,
+-- with the same number. Then the chat of the second device starts again and sends its "me". All three devices have
+-- the device with the greater uid as the main device, and one of the two is the main device.
+testDeviceMainTwoLost :: HasCallStack => TestParams -> IO ()
+testDeviceMainTwoLost = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d1 <- dev 1
+  d3 <- dev 3
+  [Only uid3] <- ownDeviceUid d3
+  winner <- dev 2 >>= \d2 -> do
+    forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+    [Only uid2] <- ownDeviceUid d2
+    craftMainVersion d2 1
+    forM_ [1, 2 :: Int] $ \i -> craftMainNotice d2 i (DCMMain "me" (Just 1)) Nothing
+    d3 `send` "/device main 0 lost=on"
+    labelledFor 30 2 (mainUidOf d1) [Only (Just uid3)]
+    let later = max uid2 uid3
+    labelledFor 30 3 (mainUidOf d2) [Only (Just later)]
+    pure later
+  stopDev 2
+  startDev 2
+  d2 <- dev 2
+  forM_ [d1, d2, d3] $ \d -> labelledFor 60 4 (mainUidOf d) [Only (Just winner)]
+  labelledFor 60 5 (query_' d2 "SELECT COUNT(1) FROM device_notices WHERE kind = 'main'") [Only 0]
+  threadDelay 4000000
+  forM_ [d1, d2, d3] $ \d -> labelled 6 (mainUidOf d) [Only (Just winner)]
+  mains <- mapM mainIsHere [d2, d3]
+  labelled 7 (pure $ sum [k | [Only k] <- mains]) 1
 
 -- | E9m, F5, condition 1: all messages of a device that change the devices of the profile or its main device go
 -- without a number, so a device gets them in the order they were sent. The second device is offline with a full

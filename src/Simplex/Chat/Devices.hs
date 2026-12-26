@@ -298,14 +298,24 @@ joinGateClosed user = (/= 0) <$> withStore' (`getJoinGate` user)
 -- messages of a connection in order. They can come before or after numbered messages that were sent around them.
 -- The notice is kept until the router accepted it: one that the agent could not deliver is given again
 -- (resendNotices), and does not count as accepted.
+-- The order holds also after a failure (E8, F15): a notice is given to the agent only after every notice for the
+-- device before it (handNotices), so a notice that the agent did not take holds back the notices after it, and
+-- this one fails with it. Otherwise the "ask" of a new main device could come before its "me", and the device
+-- would drop it.
 sendNotice :: User -> Int64 -> ConnId -> Text -> Maybe Int64 -> Maybe DeviceChatMsg -> CM ()
 sendNotice user dId acId kind refId msg_ = do
   let body_ = encodeDeviceMsg <$> msg_
-  noticeId <- withStore' $ \db -> do
+  withStore' $ \db -> do
     -- only the last choice of the main device is given again after a failure
     when (kind == "main") $ deleteNotices db dId kind refId
-    createNotice db user dId kind refId body_
-  withNoticeLock acId $ handNotice acId noticeId body_
+    void $ createNotice db user dId kind refId body_
+  handNotices dId acId
+
+-- Gives the agent the notices for the device that it does not have, in their order, until one fails (the error of
+-- that one): none is given before one that was made before it.
+handNotices :: Int64 -> ConnId -> CM ()
+handNotices dId acId =
+  withNoticeLock acId $ withStore' (`getNoticesToSend` dId) >>= mapM_ (uncurry $ handNotice acId)
 
 -- With the lock: the SENT event of the agent for the message is processed when the message is recorded.
 handNotice :: ConnId -> Int64 -> Maybe B.ByteString -> CM ()
@@ -323,11 +333,9 @@ sendRemovedNotice acId = withAgent $ \a -> fst <$> sendMessage a acId PQEncOn Ms
 #endif
 
 -- | Gives the agent the notices for the device that it does not have: after a failure, and those of a chat that
--- was stopped before it gave them.
+-- was stopped before it gave them. In their order, until one fails (see handNotices).
 resendNotices :: Int64 -> ConnId -> CM ()
-resendNotices dId acId =
-  withNoticeLock acId $
-    withStore' (`getNoticesToSend` dId) >>= mapM_ (\(noticeId, body_) -> handNotice acId noticeId body_ `catchAllErrors` \_ -> pure ())
+resendNotices dId acId = handNotices dId acId `catchAllErrors` \_ -> pure ()
 
 -- | While a notice waits for its router (waitNoticeAged, every 30 seconds): gives the agent what it does not have.
 -- When the agent has nothing to send to the device and a notice is neither accepted nor failed, its event was lost
@@ -3631,6 +3639,9 @@ handOverMain user newId tenths = do
 -- hand-over when the devices acknowledged up to these numbers (rule 2 of handOverMain): after the answers this
 -- device sends no numbered message about the devices of the profile.
 -- A "handover" that the agent could not deliver is given again, every 30 seconds while a device does not answer.
+-- The hand-over is not completed either while the router of a device did not accept a notice of this device, of any
+-- kind (E8, F15; getNoticesInFlight): such a notice can be sent again later (retryNotices, which this thread
+-- calls every 30 seconds), and a device would read a message of this device as the main device after the change.
 handOverLater :: User -> CM ()
 handOverLater user = forkAging user "main" $ do
   thisRun <- fmap fst <$> chatReadVar agentAsync
@@ -3654,7 +3665,8 @@ handOverLater user = forkAging user "main" $ do
                     then unlessM (commitHandOver user newId h) $ next Nothing
                     else next noted
             _ -> next $ Just (h, [(i, sndSeq) | (i, (sndSeq, _)) <- seqs])
-    -- the number of the hand-over, the device that becomes the main device, the devices that did not answer, and
+    -- the number of the hand-over, the device that becomes the main device, the devices that did not answer or
+    -- whose router did not accept a notice of this device yet, and
     -- the numbers of the last message to each device and of the last one that it acknowledged
     probe :: DB.Connection -> IO (Maybe (Int64, Int64, [Device], [(Int64, (Int64, Int64))]))
     probe db =
@@ -3665,8 +3677,11 @@ handOverLater user = forkAging user "main" $ do
             then do
               h <- getHandoverSeq db user
               waiting <- getHandoverWaiting db user h
+              -- E8, F15: nor while what happened to a notice of this device is not known (it is given again)
+              inFlight <- getNoticesInFlight db user
+              let unknown = filter (\Device {deviceId = i} -> i `elem` inFlight && all (\Device {deviceId = w} -> w /= i) waiting) active
               seqs <- forM active $ \Device {deviceId = i} -> (,) i <$> getDeviceSndSeqs db i
-              pure $ Just (h, newId, waiting, seqs)
+              pure $ Just (h, newId, waiting <> unknown, seqs)
             else clearPendingChange db user $> Nothing
         _ -> pure Nothing
 
@@ -3687,11 +3702,14 @@ commitHandOver user newId h = do
         devices <- getActiveUserDevices db user
         current <- getHandoverSeq db user
         waiting <- getHandoverWaiting db user h
-        if current == h && null waiting && any (\Device {deviceId} -> deviceId == newId) devices
+        inFlight <- getNoticesInFlight db user
+        if current == h && null waiting && null inFlight && any (\Device {deviceId} -> deviceId == newId) devices
           then do
             setMainDevice db user (Just newId)
             clearPendingChange db user
             newUid <- getDeviceUid db newId
+            -- the version of this choice (see DCMMain): the number of the hand-over
+            setMainVersion db user h (fromMaybe "" newUid)
             uids <- mapM (\Device {deviceId = i} -> getDeviceUid db i) $ filter (\Device {deviceId = i} -> i /= newId) devices
             removedUids <- getRemovedUids db user
             forM_ devices $ \Device {deviceId = i} -> do
@@ -3701,8 +3719,8 @@ commitHandOver user newId h = do
                 then do
                   deleteNotices db i "list" Nothing
                   void $ createNotice db user i "list" Nothing (Just $ encodeDeviceMsg $ DCMDeviceList DeviceList {activeUids = [u | Just u <- uids], removedUids})
-                  void $ createNotice db user i "main" Nothing (Just $ encodeDeviceMsg $ DCMMain "you")
-                else void $ createNotice db user i "main" Nothing (Just $ encodeDeviceMsg $ DCMMain $ maybe "other" ("uid:" <>) newUid)
+                  void $ createNotice db user i "main" Nothing (Just $ encodeDeviceMsg $ DCMMain "you" (Just h))
+                else void $ createNotice db user i "main" Nothing (Just $ encodeDeviceMsg $ DCMMain (maybe "other" ("uid:" <>) newUid) (Just h))
             pure $ Just devices
           else pure Nothing
       _ -> pure Nothing
@@ -3727,12 +3745,26 @@ setProfileMainDevice_ user dId = do
       else do
         unless (any (\Device {deviceId} -> deviceId == dId) devices) $ throwCmdError "the main device has to be a device of this profile that you confirmed"
         pure $ Just dId
-  withStore' $ \db -> setMainDevice db user mainId
+  ownUid <- ownDeviceUid user
+  -- The version of the choice (E8, F15; see DCMMain). This device makes itself the main device (the main device is
+  -- lost): one more than it has, so that every device takes it, and of two devices that do it at the same time the
+  -- one with the greater uid stays. This device is the main device already: the version that it has, the devices
+  -- that have it take nothing.
+  ver_ <- withStore' $ \db -> do
+    wasMain <- isNothing <$> getMainDevice db user
+    (mainSeq, _) <- getMainVersion db user
+    setMainDevice db user mainId
+    if dId == 0
+      then do
+        let ver = if wasMain then mainSeq else mainSeq + 1
+        setMainVersion db user ver ownUid
+        pure $ Just ver
+      else pure Nothing
   -- a third device gets the uid of the main device (a device without the uids takes it as "other")
   mainUid <- if dId == 0 then pure Nothing else withStore' (`getDeviceUid` dId)
   forM_ devices $ \Device {deviceId, agentConnId = AgentConnId acId} ->
     -- without a number, as the other messages that change the devices of the profile (E9m, F5: see sendNotice)
-    sendNotice user deviceId acId "main" Nothing (Just $ DCMMain $ if dId == 0 then "me" else if deviceId == dId then "you" else maybe "other" ("uid:" <>) mainUid) `catchAllErrors` eToView
+    sendNotice user deviceId acId "main" Nothing (Just $ DCMMain (if dId == 0 then "me" else if deviceId == dId then "you" else maybe "other" ("uid:" <>) mainUid) ver_) `catchAllErrors` eToView
   pure $ CRDeviceMain user mainId
 
 -- | Another device says which device is the main device of the profile (DCMMain).
@@ -3748,19 +3780,45 @@ setProfileMainDevice_ user dId = do
 -- "you": this device is the main device from now, and says so to its other devices.
 -- E9m, A4: a device that was added and does not take part yet (see checkJoinGate) is not the main device: that it
 -- was made the main device is kept, and it is the main device when it takes part.
-receiveMainDevice :: User -> Device -> Text -> CM ()
-receiveMainDevice user device@Device {deviceId} m = do
-  current <- withStore' (`getMainDevice` user)
-  if m /= "me" && current /= Just deviceId
-    then logWarn $ "device: the main device \"" <> m <> "\" of device " <> T.pack (show deviceId) <> " is dropped, it is not the main device of the profile"
-    else ifM ((m == "you" &&) <$> joinGateClosed user) (withStore' (`setJoinMain` user)) $ do
-      when (isNothing current) $
-        withStore' $ \db ->
-          getPendingChange db user >>= \case
-            Just ("main", _, _) -> clearPendingChange db user
-            _ -> pure ()
-      receiveMainDevice_ user device m
-      when (m == "you") $ announceMain user deviceId
+--
+-- E8, F15, the version of the choice (see DCMMain): a choice with a version is taken when it is later than the
+-- one that this device has, by the number and then by the uid of the main device that it names, from any device
+-- of the profile. So a "me" that comes late or twice changes nothing; of two devices that the user made the main
+-- device at the same time, the one with the greater uid stays, on every device; and a main device that reads a
+-- later choice stops being the main device: it adds and removes nothing from then (checkMembershipChange), and
+-- drops the steps of the devices for a change that it began.
+-- A choice without a version is of a device with a version of the app before this: it is taken by the rule above
+-- ("you" and a third device from the main device, "me" from any device) while this device has no version yet, and
+-- dropped when it has one (it could be late).
+receiveMainDevice :: User -> Device -> Text -> Maybe Int64 -> CM ()
+receiveMainDevice user device@Device {deviceId} m ver_ = do
+  ownUid <- ownDeviceUid user
+  (current, (haveSeq, haveUid), senderUid) <- withStore' $ \db -> (,,) <$> getMainDevice db user <*> getMainVersion db user <*> getDeviceUid db deviceId
+  let dropChoice why = logWarn $ "device: the main device \"" <> m <> "\" of device " <> T.pack (show deviceId) <> " is dropped, " <> why
+      -- the uid of the main device that the message names
+      namedUid = case m of
+        "me" -> fromMaybe "" senderUid
+        "you" -> ownUid
+        _ -> fromMaybe "" $ T.stripPrefix "uid:" m
+      -- the version that this device has: as the main device, with its own uid
+      have = (haveSeq, if isNothing current then ownUid else haveUid)
+      takeChoice newVer = ifM ((m == "you" &&) <$> joinGateClosed user) (withStore' (`setJoinMain` user)) $ do
+        when (isNothing current) $
+          withStore' $ \db ->
+            getPendingChange db user >>= \case
+              Just ("main", _, _) -> clearPendingChange db user
+              _ -> pure ()
+        receiveMainDevice_ user device m
+        forM_ newVer $ \n -> withStore' $ \db -> setMainVersion db user n namedUid
+        when (m == "you") $ announceMain user deviceId
+  case ver_ of
+    Nothing
+      | haveSeq > 0 -> dropChoice "it has no version and this device has one"
+      | m /= "me" && current /= Just deviceId -> dropChoice "it is not the main device of the profile"
+      | otherwise -> takeChoice Nothing
+    Just n
+      | (n, namedUid) > have -> takeChoice $ Just n
+      | otherwise -> dropChoice "this device has a later choice of the main device"
 
 -- | This device became the main device of the profile: it says so to its devices, but the device that gave it the
 -- role. Without a number, as the other messages that change the devices of the profile (see sendNotice): in the
@@ -3768,8 +3826,10 @@ receiveMainDevice user device@Device {deviceId} m = do
 announceMain :: User -> Int64 -> CM ()
 announceMain user fromId = do
   devices <- withStore' (`getActiveUserDevices` user)
+  -- with the version of the choice that made it the main device (see DCMMain)
+  (mainSeq, _) <- withStore' (`getMainVersion` user)
   forM_ devices $ \Device {deviceId = i, agentConnId = AgentConnId acId} ->
-    when (i /= fromId) $ sendNotice user i acId "main" Nothing (Just $ DCMMain "me") `catchAllErrors` \_ -> pure ()
+    when (i /= fromId) $ sendNotice user i acId "main" Nothing (Just $ DCMMain "me" (Just mainSeq)) `catchAllErrors` \_ -> pure ()
 
 receiveMainDevice_ :: User -> Device -> Text -> CM ()
 receiveMainDevice_ user Device {deviceId} m = do
@@ -4548,7 +4608,7 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
       Right (DCMRead r) -> whenActive $ receiveDeviceRead user r
       Right (DCMAction a) -> whenActive $ receiveDeviceAction user a
       Right (DCMGroupEvent e) -> whenActive $ receiveDeviceGroupEvent user e
-      Right (DCMMain m) -> whenActive $ receiveMainDevice user device m
+      Right (DCMMain m ver_) -> whenActive $ receiveMainDevice user device m ver_
       Right (DCMGroupChange c) -> whenActive $ receiveDeviceGroupChange user c
       Right (DCMTags ts) -> whenActive $ do
         tags <- withStore' $ \db -> importDeviceTags db user ts >> getUserChatTags db user

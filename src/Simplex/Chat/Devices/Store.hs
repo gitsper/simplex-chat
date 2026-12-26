@@ -208,6 +208,9 @@ module Simplex.Chat.Devices.Store
     setHandoverAck,
     getHandoverWaiting,
     getRemovalsInFlight,
+    getNoticesInFlight,
+    getMainVersion,
+    setMainVersion,
   )
 where
 
@@ -323,7 +326,11 @@ deviceMigrations_ =
     -- device_profiles.handover_seq: on the main device, the number of its last hand-over (in "handover" of
     -- DeviceIntro; an answer with another number is of a hand-over that was stopped).
     -- devices.handover_ack: on the main device, the number of the hand-over that the device answered last.
-    Migration {name = "d20270107_device_main_handover", up = "ALTER TABLE device_profiles ADD COLUMN handover_seq INTEGER;\nALTER TABLE devices ADD COLUMN handover_ack INTEGER;", down = Just "ALTER TABLE device_profiles DROP COLUMN handover_seq;\nALTER TABLE devices DROP COLUMN handover_ack;"}
+    Migration {name = "d20270107_device_main_handover", up = "ALTER TABLE device_profiles ADD COLUMN handover_seq INTEGER;\nALTER TABLE devices ADD COLUMN handover_ack INTEGER;", down = Just "ALTER TABLE device_profiles DROP COLUMN handover_seq;\nALTER TABLE devices DROP COLUMN handover_ack;"},
+    -- device_profiles.main_seq, main_uid: the version of the choice of the main device that this device has (E8,
+    -- F15; see DCMMain): the number of the choice and the uid of the main device. A choice of another device is
+    -- taken only when it is later. The number of a hand-over is greater than main_seq (see startHandover).
+    Migration {name = "d20270108_device_main_version", up = "ALTER TABLE device_profiles ADD COLUMN main_seq INTEGER;\nALTER TABLE device_profiles ADD COLUMN main_uid TEXT;", down = Just "ALTER TABLE device_profiles DROP COLUMN main_seq;\nALTER TABLE device_profiles DROP COLUMN main_uid;"}
   ]
 
 -- The messages of this device to its other devices that change who is in the profile and which device is its main
@@ -1774,8 +1781,11 @@ noticeMsgSent db dId agentMsgId = do
   DB.execute db "DELETE FROM device_notices WHERE device_id = ? AND agent_msg_id = ? AND kind NOT IN ('ask','lm-removed')" (dId, agentMsgId)
 
 -- | The agent could not deliver the message: the notice is not accepted, and is given to the agent again.
+-- The notices after it that the router did not accept yet are given again too, after it (E8, F15: the device gets
+-- the notices in their order; it can get these twice, the first time before the notice that failed).
 noticeMsgFailed :: DB.Connection -> Int64 -> Int64 -> IO ()
-noticeMsgFailed db dId agentMsgId =
+noticeMsgFailed db dId agentMsgId = do
+  DB.execute db "UPDATE device_notices SET agent_msg_id = NULL WHERE device_id = ? AND sent = 0 AND agent_msg_id IS NOT NULL AND notice_id > (SELECT MIN(f.notice_id) FROM device_notices f WHERE f.device_id = ? AND f.agent_msg_id = ?)" (dId, dId, agentMsgId)
   DB.execute db "UPDATE device_notices SET agent_msg_id = NULL, sent = 0 WHERE device_id = ? AND agent_msg_id = ?" (dId, agentMsgId)
 
 -- | The agent has no message for the device any more, and these notices were neither accepted nor failed: the
@@ -1785,7 +1795,8 @@ noticesUnhand db dId =
   DB.execute db "UPDATE device_notices SET agent_msg_id = NULL WHERE device_id = ? AND sent = 0 AND agent_msg_id IS NOT NULL" (Only dId)
 
 -- | The notices for the device that the agent does not have, in their order: the notice and its body (Nothing: the
--- notice of the agent to a device that is removed).
+-- notice of the agent to a device that is removed). They are given to the agent in this order, and one is given
+-- only after those before it (E8, F15: see sendNotice).
 getNoticesToSend :: DB.Connection -> Int64 -> IO [(Int64, Maybe ByteString)]
 getNoticesToSend db dId =
   map toSend <$> DB.query db "SELECT notice_id, body FROM device_notices WHERE device_id = ? AND agent_msg_id IS NULL ORDER BY notice_id" (Only dId)
@@ -1885,7 +1896,11 @@ setJoinMain db User {userId} = DB.execute db "UPDATE device_profiles SET join_ma
 -- and what was not given to the agent for a hand-over that was stopped is not sent.
 startHandover :: DB.Connection -> User -> IO Int64
 startHandover db user@User {userId} = do
-  DB.execute db "UPDATE device_profiles SET handover_seq = COALESCE(handover_seq, 0) + 1 WHERE user_id = ?" (Only userId)
+  -- the number is the version of the choice when the hand-over is complete (see DCMMain): after every number that
+  -- this device used and after the version that it has
+  (mainSeq, _) <- getMainVersion db user
+  h <- (+ 1) . max mainSeq <$> getHandoverSeq db user
+  DB.execute db "UPDATE device_profiles SET handover_seq = ? WHERE user_id = ?" (h, userId)
   DB.execute db "UPDATE devices SET handover_ack = NULL WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_notices WHERE user_id = ? AND kind = 'handover' AND agent_msg_id IS NULL" (Only userId)
   getHandoverSeq db user
@@ -1911,3 +1926,25 @@ getHandoverWaiting db user h =
 getRemovalsInFlight :: DB.Connection -> User -> IO [Int64]
 getRemovalsInFlight db User {userId} =
   map fromOnly <$> DB.query db "SELECT DISTINCT n.device_id FROM device_notices n JOIN devices d ON d.device_id = n.device_id WHERE n.user_id = ? AND n.kind = 'removed' AND d.device_status = ? ORDER BY n.device_id" (userId, DSActive)
+
+-- | The devices of the profile with a notice of this device, of any kind, that their router did not accept yet: it
+-- was not given to the agent, or what happened to it is not known, and it can be sent again (see retryNotices). An
+-- "ask" that was accepted and ages is not one. The hand-over of the main device is not completed while there is
+-- one (E8, F15): a message of this device as the main device would come after it stopped being it.
+getNoticesInFlight :: DB.Connection -> User -> IO [Int64]
+getNoticesInFlight db User {userId} =
+  map fromOnly <$> DB.query db "SELECT DISTINCT n.device_id FROM device_notices n JOIN devices d ON d.device_id = n.device_id WHERE n.user_id = ? AND n.sent = 0 AND d.device_status = ? ORDER BY n.device_id" (userId, DSActive)
+
+-- | The version of the choice of the main device that this device has (see d20270108_device_main_version): its
+-- number and the uid of the main device ("": not known, or this device as the main device before any choice).
+getMainVersion :: DB.Connection -> User -> IO (Int64, Text)
+getMainVersion db User {userId} =
+  maybe (0, "") mainVersion <$> maybeFirstRow id (DB.query db "SELECT main_seq, main_uid FROM device_profiles WHERE user_id = ?" (Only userId))
+  where
+    mainVersion :: (Maybe Int64, Maybe Text) -> (Int64, Text)
+    mainVersion (mainSeq, mainUid) = (fromMaybe 0 mainSeq, fromMaybe "" mainUid)
+
+-- | After setMainDevice (the record of the profile exists).
+setMainVersion :: DB.Connection -> User -> Int64 -> Text -> IO ()
+setMainVersion db User {userId} mainSeq mainUid =
+  DB.execute db "UPDATE device_profiles SET main_seq = ?, main_uid = ? WHERE user_id = ?" (mainSeq, mainUid, userId)

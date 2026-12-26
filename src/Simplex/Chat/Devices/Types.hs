@@ -170,7 +170,13 @@ data DeviceChatMsg
     -- the device that the receiving device has as the main device only. "me" is accepted from every device of the
     -- profile: the new main device says it after "you", and a device that the user made the main device because
     -- the main device is lost says it.
-    DCMMain Text
+    -- The number is the version of the choice (E8, F15; "v" beside "params", which a device with a version of the
+    -- app before it does not read): the number of the hand-over, or one more than the device had when the user
+    -- made it the main device because the main device is lost. With the uid of the main device that the message
+    -- names it orders the choices: a device takes a choice only when it is later than the one it has (the greater
+    -- number, then the greater uid), so a message that comes late or twice changes nothing, and of two devices that
+    -- were made the main device at the same time one stays. Nothing: a device with a version of the app before it.
+    DCMMain Text (Maybe Int64)
   | -- | a device of the profile makes two other devices of the profile known to each other (see DeviceIntro)
     DCMIntro DeviceIntro
   | -- | a call of a contact: it rings on all devices of the user (see DeviceCall)
@@ -637,8 +643,8 @@ $(JQ.deriveJSON defaultJSON ''DeviceList)
 $(JQ.deriveJSON defaultJSON ''DeviceGave)
 
 instance ToJSON DeviceChatMsg where
-  toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m)
-  toEncoding m = J.pairs $ ("event" .= deviceChatMsgTag m) <> maybe mempty ("params" .=) (deviceChatMsgParams m)
+  toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m) <> maybe [] (\n -> ["v" .= n]) (deviceChatMsgVersion m)
+  toEncoding m = J.pairs $ ("event" .= deviceChatMsgTag m) <> maybe mempty ("params" .=) (deviceChatMsgParams m) <> maybe mempty ("v" .=) (deviceChatMsgVersion m)
 
 instance FromJSON DeviceChatMsg where
   parseJSON = J.withObject "DeviceChatMsg" $ \o ->
@@ -660,7 +666,7 @@ instance FromJSON DeviceChatMsg where
       "groupChange" -> DCMGroupChange <$> o .: "params"
       "action" -> DCMAction <$> o .: "params"
       "groupEvent" -> DCMGroupEvent <$> o .: "params"
-      "main" -> DCMMain <$> o .: "params"
+      "main" -> DCMMain <$> o .: "params" <*> o .:? "v"
       "intro" -> DCMIntro <$> o .: "params"
       "call" -> DCMCall <$> o .: "params"
       "holds" -> DCMHolds <$> o .: "params"
@@ -699,7 +705,7 @@ deviceChatMsgTag = \case
   DCMGroupChange _ -> "groupChange"
   DCMAction _ -> "action"
   DCMGroupEvent _ -> "groupEvent"
-  DCMMain _ -> "main"
+  DCMMain _ _ -> "main"
   DCMIntro _ -> "intro"
   DCMCall _ -> "call"
   DCMPending _ -> "pending"
@@ -712,6 +718,12 @@ deviceChatMsgTag = \case
   DCMHistoryEnd _ -> "historyEnd"
   DCMGave _ -> "gave"
   DCMUnknown tag -> tag
+
+-- The version of a message, written beside its "params": only the choice of the main device has one (see DCMMain).
+deviceChatMsgVersion :: DeviceChatMsg -> Maybe Int64
+deviceChatMsgVersion = \case
+  DCMMain _ n -> n
+  _ -> Nothing
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
 deviceChatMsgParams = \case
@@ -735,7 +747,7 @@ deviceChatMsgParams = \case
   DCMGroupChange c -> Just $ toJSON c
   DCMAction a -> Just $ toJSON a
   DCMGroupEvent e -> Just $ toJSON e
-  DCMMain m -> Just $ toJSON m
+  DCMMain m _ -> Just $ toJSON m
   DCMPending p -> Just $ toJSON p
   DCMPendingDone u -> Just $ toJSON u
   DCMBundle b -> Just $ toJSON b
