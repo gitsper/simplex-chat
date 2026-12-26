@@ -137,6 +137,8 @@ chatDeviceStressTests = do
     longIt 1800 "should send and receive files while the conversation moves: 3 devices, 24 files" $ testDeviceFileTraffic 3 6
     longIt 1800 "should give a device that was offline all that it missed: 600 messages" $ testDeviceOffline 30 10
     longIt 3600 "should lose nothing when a device restarts while the conversation moves: 3 devices, 18 restarts" $ testDeviceRestarts 18
+  describe "stop while copying" $ do
+    longIt 600 "should give a message of the contact to every device when the copy to one device failed" testDeviceStopWhileCopying
   describe "stop after the agent took a message" $ do
     longIt 600 "should not send a waiting message twice when the device stops before it records that the agent took it" $ testDeviceStopAfterTaken False
     longIt 600 "should not send a waiting message twice when its receipt comes before the device starts again" $ testDeviceStopAfterTaken True
@@ -1572,6 +1574,51 @@ testDeviceStopAfterTaken receiptFirst = withDevicesX 2 id [cathProfile] withCath
     d1' <- dev 1
     forM_ [d1', d2'] $ \d -> labelledFor 120 13 (sent d "m1") [Only 1]
     forM_ [d1', d2'] $ \d -> labelledFor 60 14 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+
+-- | E9d3: the device with the conversation keeps a message of the contact and stops while it gives the message to
+-- the other devices (one transaction for each device): a device did not get it. The stop is made with two TEMP
+-- triggers on the connections of the first device to its databases (they end with the connections: the device
+-- starts again without them). The copy for the third device fails, and so does the acknowledgement of the message,
+-- as when the chat stops between the copies (the thread that receives ends, and acknowledges nothing). When the
+-- device starts again the router gives the message again: the device has it, and gives it to the devices again.
+testDeviceStopWhileCopying :: HasCallStack => TestParams -> IO ()
+testDeviceStopWhileCopying = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} _ -> do
+  ds0 <- devs
+  forM_ ds0 $ \d -> labelled 1 (activeDevices d) [Only 2]
+  -- the copies are numbered messages, kept in the outbox, where the trigger is
+  forM_ ds0 $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  cath <- dev 4
+  labelled 3 (held d1) [Only 1]
+  -- the messages of the contacts that the agent of a device has and that the chat did not acknowledge
+  let contactUnacked :: TestCC -> IO Int
+      contactUnacked d = do
+        rows <- withCCAgentTransaction d (`DB.query_` "SELECT COUNT(1) FROM rcv_messages WHERE user_ack = 0 AND conn_id NOT IN (SELECT conn_id FROM device_conns)") :: IO [Only Int]
+        pure $ sum $ map fromOnly rows
+  u0 <- contactUnacked d1
+  -- the third device was added last: its row on the first device has the largest id
+  withCCTransaction d1 (`DB.execute_` "CREATE TEMP TRIGGER e9d3_copy BEFORE INSERT ON device_outbox WHEN NEW.device_id = (SELECT MAX(device_id) FROM devices) BEGIN SELECT RAISE(ABORT, 'E9d3: the chat stops here'); END")
+  withCCAgentTransaction d1 (`DB.execute_` "CREATE TEMP TRIGGER e9d3_ack BEFORE UPDATE OF user_ack ON rcv_messages WHEN NEW.conn_id NOT IN (SELECT conn_id FROM device_conns) BEGIN SELECT RAISE(ABORT, 'E9d3: the chat stops here'); END")
+  cath `send` "@alice x"
+  labelledFor 30 4 (rcvd d1 "x") [Only 1]
+  -- the copy for the second device was kept before the copy for the third device failed
+  labelledFor 60 5 (rcvd d2 "x") [Only 1]
+  threadDelay 3000000
+  -- the stop was made where it was meant: the third device has no copy, and the message is not acknowledged
+  labelled 6 (rcvd d3 "x") [Only 0]
+  labelled 7 ((> u0) <$> contactUnacked d1) True
+  stopDev 1
+  startDev 1
+  d1' <- dev 1
+  -- the message that the router gave again is given to every device
+  forM_ [d2, d3] $ \d -> labelledFor 60 8 (rcvd d "x") [Only 1]
+  -- once on every device: a copy that came again is not kept twice, and the first device did not keep it again
+  threadDelay 3000000
+  forM_ [d1', d2, d3] $ \d -> labelled 9 (rcvd d "x") [Only 1]
+  -- and it is acknowledged now
+  labelledFor 60 10 (contactUnacked d1') u0
 
 -- the numbered messages between the devices, for a test that failed
 outboxDiag :: [TestCC] -> IO ()

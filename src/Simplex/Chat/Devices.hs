@@ -1780,14 +1780,24 @@ deviceRcvItemTs user MsgMeta {broker = (_, brokerTs), sndMsgId} = do
   devices <- if devicesSupported then withStore' (`getActiveUserDevices` user) else pure []
   pure $ if null devices then brokerTs else addUTCTime (fromIntegral (sndMsgId `mod` 1000000) / 1000000) brokerTs
 
+-- | The message of the contact is on this device already, and is not received again: another device received it
+-- and gave it, or this device received it and stopped before it acknowledged it, and the router gives it again. In
+-- the second case the stop can have come while the item was given to the other devices (mirrorItems: one
+-- transaction for each device): some devices did not get it, and nothing gives it to them later (E9d3: seed 13 of
+-- the random schedules, a message on two of four devices). So the item of this device is given to the other
+-- devices again; a device that has it does not keep it twice (receiveDeviceItem).
 deviceItemExists :: User -> Contact -> Maybe SharedMsgId -> CM Bool
-deviceItemExists user Contact {contactId} = \case
+deviceItemExists user ct@Contact {contactId} = \case
   Nothing -> pure False
   Just smId -> do
     devices <- withStore' (`getActiveUserDevices` user)
     if null devices
       then pure False
-      else isRight <$> withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId smId)
+      else
+        withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId smId) >>= \case
+          Left _ -> pure False
+          Right (CChatItem SMDRcv ci) -> True <$ mirrorRcvItem user ct ci
+          Right _ -> pure True
 
 -- | Gives the message that this device received from the contact to the other devices of the user.
 mirrorRcvItem :: User -> Contact -> ChatItem 'CTDirect 'MDRcv -> CM ()
