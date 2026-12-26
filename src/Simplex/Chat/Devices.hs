@@ -198,7 +198,7 @@ import Simplex.Messaging.Crypto.Ratchet (pattern IKPQOn, pattern PQSupportOn)
 import Simplex.Messaging.Agent.Client (AgentClient)
 import Simplex.Messaging.Crypto.Ratchet (PQEncryption, pattern PQEncOn)
 #else
-import Simplex.Messaging.Agent.Client (AgentClient (agentEnv), fenceRelease, fenceSend, leaseFenceOpen)
+import Simplex.Messaging.Agent.Client (AgentClient (agentEnv), userDevicesFenceOpen)
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (DMLease), LeaseMsg (LMRemoved))
 import Simplex.Messaging.Agent.Store.SQLite.Common (DBStore (..))
 import Simplex.Messaging.Crypto.Ratchet (pattern PQEncOn)
@@ -4010,11 +4010,9 @@ discardHeld acId = do
 -- makes itself the main device (lost=on) and does each step of the main device (an add, an "ask", a removal and its
 -- commit, the list, a hand-over and its commit) only with its fence open: the model's MemHolder => ~agedRm, for each
 -- step.
--- The agent has no call for the fence of a profile; it checks the fence of a connection by the devices of its user
--- (leaseFenceOpen). This asks it for up to three connections of the profile: a connection that the agent does not
--- have gives an open fence, so one of them is not enough. A profile without such connections has no conversation that
--- the fence protects: open. With the connection of a device whose message is being processed (Nothing: a thread of
--- its own or a command) the fence does not wait for that message.
+-- The agent checks the fence of the devices of the user (userDevicesFenceOpen, E8 F18): a profile without devices has
+-- none, and a profile without contacts has one too. With the connection of a device whose message is being processed
+-- (Nothing: a thread of its own or a command) the fence does not wait for that message.
 membershipFenceOpen :: User -> Maybe ConnId -> CM Bool
 #if defined(dbPostgres)
 membershipFenceOpen _ _ = pure True
@@ -4024,10 +4022,7 @@ membershipFenceOpen user except_ = do
   shut <- maybe False (> 0) . M.lookup ck <$> liftIO (readTVarIO deviceFenceShut)
   if shut
     then pure False
-    else do
-      conns <- withStore' $ \db -> (\h l -> take 3 $ h <> l) <$> getUserConnsHeld db user <*> getUserLeasedConns db user
-      let chk = maybe fenceSend fenceRelease except_
-      withAgent $ \a -> liftIO $ foldM (\ok (AgentConnId cId) -> if ok then runReaderT (leaseFenceOpen a chk cId) (agentEnv a) else pure False) True conns
+    else withAgent $ \a -> liftIO $ runReaderT (userDevicesFenceOpen a (aUserId user) except_) (agentEnv a)
 #endif
 
 -- | Waits until the fence of this device is open (True), checked every 3 seconds, or the chat was stopped (False). In
