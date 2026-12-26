@@ -203,6 +203,11 @@ module Simplex.Chat.Devices.Store
     joinGateReady,
     endJoinGate,
     setJoinMain,
+    startHandover,
+    getHandoverSeq,
+    setHandoverAck,
+    getHandoverWaiting,
+    getRemovalsInFlight,
   )
 where
 
@@ -311,7 +316,14 @@ deviceMigrations_ =
     -- device_gave_waiting: the connections that a device that left gave to another device (to_device_id), which did
     -- not say yet that it has them (see DeviceGave): this device takes them by force when it does not say so in
     -- time. Kept, so that the wait starts again when the chat starts (E8, F8).
-    Migration {name = "d20270106_device_gave_waiting", up = "CREATE TABLE device_gave_waiting(agent_conn_id BLOB NOT NULL PRIMARY KEY, user_id INTEGER NOT NULL, to_device_id INTEGER NOT NULL, created_at TEXT NOT NULL);", down = Just "DROP TABLE device_gave_waiting;"}
+    Migration {name = "d20270106_device_gave_waiting", up = "CREATE TABLE device_gave_waiting(agent_conn_id BLOB NOT NULL PRIMARY KEY, user_id INTEGER NOT NULL, to_device_id INTEGER NOT NULL, created_at TEXT NOT NULL);", down = Just "DROP TABLE device_gave_waiting;"},
+    -- The main device gives its role to another device (E9m, A5a with F3; see handOverMain in Simplex.Chat.Devices):
+    -- the change is recorded as the change of the profile that is not completed (pending_change 'main', the device
+    -- that becomes the main device) until every device of the profile answered.
+    -- device_profiles.handover_seq: on the main device, the number of its last hand-over (in "handover" of
+    -- DeviceIntro; an answer with another number is of a hand-over that was stopped).
+    -- devices.handover_ack: on the main device, the number of the hand-over that the device answered last.
+    Migration {name = "d20270107_device_main_handover", up = "ALTER TABLE device_profiles ADD COLUMN handover_seq INTEGER;\nALTER TABLE devices ADD COLUMN handover_ack INTEGER;", down = Just "ALTER TABLE device_profiles DROP COLUMN handover_seq;\nALTER TABLE devices DROP COLUMN handover_ack;"}
   ]
 
 -- The messages of this device to its other devices that change who is in the profile and which device is its main
@@ -1868,3 +1880,34 @@ endJoinGate db user@User {userId} = do
 -- | Another device made this device the main device while it did not take part yet.
 setJoinMain :: DB.Connection -> User -> IO ()
 setJoinMain db User {userId} = DB.execute db "UPDATE device_profiles SET join_main = 1 WHERE user_id = ?" (Only userId)
+
+-- | A hand-over of the main device begins (see d20270107_device_main_handover): its number. No device answered it,
+-- and what was not given to the agent for a hand-over that was stopped is not sent.
+startHandover :: DB.Connection -> User -> IO Int64
+startHandover db user@User {userId} = do
+  DB.execute db "UPDATE device_profiles SET handover_seq = COALESCE(handover_seq, 0) + 1 WHERE user_id = ?" (Only userId)
+  DB.execute db "UPDATE devices SET handover_ack = NULL WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_notices WHERE user_id = ? AND kind = 'handover' AND agent_msg_id IS NULL" (Only userId)
+  getHandoverSeq db user
+
+getHandoverSeq :: DB.Connection -> User -> IO Int64
+getHandoverSeq db User {userId} =
+  maybe 0 (fromMaybe 0 . fromOnly) <$> maybeFirstRow id (DB.query db "SELECT handover_seq FROM device_profiles WHERE user_id = ?" (Only userId))
+
+-- | The device answered the hand-over with this number.
+setHandoverAck :: DB.Connection -> Int64 -> Int64 -> IO ()
+setHandoverAck db dId h = DB.execute db "UPDATE devices SET handover_ack = ? WHERE device_id = ?" (h, dId)
+
+-- | The devices of the profile that did not answer the hand-over with this number.
+getHandoverWaiting :: DB.Connection -> User -> Int64 -> IO [Device]
+getHandoverWaiting db user h =
+  getActiveUserDevices db user >>= filterM (\Device {deviceId} -> (/= Just h) <$> handoverAck deviceId)
+  where
+    handoverAck :: Int64 -> IO (Maybe Int64)
+    handoverAck dId = (>>= fromOnly) <$> maybeFirstRow id (DB.query db "SELECT handover_ack FROM devices WHERE device_id = ?" (Only dId))
+
+-- | The devices of the profile whose router did not accept a "removed" of this device yet (the notice is deleted
+-- when it did, see noticeMsgSent).
+getRemovalsInFlight :: DB.Connection -> User -> IO [Int64]
+getRemovalsInFlight db User {userId} =
+  map fromOnly <$> DB.query db "SELECT DISTINCT n.device_id FROM device_notices n JOIN devices d ON d.device_id = n.device_id WHERE n.user_id = ? AND n.kind = 'removed' AND d.device_status = ? ORDER BY n.device_id" (userId, DSActive)

@@ -306,6 +306,11 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
   CRDevices u ds _ _ _ _ links -> ttyUser u $ if null ds then ["no other devices"] else map (viewDeviceWithLink links) ds
   CRDeviceChats u _ _ elsewhere waiting holders -> ttyUser u [plain $ "on other devices: " <> T.unpack (T.unwords [c <> maybe "" (\d -> " (" <> d <> ")") (M.lookup c holders) | c <- elsewhere]), plain $ "messages wait: " <> T.unpack (T.unwords waiting)]
   CRDeviceMain u mainId -> ttyUser u [viewMainDevice mainId]
+  CRDeviceMainPending u d waiting ->
+    ttyUser u
+      [ viewDeviceName d <> ": it is the main device of the profile when all your devices answered" <> (if null waiting then "" else ", waiting for device(s) " <> plain (T.intercalate ", " [tshow i | Device {deviceId = i} <- waiting])),
+        "until then no device is added or removed; to stop it: /device main 0"
+      ]
   CRDeviceHistory u ct d_ done -> ttyUser u [ttyContact' ct <> ": " <> maybe (if done then "no device has earlier messages" else "no device to ask for earlier messages") (\d -> "earlier messages asked from " <> viewDeviceName d) d_]
   CRDeviceChatsGiven u n -> ttyUser u [plain $ show n <> " connection(s) given to the main device"]
   CRDeviceRemoved u d@Device {deviceStatus} -> ttyUser u [viewDeviceName d <> case deviceStatus of

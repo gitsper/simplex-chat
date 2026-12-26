@@ -165,7 +165,11 @@ data DeviceChatMsg
   | -- | the record of an event of a group (a member left, a role changed, the group was changed)
     DCMGroupEvent DeviceGroupEvent
   | -- | the main device of the profile changed: "you" (the device that gets the message), "me" (the device that
-    -- sends it) or "other" (a third device)
+    -- sends it), "uid:" and the uid of a third device, or "other" (a third device without a uid).
+    -- Only the main device gives its role to another device (E9m, A5a): "you" and a third device are accepted from
+    -- the device that the receiving device has as the main device only. "me" is accepted from every device of the
+    -- profile: the new main device says it after "you", and a device that the user made the main device because
+    -- the main device is lost says it.
     DCMMain Text
   | -- | a device of the profile makes two other devices of the profile known to each other (see DeviceIntro)
     DCMIntro DeviceIntro
@@ -463,6 +467,11 @@ data DeviceFile = DeviceFile
 -- receiving device answers with "uid"; "aged" (the main device to the new device) - the "ask" for the new device to
 -- the device with this uid aged, the new device does not wait for that device before it takes part in the profile;
 -- "joined" (the new device to the devices) - it takes part in the profile from now.
+-- The main device gives its role to another device (E9m, A5a): "handover" (the main device to every device, with
+-- the number of the hand-over in introId and the uid of the device that becomes the main device) - the receiving
+-- device has read every message of the main device about the devices of the profile that was sent before it, and
+-- answers "handoverOk" with the number when it is connected to that device (or is that device), "handoverNo" when
+-- it is not. The main device changes when every device answered "handoverOk" (see DCMMain).
 -- Only the main device of the profile adds and removes its devices: "ask", "join" and "removed" are accepted from
 -- the main device only, as "aged" is, "link" by the main device only (each device by what it has as the main device).
 -- The devices do not show a code for this connection: each of them is confirmed with the introducer, and the

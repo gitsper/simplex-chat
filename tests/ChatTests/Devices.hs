@@ -782,11 +782,17 @@ testMainDevice =
     mapM_ drain [d1, d2, cath]
     d1 `send` "/device give"
     expect d1 "0 connection(s) given to the main device"
-    -- and takes the role back on the second device ("this device"): the second device gives the conversations
+    -- Only the main device gives its role to another device (E9m, A5a): the first device, which is not the main
+    -- device now, does not take the role back by itself
     mapM_ drain [d1, d2, cath]
     d1 `send` "/device main 0"
-    expect d1 "this device is the main device of the profile"
-    mainOf d2 `shouldEventuallyReturn` [Only (Just 1)]
+    expectWith d1 "this device is not the main device of the profile: the main device gives its role to another device"
+    mainOf d1 `shouldReturn` [Only (Just 1)]
+    -- the second device gives the role back to the first device, and gives it the conversations
+    d2 `send` "/device main 1"
+    expect d2 "device 1 is the main device of the profile"
+    mainOf d1 `shouldEventuallyReturn` [Only Nothing]
+    mainOf d2 `shouldReturn` [Only (Just 1)]
     held d1 `shouldEventuallyReturn` [Only 1]
     mapM_ drain [d1, d2, cath]
     -- the reaction of the user to a message of the contact, made on the second device, is on the first device too
@@ -846,6 +852,7 @@ testMainDevice =
         if "compare this code with the code on the other device:" `isInfixOf` line then getTermLine d else codeOf d
       -- the line comes after the line of the command and the lines of what happened before
       expect cc line = getTermLine cc >>= \l -> if l == line then pure () else expect cc line
+      expectWith cc part = getTermLine cc >>= \l -> if part `isInfixOf` l then pure () else expectWith cc part
       held :: TestCC -> IO [Only Int]
       held cc = withCCTransaction cc (\db -> DB.query_ db "SELECT COALESCE((SELECT l.held FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath'), 1)")
       -- as the app does it: the conversation and the message by their ids on this device

@@ -3071,7 +3071,9 @@ checkMembershipChange user notMain = do
   membershipPending user >>= mapM_ (throwCmdError . pendingChangeError)
 
 -- | The add or the removal that this device, the main device of the profile, has not completed: its kind ("add",
--- "remove") and the device (0: the invitation of an add is being made).
+-- "remove") and the device (0: the invitation of an add is being made). Or its hand-over of the role of the main
+-- device ("main", the device that becomes the main device; see handOverMain): it is not complete until every
+-- device of the profile answered, and ends when that device is not a device of the profile any more.
 -- An add is not complete from the command that makes the invitation until the new device said that it takes part
 -- ("joined", see checkJoinGate), or the "ask" to every other device of the profile aged (see addIntroduced). A
 -- removal is not complete until the other devices were told, which is when the notice to the removed device aged
@@ -3088,19 +3090,21 @@ membershipPending user = do
       Just (kind, dId, ts) -> do
         d_ <- runExceptT $ getDevice db user dId
         let ended = case d_ of
-              Left _ -> kind == "add" && (dId /= 0 || diffUTCTime now ts > 120)
+              Left _ -> kind == "main" || (kind == "add" && (dId /= 0 || diffUTCTime now ts > 120))
+              Right Device {deviceStatus = st} | kind == "main" -> st /= DSActive
               Right Device {deviceStatus = DSInvited, createdAt} -> kind == "add" && diffUTCTime now createdAt > 600
               Right _ -> False
         if ended then clearPendingChange db user $> Nothing else pure $ Just (kind, dId)
   -- the threads that complete it run (they are started once; one that ended with an error is started again here)
   forM_ change $ \(kind, dId) ->
-    (if kind == "remove" then commitRemovalLater user dId else when (dId /= 0) $ askAgedLater user dId) `catchAllErrors` \_ -> pure ()
+    (if kind == "remove" then commitRemovalLater user dId else if kind == "main" then handOverLater user else when (dId /= 0) $ askAgedLater user dId) `catchAllErrors` \_ -> pure ()
   pure change
 
 pendingChangeError :: (Text, Int64) -> String
 pendingChangeError (kind, dId)
   | kind == "add" && dId == 0 = "an invitation for another device is being made: wait until it is done"
   | kind == "add" = "device " <> show dId <> " is being added to the profile: confirm it on both devices and wait until your other devices are connected to it, or remove it (/device remove " <> show dId <> "); then try again"
+  | kind == "main" = "device " <> show dId <> " is being made the main device of the profile: it is the main device when all your devices answered (they have to be online, with this version). No device is added or removed until then; to stop it: /device main 0"
   | otherwise = "device " <> show dId <> " is being removed from the profile: your other devices are told when it answered, or about a minute after its router got the removal from this device; then try again"
 
 -- | A removal on the main device: it is recorded from the command until the other devices were told (see
@@ -3341,6 +3345,7 @@ recoverMembershipChange user = do
     Just ("remove", dId, _) -> removalStarted user dId
     Just ("add", 0, _) -> withStore' $ \db -> clearPendingChange db user
     Just ("add", dId, _) -> askAgedLater user dId
+    Just ("main", _, _) -> handOverLater user
     _ -> pure ()
   -- the notices that a chat that was stopped did not give to the agent
   devices <- withStore' (`getAllDevices` user)
@@ -3497,25 +3502,217 @@ deviceChats user = do
     pure $ CRDeviceChats user (length devices) mainId (map (ref '@') cts <> map (ref '#') gs) (map (ref '@') waiting <> map (ref '#') waitingGroups) holders
 
 -- | The main device of the profile has its conversations while the user does not use another device: the other
--- devices give them to it when they stop (R-HOME). 0 is this device.
--- The device where the user chooses tells the other devices; a choice on two devices at once is not resolved here.
-setProfileMainDevice :: User -> Int64 -> CM ChatResponse
-setProfileMainDevice user dId = do
-  -- not while this device adds or removes a device (E9m, A5a): the devices of that change have this device as the
-  -- main device, and take what it tells them from the main device only
-  when devicesSupported $ membershipPending user >>= mapM_ (throwCmdError . pendingChangeError)
-  -- E9m, A4: a device that was added is the main device only when it takes part (see checkJoinGate). On that device,
-  -- and on the device that added it: it knows that from the "joined" of the device. A device with an earlier
-  -- version does not say it, and cannot be made the main device here.
-  when devicesSupported $ do
-    whenM (joinGateClosed user) $ throwCmdError "this device is still being connected to your other devices: wait until it is done"
-    whenM (withStore' (`getJoinPending` dId)) $
-      throwCmdError $ "device " <> show dId <> " did not say yet that it is connected to your other devices (it has to be online, with this version): it cannot be the main device before that"
-  r <- setProfileMainDevice_ user dId
-  -- the conversations that this device has go to the new main device now, so that what the user sees
-  -- (the main device and where the conversations are) agrees; a conversation comes back when the user writes in it
-  when (dId /= 0) $ giveChatsToMainAsync user
-  pure r
+-- devices give them to it when they stop (R-HOME). It is also the one device that adds and removes the devices of
+-- the profile (see checkMembershipChange). 0 is this device.
+--
+-- Only the main device gives its role to another device (E9m, A5a of "Spec (A) for E9" with F3 of E8; see
+-- handOverMain). On the main device, 0 stops a hand-over that is not complete, and tells the devices again that
+-- this device is the main device.
+--
+-- A device that is not the main device names no main device. When the main device is lost or broken it cannot give
+-- its role: no device would add or remove, and the conversations on the lost device could not be taken (only the
+-- main device forgets a device). For that case only (Kacper, 2026-12-25, task 235, option 1) a device makes itself
+-- the main device, with lost = True: the apps send it after the user confirmed that the old main device must not
+-- come back. The devices take that from any device of the profile ("me", see receiveMainDevice). When the old main
+-- device does run again, two devices add and remove until it reads the message: this is what the user confirmed.
+-- A forced takeover of the role, with a notice that ages, replaces this path later.
+setProfileMainDevice :: User -> Int64 -> Bool -> CM ChatResponse
+setProfileMainDevice user dId lost = do
+  checkDevicesSupported
+  withStore' (`getMainDevice` user) >>= \case
+    Nothing
+      | dId == 0 -> do
+          membershipPending user >>= \case
+            Just change@(kind, _) | kind /= "main" -> throwCmdError $ pendingChangeError change
+            _ -> pure ()
+          -- the check and the end of the hand-over in one transaction: the hand-over can be completed at the same
+          -- time (commitHandOver), and this device is not the main device then
+          handedOver <- withStore' $ \db ->
+            getMainDevice db user >>= \case
+              Nothing -> do
+                getPendingChange db user >>= \case
+                  Just ("main", _, _) -> clearPendingChange db user
+                  _ -> pure ()
+                pure False
+              Just _ -> pure True
+          when handedOver $ throwCmdError "the other device is the main device of the profile by now: it was not stopped"
+          setProfileMainDevice_ user 0
+      | otherwise ->
+          handOverMain user dId 100 >>= \case
+            Nothing -> pure $ CRDeviceMain user (Just dId)
+            Just waiting -> do
+              device <- withStore $ \db -> getDevice db user dId
+              pure $ CRDeviceMainPending user device waiting
+    Just _
+      | dId /= 0 -> throwCmdError "the main device of the profile is chosen on the main device: this device is not the main device"
+      | not lost -> throwCmdError "this device is not the main device of the profile: the main device gives its role to another device (/device main <device>, on the main device). Only when the main device is lost or broken: /device main 0 lost=on makes this device the main device without it, and the old main device must not come back"
+      | otherwise -> do
+          whenM (withStore' (`getProfileRemoved` user)) $ throwCmdError "this device was removed from the profile on another device"
+          -- E9m, A4: a device that was added is the main device only when it takes part (see checkJoinGate)
+          whenM (joinGateClosed user) $ throwCmdError "this device is still being connected to your other devices: wait until it is done"
+          setProfileMainDevice_ user 0
+
+-- | The main device gives its role to another device of the profile (E9m, A5a with F3; in the model of E8 the
+-- MemHolder changes, which the model has no step for: the rule below is what its check of that step assumes).
+-- The main device is each device's own record, and a device takes the steps of an add or of a removal from the
+-- device that it has as the main device only. So the role moves only when nothing of the old main device is on
+-- its way, and the new main device acts only when every device has it as the main device for what it sends:
+--
+-- 1. Not while this device adds or removes a device; and the hand-over is itself the one change of the profile
+--    until it is complete (pending_change 'main'): this device adds and removes nothing in that time.
+-- 2. Every device of the profile has read every message of this device about the devices of the profile ("ask",
+--    "removed", the main device). They are sent without a number, in one stream for a device (sendNotice), and
+--    "handover" is sent in that stream after them: a device that answers it ("handoverOk", with the number of this
+--    hand-over) has read them. Not while the router of a device did not accept a "removed" yet: it could be given
+--    to the agent again after "handover". The numbered messages of this device (a "join" for an invitation that a
+--    device sent before its answer) are acknowledged by every device too (DCMAck) before the role moves.
+-- 3. The device that becomes the main device is a device of the profile that the user confirmed (so it is not
+--    removed), it takes part in the profile (it said "joined", as every device that this device added), and every
+--    device is connected to it: a device that is not answers "handoverNo", and the hand-over ends.
+-- 4. (F3) Then this device has the other device as the main device, and tells every device (commitHandOver): the
+--    new main device gets the list of the devices and "you", and says "me" to every device before anything else
+--    that it sends as the main device (receiveMainDevice). The agent delivers the messages of a connection in
+--    order, so a device has it as the main device when it reads its "ask" or "removed". Between the steps no
+--    device acts as the main device.
+--
+-- A device that is lost does not answer: the hand-over waits, and the user stops it (0 on this device) and
+-- forgets that device first. A device with an earlier version does not answer either.
+-- Waits for the given tenths of a second. Nothing: the other device is the main device. Otherwise the devices
+-- that did not answer yet; the hand-over goes on in its thread (handOverLater), also after the chat started again.
+handOverMain :: User -> Int64 -> Int -> CM (Maybe [Device])
+handOverMain user newId tenths = do
+  membershipPending user >>= \case
+    -- the user asks for the same hand-over again: it goes on
+    Just ("main", pendingId) | pendingId == newId -> pure ()
+    Just change -> throwCmdError $ pendingChangeError change
+    Nothing -> start
+  wait tenths
+  where
+    start :: CM ()
+    start = do
+      devices <- withStore' (`getActiveUserDevices` user)
+      unless (any (\Device {deviceId} -> deviceId == newId) devices) $ throwCmdError "the main device has to be a device of this profile that you confirmed"
+      newUid <-
+        withStore' (`getDeviceUid` newId)
+          >>= maybe (throwCmdError $ "this device does not have the identifier of device " <> show newId <> " yet (it was connected with an earlier version): it cannot be the main device until it is online with this version") pure
+      -- E9m, A4: a device that was added takes part when it said so ("joined"); a device with an earlier version
+      -- does not say it
+      whenM (withStore' (`getJoinPending` newId)) $
+        throwCmdError $ "device " <> show newId <> " did not say yet that it is connected to your other devices (it has to be online, with this version): it cannot be the main device before that"
+      forM_ devices $ \Device {deviceId = i} ->
+        whenM (withStore' (`getJoinPending` i)) $
+          throwCmdError $ "device " <> show i <> " did not say yet that it is connected to your other devices (it has to be online, with this version): the main device cannot be changed before that"
+      inFlight <- withStore' (`getRemovalsInFlight` user)
+      unless (null inFlight) $
+        throwCmdError $ "device " <> unwords (map show inFlight) <> " was not told of the last removal of a device yet (this device has to be online): try again in a moment"
+      h <-
+        withStore' (\db -> ifM (reservePendingChange db user "main" newId) (Just <$> startHandover db user) (pure Nothing))
+          >>= maybe (throwCmdError "another device is being added to the profile or removed from it: wait until it is done") pure
+      -- one that could not be given to the agent is given again (handOverLater)
+      forM_ devices $ \Device {deviceId = i, agentConnId = AgentConnId acId} ->
+        sendNotice user i acId "handover" (Just h) (Just $ DCMIntro DeviceIntro {introStep = "handover", introId = h, introLink = Just newUid}) `catchAllErrors` \_ -> pure ()
+      handOverLater user
+    wait :: Int -> CM (Maybe [Device])
+    wait n = do
+      (mainId, pending) <- withStore' $ \db -> (,) <$> getMainDevice db user <*> getPendingChange db user
+      case pending of
+        _ | mainId == Just newId -> pure Nothing
+        Just ("main", pendingId, _)
+          | pendingId == newId ->
+              if n <= 0
+                then Just <$> withStore' (\db -> getHandoverSeq db user >>= getHandoverWaiting db user)
+                else liftIO (threadDelay 100000) >> wait (n - 1)
+        _ -> throwCmdError "the main device was not changed: the change was stopped, or one of your devices is not connected to the device that was to be the main device"
+
+-- | The thread of a hand-over of the main device (one for a profile, see forkAging; started again when the chat
+-- starts, and by the commands that look at the change of the profile). It reads the hand-over that is recorded,
+-- so it serves a hand-over that the user began after stopping another one.
+-- When every device answered, it notes the number of the last numbered message to each device, and completes the
+-- hand-over when the devices acknowledged up to these numbers (rule 2 of handOverMain): after the answers this
+-- device sends no numbered message about the devices of the profile.
+-- A "handover" that the agent could not deliver is given again, every 30 seconds while a device does not answer.
+handOverLater :: User -> CM ()
+handOverLater user = forkAging user "main" $ do
+  thisRun <- fmap fst <$> chatReadVar agentAsync
+  go thisRun Nothing (1 :: Int)
+  where
+    go thisRun noted n = do
+      -- until the chat is stopped
+      running <- (== thisRun) . fmap fst <$> chatReadVar agentAsync
+      st <- if running then withStore' probe else pure Nothing
+      forM_ st $ \(h, newId, waiting, seqs) -> do
+        let next noted' = liftIO (threadDelay 300000) >> go thisRun noted' (n + 1)
+        if not (null waiting)
+          then do
+            when (n `mod` 100 == 0) $
+              forM_ waiting $ \Device {deviceId = i, agentConnId = AgentConnId acId} -> retryNotices i acId `catchAllErrors` \_ -> pure ()
+            next Nothing
+          else case noted of
+            Just (h', upTo)
+              | h' == h ->
+                  if all (\(i, (_, acked)) -> maybe True (acked >=) (lookup i upTo)) seqs
+                    then unlessM (commitHandOver user newId h) $ next Nothing
+                    else next noted
+            _ -> next $ Just (h, [(i, sndSeq) | (i, (sndSeq, _)) <- seqs])
+    -- the number of the hand-over, the device that becomes the main device, the devices that did not answer, and
+    -- the numbers of the last message to each device and of the last one that it acknowledged
+    probe :: DB.Connection -> IO (Maybe (Int64, Int64, [Device], [(Int64, (Int64, Int64))]))
+    probe db =
+      getPendingChange db user >>= \case
+        Just ("main", newId, _) -> do
+          active <- getActiveUserDevices db user
+          if any (\Device {deviceId} -> deviceId == newId) active
+            then do
+              h <- getHandoverSeq db user
+              waiting <- getHandoverWaiting db user h
+              seqs <- forM active $ \Device {deviceId = i} -> (,) i <$> getDeviceSndSeqs db i
+              pure $ Just (h, newId, waiting, seqs)
+            else clearPendingChange db user $> Nothing
+        _ -> pure Nothing
+
+-- | Every device answered the hand-over (handOverMain, rule 4): the other device is the main device of the profile
+-- on this device, and the devices are told. Recorded in one transaction with the messages (sendNotice: a message
+-- that could not be given to the agent is given again): this device does not stop being the main device without
+-- the message that makes the other device the main device.
+-- The new main device gets the list of the devices of the profile as this device has them (DeviceList: the removed
+-- uids; it has them from the "removed" of this device already, by rule 2) just before "you", in the same stream:
+-- it has the list when it becomes the main device, and takes the list from its main device as a device that was
+-- added does. The other devices get the uid of the new main device.
+-- False: the hand-over is not the one that the thread saw (it goes on waiting).
+commitHandOver :: User -> Int64 -> Int64 -> CM Bool
+commitHandOver user newId h = do
+  told <- withStore' $ \db ->
+    getPendingChange db user >>= \case
+      Just ("main", pendingId, _) | pendingId == newId -> do
+        devices <- getActiveUserDevices db user
+        current <- getHandoverSeq db user
+        waiting <- getHandoverWaiting db user h
+        if current == h && null waiting && any (\Device {deviceId} -> deviceId == newId) devices
+          then do
+            setMainDevice db user (Just newId)
+            clearPendingChange db user
+            newUid <- getDeviceUid db newId
+            uids <- mapM (\Device {deviceId = i} -> getDeviceUid db i) $ filter (\Device {deviceId = i} -> i /= newId) devices
+            removedUids <- getRemovedUids db user
+            forM_ devices $ \Device {deviceId = i} -> do
+              -- only the last choice of the main device is given again after a failure (see sendNotice)
+              deleteNotices db i "main" Nothing
+              if i == newId
+                then do
+                  deleteNotices db i "list" Nothing
+                  void $ createNotice db user i "list" Nothing (Just $ encodeDeviceMsg $ DCMDeviceList DeviceList {activeUids = [u | Just u <- uids], removedUids})
+                  void $ createNotice db user i "main" Nothing (Just $ encodeDeviceMsg $ DCMMain "you")
+                else void $ createNotice db user i "main" Nothing (Just $ encodeDeviceMsg $ DCMMain $ maybe "other" ("uid:" <>) newUid)
+            pure $ Just devices
+          else pure Nothing
+      _ -> pure Nothing
+  forM_ told $ \devices -> do
+    forM_ devices $ \Device {deviceId = i, agentConnId = AgentConnId acId} -> resendNotices i acId `catchAllErrors` \_ -> pure ()
+    toView $ CEvtDeviceMain user (Just newId)
+    -- the conversations that this device has go to the new main device now, so that what the user sees (the main
+    -- device and where the conversations are) agrees; a conversation comes back when the user writes in it
+    giveChatsToMainAsync user
+  pure $ isJust told
 
 giveChatsToMainAsync :: User -> CM ()
 giveChatsToMainAsync user = void . forkIO $ void (giveChatsToMain user) `catchAllErrors` eToView
@@ -3538,11 +3735,41 @@ setProfileMainDevice_ user dId = do
     sendNotice user deviceId acId "main" Nothing (Just $ DCMMain $ if dId == 0 then "me" else if deviceId == dId then "you" else maybe "other" ("uid:" <>) mainUid) `catchAllErrors` eToView
   pure $ CRDeviceMain user mainId
 
+-- | Another device says which device is the main device of the profile (DCMMain).
+-- E9m, A5a: only the main device gives its role. "you" and a third device are taken only from the device that this
+-- device has as the main device; from another device they are dropped (it has an earlier version, where any
+-- device named the main device, or it was the main device before).
+-- "me" is taken from every device of the profile. The new main device says it after "you", on its connection to
+-- this device and before its first "ask" or "removed": this device has it as the main device when it reads them,
+-- also when the message of the old main device with its uid comes later, on another connection. And a device that
+-- the user made the main device because the main device is lost says it (see setProfileMainDevice); when this
+-- device is the main device that was taken for lost, it stops being it here, and a hand-over that it did not
+-- complete ends.
+-- "you": this device is the main device from now, and says so to its other devices.
 -- E9m, A4: a device that was added and does not take part yet (see checkJoinGate) is not the main device: that it
 -- was made the main device is kept, and it is the main device when it takes part.
 receiveMainDevice :: User -> Device -> Text -> CM ()
-receiveMainDevice user device m =
-  ifM ((m == "you" &&) <$> joinGateClosed user) (withStore' (`setJoinMain` user)) (receiveMainDevice_ user device m)
+receiveMainDevice user device@Device {deviceId} m = do
+  current <- withStore' (`getMainDevice` user)
+  if m /= "me" && current /= Just deviceId
+    then logWarn $ "device: the main device \"" <> m <> "\" of device " <> T.pack (show deviceId) <> " is dropped, it is not the main device of the profile"
+    else ifM ((m == "you" &&) <$> joinGateClosed user) (withStore' (`setJoinMain` user)) $ do
+      when (isNothing current) $
+        withStore' $ \db ->
+          getPendingChange db user >>= \case
+            Just ("main", _, _) -> clearPendingChange db user
+            _ -> pure ()
+      receiveMainDevice_ user device m
+      when (m == "you") $ announceMain user deviceId
+
+-- | This device became the main device of the profile: it says so to its devices, but the device that gave it the
+-- role. Without a number, as the other messages that change the devices of the profile (see sendNotice): in the
+-- stream of its "ask" and "removed", before them.
+announceMain :: User -> Int64 -> CM ()
+announceMain user fromId = do
+  devices <- withStore' (`getActiveUserDevices` user)
+  forM_ devices $ \Device {deviceId = i, agentConnId = AgentConnId acId} ->
+    when (i /= fromId) $ sendNotice user i acId "main" Nothing (Just $ DCMMain "me") `catchAllErrors` \_ -> pure ()
 
 receiveMainDevice_ :: User -> Device -> Text -> CM ()
 receiveMainDevice_ user Device {deviceId} m = do
@@ -3767,12 +3994,35 @@ leaveUserDevices user = when devicesSupported $ do
   mainId <- withStore' (`getMainDevice` user)
   case devices of
     [] -> pure ()
-    d0 : _ -> do
-      -- the main device does not hand the profile over while it adds or removes a device (see setProfileMainDevice)
-      when (isNothing mainId) $ membershipPending user >>= mapM_ (throwCmdError . pendingChangeError)
-      let Device {deviceId = targetId, agentConnId = AgentConnId targetConn} = fromMaybe d0 $ find (\Device {deviceId} -> Just deviceId == mainId) devices
+    d0@Device {deviceId = firstId} : _ -> do
+      -- E9m, A5a: the main device leaves only after it gave its role to another device (see handOverMain: not
+      -- while it adds or removes a device, and every device of the profile has to answer, 30 seconds here). A main
+      -- device that left without that was lost for the other devices: none of them would add or remove.
+      -- A device that is not the main device names no main device: when the main device is not a device that it is
+      -- connected to, the conversations go to its first device, and the main device stays.
+      mainId' <-
+        if isNothing mainId
+          then do
+            waiting_ <- handOverMain user firstId 300
+            forM_ waiting_ $ \waiting -> do
+              -- the hand-over is stopped, unless it was completed by now
+              handedOver <- withStore' $ \db ->
+                getMainDevice db user >>= \case
+                  Just _ -> pure True
+                  Nothing -> do
+                    getPendingChange db user >>= \case
+                      Just ("main", _, _) -> clearPendingChange db user
+                      _ -> pure ()
+                    pure False
+              unless handedOver $
+                throwCmdError $
+                  "this device is the main device of the profile: another device has to be the main device before the profile is deleted here, and device "
+                    <> unwords [show i | Device {deviceId = i} <- waiting]
+                    <> " did not answer (your devices have to be online, with this version). The profile was not deleted: try again when they are online, or remove the device that is lost first"
+            pure $ Just firstId
+          else pure mainId
+      let Device {deviceId = targetId, agentConnId = AgentConnId targetConn} = fromMaybe d0 $ find (\Device {deviceId} -> Just deviceId == mainId') devices
           deviceConns = [acId | Device {agentConnId = AgentConnId acId} <- devices]
-      when (mainId /= Just targetId) $ void $ setProfileMainDevice_ user targetId
       liftIO $ readTVarIO deviceLeavePause >>= \pause -> when (pause > 0) $ threadDelay (pause * 1000000)
       (gave, left) <- give targetConn (15 :: Int)
       unless (null left) $
@@ -4020,8 +4270,34 @@ receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fro
         _ -> pure ()
     -- a device that was added does not wait for a device that was removed (see checkJoinGate)
     checkJoinGate user
+  -- E9m, A5a: the main device gives its role to the device with the uid (see handOverMain, rule 2). It comes in
+  -- the stream of the "ask" and "removed" of the main device, after them: this device has read them. It answers
+  -- with the number of the hand-over, in the numbered messages: after an invitation that it sent for an "ask"
+  -- ("link"). "handoverNo" when it is not connected to that device: a main device that cannot tell this device of
+  -- an add or a removal would be the main device.
+  -- Not a device that was added and does not take part yet: the main device does not hand over before "joined".
+  ("handover", Just newUid) -> fromMain $ unlessM (joinGateClosed user) $ do
+    ownUid <- ownDeviceUid user
+    knowsNew <-
+      if newUid == ownUid
+        then pure True
+        else maybe False (\Device {deviceStatus = st} -> st == DSActive) <$> withStore' (\db -> getDeviceByUid db user newUid)
+    sendDeviceChatMsg fromConnId $ DCMIntro DeviceIntro {introStep = if knowsNew then "handoverOk" else "handoverNo", introId, introLink = Nothing}
+  -- on the main device: the device answered the hand-over that is not complete (one with another number was stopped)
+  ("handoverOk", _) -> atMain $ withStore' $ \db -> whenM (handoverCurrent db) $ setHandoverAck db fromId introId
+  ("handoverNo", _) -> atMain $ do
+    stopped <- withStore' $ \db -> ifM (handoverCurrent db) (clearPendingChange db user $> True) (pure False)
+    when stopped $
+      eToView $ ChatError $ CECommandError $ "the main device was not changed: device " <> show fromId <> " is not connected to the device that was to be the main device"
   _ -> pure ()
   where
+    handoverCurrent :: DB.Connection -> IO Bool
+    handoverCurrent db = do
+      pending <- getPendingChange db user
+      h <- getHandoverSeq db user
+      pure $ case pending of
+        Just ("main", _, _) -> h == introId
+        _ -> False
     -- Only the main device of the profile adds and removes its devices (see checkMembershipChange): a step of an add
     -- or of a removal from a device that this device does not have as the main device is dropped. Such a device has
     -- an earlier version, or it was the main device before and does not know of the change yet, or it was removed

@@ -110,6 +110,11 @@ chatDeviceStressTests = do
     longIt 300 "should say that it gave a conversation that it got while it was leaving" testDeviceLeftGaveLate
     longIt 400 "should take by force what a device that left gave after the chat was started again" testDeviceLeftGaveRestart
     longIt 300 "should make no invitation for a device that was removed while its ask was tried again" testDeviceRemovedWhileAsk
+    longIt 300 "should give the role of the main device only on the main device, and when every device answered" testDeviceMainHandOver
+    longIt 300 "should not give the role of the main device to a device that a device of the profile is not connected to" testDeviceMainNotConnected
+    longIt 300 "should not answer the hand-over of a device that is not the main device" testDeviceMainNotFromMain
+    longIt 400 "should make a device the main device without the main device only when the user says that it is lost" testDeviceMainLost
+    longIt 400 "should give the role of the main device before the main device leaves the profile" testDeviceMainLeaves
   describe "history" $ do
     it "should read its history messages, and a message of a later version as an unknown message" $ \_ -> do
       decodeDeviceMsg "{\"event\":\"historyReq9\",\"params\":{\"histReqId\":\"r\"}}" `shouldBe` Right (DCMUnknown "historyReq9")
@@ -2179,8 +2184,10 @@ testDeviceCalls n = withDevices n $ \ds cath -> do
         threadDelay 1000000
   -- the first device is the main device and has the conversation: the second device calls
   callFrom 1 (ds !! 1)
-  -- the last device is made the main device; the second device calls again, then the first
-  last ds `send` "/device main 0"
+  -- the last device is made the main device, by the first device (E9m, A5a: only the main device gives its role);
+  -- the second device calls again, then the first
+  head ds `send` ("/device main " <> show (n - 1))
+  labelledFor 30 0 (mainIsHere (last ds)) [Only 1]
   threadDelay 2000000
   callFrom 2 (ds !! 1)
   callFrom 3 (head ds)
@@ -2438,6 +2445,223 @@ removedDeviceUids cc = withCCTransaction cc (`DB.query_` "SELECT device_uid FROM
 -- that it does not know)
 setMainDeviceView :: TestCC -> Maybe Int -> IO ()
 setMainDeviceView cc mainId = withCCTransaction cc $ \db -> DB.execute db "UPDATE device_profiles SET main_device_id = ? WHERE user_id IN (SELECT user_id FROM users WHERE local_display_name = 'alice')" (Only mainId)
+
+-- 1 when the device has itself as the main device of the profile of alice
+mainIsHere :: TestCC -> IO [Only Int]
+mainIsHere cc = query_' cc "SELECT COUNT(1) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice' AND p.main_device_id IS NULL"
+
+-- the uid of the main device of the profile of alice, as the device has it
+mainUidOf :: TestCC -> IO [Only (Maybe String)]
+mainUidOf cc = withCCTransaction cc (`DB.query_` "SELECT COALESCE((SELECT dv.device_uid FROM devices dv WHERE dv.device_id = p.main_device_id), p.device_uid) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'")
+
+-- on the main device: the number of the devices that answered its hand-over that is not complete (E9m, A5a)
+handoverAnswers :: TestCC -> IO [Only Int]
+handoverAnswers cc = query_' cc "SELECT COUNT(1) FROM devices d JOIN device_profiles p ON p.user_id = d.user_id WHERE p.pending_change = 'main' AND d.handover_ack = p.handover_seq"
+
+-- | E9m, A5a with F3: only the main device gives its role to another device, and the other device is the main
+-- device only when every device of the profile answered. The second device, which is not the main device, names no
+-- main device (neither another device nor itself without saying that the main device is lost). The first device
+-- gives its role to the second device while the third device is offline: the second device answers, and nothing
+-- changes; the first device adds and removes no device in that time. When the third device is back and answered,
+-- the second device is the main device on all three, and it removes the third device: the first device, which is
+-- not the main device any more, takes that from it, and adds no device itself.
+-- (Before: the device where the user chose told the others at once, also a device that was not the main device, and
+-- a device that had not read it yet dropped the "ask" of the new main device.)
+testDeviceMainHandOver :: HasCallStack => TestParams -> IO ()
+testDeviceMainHandOver = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  dev 3 >>= \d3 -> forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  [Only uid2] <- ownDeviceUid d2
+  -- a device that is not the main device
+  d2 `send` "/device main 2"
+  d2 `send` "/device main 0"
+  threadDelay 3000000
+  labelled 2 (mainIsHere d2) [Only 0]
+  labelled 3 (mainIsHere d1) [Only 1]
+  lineWith d2 "the main device of the profile is chosen on the main device"
+  lineWith d2 "this device is not the main device of the profile"
+  stopDev 3
+  -- the main device: the hand-over waits for the third device
+  d1 `send` "/device main 1"
+  labelled 4 (pendingChanges d1) [Only 1]
+  labelledFor 30 5 (handoverAnswers d1) [Only 1]
+  lineWith d1 "it is the main device of the profile when all your devices answered, waiting for device(s) 2"
+  labelled 6 (mainIsHere d1) [Only 1]
+  labelled 7 (mainIsHere d2) [Only 0]
+  d1 `send` "/device add"
+  lineWith d1 "is being made the main device of the profile"
+  d1 `send` "/device forget 2"
+  lineWith d1 "is being made the main device of the profile"
+  labelled 8 (activeDevices d1) [Only 2]
+  -- the third device is back and answers
+  startDev 3
+  d3 <- dev 3
+  labelledFor 60 9 (pendingChanges d1) [Only 0]
+  labelledFor 30 10 (mainIsHere d2) [Only 1]
+  labelled 11 (mainIsHere d1) [Only 0]
+  forM_ [d1, d2, d3] $ \d -> labelledFor 30 12 (mainUidOf d) [Only (Just uid2)]
+  -- the first device is not the main device any more
+  d1 `send` "/device add"
+  lineWith d1 "pair new devices on the main device of the profile"
+  -- the new main device removes the third device (its second device), and the first device takes that from it
+  d2 `send` "/device remove 2"
+  labelledFor 90 13 (activeDevices d2) [Only 1]
+  labelledFor 90 14 (activeDevices d1) [Only 1]
+  labelledFor 60 15 (query_' d3 "SELECT COUNT(1) FROM devices") [Only 0]
+  labelledFor 60 16 (pendingChanges d2) [Only 0]
+  cath `send` "@alice after the hand-over"
+  forM_ [d1, d2] $ \d -> labelledFor 60 17 (rcvd d "after the hand-over") [Only 1]
+
+-- | E9m, A5a, rule 3 of the hand-over: every device of the profile is connected to the device that becomes the
+-- main device. The third device is added while the second device is offline, and takes part when the "ask" to the
+-- second device aged (5 s here, set in the test and taken back at its end). Then it does not use the invitation of
+-- the second device (it has another main device for that time, -1, set in its database on purpose and set back: no
+-- command makes two devices of a profile that stay unconnected). The main device gives its role to the third
+-- device: the second device answers that it is not connected to it, and the hand-over ends; the first device is
+-- the main device as before, and adds and removes again.
+testDeviceMainNotConnected :: HasCallStack => TestParams -> IO ()
+testDeviceMainNotConnected = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d1 <- dev 1
+  d3 <- dev 3
+  dev 2 >>= \d2 -> labelled 1 (activeDevices d2) [Only 1]
+  stopDev 2
+  setDeviceAging (chatController d1) (Just 5)
+  (`finally` setDeviceAging (chatController d1) Nothing) $ do
+    pairDeviceNoWait d1 2 d3
+    labelledFor 60 2 (pendingChanges d1) [Only 0]
+    labelledFor 30 3 (joinPending d1) [Only 0]
+    labelled 4 (joinGate d3) [Only 0]
+    setMainDeviceView d3 (Just (-1))
+    startDev 2
+    d2 <- dev 2
+    -- the second device made its invitation for the third device, which does not use it
+    labelledFor 90 5 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 2]
+    threadDelay 8000000
+    labelled 6 (query_' d3 "SELECT COUNT(1) FROM devices") [Only 1]
+    labelled 7 (activeDevices d2) [Only 1]
+    setMainDeviceView d3 (Just 1)
+    d1 `send` "/device main 2"
+    threadDelay 1000000
+    labelledFor 30 8 (pendingChanges d1) [Only 0]
+    labelled 9 (mainIsHere d1) [Only 1]
+    labelled 10 (mainIsHere d3) [Only 0]
+    lineWith d1 "the main device was not changed"
+    -- the first device is the main device: it removes the third device
+    d1 `send` "/device remove 2"
+    labelledFor 90 11 (activeDevices d1) [Only 1]
+
+-- | E9m, A5a: the devices take a hand-over from the device that they have as the main device only. The third device
+-- has itself as the main device (set in its database on purpose: no command makes a second main device without
+-- the confirmation of the user, and an earlier version has no hand-over) and gives "its" role to the second
+-- device: the first and the second device do not answer, the hand-over is not complete, and nothing changes on
+-- them.
+testDeviceMainNotFromMain :: HasCallStack => TestParams -> IO ()
+testDeviceMainNotFromMain = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev} _ -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  [Only uid1] <- ownDeviceUid d1
+  setMainDeviceView d3 Nothing
+  d3 `send` "/device main 2"
+  threadDelay 6000000
+  labelled 2 (pendingChanges d3) [Only 1]
+  labelled 3 (mainIsHere d3) [Only 1]
+  labelled 4 (mainIsHere d1) [Only 1]
+  labelled 5 (mainIsHere d2) [Only 0]
+  labelled 6 (mainUidOf d2) [Only (Just uid1)]
+  lineWith d3 "it is the main device of the profile when all your devices answered, waiting for device(s) 1, 2"
+
+-- | E9m, A5a, the way out when the main device is lost (Kacper, 2026-12-25): a device that is not the main device
+-- makes itself the main device only with the confirmation of the user (lost=on, which the apps send after their
+-- dialog). The first device, the main device, is offline. The second device does not forget it and does not make
+-- itself the main device without the confirmation. With it, it is the main device on the third device too, and
+-- forgets the first device: the third device is told when the notice aged (5 s here, set in the test and taken
+-- back at its end). When the first device is back after all, it reads that the second device is the main device
+-- and that it was removed, and leaves the profile.
+testDeviceMainLost :: HasCallStack => TestParams -> IO ()
+testDeviceMainLost = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d2 <- dev 2
+  d3 <- dev 3
+  dev 1 >>= \d1 -> forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  [Only uid2] <- ownDeviceUid d2
+  -- the first device has the conversation, and the other devices know it
+  dev 1 >>= \d1 -> do
+    d1 `send` "@cath from the first"
+    labelled 13 (rcvd cath "from the first") [Only 1]
+    forM_ [d2, d3] $ \d -> labelled 14 (sent d "from the first") [Only 1]
+    d1 `send` "/devices"
+    threadDelay 2000000
+  stopDev 1
+  d2 `send` "/device forget 1"
+  lineWith d2 "remove devices on the main device of the profile"
+  d2 `send` "/device main 0"
+  threadDelay 3000000
+  labelled 2 (mainIsHere d2) [Only 0]
+  labelled 3 (mainUidOf d3) =<< mainUidOf d2
+  lineWith d2 "Only when the main device is lost or broken: /device main 0 lost=on"
+  setDeviceAging (chatController d2) (Just 5)
+  (`finally` setDeviceAging (chatController d2) Nothing) $ do
+    d2 `send` "/device main 0 lost=on"
+    lineWith d2 "this device is the main device of the profile"
+    labelled 4 (mainIsHere d2) [Only 1]
+    labelledFor 30 5 (mainUidOf d3) [Only (Just uid2)]
+    -- the new main device forgets the device that is lost, and takes its conversation
+    d2 `send` "/device forget 1"
+    labelledFor 90 6 (activeDevices d3) [Only 1]
+    labelledFor 60 7 (pendingChanges d2) [Only 0]
+    labelledFor 120 8 (held d2) [Only 1]
+    d2 `send` "@cath from the new main device"
+    labelledFor 60 9 (rcvd cath "from the new main device") [Only 1]
+    -- the old main device comes back
+    startDev 1
+    d1 <- dev 1
+    labelledFor 90 10 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
+    labelled 11 (mainIsHere d2) [Only 1]
+    labelled 12 (activeDevices d2) [Only 1]
+
+-- | E9m, A5a: the main device leaves only after it gave its role to another device, and two hand-overs follow each
+-- other. The first device makes the third device the main device. The profile is deleted on the third device while
+-- the second device is offline: the third device cannot give its role (30 s), stays the main device and keeps the
+-- profile. When the second device is back the profile is deleted there again: the third device gives its role to
+-- its first device (the first device of the test), then its conversations, and leaves. The first device is the main
+-- device on both devices that stay, and has the conversation.
+-- (Before: the main device that left named another device the main device without waiting for any device.)
+testDeviceMainLeaves :: HasCallStack => TestParams -> IO ()
+testDeviceMainLeaves = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d3 <- dev 3
+  dev 2 >>= \d2 -> forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  [Only uid1] <- ownDeviceUid d1
+  d1 `send` "/device main 2"
+  labelledFor 30 2 (mainIsHere d3) [Only 1]
+  labelledFor 30 3 (pendingChanges d1) [Only 0]
+  d3 `send` "@cath from the third"
+  labelled 4 (rcvd cath "from the third") [Only 1]
+  labelled 5 (held d3) [Only 1]
+  stopDev 2
+  d3 `send` "/user dev3"
+  threadDelay 500000
+  d3 `send` "/_delete user 2 del_smp=on"
+  lineWith d3 "another device has to be the main device before the profile is deleted here"
+  labelled 6 (pendingChanges d3) [Only 0]
+  labelled 7 (mainIsHere d3) [Only 1]
+  labelled 8 (activeDevices d3) [Only 2]
+  labelled 9 (mainIsHere d1) [Only 0]
+  startDev 2
+  d2 <- dev 2
+  threadDelay 3000000
+  d3 `send` "/_delete user 2 del_smp=on"
+  forM_ [d1, d2] $ \d -> labelledFor 90 10 (activeDevices d) [Only 1]
+  labelled 11 (mainIsHere d1) [Only 1]
+  labelledFor 30 12 (mainUidOf d2) [Only (Just uid1)]
+  labelledFor 60 13 (held d1) [Only 1]
+  d1 `send` "@cath after the third left"
+  labelledFor 60 14 (rcvd cath "after the third left") [Only 1]
 
 -- | Race 1 of E9m (two devices added at the same time on two devices never learnt of each other): a device that is
 -- not the main device adds no device, and the main device adds one device at a time. While the invitation of the
@@ -2927,14 +3151,18 @@ gaveWaiting :: TestCC -> IO [Only Int]
 gaveWaiting cc = query_' cc "SELECT COUNT(1) FROM device_gave_waiting"
 
 -- | E9m (E8, F8, point 1): a device that leaves says what it gave, also a conversation that it got from a device
--- while it was leaving. The third device makes itself the main device while the second device, which has the
--- conversation, is offline; it deletes the profile and waits before it gives (20 s, set in the test and taken back
--- at its end, as the wait of the second device, 600 s). In that time the second device is back, reads which device
--- is the main device and gives it the conversation. The third device gives it on to the first device, which is
+-- while it was leaving. The third device asks for the conversation while the second device, which has it, is
+-- offline; it deletes the profile and waits before it gives (20 s, set in the test and taken back at its end, as
+-- the wait of the second device, 600 s). In that time the second device is back, reads the request and gives the
+-- conversation to the third device. The third device gives it on to the first device, the main device, which is
 -- offline, and names the conversation in what it says before it left: the second device waits for the first device
 -- and does not take the conversation by force.
 -- (With the conversations that the device had before it began to give, it named nothing, and the second device
 -- took by force what it had given.)
+-- Until E9m, A5a the third device got the conversation as the main device, which it made itself while the second
+-- device was offline. A device does not make itself the main device any more, and a main device leaves only when
+-- every device answered its hand-over: the first device is offline here. The conversation comes to the device
+-- that leaves by its request now; what is checked is the same.
 testDeviceLeftGaveLate :: HasCallStack => TestParams -> IO ()
 testDeviceLeftGaveLate = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
   let cath = head os
@@ -2947,7 +3175,7 @@ testDeviceLeftGaveLate = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev
   atomically $ writeTVar deviceGaveWait 600 >> writeTVar deviceLeavePause 20
   (`finally` atomically (writeTVar deviceGaveWait 60 >> writeTVar deviceLeavePause 0)) $ do
     stopDev 2
-    d3 `send` "/device main 0"
+    d3 `send` "/device take @cath"
     threadDelay 1000000
     stopDev 1
     d3 `send` "/user dev3"

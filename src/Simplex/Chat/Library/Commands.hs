@@ -3916,8 +3916,8 @@ processChatCommand_ cxt nm = \case
   APIDeviceHistory contactId count_ -> withUser $ \user -> requestDeviceHistory user contactId count_
   APIDeviceHistorySync userId -> withUserId userId $ \user -> syncDeviceHistory user >> ok user
   DeviceHistory cName count_ -> withContactName cName $ \ctId -> APIDeviceHistory ctId count_
-  APISetMainDevice userId deviceId -> withUserId userId $ \user -> setProfileMainDevice user deviceId
-  SetMainDevice deviceId -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetMainDevice userId deviceId
+  APISetMainDevice userId deviceId lost -> withUserId userId $ \user -> setProfileMainDevice user deviceId lost
+  SetMainDevice deviceId lost -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetMainDevice userId deviceId lost
   APIGiveDeviceChats userId -> withUserId userId $ \user -> CRDeviceChatsGiven user <$> giveChatsToMain user
   GiveDeviceChats -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIGiveDeviceChats userId
   SetGroupTimedMessages gName ttl_ -> do
@@ -7415,8 +7415,9 @@ chatCommandP =
       "/_device history sync " *> (APIDeviceHistorySync <$> A.decimal),
       "/_device history @" *> (APIDeviceHistory <$> A.decimal <*> optional (A.space *> A.decimal)),
       "/device history " *> char_ '@' *> (DeviceHistory <$> displayNameP <*> optional (A.space *> A.decimal)),
-      "/_device main " *> (APISetMainDevice <$> A.decimal <* A.space <*> A.decimal),
-      "/device main " *> (SetMainDevice <$> A.decimal),
+      -- lost=on: on a device that is not the main device, when the main device is lost (see setProfileMainDevice)
+      "/_device main " *> (APISetMainDevice <$> A.decimal <* A.space <*> A.decimal <*> (" lost=" *> onOffP <|> pure False)),
+      "/device main " *> (SetMainDevice <$> A.decimal <*> (" lost=" *> onOffP <|> pure False)),
       "/_device give " *> (APIGiveDeviceChats <$> A.decimal),
       "/device give" $> GiveDeviceChats,
       "/_device remove " *> (APIRemoveDevice <$> A.decimal <* A.space <*> A.decimal),

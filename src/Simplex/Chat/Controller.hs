@@ -708,8 +708,8 @@ data ChatCommand
   | APIDeviceHistory {contactId :: ContactId, count :: Maybe Int}
   | DeviceHistory ContactName (Maybe Int)
   | APIDeviceHistorySync {userId :: UserId}
-  | APISetMainDevice {userId :: UserId, deviceId :: Int64}
-  | SetMainDevice Int64
+  | APISetMainDevice {userId :: UserId, deviceId :: Int64, mainLost :: Bool}
+  | SetMainDevice Int64 Bool
   | APIGiveDeviceChats {userId :: UserId}
   | GiveDeviceChats
   | APIRemoveDevice {userId :: UserId, deviceId :: Int64}
@@ -813,7 +813,7 @@ allowRemoteCommand = \case
   APIListDevices {} -> False
   APIDeviceChats {} -> False
   APISetMainDevice {} -> False
-  SetMainDevice _ -> False
+  SetMainDevice {} -> False
   APIGiveDeviceChats {} -> False
   GiveDeviceChats -> False
   APIRemoveDevice {} -> False
@@ -972,6 +972,8 @@ data ChatResponse
   | CRDevices {user :: User, devices :: [Device], enabled :: Bool, mainDeviceId :: Maybe Int64, chatCount :: Int, chatsElsewhere :: Int, deviceLinks :: [DeviceLink]}
   | CRDeviceChats {user :: User, activeDevices :: Int, mainDeviceId :: Maybe Int64, elsewhere :: [Text], waiting :: [Text], holders :: Map Text Text}
   | CRDeviceMain {user :: User, mainDeviceId :: Maybe Int64}
+  | -- | the device becomes the main device of the profile when the devices that are waited for answered
+    CRDeviceMainPending {user :: User, device :: Device, waitingDevices :: [Device]}
   | -- | the older messages of the conversation were asked from another device of the user (CEvtDeviceHistory follows),
     -- or (without a device) no device has older messages
     CRDeviceHistory {user :: User, contact :: Contact, device_ :: Maybe Device, historyComplete :: Bool}
