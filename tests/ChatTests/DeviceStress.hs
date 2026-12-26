@@ -16,7 +16,7 @@ import ChatTests.Utils
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently, concurrently_, mapConcurrently_)
 import Control.Exception (bracket, finally, onException)
-import Data.Time.Clock (getCurrentTime)
+import Data.Time.Clock (diffUTCTime, getCurrentTime)
 import Control.Monad
 import Control.Monad.Except (runExceptT)
 import qualified Data.ByteString.Base64 as B64
@@ -140,6 +140,11 @@ chatDeviceStressTests = do
   describe "stop after the agent took a message" $ do
     longIt 600 "should not send a waiting message twice when the device stops before it records that the agent took it" $ testDeviceStopAfterTaken False
     longIt 600 "should not send a waiting message twice when its receipt comes before the device starts again" $ testDeviceStopAfterTaken True
+  -- E9o: the command that sends a message that can wait waits a short time for the conversation, then keeps it
+  describe "send wait" $ do
+    longIt 300 "should keep a message after the short wait while the device with the conversation is offline, and send it once when it is back" testDeviceSendShortWait
+    longIt 300 "should keep a group message after the short wait while the device with the group is offline, and send it once when it is back" testDeviceGroupSendShortWait
+    longIt 300 "should send without a waiting message when the device with the conversation is online: 6 sends in turn" testDeviceSendTakes
   describe "traffic" $ do
     longIt 600 "should keep all messages, once and in order: 3 devices, about 170 messages" $ testDeviceTraffic 3 15 5
     longIt 3600 "should keep all messages, once and in order: 5 devices, short rounds, about 500 messages" $ testDeviceTraffic 5 60 3
@@ -312,6 +317,133 @@ testDeviceGroupWaits = withDevicesX 2 id [cathProfile, danProfile] (\d1 os -> cr
     threadDelay 2000000
     forM_ [cath, dan] $ \c -> labelled 7 (rcvd c t) [Only 1]
     noErrors [d1, d2, cath, dan]
+
+-- | Sends the command and waits until the device has one sent item with the text (the item of the message, or
+-- the item that shows a message that waits): the seconds from the command to the item.
+sendTimed :: HasCallStack => TestCC -> String -> String -> IO Double
+sendTimed d cmd t = do
+  t0 <- getCurrentTime
+  d `send` cmd
+  go (3000 :: Int)
+  t1 <- getCurrentTime
+  pure $ realToFrac $ diffUTCTime t1 t0
+  where
+    go left = do
+      r <- sent d t
+      if r == [Only 1]
+        then pure ()
+        else if left <= 0 then expectationFailure ("no item of \"" <> t <> "\" after a minute") else threadDelay 20000 >> go (left - 1)
+
+-- the second device waits for the conversation as the apps do (1.5 seconds, 3 for a group) when it sends a message
+-- that can wait; the other clients as the other tests (15 seconds)
+shortWaitCfg :: Int -> ChatConfig
+shortWaitCfg i = if i == 2 then testCfgSendWait 15 else testCfg
+
+-- | E9o (Kacper, 2026-12-23, simplex-ux X11: the compose field was blocked for 15 seconds on a bad network). The
+-- device with the conversation is offline. The send of the other device waits the short time (deviceSendWait, 1.5
+-- seconds: not 0 and not the 15 seconds of the other commands), then the message is kept and shown; the next one
+-- is kept after it. When the device with the conversation is back, each is sent once, in order.
+-- The limits of the times are wide (the machine of the tests is loaded): the wait was made (1.4 s at least), and it
+-- was not the long one (under 6 s). Other tests set deviceTakeWait of the process to 2 seconds for a while: to see
+-- this test fail with the long wait, run it alone.
+testDeviceSendShortWait :: HasCallStack => TestParams -> IO ()
+testDeviceSendShortWait = withDevicesC shortWaitCfg 2 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  d1 `send` "@cath on the first"
+  labelled 2 (rcvd cath "on the first") [Only 1]
+  labelled 3 (sent d2 "on the first") [Only 1]
+  labelled 4 (held d1) [Only 1]
+  labelled 5 (held d2) [Only 0]
+  stopDev 1
+  secs1 <- sendTimed d2 "@cath short 1" "short 1"
+  putStrLn $ "E9o measure: send with the other device offline, the item after " <> show secs1 <> " s"
+  labelled 6 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 1]
+  when (secs1 < 1.4) $ expectationFailure $ "check 7: the send did not wait for the conversation: " <> show secs1 <> " s"
+  when (secs1 >= 6) $ expectationFailure $ "check 8: the send waited longer than the short wait: " <> show secs1 <> " s"
+  -- the next message waits after the first, without a wait for the conversation
+  secs2 <- sendTimed d2 "@cath short 2" "short 2"
+  labelled 9 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 2]
+  when (secs2 >= 6) $ expectationFailure $ "check 10: the second send waited: " <> show secs2 <> " s"
+  threadDelay 2000000
+  forM_ ["short 1", "short 2"] $ \t -> labelled 11 (rcvd cath t) [Only 0]
+  startDev 1
+  d1' <- dev 1
+  (forM_ ["short 1", "short 2"] $ \t -> labelledFor 90 12 (rcvd cath t) [Only 1]) `onException` leaseDiag [d1', d2]
+  labelled 13 (withCCTransaction cath (\db -> DB.query_ db "SELECT item_text FROM chat_items WHERE item_text LIKE 'short %' AND item_sent = 0 ORDER BY chat_item_id") :: IO [Only String]) [Only "short 1", Only "short 2"]
+  labelledFor 60 14 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+  forM_ ["short 1", "short 2"] $ \t -> forM_ [d1', d2] $ \d -> labelledFor 60 15 (sent d t) [Only 1]
+  labelledFor 60 16 (query_' d1' "SELECT COUNT(1) FROM device_pending_copies") [Only 0]
+  -- once: nothing comes after it
+  threadDelay 3000000
+  forM_ ["short 1", "short 2"] $ \t -> labelled 17 (rcvd cath t) [Only 1]
+  forM_ ["short 1", "short 2"] $ \t -> forM_ [d1', d2] $ \d -> labelled 18 (sent d t) [Only 1]
+  noErrors [d1', d2, cath]
+
+-- | As testDeviceSendShortWait, for a group (the wait of a group is two times the wait of a contact: 3 seconds, not
+-- the 30 seconds of the other commands).
+testDeviceGroupSendShortWait :: HasCallStack => TestParams -> IO ()
+testDeviceGroupSendShortWait = withDevicesC shortWaitCfg 2 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      dan = os !! 1
+      t = "short for the group"
+  d2 <- dev 2
+  labelled 1 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only (2 :: Int)]
+  stopDev 1
+  secs1 <- sendTimed d2 ("#team " <> t) t
+  putStrLn $ "E9o measure: group send with the other device offline, the item after " <> show secs1 <> " s"
+  labelled 2 (query_' d2 "SELECT COUNT(1) FROM device_pending_group_sends") [Only 1]
+  when (secs1 < 2.8) $ expectationFailure $ "check 3: the send did not wait for the group: " <> show secs1 <> " s"
+  when (secs1 >= 12) $ expectationFailure $ "check 4: the send waited longer than the short wait: " <> show secs1 <> " s"
+  threadDelay 2000000
+  labelled 5 (rcvd cath t) [Only 0]
+  startDev 1
+  d1 <- dev 1
+  (forM_ [cath, dan] $ \c -> labelledFor 90 6 (rcvd c t) [Only 1]) `onException` leaseDiag [d1, d2]
+  labelledFor 60 7 (query_' d2 "SELECT COUNT(1) FROM device_pending_group_sends") [Only 0]
+  forM_ [d1, d2] $ \d -> labelledFor 60 8 (sent d t) [Only 1]
+  threadDelay 3000000
+  forM_ [cath, dan] $ \c -> labelled 9 (rcvd c t) [Only 1]
+  forM_ [d1, d2] $ \d -> labelled 10 (sent d t) [Only 1]
+  noErrors [d1, d2, cath, dan]
+
+-- | E9o: with the device that has the conversation online, a send on the other device takes the conversation and
+-- sends, as before: no message waits, and the other device shows no copy of one. The two devices send in turn, so
+-- every send takes the conversation from the other device. The wait is that of the tests (15 seconds), so the test
+-- does not depend on the load of the machine; it prints the time of every take (the command, the grant on the device
+-- that gave, the accept on the device that took: lease_log of the agents, UTC), which says how many of them the 1.5
+-- seconds of the apps would have kept.
+-- "No message ever waited": device_pending_sends counts its rows (AUTOINCREMENT), also the deleted ones.
+testDeviceSendTakes :: HasCallStack => TestParams -> IO ()
+testDeviceSendTakes = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  times <- forM [1 .. 6 :: Int] $ \i -> do
+    let (d, other) = if odd i then (d2, d1) else (d1, d2)
+        t = "take " <> show i
+    labelled (10 + i) (held d) [Only 0]
+    t0 <- getCurrentTime
+    secs1 <- sendTimed d ("@cath " <> t) t
+    labelledFor 60 (20 + i) (rcvd cath t) [Only 1]
+    labelledFor 60 (30 + i) (sent other t) [Only 1]
+    labelled (40 + i) (held d) [Only 1]
+    labelled (50 + i) (held other) [Only 0]
+    granted <- withCCAgentTransaction other (\db -> DB.query_ db "SELECT log_ts FROM lease_log WHERE log_event = 'granted' ORDER BY lease_log_id DESC LIMIT 1") :: IO [Only String]
+    accepted <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT log_ts FROM lease_log WHERE log_event = 'accepted' ORDER BY lease_log_id DESC LIMIT 1") :: IO [Only String]
+    putStrLn $ "E9o measure: take " <> show i <> ": command at " <> show t0 <> ", granted " <> show (map fromOnly granted) <> ", accepted " <> show (map fromOnly accepted) <> ", the sent item after " <> show secs1 <> " s"
+    threadDelay 1000000
+    pure secs1
+  putStrLn $ "E9o measure: " <> show (length $ filter (>= 1.5) times) <> " of " <> show (length times) <> " sends took 1.5 s or more from the command to the sent item: " <> show times
+  forM_ [d1, d2] $ \d -> do
+    labelled 60 (query_' d "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'device_pending_sends'), 0)") [Only 0]
+    labelled 61 (query_' d "SELECT COUNT(1) FROM device_pending_copies") [Only 0]
+    labelled 62 (query_' d "SELECT COUNT(1) FROM chat_items WHERE item_text LIKE 'take %' AND item_sent = 1") [Only 6]
+  labelled 63 (query_' cath "SELECT COUNT(1) FROM chat_items WHERE item_text LIKE 'take %' AND item_sent = 0") [Only 6]
+  noErrors [d1, d2, cath]
 
 -- | A device is removed while a third device, which has the conversation, is offline: the device that is removed
 -- is online and has no conversation, so it is removed; the conversation stays with the device that is offline.

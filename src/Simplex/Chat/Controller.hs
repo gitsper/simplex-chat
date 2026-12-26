@@ -202,6 +202,12 @@ data ChatConfig = ChatConfig
     -- conversation that it did not use for this time (seconds; up to half of it more, at random) back to the
     -- main device, when the main device answers. 0: never. See giveIdleChats in Simplex.Chat.Devices.
     deviceIdleAfter :: Int,
+    -- | experimental (simplex-protocol E9o): for how long the command that sends a message that can wait (not a
+    -- live message, no timer of its own) waits for the conversation that another device of the user has, in tenths
+    -- of a second (two times as long for a group), before it keeps the message and returns; the message is sent
+    -- when this device gets the conversation. The app blocks the compose field while the command runs.
+    -- See takeContactForMessage in Simplex.Chat.Devices.
+    deviceSendWait :: Int,
     chatHooks :: ChatHooks
   }
 

@@ -807,11 +807,17 @@ processChatCommand_ cxt nm = \case
       -- Another device can take the conversation after this device got it and before the message is with the agent
       -- (two devices send at the same time): the agent refuses the message then, and this device takes the
       -- conversation again. After three times the message waits as when the other device did not give the conversation.
+      -- A message that can wait waits a short time only for the conversation (E9o, takeContactForMessage: the app
+      -- blocks the compose field while this command runs), then it is kept. The conversation can come between the
+      -- end of that wait and the record of the message, when nothing waited yet for the event of the lease to
+      -- send: so the waiting messages are sent after the record when this device has the conversation by then.
       mode <- pendingSendMode user chatId
-      let queue = queueContactSends cxt user chatId $ if live || isJust itemTTL then Nothing else Just (L.toList cms)
+      let canWait = not (live || isJust itemTTL)
+          queue = queueContactSends cxt user chatId $ if canWait then Just (L.toList cms) else Nothing
+          takeContact = if mode == PSSend && canWait then takeContactForMessage else takeContactForSend
           sendHeld :: Int -> CM ChatResponse
           sendHeld n = do
-            held <- takeContactForSend cxt user chatId
+            held <- takeContact cxt user chatId
             if held
               then
                 withContactLock "sendMessage" chatId (sendContactContentMessages user chatId live itemTTL (L.map composedMessageReq cms))
@@ -822,9 +828,9 @@ processChatCommand_ cxt nm = \case
                     _ -> throwError e
               else queue'
           -- a waiting message that is sent now stays where it is in the order when it cannot be sent
-          queue' = if mode == PSFlush then throwCmdError "another device of yours has this conversation" else queue
+          queue' = if mode == PSFlush then throwCmdError "another device of yours has this conversation" else queue <* sendPendingWhenHeld cxt user chatId
       -- the messages of the contact that wait are sent first: this message waits after them
-      if mode == PSWait && not (live || isJust itemTTL)
+      if mode == PSWait && canWait
         then queue <* sendPendingWhenHeld cxt user chatId
         else sendHeld (3 :: Int)
     SRGroup chatId gsScope asGroup -> do
@@ -836,7 +842,9 @@ processChatCommand_ cxt nm = \case
       mode <- pendingGroupSendMode user chatId
       let canWait = isNothing gsScope && not live && isNothing itemTTL
           queue = queueGroupSends cxt user chatId asGroup sign $ if canWait then Just (L.toList cms) else Nothing
-          queue' = if mode == PSFlush then throwCmdError "another device of yours has this group" else queue
+          queue' = if mode == PSFlush then throwCmdError "another device of yours has this group" else queue <* sendPendingGroupWhenHeld cxt user chatId
+          -- as for a contact: a message that can wait waits a short time only for the group (takeGroupForMessage)
+          takeGroup = if mode == PSSend && canWait then takeGroupForMessage else takeGroupForSend
           sendHeld = withGroupLock "sendMessage" chatId $ do
             (gInfo, cmrs) <- withFastStore $ \db -> do
               gik@(GIK g _) <- getGroupInfoKeys db cxt user chatId
@@ -844,7 +852,7 @@ processChatCommand_ cxt nm = \case
             sendGroupContentMessages user gInfo gsScope asGroup live itemTTL sign cmrs
       if mode == PSWait && canWait
         then queue <* sendPendingGroupWhenHeld cxt user chatId
-        else ifM (takeGroupForSend user chatId) sendHeld queue'
+        else ifM (takeGroup user chatId) sendHeld queue'
   APICreateChatTag (ChatTagData emoji text) -> withUser $ \user -> tagsChanged user $ withFastStore' $ \db -> do
     _ <- createChatTag db user emoji text
     CRChatTags user <$> getUserChatTags db user

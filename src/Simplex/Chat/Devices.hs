@@ -24,6 +24,7 @@ module Simplex.Chat.Devices
     requestContactConnection,
     setProfileDeviceMode,
     takeContactForSend,
+    takeContactForMessage,
     queueContactSends,
     PendingSend (..),
     pendingSendMode,
@@ -61,6 +62,7 @@ module Simplex.Chat.Devices
     keepCallConnection,
     takeGroupNow,
     takeGroupForSend,
+    takeGroupForMessage,
     queueGroupSends,
     pendingGroupSendMode,
     sendPendingGroupWhenHeld,
@@ -456,7 +458,27 @@ setProfileDeviceMode user enabled = do
 -- | Before sending to the contact: when another device of the user has the conversation, asks for it
 -- and waits until this device has it. The other device has to be online to give it.
 takeContactForSend :: StoreCxt -> User -> ContactId -> CM Bool
-takeContactForSend cxt user contactId = do
+takeContactForSend cxt user contactId = liftIO (readTVarIO deviceTakeWait) >>= takeContactWithin cxt user contactId
+
+-- | As takeContactForSend, for the command that sends a message that can wait (see queueContactSends): it waits
+-- a short time only (deviceSendWait of the configuration, 1.5 seconds), because the app blocks the compose field
+-- while the command runs (E9o; Kacper, 2026-12-23: 15 seconds on a bad network). With the other device online the
+-- conversation mostly comes in that time and the message is sent as before; when it does not, the message is kept,
+-- and the request that was made stays with the other device: the message is sent when the conversation comes.
+takeContactForMessage :: StoreCxt -> User -> ContactId -> CM Bool
+takeContactForMessage cxt user contactId = deviceMessageWait >>= takeContactWithin cxt user contactId
+
+-- The time that a send of a message that can wait waits for the conversation, in tenths of a second. Not longer
+-- than deviceTakeWait: the tests that make that time short (or 0: every such send is kept) get it here too.
+deviceMessageWait :: CM Int
+deviceMessageWait = do
+  sendWait <- asks $ deviceSendWait . config
+  takeWait <- liftIO $ readTVarIO deviceTakeWait
+  pure $ max 0 $ min sendWait takeWait
+
+-- wait: tenths of a second
+takeContactWithin :: StoreCxt -> User -> ContactId -> Int -> CM Bool
+takeContactWithin cxt user contactId wait = do
   takeForgotten user []
   ct@Contact {activeConn} <- withFastStore $ \db -> getContact db cxt user contactId
   case activeConn of
@@ -467,13 +489,12 @@ takeContactForSend cxt user contactId = do
       r <- ifM (held agentConnId) (pure True) $ do
         checkNotRemoved user
         requestContactConnection user ct
-        wait <- liftIO $ readTVarIO deviceTakeWait
-        waitHeld ct agentConnId wait wait
+        waitHeld ct agentConnId wait
       when r $ waitForcedSync agentConnId
       pure r
   where
     held acId = withFastStore' (`getConnHeld` acId)
-    waitHeld ct' acId wait n
+    waitHeld ct' acId n
       | n <= 0 = pure False
       | otherwise = do
           liftIO $ threadDelay 100000
@@ -481,7 +502,7 @@ takeContactForSend cxt user contactId = do
           -- is closed) tries again itself for 10 seconds: the request is repeated once, after 11 seconds.
           -- Not more often: a request that comes late, after the conversation went back, takes it again.
           when (n < wait && (wait - n) `mod` 110 == 0) $ requestContactConnection user ct'
-          ifM (held acId) (pure True) (waitHeld ct' acId wait (n - 1))
+          ifM (held acId) (pure True) (waitHeld ct' acId (n - 1))
 
 -- How long a send waits for the conversation, in tenths of a second. A variable for the tests only
 -- (`/_device wait`): with 0 every send on a device without the conversation goes to the pending messages.
@@ -1354,13 +1375,20 @@ takeGroupNow user groupId =
 -- | Before sending to the group: when another device of the user has connections of its members, asks for them
 -- and waits until this device has all of them (False: it did not get them in time).
 takeGroupForSend :: User -> GroupId -> CM Bool
-takeGroupForSend user groupId = do
+takeGroupForSend user groupId = liftIO (readTVarIO deviceTakeWait) >>= takeGroupWithin user groupId
+
+-- | As takeContactForMessage, for a group.
+takeGroupForMessage :: User -> GroupId -> CM Bool
+takeGroupForMessage user groupId = deviceMessageWait >>= takeGroupWithin user groupId
+
+-- contactWait: the wait for a contact, in tenths of a second
+takeGroupWithin :: User -> GroupId -> Int -> CM Bool
+takeGroupWithin user groupId contactWait = do
   takeForgotten user []
   -- the user uses the group on this device: its connections stay here for the idle time from now (R-IDLE)
   withFastStore' (`getGroupMemberConns` groupId) >>= connsUsed
   -- a group has many connections, and its members write when they want: it gets two times the wait of a contact
-  wait <- liftIO $ (* 2) <$> readTVarIO deviceTakeWait
-  waitHeld wait
+  waitHeld $ contactWait * 2
   where
     notHeld = withFastStore' (`getGroupConnsNotHeld` groupId)
     request = mapM_ $ \(AgentConnId acId) -> requestConn user acId `catchAllErrors` eToView

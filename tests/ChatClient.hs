@@ -312,12 +312,19 @@ testCfg =
       linkNoticeEndTimeRounding = 1,
       -- the devices of the tests keep the conversations that they have: a test of the idle rule sets its time
       deviceIdleAfter = 0,
+      -- a send of the tests waits for the conversation as long as every command that needs it (deviceTakeWait):
+      -- on a loaded machine the 1.5 seconds of the apps go either way; a test of that wait sets it (testCfgSendWait)
+      deviceSendWait = 150,
       confirmMigrations = MCYesUp
     }
 
 -- a device that gives a conversation that it did not use for the seconds back to the main device (R-IDLE)
 testCfgIdle :: Int -> ChatConfig
 testCfgIdle secs = testCfg {deviceIdleAfter = secs}
+
+-- a device whose send of a message that can wait waits this long (tenths of a second) for the conversation (E9o)
+testCfgSendWait :: Int -> ChatConfig
+testCfgSendWait tenths = testCfg {deviceSendWait = tenths}
 
 testAgentCfgVPrev :: AgentConfig
 testAgentCfgVPrev =
