@@ -93,6 +93,7 @@ module Simplex.Chat.Devices.Store
     setDeviceRcvCopy,
     getProfileGroupMemberIds,
     getProfileContactIds,
+    getProfileGroupsSince,
     groupHeldHere,
     clearDeviceGaps,
     recordCopiedItem,
@@ -1001,6 +1002,11 @@ getProfileGroupMemberIds db User {userId} =
 getProfileContactIds :: DB.Connection -> User -> IO [Int64]
 getProfileContactIds db User {userId} =
   map fromOnly <$> DB.query db "SELECT DISTINCT ct.contact_id FROM contacts ct JOIN connections c ON c.contact_id = ct.contact_id WHERE ct.user_id = ? AND ct.deleted = 0 AND c.conn_status != 'deleted' ORDER BY ct.contact_id" (Only userId)
+
+-- | The groups of the profile made since the time given (see sendMadeHere).
+getProfileGroupsSince :: DB.Connection -> User -> UTCTime -> IO [Int64]
+getProfileGroupsSince db User {userId} since =
+  map fromOnly <$> DB.query db "SELECT group_id FROM groups WHERE user_id = ? AND created_at >= ? ORDER BY group_id" (userId, since)
 
 -- | This device has a connection of a member of the group (one that no other device has).
 groupHeldHere :: DB.Connection -> Int64 -> IO Bool

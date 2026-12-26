@@ -2128,8 +2128,37 @@ deviceResetOk user device@Device {deviceId = dId, agentConnId = AgentConnId acId
     logWarn $ "device: device " <> T.pack (show dId) <> " answered reset " <> T.pack (show resetEp) <> (if meMain then ", the copy is sent" else "")
     -- not in the thread that processes the messages of the agent (see withCopyBundle)
     void . forkIO $
-      (if meMain then withCopyBundle user device (sendProfileCopy user True device) else withOutboxLock acId (giveOutbox dId acId))
+      ( if meMain
+          then withCopyBundle user device (sendProfileCopy user True device)
+          else do
+            -- 5f: the device is the main device of this device: it gets what this device made while it was marked
+            whenM (withStore' $ \db -> (== Just dId) <$> getMainDevice db user) $ sendMadeHere user device
+            withOutboxLock acId (giveOutbox dId acId)
+      )
         `catchAllErrors` eToView
+
+-- | E9x, 5f: this device reset its main device (it had marked it), and the main device gets no copy then: the
+-- contacts and the groups of the profile that were made in the time that the devices keep what waits for a device
+-- (21 days; the mirror of the tombstones), with the last messages of the contacts, go to it as a contact or a group
+-- that the user makes goes to the other devices (DCMContact, as syncDeviceContact, with the history as in the copy;
+-- DCMGroup and DCMGroupMember, as syncDeviceGroupState). Numbered, after DCMResetDone, one message for each: a
+-- contact or a group that the main device has already only updates its records there (4d).
+sendMadeHere :: User -> Device -> CM ()
+sendMadeHere user Device {agentConnId = AgentConnId acId} = do
+  cxt <- asks storeCxt
+  ts <- liftIO getCurrentTime
+  let since = addUTCTime (negate deviceOutboxMaxAge) ts
+  contacts <- withStore' $ \db -> getUserContacts db cxt user
+  let recent = [ct | ct@Contact {createdAt = madeAt} <- contacts, madeAt >= since]
+  forM_ recent $ \ct ->
+    (deviceContactOf user ct >>= mapM_ (\c -> sendDeviceChatMsg acId (DCMContact c) >> sendContactHistory user acId cxt ct c)) `catchAllErrors` eToView
+  groupIds <- withStore' $ \db -> getProfileGroupsSince db user since
+  forM_ groupIds $ \gId ->
+    ( withStore' (\db -> exportDeviceGroups db user (Just gId))
+        >>= mapM_ (\(g, ms) -> sendDeviceChatMsg acId (DCMGroup g) >> mapM_ (sendDeviceChatMsg acId . DCMGroupMember) ms)
+    )
+      `catchAllErrors` eToView
+  logWarn $ "device: " <> T.pack (show $ length recent) <> " contacts and " <> T.pack (show $ length groupIds) <> " groups made here are given to the main device after its reset"
 
 -- | What comes after the reset of the device (see DeviceResetDone). The copy of the profile is taken when the device
 -- is the main device here, at the version that it says or a later one: this device keeps the oldest message of each
@@ -5706,7 +5735,7 @@ sendProfileCopy user@User {profile = userProfile} rebuild device@Device {agentCo
   send $ DCMProfile $ fromLocalProfile userProfile
   cts <- forM contacts $ \ct -> (,) ct <$> (deviceContactOf user ct `catchAllErrors` \_ -> pure Nothing)
   sent <- forM [(ct, c) | (ct, Just c) <- cts] $ \(ct, c) ->
-    (send (DCMContact c) >> sendHistory cxt ct c $> True) `catchAllErrors` \e -> eToView e $> False
+    (send (DCMContact c) >> sendContactHistory user acId cxt ct c $> True) `catchAllErrors` \e -> eToView e $> False
   let n = length $ filter id sent
   -- the last private notes (text)
   (`catchAllErrors` eToView) $ do
@@ -5744,25 +5773,29 @@ sendProfileCopy user@User {profile = userProfile} rebuild device@Device {agentCo
   toView $ CEvtDeviceProfileCopied user device n True
   where
     send = sendDeviceChatMsg acId
-    -- the last messages of the conversation (text; see mirrorItems for what is not given)
-    sendHistory :: StoreCxt -> Contact -> DeviceContact -> CM ()
-    sendHistory cxt Contact {contactId} DeviceContact {contactConnId = itemConnId} = do
-      (Chat _ cis _, _) <- withStore $ \db -> getDirectChat db cxt user contactId Nothing (CPLast copiedHistoryItems) Nothing
-      forM_ cis $ \case
-        CChatItem SMDSnd ChatItem {meta = CIMeta {itemSharedMsgId, itemTs, itemTimed}, content = CISndMsgContent mc, quotedItem} ->
-          send $ DCMItem DeviceItem {itemConnId, itemSent = True, itemMsgId = itemSharedMsgId, itemContent = mc, itemTime = itemTs, itemQuote = directQuote <$> quotedItem, itemTtl = timedTtl itemTimed, itemDeleteAt = timedDeleteAt itemTimed}
-        CChatItem SMDRcv ChatItem {meta = CIMeta {itemSharedMsgId, itemTs, itemTimed}, content = CIRcvMsgContent mc, quotedItem} ->
-          send $ DCMItem DeviceItem {itemConnId, itemSent = False, itemMsgId = itemSharedMsgId, itemContent = mc, itemTime = itemTs, itemQuote = directQuote <$> quotedItem, itemTtl = timedTtl itemTimed, itemDeleteAt = timedDeleteAt itemTimed}
-        _ -> pure ()
-      -- after the messages, as on a device that has the profile: the receipts of the contact (for the messages above
-      -- only: a change of a message that the device does not get waits there for ever) and what the user read
-      -- (without them the new device showed the sent messages without receipts and the read ones as unread)
-      changeTime <- liftIO getCurrentTime
-      forM_ cis $ \case
-        CChatItem SMDSnd ChatItem {meta = CIMeta {itemSharedMsgId = Just changeMsgId, itemStatus = CISSndRcvd st _}, content = CISndMsgContent _} ->
-          send $ DCMChange DeviceItemChange {changeConnId = itemConnId, changeMsgId, changeSent = True, changeContent = Nothing, changeDelete = Nothing, changeReaction = Nothing, changeReactionAdd = False, changeRcvd = Just (st == MROk), changeTime}
-        _ -> pure ()
-      withStore' (\db -> getReadTime db user (Left contactId)) >>= mapM_ (\readTime -> send $ DCMRead DeviceRead {readConnId = Just itemConnId, readGroup = Nothing, readTime})
+
+-- | The last messages of the conversation with the contact for the device (text; see mirrorItems for what is not
+-- given), as in the copy of the profile.
+sendContactHistory :: User -> ConnId -> StoreCxt -> Contact -> DeviceContact -> CM ()
+sendContactHistory user acId cxt Contact {contactId} DeviceContact {contactConnId = itemConnId} = do
+  (Chat _ cis _, _) <- withStore $ \db -> getDirectChat db cxt user contactId Nothing (CPLast copiedHistoryItems) Nothing
+  forM_ cis $ \case
+    CChatItem SMDSnd ChatItem {meta = CIMeta {itemSharedMsgId, itemTs, itemTimed}, content = CISndMsgContent mc, quotedItem} ->
+      send $ DCMItem DeviceItem {itemConnId, itemSent = True, itemMsgId = itemSharedMsgId, itemContent = mc, itemTime = itemTs, itemQuote = directQuote <$> quotedItem, itemTtl = timedTtl itemTimed, itemDeleteAt = timedDeleteAt itemTimed}
+    CChatItem SMDRcv ChatItem {meta = CIMeta {itemSharedMsgId, itemTs, itemTimed}, content = CIRcvMsgContent mc, quotedItem} ->
+      send $ DCMItem DeviceItem {itemConnId, itemSent = False, itemMsgId = itemSharedMsgId, itemContent = mc, itemTime = itemTs, itemQuote = directQuote <$> quotedItem, itemTtl = timedTtl itemTimed, itemDeleteAt = timedDeleteAt itemTimed}
+    _ -> pure ()
+  -- after the messages, as on a device that has the profile: the receipts of the contact (for the messages above
+  -- only: a change of a message that the device does not get waits there for ever) and what the user read
+  -- (without them the new device showed the sent messages without receipts and the read ones as unread)
+  changeTime <- liftIO getCurrentTime
+  forM_ cis $ \case
+    CChatItem SMDSnd ChatItem {meta = CIMeta {itemSharedMsgId = Just changeMsgId, itemStatus = CISSndRcvd st _}, content = CISndMsgContent _} ->
+      send $ DCMChange DeviceItemChange {changeConnId = itemConnId, changeMsgId, changeSent = True, changeContent = Nothing, changeDelete = Nothing, changeReaction = Nothing, changeReactionAdd = False, changeRcvd = Just (st == MROk), changeTime}
+    _ -> pure ()
+  withStore' (\db -> getReadTime db user (Left contactId)) >>= mapM_ (\readTime -> send $ DCMRead DeviceRead {readConnId = Just itemConnId, readGroup = Nothing, readTime})
+  where
+    send = sendDeviceChatMsg acId
 
 -- The number of the last messages of each conversation that are copied to a new device.
 copiedHistoryItems :: Int

@@ -2224,7 +2224,9 @@ rebuildWanted cc = query_' cc "SELECT p.rebuild_wanted FROM device_profiles p JO
 -- the second device (away) and holds its reset (set by the test). The first device is away too, and the third device
 -- caps what waits for it: the third device connects to dan, so the first device never hears of dan. The second device
 -- is back and has dan from the third device. The reset of the first device is let go: its copy has no dan, and no
--- tombstone of dan, and the second device keeps dan.
+-- tombstone of dan, and the second device keeps dan. Then the reset of the third device for the first device, held
+-- until then (set by the test), is let go too (5f): the third device gives the first device, its main device, dan
+-- and the messages with dan, which the first device never had.
 testDeviceRebuildNewContactKept :: HasCallStack => TestParams -> IO ()
 testDeviceRebuildNewContactKept = withDevicesX 3 id [cathProfile, danProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
   let cath = head os
@@ -2242,7 +2244,8 @@ testDeviceRebuildNewContactKept = withDevicesX 3 id [cathProfile, danProfile] wi
   setDeviceOutboxCap (chatController d1) (Just 5)
   setDeviceOutboxCap (chatController d3) (Just 5)
   setDeviceResetHold (chatController d1) True
-  (`finally` (setDeviceOutboxCap (chatController d1) Nothing >> setDeviceOutboxCap (chatController d3) Nothing >> setDeviceResetHold (chatController d1) False)) $ (`onException` outboxDiag [d1, d3]) $ do
+  setDeviceResetHold (chatController d3) True
+  (`finally` (setDeviceOutboxCap (chatController d1) Nothing >> setDeviceOutboxCap (chatController d3) Nothing >> setDeviceResetHold (chatController d1) False >> setDeviceResetHold (chatController d3) False)) $ (`onException` outboxDiag [d1, d3]) $ do
     -- the second device away: the first device marks it
     stopDev 2
     threadDelay 1000000
@@ -2267,11 +2270,11 @@ testDeviceRebuildNewContactKept = withDevicesX 3 id [cathProfile, danProfile] wi
     startDev 2
     d2 <- dev 2
     labelledFor 90 10 (danReady d2) [Only 1]
-    -- the first device is back: the third device resets it without a copy; it has no dan (the condition of this test)
+    -- the first device is back: the third device holds its reset; it has no dan (the condition of this test)
     startDev 1
     d1' <- dev 1
-    labelledFor 60 11 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
     threadDelay 3000000
+    labelled 11 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL AND snd_epoch = 0") [Only 1]
     labelled 12 (query_' d1' "SELECT COUNT(1) FROM contacts WHERE local_display_name = 'dan' AND deleted = 0") [Only 0]
     -- the reset of the first device for the second one goes (the second device acknowledges when it starts again)
     setDeviceResetHold (chatController d1') False
@@ -2285,6 +2288,17 @@ testDeviceRebuildNewContactKept = withDevicesX 3 id [cathProfile, danProfile] wi
       -- dan stays
       labelled 16 (danReady d2') [Only 1]
       labelled 17 (sent d2' "new-1") [Only 1]
+      -- 5f: the reset of the third device for the first device goes (the first device starts again), and the first
+      -- device gets dan and its messages from the third device
+      setDeviceResetHold (chatController d3) False
+      stopDev 1
+      startDev 1
+      d1'' <- dev 1
+      labelledFor 60 18 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
+      labelledFor 60 19 (query_' d1'' "SELECT COUNT(1) FROM contacts WHERE local_display_name = 'dan' AND deleted = 0") [Only 1]
+      forM_ [1 .. n] $ \i -> labelledFor 60 20 (sent d1'' ("new-" <> show i)) [Only 1]
+      labelled 21 (sent d1'' "hi") [Only 1]
+      labelledFor 60 22 (query_' d1'' "SELECT COUNT(1) FROM device_gaps") [Only 0]
 
 -- | A device with a version before the rebuild (set by the test: it does not say that it takes a reset) is never
 -- capped: everything waits for it as before, however much, and it gets everything when it is back.
