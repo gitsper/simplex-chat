@@ -227,8 +227,9 @@ data DeviceChatMsg
     -- device to rebuild it too (with the copy: what the other device dropped for it that is not in the history, such
     -- as a conversation that was deleted). Not numbered.
     DCMRebuildReq
-  | -- | the conversations of the profile, in the copy of the profile for a device that is rebuilt (see DeviceChats)
-    DCMChats DeviceChats
+  | -- | the conversations that the user deleted, in the copy of the profile for a device that is rebuilt (see
+    -- DeviceTombstones)
+    DCMTombstones DeviceTombstones
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -298,7 +299,7 @@ data DeviceReset = DeviceReset
 
 -- | After the answer to the reset of this epoch (see DeviceReset), decided then (the role of the main device can
 -- move between the reset and its answer): doneCopy - the sending device is the main device of the profile and sends
--- the copy of the profile now (with the list of the conversations of the profile, DCMChats); doneMainSeq is then the
+-- the copy of the profile now (with the conversations that the user deleted, DCMTombstones); doneMainSeq is then the
 -- version of the choice of the main device that it has (see DCMMain). The receiving device takes the copy from its
 -- main device at that version or a later one. Without the copy, the receiving device asks the sending device for
 -- the gaps of its conversations (the history, E9h).
@@ -309,16 +310,15 @@ data DeviceResetDone = DeviceResetDone
   }
   deriving (Eq, Show)
 
--- | The conversations of the profile as its main device has them, in the copy of the profile for a device that is
--- rebuilt: the connections of the contacts and the keys of the groups (see groupDeviceKey). The device that is
--- rebuilt deletes the contacts and the groups that are not in it and that it does not have the connections of:
--- the user deleted them on another device while it was away. A long list comes in parts (chatsPart of chatsOf,
--- from 1): the device deletes only when it has all parts, when the copy ends.
-data DeviceChats = DeviceChats
-  { chatsConns :: [AgentConnId],
-    chatsGroups :: [Text],
-    chatsPart :: Int,
-    chatsOf :: Int
+-- | The contacts and the groups of the profile that the user deleted (on any device) in the time that the devices
+-- keep what waits for a device (21 days), as the main device has them: the connections of the contacts and the keys
+-- of the groups (see groupDeviceKey), what all devices of the profile share. In the copy of the profile for a device
+-- that is rebuilt, in parts: the device deletes the contacts and the groups that are named and that it does not
+-- have the connections of. Nothing is deleted because it is not in the copy (E8, F27: a copy is a snapshot, and a
+-- contact made on another device after it would be deleted; Kacper, 2026-12-26).
+data DeviceTombstones = DeviceTombstones
+  { tombConns :: [AgentConnId],
+    tombGroups :: [Text]
   }
   deriving (Eq, Show)
 
@@ -805,7 +805,7 @@ $(JQ.deriveJSON defaultJSON ''DeviceReset)
 
 $(JQ.deriveJSON defaultJSON ''DeviceResetDone)
 
-$(JQ.deriveJSON defaultJSON ''DeviceChats)
+$(JQ.deriveJSON defaultJSON ''DeviceTombstones)
 
 instance ToJSON DeviceChatMsg where
   toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m) <> maybe [] (\n -> ["v" .= n]) (deviceChatMsgVersion m) <> maybe [] (\e -> ["e" .= e]) (deviceChatMsgEpoch m)
@@ -851,7 +851,7 @@ instance FromJSON DeviceChatMsg where
       "resetOk" -> DCMResetOk <$> o .: "params"
       "resetDone" -> DCMResetDone <$> o .: "params"
       "rebuildReq" -> pure DCMRebuildReq
-      "chats" -> DCMChats <$> o .: "params"
+      "tombstones" -> DCMTombstones <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -893,7 +893,7 @@ deviceChatMsgTag = \case
   DCMResetOk _ -> "resetOk"
   DCMResetDone _ -> "resetDone"
   DCMRebuildReq -> "rebuildReq"
-  DCMChats _ -> "chats"
+  DCMTombstones _ -> "tombstones"
   DCMUnknown tag -> tag
 
 -- The version of a message, written beside its "params": only the choice of the main device has one (see DCMMain).
@@ -946,7 +946,7 @@ deviceChatMsgParams = \case
   DCMResetOk e -> Just $ toJSON e
   DCMResetDone d -> Just $ toJSON d
   DCMRebuildReq -> Nothing
-  DCMChats c -> Just $ toJSON c
+  DCMTombstones t -> Just $ toJSON t
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)

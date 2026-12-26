@@ -111,6 +111,7 @@ chatDeviceStressTests = do
     longIt 600 "should ask the main device for the copy after a reset by another device" testDeviceRebuildAskMain
     longIt 600 "should ask a main device that took the role for lost to rebuild the device" testDeviceRebuildLostMain
     longIt 600 "should ask for the rebuild again at the start and when the main device changes" testDeviceRebuildWanted
+    longIt 600 "should not delete on a rebuild a contact that the copy does not have and no tombstone names" testDeviceRebuildNewContactKept
     longIt 600 "should send and sync when the network of the device with the conversation changes, with the other device online and offline" testDeviceNetworkSwitch
   -- E9m: only the main device of a profile adds and removes its devices, one change at a time
   describe "membership" $ do
@@ -1905,7 +1906,7 @@ testDeviceOutboxOld = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, sto
 -- E9x, increment 5: the rebuild (see DeviceReset in the chat). The first device caps what waits for the second one
 -- (60 messages) while the second one is away. While it is away the user writes to cath, and deletes the contact dan
 -- and the group team on the first device. The second device is back: it gets the reset and the copy of the profile
--- from the first device, its main device; it deletes dan and team (the list of the conversations in the copy), and
+-- from the first device, its main device; it deletes dan and team (the tombstones in the copy), and
 -- fills the gap of the conversation with cath (the 51 messages before the 30 of the copy) by the pages of the
 -- history, until a page has a message that it had. It ends with all messages once and in their order, and the
 -- profile goes on. The first answer of the second device to the reset is lost (set by the test): the first device
@@ -1937,6 +1938,9 @@ testDeviceRebuild = withDevicesX 2 id [cathProfile, danProfile] (\d1 os -> creat
     d1 `send` "@cath later"
     labelledFor 60 10 (rcvd cath "later") [Only 1]
     labelled 11 (query_' d1 "SELECT COUNT(1) FROM device_outbox WHERE device_id = 1") [Only 0]
+    -- the deletions are kept as tombstones, for the copy of the rebuild
+    labelled 29 (query_' d1 "SELECT COUNT(1) FROM device_tombstones WHERE agent_conn_id IS NOT NULL") [Only 1]
+    labelled 30 (query_' d1 "SELECT COUNT(1) FROM device_tombstones WHERE group_key IS NOT NULL") [Only 1]
     setDeviceDropResetOk (chatController d2) True
     startDev 2
     -- the answer is lost: the reset waits for it, and nothing numbered goes to the device
@@ -2214,6 +2218,73 @@ testDeviceRebuildWanted = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev,
 -- whether the device wants a rebuild by its main device (see wantMainRebuild)
 rebuildWanted :: TestCC -> IO [Only Int]
 rebuildWanted cc = query_' cc "SELECT p.rebuild_wanted FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'"
+
+-- | Deletion by tombstones (Kacper, 2026-12-26; E8, F27): a contact that the rebuilt device has, that it does not
+-- hold, and that the copy of its main device does not have, is not deleted. The first device, the main device, marked
+-- the second device (away) and holds its reset (set by the test). The first device is away too, and the third device
+-- caps what waits for it: the third device connects to dan, so the first device never hears of dan. The second device
+-- is back and has dan from the third device. The reset of the first device is let go: its copy has no dan, and no
+-- tombstone of dan, and the second device keeps dan.
+testDeviceRebuildNewContactKept :: HasCallStack => TestParams -> IO ()
+testDeviceRebuildNewContactKept = withDevicesX 3 id [cathProfile, danProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      dan = os !! 1
+      n = 10 :: Int
+      danReady cc = query_' cc "SELECT COUNT(1) FROM contacts ct JOIN connections c ON c.contact_id = ct.contact_id WHERE ct.local_display_name = 'dan' AND ct.deleted = 0 AND c.conn_status = 'ready'"
+  d1 <- dev 1
+  d3 <- dev 3
+  dev 2 >>= \d2 -> do
+    forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+    forM_ [d1, d2, d3] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1 AND can_reset = 1") [Only 2]
+    d1 `send` "@cath hi"
+    labelledFor 60 3 (rcvd cath "hi") [Only 1]
+    forM_ [d2, d3] $ \d -> labelledFor 60 4 (sent d "hi") [Only 1]
+  setDeviceOutboxCap (chatController d1) (Just 5)
+  setDeviceOutboxCap (chatController d3) (Just 5)
+  setDeviceResetHold (chatController d1) True
+  (`finally` (setDeviceOutboxCap (chatController d1) Nothing >> setDeviceOutboxCap (chatController d3) Nothing >> setDeviceResetHold (chatController d1) False)) $ (`onException` outboxDiag [d1, d3]) $ do
+    -- the second device away: the first device marks it
+    stopDev 2
+    threadDelay 1000000
+    withCCTransaction d1 (`DB.execute_` "UPDATE devices SET last_seen_at = '2020-01-01 00:00:00' WHERE device_id = 1")
+    forM_ [1 .. n] $ \i -> d1 `send` ("@cath gap-" <> show i)
+    labelledFor 60 5 (rcvd cath ("gap-" <> show n)) [Only 1]
+    labelledFor 30 6 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NOT NULL") [Only 1]
+    -- the first device away: the third device marks it, and dan is made there
+    stopDev 1
+    threadDelay 1000000
+    withCCTransaction d3 (`DB.execute_` "UPDATE devices SET last_seen_at = '2020-01-01 00:00:00' WHERE device_id IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)")
+    d3 `send` "/c"
+    lineWith d3 "pass this invitation link to your contact"
+    _ <- getTermLine d3
+    inv <- getTermLine d3
+    dan `send` ("/c " <> inv)
+    labelledFor 90 7 (danReady d3) [Only 1]
+    forM_ [1 .. n] $ \i -> d3 `send` ("@dan new-" <> show i)
+    labelledFor 60 8 (rcvd dan ("new-" <> show n)) [Only 1]
+    labelledFor 30 9 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 1]
+    -- the second device is back: it has dan from the third device
+    startDev 2
+    d2 <- dev 2
+    labelledFor 90 10 (danReady d2) [Only 1]
+    -- the first device is back: the third device resets it without a copy; it has no dan (the condition of this test)
+    startDev 1
+    d1' <- dev 1
+    labelledFor 60 11 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
+    threadDelay 3000000
+    labelled 12 (query_' d1' "SELECT COUNT(1) FROM contacts WHERE local_display_name = 'dan' AND deleted = 0") [Only 0]
+    -- the reset of the first device for the second one goes (the second device acknowledges when it starts again)
+    setDeviceResetHold (chatController d1') False
+    stopDev 2
+    startDev 2
+    d2' <- dev 2
+    (`onException` outboxDiag [d1', d2', d3]) $ do
+      labelledFor 60 13 (query_' d1' "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
+      labelledFor 90 14 (query_' d2' "SELECT COUNT(1) FROM devices WHERE rcv_epoch = 1 AND rcv_copy = 0") [Only 1]
+      labelledFor 60 15 (query_' d2' "SELECT COUNT(1) FROM device_gaps") [Only 0]
+      -- dan stays
+      labelled 16 (danReady d2') [Only 1]
+      labelled 17 (sent d2' "new-1") [Only 1]
 
 -- | A device with a version before the rebuild (set by the test: it does not say that it takes a reset) is never
 -- capped: everything waits for it as before, however much, and it gets everything when it is back.

@@ -82,6 +82,8 @@ module Simplex.Chat.Devices.Store
     getDeviceReset,
     markDeviceRebuild,
     setRebuildWanted,
+    addTombstone,
+    getTombstones,
     getRebuildWanted,
     deviceResetEpoch,
     endDeviceReset,
@@ -387,7 +389,11 @@ deviceMigrations_ =
     -- device_profiles.rebuild_wanted: this device asked its main device to rebuild it (DCMRebuildReq) and did not take
     -- a copy from its main device since; the request is sent again when the chat starts and when the main device
     -- changes (E8, F27).
-    Migration {name = "d20270111_device_rebuild_wanted", up = "ALTER TABLE device_profiles ADD COLUMN rebuild_wanted INTEGER NOT NULL DEFAULT 0;", down = Just "ALTER TABLE device_profiles DROP COLUMN rebuild_wanted;"}
+    Migration {name = "d20270111_device_rebuild_wanted", up = "ALTER TABLE device_profiles ADD COLUMN rebuild_wanted INTEGER NOT NULL DEFAULT 0;", down = Just "ALTER TABLE device_profiles DROP COLUMN rebuild_wanted;"},
+    -- device_tombstones: the contacts (agent_conn_id) and the groups (group_key, see groupDeviceKey) of the profile
+    -- that the user deleted, on this device or on another one, with the time; kept for 21 days (the time that the
+    -- devices keep what waits for a device), for the copy of a rebuild (DeviceTombstones, Kacper 2026-12-26).
+    Migration {name = "d20270112_device_tombstones", up = d20270112_device_tombstones, down = Just "DROP INDEX idx_device_tombstones_group;\nDROP INDEX idx_device_tombstones_conn;\nDROP TABLE device_tombstones;"}
   ]
 
 -- The rebuild of a device that was capped (see outboxCap and DeviceReset).
@@ -421,6 +427,19 @@ d20270110_device_reset =
       "  reached INTEGER NOT NULL DEFAULT 0,",
       "  PRIMARY KEY (user_id, chat_kind, chat_id)",
       ");"
+    ]
+
+d20270112_device_tombstones :: Text
+d20270112_device_tombstones =
+  T.unlines
+    [ "CREATE TABLE device_tombstones(",
+      "  user_id INTEGER NOT NULL,",
+      "  agent_conn_id BLOB,",
+      "  group_key TEXT,",
+      "  deleted_at TEXT NOT NULL",
+      ");",
+      "CREATE UNIQUE INDEX idx_device_tombstones_conn ON device_tombstones(user_id, agent_conn_id);",
+      "CREATE UNIQUE INDEX idx_device_tombstones_group ON device_tombstones(user_id, group_key);"
     ]
 
 down_d20270110_device_reset :: Text
@@ -864,6 +883,25 @@ outboxBehind db dId window =
 -- older than the time (oldest: the routers do not keep a message for longer): what waits is deleted, and the
 -- device is marked (rebuild_at). True: it was over the cap. Nothing waits for it then (snd_acked = snd_seq); the
 -- numbers go on from snd_seq until the rebuild starts them again.
+-- | A contact or a group of the profile that the user deleted (see d20270112_device_tombstones); the records older
+-- than the time given are dropped.
+addTombstone :: DB.Connection -> User -> Maybe AgentConnId -> Maybe Text -> UTCTime -> UTCTime -> IO ()
+addTombstone db User {userId} conn_ group_ ts pruneBefore = do
+  DB.execute db "DELETE FROM device_tombstones WHERE user_id = ? AND deleted_at < ?" (userId, pruneBefore)
+  forM_ conn_ $ \c -> do
+    DB.execute db "DELETE FROM device_tombstones WHERE user_id = ? AND agent_conn_id = ?" (userId, c)
+    DB.execute db "INSERT INTO device_tombstones(user_id, agent_conn_id, deleted_at) VALUES (?,?,?)" (userId, c, ts)
+  forM_ group_ $ \k -> do
+    DB.execute db "DELETE FROM device_tombstones WHERE user_id = ? AND group_key = ?" (userId, k)
+    DB.execute db "INSERT INTO device_tombstones(user_id, group_key, deleted_at) VALUES (?,?,?)" (userId, k, ts)
+
+-- | The contacts and the groups that the user deleted since the time given.
+getTombstones :: DB.Connection -> User -> UTCTime -> IO ([AgentConnId], [Text])
+getTombstones db User {userId} since = do
+  conns <- map (\(Only c) -> AgentConnId c) <$> DB.query db "SELECT agent_conn_id FROM device_tombstones WHERE user_id = ? AND agent_conn_id IS NOT NULL AND deleted_at >= ? ORDER BY deleted_at" (userId, since)
+  groups <- map fromOnly <$> DB.query db "SELECT group_key FROM device_tombstones WHERE user_id = ? AND group_key IS NOT NULL AND deleted_at >= ? ORDER BY deleted_at" (userId, since)
+  pure (conns, groups)
+
 -- | This device wants a rebuild by its main device (see d20270111_device_rebuild_wanted).
 setRebuildWanted :: DB.Connection -> User -> Bool -> IO ()
 setRebuildWanted db User {userId} wanted = DB.execute db "UPDATE device_profiles SET rebuild_wanted = ? WHERE user_id = ?" (BI wanted, userId)

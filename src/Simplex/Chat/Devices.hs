@@ -1208,6 +1208,7 @@ sendDeviceAction (user, action@DeviceAction {actKind, actParams}) r = forM_ acti
   -- the time of the action: of two actions of one kind with a conversation the later one stays on all devices
   ts <- liftIO getCurrentTime
   let action' = action0 {actTime = Just ts}
+  noteTombstone user action'
   when (actKind `elem` timedActionKinds) $ withStore' $ \db -> setActionTime db user (actionChatKey action') actKind ts
   devices <- withStore' (`getActiveUserDevices` user)
   forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId (DCMAction action') `catchAllErrors` eToView
@@ -1259,7 +1260,7 @@ applyDeviceActions user@User {userId} = whenM active $ withActionLock $ do
     active = maybe False (\User {userId = activeId} -> activeId == userId) <$> chatReadVar currentUser
 
 applyDeviceAction :: User -> DeviceAction -> CM ()
-applyDeviceAction user@User {userId} action@DeviceAction {actConnId, actGroup, actKind, actParams, actTime} = unlessM earlier $
+applyDeviceAction user@User {userId} action@DeviceAction {actConnId, actGroup, actKind, actParams, actTime} = unlessM earlier $ noteTombstone user action >>
   liftIO (readTVarIO deviceCommand) >>= mapM_ (\run -> case (actKind, actConnId, actGroup) of
     ("itemTTL", _, _) -> param $ \ttl -> void $ run $ APISetChatItemTTL userId ttl
     ("noteClear", _, _) -> noteFolder $ \nfId -> void $ run $ APIClearChat (ChatRef CTLocal nfId Nothing)
@@ -2001,8 +2002,9 @@ capOutbox dId = do
 -- device: not marked; marked (outboxCap: nothing numbered is kept for it); reset sent (sendDeviceReset: the device is
 -- back, and its acknowledgements are not taken until it answers). The device that is rebuilt takes the reset once
 -- for an epoch (receiveDeviceReset), and answers; then the numbers start again from 1 (deviceResetOk), and the main
--- device sends the copy of the profile with the list of its conversations. The device that is rebuilt deletes the
--- conversations that are not in the list (deleteStaleChats) and fills the gap of every conversation that stays:
+-- device sends the copy of the profile with the contacts and groups that the user deleted (DCMTombstones). The
+-- device that is rebuilt deletes those (deleteTombstoned), never what is only missing from the copy, and fills the
+-- gap of every conversation:
 -- the messages between what it had before and the oldest message of the copy, by the pages of the history (E9h)
 -- from its main device, until a page has a message that it had (askNextGap). A device with an earlier version says
 -- nothing of the reset (DCMCaps), is never capped, and never gets one.
@@ -2082,8 +2084,6 @@ receiveDeviceReset _user Device {deviceId = dId, agentConnId = AgentConnId acId}
     logWarn $ "device: device " <> T.pack (show dId) <> " starts its numbers again, reset " <> T.pack (show resetEpoch)
     endOvertakenRcvBundles dId maxBound `catchAllErrors` \_ -> pure ()
     liftIO $ atomically $ modifyTVar' deviceAcksDue $ M.delete acId
-    key <- clientKey
-    liftIO $ atomically $ modifyTVar' deviceRebuildChats $ M.delete (key, dId)
   (_, rcvEp) <- withStore' (`getDeviceRcvSeqEpoch` dId)
   when (rcvEp == resetEpoch) $
     ifM
@@ -2180,65 +2180,47 @@ receiveRebuildReq user device@Device {deviceId = dId} = do
       -- the device is here (its message came): the reset goes now, and again on its acknowledgements
       unlessM resetHeldForTest $ sendDeviceReset device
 
--- The lists of the conversations of a rebuild that came in parts (see DeviceChats): by the client and the device
--- that sends the copy, the number of the parts and the parts. Not kept when the app stops: a list without all its
--- parts deletes nothing.
-deviceRebuildChats :: TVar (M.Map (String, Int64) (Int, M.Map Int DeviceChats))
-deviceRebuildChats = unsafePerformIO $ newTVarIO M.empty
-{-# NOINLINE deviceRebuildChats #-}
+-- | A contact or a group of the profile was deleted (by the user on this device, or as the user did on another
+-- device): kept for the copy of a rebuild (see DeviceTombstones) for the time that the devices keep what waits for a
+-- device. Not for a deletion of the messages only.
+noteTombstone :: User -> DeviceAction -> CM ()
+noteTombstone user DeviceAction {actConnId, actGroup, actKind, actParams}
+  | actKind == "delete" && actParams /= J.String "messages" && (isJust actConnId || isJust actGroup) = (`catchAllErrors` \_ -> pure ()) $ do
+      ts <- liftIO getCurrentTime
+      withStore' $ \db -> addTombstone db user actConnId actGroup ts (addUTCTime (negate deviceOutboxMaxAge) ts)
+  | otherwise = pure ()
 
-keepRebuildChats :: Int64 -> DeviceChats -> CM ()
-keepRebuildChats dId c@DeviceChats {chatsPart, chatsOf} = do
-  key <- clientKey
-  liftIO $ atomically $ modifyTVar' deviceRebuildChats $ M.alter (\v -> Just (chatsOf, M.insert chatsPart c $ maybe M.empty snd v)) (key, dId)
+-- The number of the conversations of a kind in one message of the tombstones (see DeviceTombstones): a connection
+-- id is 32 characters or so, a message stays under the size of a message between the devices.
+deviceTombstonesPart :: Int
+deviceTombstonesPart = 100
 
--- | The whole list of the conversations of the copy of a rebuild from the device, when all its parts came.
-takeRebuildChats :: Int64 -> CM (Maybe DeviceChats)
-takeRebuildChats dId = do
-  key <- clientKey
-  r <- liftIO $ atomically $ stateTVar deviceRebuildChats $ \m -> (M.lookup (key, dId) m, M.delete (key, dId) m)
-  pure $ case r of
-    Just (partCount, ps)
-      | partCount > 0 && M.keys ps == [1 .. partCount] ->
-          Just DeviceChats {chatsConns = concatMap (\DeviceChats {chatsConns = cs} -> cs) (M.elems ps), chatsGroups = concatMap (\DeviceChats {chatsGroups = gs} -> gs) (M.elems ps), chatsPart = 1, chatsOf = 1}
-    _ -> Nothing
+-- | The tombstones of the profile, in parts, for the copy of a rebuild (see DeviceTombstones).
+profileTombstones :: User -> CM [DeviceTombstones]
+profileTombstones user = do
+  ts <- liftIO getCurrentTime
+  (conns, groups) <- withStore' $ \db -> getTombstones db user (addUTCTime (negate deviceOutboxMaxAge) ts)
+  let chunks xs = takeWhile (not . null) [take deviceTombstonesPart $ drop (i * deviceTombstonesPart) xs | i <- [0 ..]]
+  pure $
+    [DeviceTombstones {tombConns = c, tombGroups = []} | c <- chunks conns]
+      <> [DeviceTombstones {tombConns = [], tombGroups = g} | g <- chunks groups]
 
--- The number of the conversations of a kind in one part of the list (see DeviceChats): a connection id is 32
--- characters or so, a part stays under the size of a message between the devices.
-deviceChatsPart :: Int
-deviceChatsPart = 100
-
--- | The parts of the list of the conversations of the profile, for the copy of a rebuild (see DeviceChats).
-profileChatsParts :: User -> [Contact] -> CM [DeviceChats]
-profileChatsParts user contacts = do
-  groupKeys <- map (\(_, mId) -> safeDecodeUtf8 $ B64.encode mId) <$> withStore' (`getProfileGroupMemberIds` user)
-  let contactConns = [agentConnId | Contact {activeConn = Just Connection {agentConnId}} <- contacts]
-      chunkCount xs = (length xs + deviceChatsPart - 1) `div` deviceChatsPart
-      partCount = max 1 $ max (chunkCount contactConns) (chunkCount groupKeys)
-      chunkOf i xs = take deviceChatsPart $ drop ((i - 1) * deviceChatsPart) xs
-  pure [DeviceChats {chatsConns = chunkOf i contactConns, chatsGroups = chunkOf i groupKeys, chatsPart = i, chatsOf = partCount} | i <- take partCount [1 ..]]
-
--- | The conversations of the profile that its main device does not have any more (DeviceChats, in the copy of a
+-- | The contacts and the groups that the user deleted while this device was away (DeviceTombstones, in the copy of a
 -- rebuild) are deleted here, as when the user deletes them on another device (the action "delete", see
--- applyDeviceAction): the contacts and the groups whose connections this device does not have. A contact or a group
--- that this device has the connection of is not deleted: the user may have made it here while this device was away
--- from the main device, and the main device would learn it from this device.
-deleteStaleChats :: User -> DeviceChats -> CM ()
-deleteStaleChats user DeviceChats {chatsConns, chatsGroups} = do
-  cxt <- asks storeCxt
-  (staleConns, staleGroups) <- withStore' $ \db -> do
-    contacts <- getUserContacts db cxt user
-    conns <- filterM (fmap not . getConnHeld db) [agentConnId | Contact {activeConn = Just Connection {agentConnId}} <- contacts, agentConnId `notElem` chatsConns]
-    groups <- getProfileGroupMemberIds db user
-    let keyed = [(groupId, safeDecodeUtf8 $ B64.encode mId) | (groupId, mId) <- groups]
-    gs <- filterM (fmap not . groupHeldHere db . fst) [g | g@(_, k) <- keyed, k `notElem` chatsGroups]
-    pure (conns, map snd gs)
-  unless (null staleConns && null staleGroups) $
-    logWarn $ "device: the rebuild deletes " <> T.pack (show $ length staleConns) <> " contacts and " <> T.pack (show $ length staleGroups) <> " groups that the profile does not have any more"
-  forM_ staleConns $ \c -> deleteStale (Just c) Nothing
-  forM_ staleGroups $ \k -> deleteStale Nothing (Just k)
+-- applyDeviceAction), when this device does not have their connections. A contact or a group that is not named is
+-- never deleted, also when the copy does not have it.
+deleteTombstoned :: User -> DeviceTombstones -> CM ()
+deleteTombstoned user DeviceTombstones {tombConns, tombGroups} = do
+  (conns, groups) <- withStore' $ \db -> do
+    conns <- filterM (\c -> (&&) <$> (isJust <$> getContactIdByConn db user c) <*> (not <$> getConnHeld db c)) tombConns
+    groups <- filterM (\k -> localGroupId db user k >>= maybe (pure False) (fmap not . groupHeldHere db)) tombGroups
+    pure (conns, groups)
+  unless (null conns && null groups) $
+    logWarn $ "device: the rebuild deletes " <> T.pack (show $ length conns) <> " contacts and " <> T.pack (show $ length groups) <> " groups that the user deleted"
+  forM_ conns $ \c -> deleteNamed (Just c) Nothing
+  forM_ groups $ \k -> deleteNamed Nothing (Just k)
   where
-    deleteStale actConnId actGroup = receiveDeviceAction user DeviceAction {actConnId, actGroup, actKind = "delete", actParams = J.String "full", actTime = Nothing} `catchAllErrors` eToView
+    deleteNamed actConnId actGroup = receiveDeviceAction user DeviceAction {actConnId, actGroup, actKind = "delete", actParams = J.String "full", actTime = Nothing} `catchAllErrors` eToView
 
 -- | A message of the copy of a rebuild: the gap of its conversation is before the oldest of them (see askNextGap).
 noteCopiedItem :: User -> Int64 -> DeviceItem -> CM ()
@@ -2251,7 +2233,6 @@ noteCopiedItem user dId DeviceItem {itemConnId, itemMsgId, itemTime} =
 -- the copy from its last messages).
 rebuildCopyEnded :: User -> Int64 -> CM ()
 rebuildCopyEnded user dId = do
-  takeRebuildChats dId >>= mapM_ (deleteStaleChats user)
   withStore' $ \db -> do
     setDeviceRcvCopy db dId False
     addChatGaps db user dId
@@ -5716,8 +5697,8 @@ receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fro
 
 -- The copy of the profile for the device that the user confirmed: the profile and the contacts with a ready
 -- connection. Not copied yet: addresses, settings.
--- The copy of a rebuild (True, see DeviceReset) has the list of the conversations of the profile too (DCMChats),
--- before the list of the devices: the device deletes what is not in it.
+-- The copy of a rebuild (True, see DeviceReset) has the contacts and the groups that the user deleted too
+-- (DCMTombstones), before the list of the devices: the device deletes them.
 sendProfileCopy :: User -> Bool -> Device -> CM ()
 sendProfileCopy user@User {profile = userProfile} rebuild device@Device {agentConnId = AgentConnId acId} = do
   cxt <- asks storeCxt
@@ -5743,7 +5724,7 @@ sendProfileCopy user@User {profile = userProfile} rebuild device@Device {agentCo
     (send (DCMGroup g) >> mapM_ (send . DCMGroupMember) ms) `catchAllErrors` eToView
   -- the lists of chats, after the contacts and the groups that are in them
   (`catchAllErrors` eToView) $ withStore' (\db -> exportDeviceTags db user) >>= \tags -> unless (null tags) $ send $ DCMTags tags
-  when rebuild $ (`catchAllErrors` eToView) $ profileChatsParts user contacts >>= mapM_ (send . DCMChats)
+  when rebuild $ (`catchAllErrors` eToView) $ profileTombstones user >>= mapM_ (send . DCMTombstones)
   -- The devices of the profile as this device, its main device, has them (E9m, A3; see DeviceList): the new device
   -- keeps the removed uids and connects to no device with such a uid. A device with an earlier version ignores it.
   -- E8, F16 (guard 2): the list only with the fence of this device open, tried for some seconds. Without it the copy
@@ -6024,7 +6005,7 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
       Right (DCMResetDone d) -> whenActive $ receiveResetDone user device d
       Right DCMRebuildReq -> whenActive $ receiveRebuildReq user device
       -- the list of the conversations in the copy of a rebuild: used when the copy ends (see rebuildCopyEnded)
-      Right (DCMChats c) -> whenActive $ whenM (withStore' (`getDeviceRcvCopy` dId)) $ keepRebuildChats dId c
+      Right (DCMTombstones t) -> whenActive $ whenM (withStore' (`getDeviceRcvCopy` dId)) $ deleteTombstoned user t
       Right (DCMCopyEnd n) -> whenCopyAllowed $ do
         -- the copy of a rebuild: the gaps of the conversations are asked for (see askNextGap)
         whenM (withStore' (`getDeviceRcvCopy` dId)) $ rebuildCopyEnded user dId `catchAllErrors` eToView
