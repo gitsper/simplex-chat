@@ -5913,7 +5913,11 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
       Right (DCMItem i) -> whenActive $ do
         -- in the copy of a rebuild: the gap of the conversation is before its oldest message in the copy (see askNextGap)
         noteCopiedItem user dId i `catchAllErrors` \_ -> pure ()
-        receiveDeviceItem user i
+        -- §4d: an item without a shared message id cannot be found, and this device had the conversation before the
+        -- rebuild: the item of a rebuild is not added again
+        let DeviceItem {itemMsgId = copiedMsgId} = i
+        copying <- withStore' (`getDeviceRcvCopy` dId)
+        unless (copying && isNothing copiedMsgId) $ receiveDeviceItem user i
       Right (DCMPending p) -> whenMember $ receivePending user device p
       Right (DCMPendingDone u) -> whenActive $ receivePendingDone user u
       Right (DCMBundle b) -> whenActive $ receiveDeviceBundle user device b
