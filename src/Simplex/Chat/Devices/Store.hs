@@ -158,6 +158,7 @@ module Simplex.Chat.Devices.Store
     setPendingItemMessage,
     setProfileRemoved,
     getProfileRemoved,
+    getRemovedProfiles,
     deleteUserDevices,
     getDeviceUser,
     getUserDevice,
@@ -860,6 +861,10 @@ setProfileRemoved db User {userId} removed = do
 getProfileRemoved :: DB.Connection -> User -> IO Bool
 getProfileRemoved db User {userId} =
   maybe False (\(Only ts) -> isJust (ts :: Maybe UTCTime)) <$> maybeFirstRow id (DB.query db "SELECT removed_at FROM device_profiles WHERE user_id = ?" (Only userId))
+
+-- | The profiles of this client that another device removed from this device (E9y): for the mark in the user picker.
+getRemovedProfiles :: DB.Connection -> IO [Int64]
+getRemovedProfiles db = map fromOnly <$> DB.query_ db "SELECT user_id FROM device_profiles WHERE removed_at IS NOT NULL ORDER BY user_id"
 
 -- | All device records of the profile, also of the removed devices whose connection stays.
 getAllDevices :: DB.Connection -> User -> IO [Device]

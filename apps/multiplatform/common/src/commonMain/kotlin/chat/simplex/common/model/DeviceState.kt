@@ -29,6 +29,13 @@ object DeviceState {
   // E9y: another device of the user removed this device from the active profile. The profile stays here to read:
   // it does not send, receive or connect, until the user deletes it here or adds this device to the profile again.
   val profileRemoved = mutableStateOf(false)
+  // E9y: the IDs of all profiles of this app (not of a connected remote host) that were removed from this device,
+  // for the mark in the user picker
+  val removedUserIds = mutableStateOf<Set<Long>>(emptySet())
+
+  // the profile was removed from this device: the user picker marks it
+  fun isRemoved(u: User): Boolean = u.remoteHostId == null && u.userId in removedUserIds.value
+  val removedLabel = "removed"
 
   val removedTitle = "Removed from this device"
   val removedShort = "This profile was removed from this device"
@@ -108,6 +115,7 @@ object DeviceState {
     waiting.value = res.strings("waiting")
     holders.value = (res["holders"] as? JsonObject)?.mapNotNull { (k, v) -> (v as? JsonPrimitive)?.contentOrNull?.let { k to it } }?.toMap() ?: emptyMap()
     profileRemoved.value = (res["profileRemoved"] as? JsonPrimitive)?.booleanOrNull ?: false
+    removedUserIds.value = (res["removedUserIds"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.longOrNull }?.toSet() ?: emptySet()
   }
 
   private fun clear() {
@@ -117,6 +125,7 @@ object DeviceState {
     waiting.value = emptySet()
     holders.value = emptyMap()
     profileRemoved.value = false
+    removedUserIds.value = emptySet()
   }
 
   // A profile that other devices have was not deleted: what happened and what to do, or null for another error.

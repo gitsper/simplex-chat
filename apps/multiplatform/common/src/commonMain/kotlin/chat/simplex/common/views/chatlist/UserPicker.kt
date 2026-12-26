@@ -514,7 +514,21 @@ fun UserProfileRow(u: User, enabled: Boolean = remember { chatModel.chatRunning 
       color = if (enabled) MenuTextColor else MaterialTheme.colors.secondary,
       fontWeight = if (u.activeUser) FontWeight.Medium else FontWeight.Normal
     )
+    if (DeviceState.isRemoved(u)) RemovedFromDeviceLabel(Modifier.padding(end = 8.dp))
   }
+}
+
+// Experimental (simplex-protocol E9y): the small grey mark of a profile that another device of the user removed
+// from this device. The profile is still here to read; the devices page of the profile says more.
+@Composable
+fun RemovedFromDeviceLabel(modifier: Modifier = Modifier, fontSize: TextUnit = 12.sp) {
+  Text(
+    DeviceState.removedLabel,
+    modifier,
+    color = MaterialTheme.colors.secondary,
+    fontSize = fontSize,
+    maxLines = 1
+  )
 }
 
 @Composable

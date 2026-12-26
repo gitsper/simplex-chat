@@ -3473,6 +3473,19 @@ checkRemovedProfile cmd = when (devicesSupported && sendsOrConnects) $
       APIJoinGroup {} -> True
       APIAddMember {} -> True
       APICreateGroupLink {} -> True
+      -- edits, reactions and deletions for everyone are sent too (E9y, increment 2). They are refused here, before
+      -- the command runs, so nothing changes on this device; later the agent would refuse to send them (the device
+      -- does not hold the conversations), possibly after the change was saved here. In the private notes nothing
+      -- is sent.
+      APIUpdateChatItem {chatRef = ChatRef CTLocal _ _} -> False
+      APIUpdateChatItem {} -> True
+      APIChatItemReaction {chatRef = ChatRef CTLocal _ _} -> False
+      APIChatItemReaction {} -> True
+      APIDeleteChatItem {chatRef = ChatRef CTLocal _ _} -> False
+      APIDeleteChatItem {deleteMode = CIDMBroadcast} -> True
+      -- moderation, and the deletion of received reports for the moderators
+      APIDeleteMemberChatItem {} -> True
+      APIDeleteReceivedReports _ _ CIDMBroadcast -> True
       _ -> False
 
 -- | Takes the connections of a device that is not in the profile any more, without it. With no other device in
@@ -3530,7 +3543,8 @@ deviceChats user = do
     (hcts, hgs) <- getChatHolders db user
     let holders = M.fromList $ [(ref '@' i, d) | (i, d) <- hcts] <> [(ref '#' i, d) | (i, d) <- hgs]
     removed <- getProfileRemoved db user
-    pure $ CRDeviceChats user (length devices) mainId (map (ref '@') cts <> map (ref '#') gs) (map (ref '@') waiting <> map (ref '#') waitingGroups) holders removed
+    removedIds <- getRemovedProfiles db
+    pure $ CRDeviceChats user (length devices) mainId (map (ref '@') cts <> map (ref '#') gs) (map (ref '@') waiting <> map (ref '#') waitingGroups) holders removed removedIds
 
 -- | The main device of the profile has its conversations while the user does not use another device: the other
 -- devices give them to it when they stop (R-HOME). 0 is this device.

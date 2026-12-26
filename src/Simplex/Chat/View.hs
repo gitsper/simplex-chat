@@ -305,7 +305,7 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
   -- the main device and the numbers of conversations are for the apps (the lines of the terminal did not change)
   CRDevices u ds _ _ _ _ links _ -> ttyUser u $ if null ds then ["no other devices"] else map (viewDeviceWithLink links) ds
   -- the third line only on a device that was removed from the profile (E9y)
-  CRDeviceChats u _ _ elsewhere waiting holders removed ->
+  CRDeviceChats u _ _ elsewhere waiting holders removed _ ->
     ttyUser u $
       [plain $ "on other devices: " <> T.unpack (T.unwords [c <> maybe "" (\d -> " (" <> d <> ")") (M.lookup c holders) | c <- elsewhere]), plain $ "messages wait: " <> T.unpack (T.unwords waiting)]
         <> ["this device was removed from the profile: it cannot send or receive in this profile" | removed]

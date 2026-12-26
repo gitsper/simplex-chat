@@ -972,7 +972,9 @@ data ChatResponse
   | -- | profileRemoved (also in CRDeviceChats): another device removed this device from the profile (E9y). The
     -- profile stays here to read, it does not send or receive, and no device of the profile knows this device.
     CRDevices {user :: User, devices :: [Device], enabled :: Bool, mainDeviceId :: Maybe Int64, chatCount :: Int, chatsElsewhere :: Int, deviceLinks :: [DeviceLink], profileRemoved :: Bool}
-  | CRDeviceChats {user :: User, activeDevices :: Int, mainDeviceId :: Maybe Int64, elsewhere :: [Text], waiting :: [Text], holders :: Map Text Text, profileRemoved :: Bool}
+  | -- | removedUserIds: the user IDs of all profiles of this client that were removed from this device (E9y,
+    -- increment 2), for the mark in the user picker of the apps.
+    CRDeviceChats {user :: User, activeDevices :: Int, mainDeviceId :: Maybe Int64, elsewhere :: [Text], waiting :: [Text], holders :: Map Text Text, profileRemoved :: Bool, removedUserIds :: [Int64]}
   | CRDeviceMain {user :: User, mainDeviceId :: Maybe Int64}
   | -- | the older messages of the conversation were asked from another device of the user (CEvtDeviceHistory follows),
     -- or (without a device) no device has older messages

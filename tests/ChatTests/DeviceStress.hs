@@ -35,11 +35,11 @@ import qualified Data.Text as T
 import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Control.Concurrent.STM (atomically, writeTVar)
-import Simplex.Chat.Controller (ChatConfig, ChatResponse (CRDevices))
+import Simplex.Chat.Controller (ChatConfig, ChatResponse (CRDeviceChats, CRDevices))
 import Control.Exception (bracket_)
 import Simplex.Chat.Devices (deviceGaveWait, deviceLeavePause, deviceTakeWait, deviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
 import Simplex.Chat.Devices (setDeviceCopyBundleAfter)
-import Simplex.Chat.Devices (listDevices)
+import Simplex.Chat.Devices (deviceChats, listDevices)
 import Simplex.Chat.Devices (decodeDeviceMsg, encodeDeviceMsg, setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait)
 import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), DeviceHistoryReq (..))
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
@@ -76,6 +76,7 @@ chatDeviceStressTests = do
     -- E9y: what the device that was removed knows, says and refuses
     longIt 300 "should tell a device that is online that it was removed, refuse to send or connect there, and keep that after a restart" testDeviceRemovedState
     longIt 300 "should tell a device that was offline that it was removed when it is back" testDeviceRemovedStateOffline
+    longIt 300 "should refuse edits, reactions and deletions for everyone on a removed device, with nothing changed" testDeviceRemovedRefusesChanges
   describe "calls" $ do
     longIt 600 "should make a call from a device that does not have the conversation: 3 devices" $ testDeviceCalls 3
     longIt 600 "should ring on all devices and answer on any of them: 3 devices" $ testDeviceIncomingCalls 3
@@ -2235,6 +2236,77 @@ removedDeviceRefuses k d cath t = do
   labelled (k + 1) (sent d t) [Only 0]
   labelled (k + 2) (rcvd cath t) [Only 0]
   labelled (k + 3) conns n
+
+-- | E9y, increment 2. A device that was removed from the profile refuses to edit, to react and to delete for
+-- everyone, in a contact and in a group, and to moderate, with the same error as a send, before anything is
+-- changed: the items on the device and at the contacts stay as they were, and nothing is sent. The profile's
+-- list of removed profiles (for the user picker of the apps) has the profile on the removed device only.
+testDeviceRemovedRefusesChanges :: HasCallStack => TestParams -> IO ()
+testDeviceRemovedRefusesChanges = withDevicesX 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev} os -> do
+  let cath = head os
+      dan = os !! 1
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  [Only uId] <- query_' d2 "SELECT user_id FROM users WHERE local_display_name = 'alice'"
+  labelled 2 (removedIdsOf d2) []
+  -- the items to change, made on the device that is removed later
+  d2 `send` "@cath to edit"
+  d2 `send` "@cath to delete"
+  forM_ ["to edit", "to delete"] $ \t -> labelledFor 60 3 (rcvd cath t) [Only 1]
+  cath `send` "@alice to react"
+  labelledFor 60 4 (rcvd d2 "to react") [Only 1]
+  d2 `send` "#team group to edit"
+  d2 `send` "#team group to delete"
+  forM_ [cath, dan] $ \c -> forM_ ["group to edit", "group to delete"] $ \t -> labelledFor 60 5 (rcvd c t) [Only 1]
+  cath `send` "#team group to react"
+  labelledFor 60 6 (rcvd d2 "group to react") [Only 1]
+  forM_ [d1, d2] $ \d -> labelledFor 60 7 (itemsKept d) [Only 6]
+  forM_ [(cath, 6), (dan, 3)] $ \(c, n) -> labelled 8 (itemsKept c) [Only n]
+  -- the main device removes the other device
+  d1 `send` "/device remove 1"
+  labelledFor 60 10 (removedProfiles d2) [Only 1]
+  lineWith d2 "the other device removed this device from the profile"
+  labelledFor 60 11 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 0]
+  labelled 12 (removedIdsOf d2) [uId]
+  labelled 13 (removedIdsOf d1) []
+  -- each change is refused with the error of a send
+  refusedOn 20 d2 "! @cath (to edit) edited in the contact"
+  refusedOn 21 d2 "\\ @cath to delete"
+  refusedOn 22 d2 "+1 cath to react"
+  refusedOn 23 d2 "! #team (group to edit) edited in the group"
+  refusedOn 24 d2 "\\ #team group to delete"
+  refusedOn 25 d2 "+1 #team group to react"
+  refusedOn 26 d2 "\\\\ #team @cath group to react"
+  threadDelay 3000000
+  -- nothing changed on the device, on the main device and at the contacts
+  forM_ [d1, d2] $ \d -> do
+    labelled 30 (itemsKept d) [Only 6]
+    labelled 31 (query_' d "SELECT COUNT(1) FROM chat_items WHERE item_edited = 1 OR item_text LIKE 'edited in%'") [Only 0]
+    labelled 32 (query_' d "SELECT COUNT(1) FROM chat_item_reactions") [Only 0]
+  forM_ [(cath, 6), (dan, 3)] $ \(c, n) -> do
+    labelled 33 (itemsKept c) [Only n]
+    labelled 34 (query_' c "SELECT COUNT(1) FROM chat_items WHERE item_edited = 1 OR item_text LIKE 'edited in%'") [Only 0]
+    labelled 35 (query_' c "SELECT COUNT(1) FROM chat_item_reactions") [Only 0]
+  where
+    -- the items to change that are there and not deleted (dan has only the three of the group)
+    itemsKept cc = query_' cc "SELECT COUNT(1) FROM chat_items WHERE item_text IN ('to edit', 'to delete', 'to react', 'group to edit', 'group to delete', 'group to react') AND item_deleted = 0"
+
+-- The command is refused on a device that was removed from the profile (E9y), with the error of a send.
+refusedOn :: HasCallStack => Int -> TestCC -> String -> IO ()
+refusedOn k d cmd = do
+  d `send` cmd
+  timeout 30000000 (lineWith d "this profile was removed from this device on another device of yours") >>= \case
+    Just () -> pure ()
+    Nothing -> expectationFailure $ "check " <> show k <> ": not refused: " <> cmd
+
+-- the profiles of the client that were removed from this device, as the apps read them for the user picker (E9y)
+removedIdsOf :: HasCallStack => TestCC -> IO [Int]
+removedIdsOf cc = withCCUser cc $ \u ->
+  runExceptT (deviceChats u) `runReaderT` chatController cc >>= \case
+    Right (CRDeviceChats _ _ _ _ _ _ _ ids) -> pure $ map fromIntegral ids
+    Right _ -> fail "not the chats of the devices"
+    Left e -> fail $ "the chats of the devices failed: " <> show e
 
 -- the number of the profiles of the client that another device removed from this device (E9y)
 removedProfiles :: TestCC -> IO [Only Int]

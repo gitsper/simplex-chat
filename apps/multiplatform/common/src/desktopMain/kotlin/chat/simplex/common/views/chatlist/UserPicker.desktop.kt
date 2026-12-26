@@ -16,6 +16,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import chat.simplex.common.model.ChatController.appPrefs
+import chat.simplex.common.model.DeviceState
 import chat.simplex.common.model.User
 import chat.simplex.common.model.UserInfo
 import chat.simplex.common.platform.*
@@ -34,10 +35,12 @@ actual fun UserPickerUsersSection(
     val userRows = users.chunked(5)
     val rowsToDisplay = if (userRows.size > 2) 2 else userRows.size
     val horizontalPadding = DEFAULT_PADDING_HALF + 8.dp
+    // E9y: the mark of a profile that was removed from this device is a line under its name (a cell is 65 dp wide)
+    val removedLine = if (users.any { DeviceState.isRemoved(it.user) }) 14.sp.toDp() else 0.dp
 
     Column(Modifier
       .padding(horizontal = horizontalPadding)
-      .height((55.dp + 16.sp.toDp()) * rowsToDisplay + (if (rowsToDisplay > 1) DEFAULT_PADDING else 0.dp))
+      .height((55.dp + 16.sp.toDp() + removedLine) * rowsToDisplay + (if (rowsToDisplay > 1) DEFAULT_PADDING else 0.dp))
     ) {
       ColumnWithScrollBarNoAppBar(
         verticalArrangement = Arrangement.spacedBy(DEFAULT_PADDING)
@@ -77,6 +80,7 @@ actual fun UserPickerUsersSection(
                   )
                   NameBadge(user.profile.localBadge, 12.sp)
                 }
+                if (DeviceState.isRemoved(user)) RemovedFromDeviceLabel(fontSize = 10.sp)
               }
             }
           }
