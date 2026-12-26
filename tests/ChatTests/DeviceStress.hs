@@ -16,7 +16,7 @@ import ChatTests.Utils
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently, concurrently_, mapConcurrently_)
 import Control.Exception (bracket, finally, onException)
-import Data.Time.Clock (getCurrentTime)
+import Data.Time.Clock (UTCTime (..), getCurrentTime)
 import Control.Monad
 import Control.Monad.Except (runExceptT)
 import qualified Data.ByteString.Base64 as B64
@@ -1022,28 +1022,44 @@ historyGroupSent cc = query_' cc "SELECT COUNT(1) FROM chat_items WHERE group_id
 historyNoteTexts :: TestCC -> IO [String]
 historyNoteTexts cc = map fromOnly <$> withCCTransaction cc (\db -> DB.query_ db "SELECT item_text FROM chat_items WHERE note_folder_id IS NOT NULL AND item_text LIKE 'note-%' ORDER BY created_at, chat_item_id")
 
+-- Waits for the start of a second: what is sent after it, a few messages, has the time of one second (the time
+-- of a message is in whole seconds). The tests check that it did (the number of the times of the messages).
+historySecondStart :: IO ()
+historySecondStart = do
+  UTCTime {utctDayTime} <- getCurrentTime
+  let s = realToFrac utctDayTime :: Double
+  threadDelay $ round ((1.05 - (s - fromIntegral (floor s :: Int))) * 1000000)
+
 -- The group has n messages before another device joins: three from cath, then the others from the first device,
--- and the user read them. The texts, in the order of the group. The messages of cath are a second apart and before
--- the others: a group is in the order of the times of its messages, and a received message has the time of its
--- router, in whole seconds (two messages of one second, or a sent one in the second of a received one, have no
--- order that the test can know).
+-- and the user read them. The texts, in the order of the group. A group is in the order of the times of its
+-- messages, which are in whole seconds (a received message has the time of its router), and the messages of one
+-- second are in the order in which the device got them. The messages of cath are a second apart and before the
+-- others; the messages of the device are sent five in a second, so that the pages of the tests end inside a
+-- second and the test knows which messages have one time.
 historyGroupChat :: HasCallStack => TestCC -> TestCC -> TestCC -> Int -> IO [String]
 historyGroupChat d1 cath dan n = do
   forM_ [1 .. 3 :: Int] $ \i -> do
     cath `send` ("#team c-" <> show i)
     labelledFor 60 301 (rcvd d1 ("c-" <> show i)) [Only 1]
     threadDelay 1200000
-  forM_ [4 .. n] $ \i -> d1 `send` ("#team g-" <> show i)
+  let seconds = [[i .. min n (i + 4)] | i <- [4, 9 .. n]]
+  forM_ seconds $ \is -> do
+    historySecondStart
+    forM_ is $ \i -> d1 `send` ("#team g-" <> show i)
+    labelledFor 60 305 (sent d1 ("g-" <> show (last is))) [Only 1]
+  labelled 306 (query_' d1 "SELECT COUNT(DISTINCT item_ts) FROM chat_items WHERE group_id IS NOT NULL AND item_text LIKE 'g-%'") [Only (length seconds)]
   forM_ [cath, dan] $ \o -> labelledFor 120 302 (rcvd o ("g-" <> show n)) [Only 1]
   d1 `send` "/_read chat #1"
   labelledFor 30 303 (query_' d1 "SELECT COUNT(1) FROM chat_items WHERE item_status = 'rcv_new' AND group_id IS NOT NULL") [Only 0]
   pure $ ["c-" <> show i | i <- [1 .. 3 :: Int]] <> ["g-" <> show i | i <- [4 .. n]]
 
 -- | A device joins a profile that has a group with 45 messages: the copy of the profile has the group without its
--- messages. The device asks for them, 20 at a time: it gets three pages (20, 20 and the first 5), has each
--- message once, in the order of the group, the messages of the user as sent and the messages of the member as
--- received and read, and knows that it has the whole group. A message that is sent in the group after that comes
--- once.
+-- messages. The device asks for them, 20 at a time: it gets three pages, has each message once, in the order of
+-- the group, the messages of the user as sent and the messages of the member as received and read, and knows that
+-- it has the whole group. A message that is sent in the group after that comes once.
+-- A page has the whole second of its oldest message (the messages of one second are in the order in which a
+-- device got them, so the rest of the second cannot come later): the first page ends at message 26, which is in
+-- the second of 24 to 28, so it has 22 messages; the second one has 20, to message 4, the first of its second.
 testDeviceHistoryGroup :: HasCallStack => TestParams -> IO ()
 testDeviceHistoryGroup = withDevicesK 1 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev} os -> do
   let cath = head os
@@ -1063,10 +1079,10 @@ testDeviceHistoryGroup = withDevicesK 1 2 id [cathProfile, danProfile] (\d1 os -
           d2 `send` "/device history #team 20"
           labelledFor 60 k (length <$> historyGroupTexts d2) total
           labelledFor 60 (k + 1) (historyChatsWaiting d2) [Only 0]
-    askPage 5 20
-    labelled 7 (historyGroupTexts d2) (drop 25 expected)
+    askPage 5 22
+    labelled 7 (historyGroupTexts d2) (drop 23 expected)
     labelled 8 (historyChatsDone d2 "group") [Only 0]
-    askPage 9 40
+    askPage 9 42
     askPage 11 45
     -- the device that gave the pages has nothing older, and there is no other device to ask
     labelledFor 60 13 (historyChatsDone d2 "group") [Only 1]
@@ -1088,8 +1104,12 @@ testDeviceHistoryGroup = withDevicesK 1 2 id [cathProfile, danProfile] (\d1 os -
     labelled 22 (historyGroupTexts d2) (expected <> ["c-after"])
 
 -- | A device joins a profile with 45 private notes: it has the last 30 of them with the copy of the profile. It
--- asks for the older ones, 10 at a time: it gets them (10, then the first 5), each note once, at their place
--- before the notes that it had, and knows that it has all notes.
+-- asks for the older ones, 8 at a time: it gets them, each note once, at their place before the notes that it had,
+-- and knows that it has all notes.
+-- The notes have no ids and their time is in whole seconds. They are made 3 in the first second, then 5 in a
+-- second: the device has the notes from 16, and the second of 14 to 18 in part. The first page has the notes of
+-- that second that the device does not have (14, 15), 8 notes before it (13 to 6) and the rest of the second
+-- of the last of them (5, 4): the device has 42 notes. The second page has the first 3.
 testDeviceHistoryNotes :: HasCallStack => TestParams -> IO ()
 testDeviceHistoryNotes = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev} _os -> do
   let n = 45 :: Int
@@ -1099,24 +1119,28 @@ testDeviceHistoryNotes = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev
   withoutHistorySync d2 $ do
     -- the profile of a test client has no notes until they are made
     createCCNoteFolder d1
-    forM_ [1 .. n] $ \i -> d1 `send` ("/* note-" <> show i)
-    labelledFor 120 1 (countTextsLike d1 "note-%") [Only n]
+    let seconds = [1 .. 3] : [[i .. min n (i + 4)] | i <- [4, 9 .. n]]
+    forM_ seconds $ \is -> do
+      historySecondStart
+      forM_ is $ \i -> d1 `send` ("/* note-" <> show i)
+      labelledFor 60 1 (countTextsLike d1 "note-%") [Only (last is)]
     labelled 2 (historyNoteTexts d1) expected
+    labelled 2 (query_' d1 "SELECT COUNT(DISTINCT item_ts) FROM chat_items WHERE note_folder_id IS NOT NULL AND item_text LIKE 'note-%'") [Only (length seconds)]
     pairDevice d1 1 d2
     forM_ [d1, d2] $ \d -> labelledFor 30 3 (activeDevices d) [Only 1]
     forM_ [d1, d2] $ \d -> labelledFor 30 4 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
     labelledFor 60 5 (countTextsLike d2 "note-%") [Only 30]
-    d2 `send` "/device history * 10"
-    labelledFor 60 6 (countTextsLike d2 "note-%") [Only 40]
+    d2 `send` "/device history * 8"
+    labelledFor 60 6 (countTextsLike d2 "note-%") [Only 42]
     labelledFor 60 7 (historyChatsWaiting d2) [Only 0]
-    labelled 8 (historyNoteTexts d2) (drop 5 expected)
+    labelled 8 (historyNoteTexts d2) (drop 3 expected)
     labelled 9 (historyChatsDone d2 "local") [Only 0]
-    d2 `send` "/device history * 10"
+    d2 `send` "/device history * 8"
     labelledFor 60 10 (countTextsLike d2 "note-%") [Only n]
     labelledFor 60 11 (historyChatsDone d2 "local") [Only 1]
     labelled 12 (historyNoteTexts d2) expected
     -- a request after that asks no device, and a new note comes once, after the others
-    d2 `send` "/device history * 10"
+    d2 `send` "/device history * 8"
     threadDelay 1000000
     labelled 13 (historyChatsWaiting d2) [Only 0]
     d1 `send` "/* note-after"

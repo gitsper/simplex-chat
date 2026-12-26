@@ -50,6 +50,7 @@ module Simplex.Chat.Devices.Store
     setDeviceHistoryAsked,
     setDeviceHistoryComplete,
     getHistoryItemIds,
+    getHistoryGroupPage,
     getHistoryNoteIds,
     getHistoryReactions,
     getHistoryFile,
@@ -1587,21 +1588,46 @@ getHistoryItemIds db User {userId} chat beforeMsgId beforeTs n = case chat of
         (Nothing, Just ts) -> DB.query db (msgs <> " AND item_ts < ?" <> newestFirst) (userId, chatId, ts, n)
         (Nothing, Nothing) -> DB.query db (msgs <> newestFirst) (userId, chatId, n)
 
--- | A page of the private notes (text, without a file: what the devices give of the notes): the notes before the
--- time, from the newest, n at most, and all notes with the time of the last of them (notes that were made together
--- have one time, and the next page is asked before that time). Without a time: the last ones. The second value:
--- there are notes before the page.
-getHistoryNoteIds :: DB.Connection -> User -> Int64 -> Maybe UTCTime -> Int -> IO ([Int64], Bool)
+-- | A page of the history of a group: as getHistoryItemIds, and all the messages with the time of the oldest
+-- message of the page. The time of a message is in whole seconds, and the messages of one second are in the order
+-- in which the device got them: a page that ends inside a second would put the rest of the second, which comes
+-- with the next page, after it on the device that asked. The second value: there are messages before the page.
+getHistoryGroupPage :: DB.Connection -> User -> Int64 -> Maybe SharedMsgId -> Maybe UTCTime -> Int -> IO ([Int64], Bool)
+getHistoryGroupPage db user@User {userId} groupId beforeMsgId beforeTs n = do
+  itemIds <- getHistoryItemIds db user (HCGroup groupId) beforeMsgId beforeTs n
+  case reverse itemIds of
+    lastId : _ -> do
+      same <- DB.query db (msgs <> " AND item_ts = (SELECT item_ts FROM chat_items WHERE chat_item_id = ?) AND chat_item_id < ? ORDER BY chat_item_id DESC") (userId, groupId, lastId, lastId)
+      older <- DB.query db (msgs <> " AND item_ts < (SELECT item_ts FROM chat_items WHERE chat_item_id = ?) LIMIT 1") (userId, groupId, lastId)
+      pure (itemIds <> map fromOnly same, not $ null (older :: [Only Int64]))
+    [] -> pure ([], False)
+  where
+    -- the messages of a page, as in getHistoryItemIds
+    msgs :: Query
+    msgs = "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND shared_msg_id IS NOT NULL AND item_deleted IN (0, 1) AND item_content_tag IN ('sndMsgContent', 'rcvMsgContent')"
+
+-- | A page of the private notes (text, without a file: what the devices give of the notes), from the newest:
+-- the notes with the time (the first value is their number), then the notes before the time, n at most, and all
+-- notes with the time of the last of them. Without a time: the last ones.
+-- The notes have no ids, and their time is in whole seconds: the device that asks can have some of the notes of
+-- the second of its oldest note only (it got the last notes by their number), so it gets that second again and
+-- keeps the notes that it does not have; a page does not end inside a second, so the next one is asked before it.
+-- The last value: there are notes before the page.
+getHistoryNoteIds :: DB.Connection -> User -> Int64 -> Maybe UTCTime -> Int -> IO (Int, [Int64], Bool)
 getHistoryNoteIds db User {userId} noteFolderId beforeTs n = do
-  rows <- case beforeTs of
-    Just ts -> DB.query db (notes <> " AND i.item_ts < ?" <> newestFirst <> " LIMIT ?") (userId, noteFolderId, ts, n)
-    Nothing -> DB.query db (notes <> newestFirst <> " LIMIT ?") (userId, noteFolderId, n)
+  (atTs, rows) <- case beforeTs of
+    Just ts ->
+      (,)
+        <$> DB.query db (notes <> " AND i.item_ts = ?" <> newestFirst) (userId, noteFolderId, ts)
+        <*> DB.query db (notes <> " AND i.item_ts < ?" <> newestFirst <> " LIMIT ?") (userId, noteFolderId, ts, n)
+    Nothing -> ([],) <$> DB.query db (notes <> newestFirst <> " LIMIT ?") (userId, noteFolderId, n)
+  let atTsIds = map fst (atTs :: [(Int64, UTCTime)])
   case reverse (rows :: [(Int64, UTCTime)]) of
     (lastId, lastTs) : _ -> do
       same <- DB.query db (notes <> " AND i.item_ts = ? AND i.chat_item_id < ?" <> newestFirst) (userId, noteFolderId, lastTs, lastId)
       older <- DB.query db (notes <> " AND i.item_ts < ? LIMIT 1") (userId, noteFolderId, lastTs)
-      pure (map fst rows <> map fst (same :: [(Int64, UTCTime)]), not $ null (older :: [(Int64, UTCTime)]))
-    [] -> pure ([], False)
+      pure (length atTsIds, atTsIds <> map fst rows <> map fst (same :: [(Int64, UTCTime)]), not $ null (older :: [(Int64, UTCTime)]))
+    [] -> pure (length atTsIds, atTsIds, False)
   where
     notes, newestFirst :: Query
     notes = "SELECT i.chat_item_id, i.item_ts FROM chat_items i WHERE i.user_id = ? AND i.note_folder_id = ? AND i.item_content_tag = 'sndMsgContent' AND NOT EXISTS (SELECT 1 FROM files f WHERE f.chat_item_id = i.chat_item_id)"

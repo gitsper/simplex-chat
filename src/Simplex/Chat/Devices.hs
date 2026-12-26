@@ -2798,29 +2798,32 @@ answerDeviceHistory user Device {agentConnId = AgentConnId acId} DeviceHistoryRe
       (older, hItems) <- case g_ of
         Nothing -> pure (False, [])
         Just gInfo@GroupInfo {groupId} -> do
-          itemIds <- withStore' $ \db -> getHistoryItemIds db user (HCGroup groupId) histBeforeMsgId histBeforeTs (n + 1)
-          hItems <- withStore' $ \db -> fmap catMaybes . forM (take n itemIds) $ \itemId ->
+          -- with the whole second of its oldest message: see getHistoryGroupPage
+          (itemIds, older) <- withStore' $ \db -> getHistoryGroupPage db user groupId histBeforeMsgId histBeforeTs n
+          hItems <- withStore' $ \db -> fmap catMaybes . forM itemIds $ \itemId ->
             runExceptT (getGroupChatItem db user gInfo itemId) >>= \case
               Right cci -> forM (deviceGroupHistoryItem gInfo cci) $ \i -> (\extra -> i {ghMore = extra}) <$> itemHistoryMore db user (Right groupId) cci
               Left _ -> pure Nothing
-          pure (length itemIds > n, hItems)
+          pure (older, hItems)
       forM_ (historyParts $ reverse hItems) $ \p -> sendPage [] (Just p) Nothing
       case reverse hItems of
         DeviceGroupHistoryItem {ghItem = DeviceGroupItem {groupItemMsgId, groupItemTime}} : _ -> sendEnd (length hItems) groupItemMsgId (Just groupItemTime) older
         [] -> sendEnd 0 Nothing Nothing older
     (_, _, Just True) -> do
-      (older, hNotes) <-
+      -- again is the number of the notes of the second of the request, which the device can have: see getHistoryNoteIds
+      (again, older, hNotes) <-
         withStore' (\db -> runExceptT $ getUserNoteFolderId db user) >>= \case
-          Left _ -> pure (False, [])
+          Left _ -> pure (0, False, [])
           Right noteFolderId -> do
-            (itemIds, older) <- withStore' $ \db -> getHistoryNoteIds db user noteFolderId histBeforeTs n
+            (again, itemIds, older) <- withStore' $ \db -> getHistoryNoteIds db user noteFolderId histBeforeTs n
             hNotes <- withStore' $ \db -> fmap catMaybes . forM itemIds $ \itemId ->
               either (const Nothing) deviceHistoryNote <$> runExceptT (getLocalChatItem db user noteFolderId itemId)
-            pure (older, hNotes)
+            pure (again, older, hNotes)
       forM_ (historyParts $ reverse hNotes) $ \p -> sendPage [] Nothing (Just p)
       case reverse hNotes of
-        DeviceHistoryNote {hnNote = DeviceNote {noteTime}} : _ -> sendEnd (length hNotes) Nothing (Just noteTime) older
-        [] -> sendEnd 0 Nothing Nothing older
+        -- the notes of the second of the request alone are not older notes: the place of the device does not move
+        DeviceHistoryNote {hnNote = DeviceNote {noteTime}} : _ | length hNotes > again -> sendEnd (length hNotes - again) Nothing (Just noteTime) older
+        _ -> sendEnd 0 Nothing Nothing older
     _ -> sendEnd 0 Nothing Nothing False
   where
     n = max 1 $ min deviceHistoryPage histCount
