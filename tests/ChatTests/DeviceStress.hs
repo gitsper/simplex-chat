@@ -132,6 +132,7 @@ chatDeviceStressTests = do
     longIt 300 "should keep the conversations while the main device is offline, and give them when it is back" testDeviceIdleMainOffline
   describe "hand-back of a device that stops" $ do
     longIt 900 "should give a main device that is offline a few conversations, keep the others, and give them when it is back" testDeviceGiveMainOffline
+    longIt 900 "should give all conversations to a new main device, also when it takes longer than a device that stops gives for" testDeviceGiveNewMain
   describe "groups, files, restarts" $ do
     it "should keep a group message while the device with the group is offline, and send it when it is back" testDeviceGroupWaits
     longIt 1800 "should keep all messages of a group, once and in order: 3 devices, 2 members, about 540 messages" $ testDeviceGroupTraffic 3 18 10
@@ -671,6 +672,29 @@ testDeviceGiveMainOffline = withDevicesC (\i -> if i == 2 then testCfgGive giveM
   where
     contacts = 20 :: Int
     giveMax = 3 :: Int
+
+-- | E9g4, round 3: a device that stops gives for a time at most (15 s in the apps), and the rest stays on it. A
+-- device that gives because the user made another device the main device does not stop: it gives all that it
+-- has, also when that takes longer (the old main device of a large profile has every conversation).
+-- The first device has 20 conversations, gives 3 before each answer of the other device (an answer takes a second
+-- or more) and has 2 seconds as a device that stops. The user makes the second device the main device: it gets
+-- all 20, and sends.
+testDeviceGiveNewMain :: HasCallStack => TestParams -> IO ()
+testDeviceGiveNewMain = withDevicesC (\i -> if i == 1 then testCfgGiveIn 3 2 else testCfg) 2 2 id [cathProfile] (manyContacts contacts) $ \Devs {dev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  idleReady d1 d2
+  labelled 3 (length <$> heldConns d2) 0
+  d1 `send` "/device main 1"
+  (`onException` (outboxDiag [d1, d2] >> leaseDiag [d1, d2])) $ do
+    labelledFor 120 4 (length <$> heldConns d2) contacts
+    labelledFor 30 5 (length <$> heldConns d1) 0
+    d2 `send` "@u1 from the new main device"
+    labelledFor 60 6 (rcvd cath "from the new main device") [Only 1]
+    labelledFor 20 7 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+  where
+    contacts = 20 :: Int
 
 -- the connections of contacts that the device has (as the agent told the chat)
 heldConns :: TestCC -> IO [String]

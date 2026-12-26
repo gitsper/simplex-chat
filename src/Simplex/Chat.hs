@@ -144,6 +144,7 @@ defaultChatConfig =
       updateGroupLinksFromApp = False,
       deviceIdleAfter = 60,
       deviceGiveMax = 16,
+      deviceGiveTime = 15,
       chatHooks = defaultChatHooks
     }
 

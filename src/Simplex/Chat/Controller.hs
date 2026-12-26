@@ -206,6 +206,10 @@ data ChatConfig = ChatConfig
     -- before the main device answered (it acknowledged a numbered message that was sent after them). The queue of
     -- a main device that is offline is not filled with grants. See giveChatsToMain in Simplex.Chat.Devices.
     deviceGiveMax :: Int,
+    -- | experimental (simplex-protocol E9g4): how long a device that stops (the app is closed, suspended or goes
+    -- to the background) gives its conversations to the main device for, in seconds. Not for a device that gives
+    -- because the main device changed.
+    deviceGiveTime :: Int,
     chatHooks :: ChatHooks
   }
 

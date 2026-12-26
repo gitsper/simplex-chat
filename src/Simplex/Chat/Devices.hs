@@ -3518,7 +3518,9 @@ setProfileMainDevice user dId = do
   pure r
 
 giveChatsToMainAsync :: User -> CM ()
-giveChatsToMainAsync user = void . forkIO $ void (giveChatsToMain user) `catchAllErrors` eToView
+-- Without the time limit of a device that stops (see giveChatsToMain): this device goes on running, and after a
+-- change of the main device it can have all the conversations of the profile.
+giveChatsToMainAsync user = void . forkIO $ void (giveChatsToMainIn Nothing user) `catchAllErrors` eToView
 
 setProfileMainDevice_ :: User -> Int64 -> CM ChatResponse
 setProfileMainDevice_ user dId = do
@@ -3574,12 +3576,19 @@ receiveMainDevice_ user Device {deviceId} m = do
 -- time, and no request and no notice of a forced takeover reached the main device behind them.
 -- So this device gives deviceGiveMax connections at most before the main device answered: it acknowledged a
 -- numbered message that this device sent after them, so it read them. Then the next ones, a few at a time, each
--- time when the grants before are sent to the router, for deviceGiveTime at most. The main device does not
+-- time when the grants before are sent to the router, for deviceGiveTime (15 s) at most. The main device does not
 -- answer (it is offline, or its app does not run): the first connections are given as before, it has them when
 -- it is back, and the others stay on this device. They are given when the main device asks for one (the user
 -- writes there, while this device is online), by the next call, or by the idle rule (giveIdleChats).
 giveChatsToMain :: User -> CM Int
-giveChatsToMain user
+giveChatsToMain user = do
+  secs <- asks $ deviceGiveTime . config
+  giveChatsToMainIn (Just $ fromIntegral secs) user
+
+-- | As giveChatsToMain, for the time at most; without a time: until all is given, or the main device does not
+-- answer, or the router does not take the grants. For the device that gives because the main device changed.
+giveChatsToMainIn :: Maybe NominalDiffTime -> User -> CM Int
+giveChatsToMainIn limit user
   | not devicesSupported = pure 0
   | otherwise =
       withStore' (`getMainDevice` user) >>= \case
@@ -3604,7 +3613,7 @@ giveChatsToMain user
     giveBatches _ _ _ [] n = pure (n, False)
     giveBatches dId acId startTs connIds n = do
       nowTs <- liftIO getCurrentTime
-      room <- if diffUTCTime nowTs startTs > deviceGiveTime then pure 0 else giveRoom dId acId
+      room <- if maybe False (diffUTCTime nowTs startTs >) limit then pure 0 else giveRoom dId acId
       if room <= 0
         then pure (n, False)
         else do
@@ -3631,10 +3640,6 @@ giveChatsToMain user
 deviceGivenUnanswered :: TVar (M.Map ConnId (Int, Int64))
 deviceGivenUnanswered = unsafePerformIO $ newTVarIO M.empty
 {-# NOINLINE deviceGivenUnanswered #-}
-
--- How long giveChatsToMain gives for (seconds): it is called when the app stops.
-deviceGiveTime :: NominalDiffTime
-deviceGiveTime = 15
 
 -- How long giveChatsToMain waits for the answer of the main device, in quarters of a second. A device
 -- acknowledges a numbered message a second after it came (ackDeviceLater).

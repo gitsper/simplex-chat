@@ -323,6 +323,10 @@ testCfgIdle secs = testCfg {deviceIdleAfter = secs}
 testCfgGive :: Int -> ChatConfig
 testCfgGive n = testCfg {deviceGiveMax = n}
 
+-- as testCfgGive, and a device that stops gives for the seconds at most
+testCfgGiveIn :: Int -> Int -> ChatConfig
+testCfgGiveIn n secs = testCfg {deviceGiveMax = n, deviceGiveTime = secs}
+
 testAgentCfgVPrev :: AgentConfig
 testAgentCfgVPrev =
   testAgentCfg
