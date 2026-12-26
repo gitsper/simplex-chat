@@ -115,6 +115,7 @@ module Simplex.Chat.Devices
     setDeviceFenceShut,
     setDeviceLoseAsk,
     setDeviceListResendHeld,
+    setDeviceListResendHeldAfterMe,
     deviceUsersFailForTest,
     setDeviceUsersFail,
     syncDeviceContact,
@@ -3805,7 +3806,7 @@ setProfileMainDevice_ user dId = do
     -- without a number, as the other messages that change the devices of the profile (E9m, F5: see sendNotice)
     sendNotice user deviceId acId "main" Nothing (Just $ DCMMain (if dId == 0 then "me" else if deviceId == dId then "you" else maybe "other" ("uid:" <>) mainUid) ver_) `catchAllErrors` eToView
   -- E9m (E8, F19): this device is the main device, and the devices get its list after its "me" (see resendDeviceList)
-  when (dId == 0) $ forM_ devices $ \Device {deviceId, agentConnId = AgentConnId acId} -> resendDeviceList user deviceId acId
+  when (dId == 0) $ forM_ devices $ \Device {deviceId, agentConnId = AgentConnId acId} -> resendDeviceList user True deviceId acId
   pure $ CRDeviceMain user mainId
 
 -- | Another device says which device is the main device of the profile (DCMMain).
@@ -3933,7 +3934,7 @@ announceMain user fromId = do
     when (i /= fromId) $ do
       sendNotice user i acId "main" Nothing (Just $ DCMMain "me" (Just mainSeq)) `catchAllErrors` \_ -> pure ()
       -- E9m (E8, F19): and its list, after the "me" (see resendDeviceList)
-      resendDeviceList user i acId
+      resendDeviceList user True i acId
 
 -- After this device said "me" again against a device (see reassertOnce in receiveMainDevice): the version that this
 -- device had then and the status of that device, by the client and the connection to that device.
@@ -4051,7 +4052,7 @@ deviceRatchetSync :: User -> Device -> RatchetSyncState -> Maybe AgentCryptoErro
 deviceRatchetSync user device@Device {deviceId = dId, agentConnId = AgentConnId acId} rss = \case
   Just _ -> deviceMsgLost user device False
   Nothing
-    | rss == RSOk -> whenM (isNothing <$> withStore' (`getMainDevice` user)) $ resendDeviceList user dId acId
+    | rss == RSOk -> whenM (isNothing <$> withStore' (`getMainDevice` user)) $ resendDeviceList user False dId acId
     | otherwise -> pure ()
 
 -- | A message of the device was lost here. The agent sends its own lease notices again after the encryption is
@@ -4168,12 +4169,14 @@ checkListWait user =
 -- In a thread: with the fence of this device open (a step of the main device, E8 F16), and while it is the main
 -- device. Given to the agent again for a minute when it does not take it yet (it sends only when the encryption is
 -- agreed on both devices), and later with the next notice to the device.
-resendDeviceList :: User -> Int64 -> ConnId -> CM ()
-resendDeviceList user dId acId = void . forkIO $ (`catchAllErrors` \_ -> pure ()) $ do
+-- afterMe: after a "me" of this device; otherwise after the encryption was agreed again (only for the tests, see
+-- setDeviceListResendHeld).
+resendDeviceList :: User -> Bool -> Int64 -> ConnId -> CM ()
+resendDeviceList user afterMe dId acId = void . forkIO $ (`catchAllErrors` \_ -> pure ()) $ do
   ck <- clientKey
   thisRun <- fmap fst <$> chatReadVar agentAsync
   let running = (== thisRun) . fmap fst <$> chatReadVar agentAsync
-      heldForTest = maybe False (> 0) . M.lookup ck <$> liftIO (readTVarIO deviceListResendHeld)
+      heldForTest = maybe False (\v -> v == 1 || (v == 2 && afterMe)) . M.lookup ck <$> liftIO (readTVarIO deviceListResendHeld)
       waitTest = whenM ((&&) <$> heldForTest <*> running) $ liftIO (threadDelay 1000000) >> waitTest
   waitTest
   whenM (waitMembershipFence user) $ do
@@ -4225,13 +4228,18 @@ setDeviceUsersFail cc failing = setBundleSetting deviceUsersFail cc (if failing 
 deviceUsersFailForTest :: CM Bool
 deviceUsersFailForTest = maybe False (> 0) <$> (M.lookup <$> clientKey <*> liftIO (readTVarIO deviceUsersFail))
 
--- For the tests only (setDeviceListResendHeld): the main device does not send its list (resendDeviceList) while set.
+-- For the tests only (setDeviceListResendHeld): the main device does not send its list (resendDeviceList) while set:
+-- 1 every list, 2 only the lists after a "me" (the lists after the encryption was agreed again go).
 deviceListResendHeld :: TVar (M.Map String Int)
 deviceListResendHeld = unsafePerformIO $ newTVarIO M.empty
 {-# NOINLINE deviceListResendHeld #-}
 
 setDeviceListResendHeld :: ChatController -> Bool -> IO ()
 setDeviceListResendHeld cc hold = setBundleSetting deviceListResendHeld cc (if hold then Just 1 else Nothing)
+
+-- | For the tests only: from now the lists after a "me" are held, and the others go (see deviceListResendHeld).
+setDeviceListResendHeldAfterMe :: ChatController -> IO ()
+setDeviceListResendHeldAfterMe cc = setBundleSetting deviceListResendHeld cc (Just 2)
 
 -- | E8, F16 (guards 1 and 2): the fence of this device for the profile (R-FENCE of the agent) is open: every router
 -- session of a queue from its devices was confirmed live within the fence interval, and no message of a device waits

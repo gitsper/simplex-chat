@@ -41,7 +41,7 @@ import Simplex.Chat.Devices (setDeviceCopyBundleAfter)
 import Simplex.Chat.Devices (decodeDeviceMsg, encodeDeviceMsg, setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait)
 import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), DeviceHistoryReq (..))
 import Simplex.Chat.Devices (setDeviceFenceShut)
-import Simplex.Chat.Devices (setDeviceListResendHeld, setDeviceLoseAsk, setDeviceUsersFail)
+import Simplex.Chat.Devices (setDeviceListResendHeld, setDeviceListResendHeldAfterMe, setDeviceLoseAsk, setDeviceUsersFail)
 import Simplex.Chat.Devices.Types (DeviceIntro (..))
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
 import Simplex.Chat.Options (ChatOpts (..))
@@ -3260,8 +3260,9 @@ testDeviceLostAskList = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev}
     threadDelay 50000000
     labelled 10 (held d2) [Only 0]
     labelled 11 (listWaitOf d2) [Only 1]
-    -- the main device sends its list: the second device connects to the third device, and does not wait any more
-    setDeviceListResendHeld (chatController d1) False
+    -- the main device sends its list after the encryption was agreed again: the second device connects to the third
+    -- device, and does not wait any more. The list after the "me" above stays held: this is the list at RSOk.
+    setDeviceListResendHeldAfterMe (chatController d1)
     labelledFor 90 12 (activeDevices d2) [Only 2]
     labelledFor 60 13 (activeDevices d3) [Only 2]
     labelledFor 30 14 (listWaitOf d2) [Only 0]
