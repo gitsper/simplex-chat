@@ -2907,16 +2907,16 @@ testDeviceAskFails = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev} os
     threadDelay 3000000
     -- the "ask" failed and is not acknowledged: there is no invitation
     labelled 5 (deviceRecords d2) [Only 1]
-    labelled 51 (unackedDeviceMsgs d2) [Only 1]
+    labelled 51 (unackedCopyMsgs d2) [Only 1]
     -- the invitation is made and the "ask" is acknowledged: the new device is connected to the second device
     labelledFor 60 6 (deviceRecords d2) [Only 2]
-    labelledFor 30 7 (unackedDeviceMsgs d2) [Only 0]
+    labelledFor 30 7 (unackedCopyMsgs d2) [Only 0]
     forM_ [d2, d3] $ \d -> labelledFor 90 8 (activeDevices d) [Only 2]
     labelledFor 60 9 (pendingChanges d1) [Only 0]
   where
     -- the messages of the devices that the client did not acknowledge to its agent
-    unackedDeviceMsgs :: TestCC -> IO [Only Int]
-    unackedDeviceMsgs cc = withCCAgentTransaction cc (`DB.query_` "SELECT COUNT(1) FROM rcv_messages WHERE user_ack = 0 AND conn_id IN (SELECT conn_id FROM device_conns)")
+    unackedCopyMsgs :: TestCC -> IO [Only Int]
+    unackedCopyMsgs cc = withCCAgentTransaction cc (`DB.query_` "SELECT COUNT(1) FROM rcv_messages WHERE user_ack = 0 AND conn_id IN (SELECT conn_id FROM device_conns)")
 
 -- | E9m, task 237 (E8, F7): the third device has the conversation, from the second device. It deletes the profile
 -- and gives the conversation to the first device, the main device, which is offline: it cannot say that it has it.
