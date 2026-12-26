@@ -1384,9 +1384,9 @@ object ChatController {
     return null
   }
 
-  suspend fun apiChatItemReaction(rh: Long?, type: ChatType, id: Long, scope: GroupChatScope?, itemId: Long, add: Boolean, reaction: MsgReaction): ChatItem? {
+  suspend fun apiChatItemReaction(rh: Long?, type: ChatType, id: Long, scope: GroupChatScope?, itemId: Long, add: Boolean, reaction: MsgReaction): CIReaction? {
     val r = sendCmd(rh, CC.ApiChatItemReaction(type, id, scope, itemId, add, reaction))
-    if (r is API.Result && r.res is CR.ChatItemReaction) return r.res.reaction.chatReaction.chatItem
+    if (r is API.Result && r.res is CR.ChatItemReaction) return r.res.reaction.chatReaction
     Log.e(TAG, "apiUpdateChatItem bad response: ${r.responseType} ${r.details}")
     return null
   }
@@ -3191,6 +3191,7 @@ object ChatController {
         if (active(r.user)) {
           withContext(Dispatchers.Main) {
             chatModel.chatsContext.updateChatItem(r.reaction.chatInfo, r.reaction.chatReaction.chatItem)
+            chatModel.chatsContext.updateLastReaction(rhId, r.reaction.chatInfo, r.reaction.chatReaction, r.added)
           }
           withContext(Dispatchers.Main) {
             chatModel.secondaryChatsContext.value?.updateChatItem(r.reaction.chatInfo, r.reaction.chatReaction.chatItem)
@@ -6891,7 +6892,8 @@ private fun parseChatData(chat: JsonElement): Chat {
   val chatItems: List<ChatItem> = chat.jsonObject["chatItems"]!!.jsonArray.map {
     decodeObject(ChatItem.serializer(), it) ?: parseChatItem(it)
   }
-  return Chat(remoteHostId = null, chatInfo, chatItems, chatStats)
+  val lastReaction = chat.jsonObject["lastReaction"]?.let { decodeObject(CIReaction.serializer(), it) }
+  return Chat(remoteHostId = null, chatInfo, chatItems, chatStats, lastReaction)
 }
 
 private fun parseChatItem(j: JsonElement): ChatItem {

@@ -804,6 +804,7 @@ final class ChatModel: ObservableObject {
                 } else {
                     chat.chatItems = [cItem]
                 }
+                updateLastReactionItem(chat, cItem)
             } else {
                 addChat(Chat(chatInfo: cInfo, chatItems: [cItem]))
                 itemAdded = true
@@ -838,6 +839,7 @@ final class ChatModel: ObservableObject {
                 if unread != 0 || mentions != 0 || silent != 0 || highPriority != 0 {
                     unreadCollector.changeUnreadCounter(cInfo.id, by: unread, unreadMentions: mentions, unreadSilent: silent, unreadHighPriority: highPriority)
                 }
+                updateLastReactionItem(chat, cItem)
             } else {
                 addChat(Chat(chatInfo: cInfo, chatItems: [cItem]))
                 chatAdded = true
@@ -910,6 +912,49 @@ final class ChatModel: ObservableObject {
         ciIM.reversedChatItems.firstIndex(where: { $0.id == cItem.id })
     }
 
+    // In groups, only the user's reactions and the reactions to the user's items, as in the core's chat previews.
+    func updateLastReaction(_ cInfo: ChatInfo, _ r: CIReaction, added: Bool) {
+        if cInfo.groupChatScope() != nil { return }
+        guard let chat = getChat(cInfo.id) else { return }
+        if added {
+            if reactionShownInChatList(cInfo, r) {
+                if let last = chat.lastReaction, r.sentAt < last.sentAt { return }
+                chat.lastReaction = r
+            }
+        } else if let last = chat.lastReaction,
+                  last.chatItem.id == r.chatItem.id,
+                  last.reaction.text == r.reaction.text,
+                  sameReactionSender(last.chatDir, r.chatDir) {
+            chat.lastReaction = nil
+        }
+    }
+
+    private func reactionShownInChatList(_ cInfo: ChatInfo, _ r: CIReaction) -> Bool {
+        guard case .group = cInfo else { return true }
+        if r.chatDir.sent { return true }
+        if case .groupSnd = r.chatItem.chatDir { return !r.chatItem.meta.showGroupAsSender }
+        return false
+    }
+
+    private func sameReactionSender(_ d1: CIDirection, _ d2: CIDirection) -> Bool {
+        if case let .groupRcv(m1) = d1, case let .groupRcv(m2) = d2 {
+            return m1.groupMemberId == m2.groupMemberId
+        }
+        return d1.sent == d2.sent
+    }
+
+    // the item of the last reaction follows the updates of the item, so that the chat list does not show its old text
+    private func updateLastReactionItem(_ chat: Chat, _ cItem: ChatItem, removed: Bool = false) {
+        if var r = chat.lastReaction, r.chatItem.id == cItem.id {
+            if removed {
+                chat.lastReaction = nil
+            } else {
+                r.chatItem = cItem
+                chat.lastReaction = r
+            }
+        }
+    }
+
     func removeChatItem(_ cInfo: ChatInfo, _ cItem: ChatItem) {
         // update chat list
         if cInfo.groupChatScope() == nil {
@@ -921,6 +966,7 @@ final class ChatModel: ObservableObject {
                 if let pItem = chat.chatItems.last, pItem.id == cItem.id {
                     chat.chatItems = [ChatItem.deletedItemDummy()]
                 }
+                updateLastReactionItem(chat, cItem, removed: true)
             }
         }
         // remove from current scope
@@ -1094,6 +1140,7 @@ final class ChatModel: ObservableObject {
         if let chat = getChat(cInfo.id) {
             self.decreaseUnreadCounter(user: self.currentUser!, chat: chat)
             chat.chatItems = []
+            chat.lastReaction = nil
             ChatTagsModel.shared.markChatTagRead(chat)
             chat.chatStats = ChatStats()
             chat.chatInfo = cInfo
@@ -1493,6 +1540,7 @@ final class Chat: ObservableObject, Identifiable, ChatLike {
     @Published var chatInfo: ChatInfo
     @Published var chatItems: [ChatItem]
     @Published var chatStats: ChatStats
+    @Published var lastReaction: CIReaction?
     var created = Date.now
     fileprivate var popTs: Date?
 
@@ -1500,20 +1548,31 @@ final class Chat: ObservableObject, Identifiable, ChatLike {
         self.chatInfo = cData.chatInfo
         self.chatItems = cData.chatItems
         self.chatStats = cData.chatStats
+        self.lastReaction = cData.lastReaction
     }
 
-    init(chatInfo: ChatInfo, chatItems: [ChatItem] = [], chatStats: ChatStats = ChatStats()) {
+    init(chatInfo: ChatInfo, chatItems: [ChatItem] = [], chatStats: ChatStats = ChatStats(), lastReaction: CIReaction? = nil) {
         self.chatInfo = chatInfo
         self.chatItems = chatItems
         self.chatStats = chatStats
+        self.lastReaction = lastReaction
     }
 
     func copy(chatInfo: ChatInfo? = nil, chatItems: [ChatItem]? = nil, chatStats: ChatStats? = nil) -> Chat {
         Chat(
             chatInfo: chatInfo ?? self.chatInfo,
             chatItems: chatItems ?? self.chatItems,
-            chatStats: chatStats ?? self.chatStats
+            chatStats: chatStats ?? self.chatStats,
+            lastReaction: lastReaction
         )
+    }
+
+    // the reaction that the chat list shows in place of the last item: only one sent after that item
+    var previewReaction: CIReaction? {
+        if let r = lastReaction, let ci = chatItems.last, r.chatItem.meta.itemDeleted == nil, r.sentAt > ci.meta.itemTs {
+            return r
+        }
+        return nil
     }
 
     var unreadTag: UnreadTag {

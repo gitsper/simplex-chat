@@ -301,7 +301,8 @@ public func parseChatData(_ jChat: Any, _ jNavInfo: Any? = nil) throws -> (ChatD
             json: serializeJSON(jCI, options: .prettyPrinted)
         )
     }
-    return (ChatData(chatInfo: chatInfo, chatItems: chatItems, chatStats: chatStats), navInfo)
+    let lastReaction: CIReaction? = if let jReaction = jChatDict["lastReaction"], let r: CIReaction = try? decodeObject(jReaction) { r } else { nil }
+    return (ChatData(chatInfo: chatInfo, chatItems: chatItems, chatStats: chatStats, lastReaction: lastReaction), navInfo)
 }
 
 @inline(__always)

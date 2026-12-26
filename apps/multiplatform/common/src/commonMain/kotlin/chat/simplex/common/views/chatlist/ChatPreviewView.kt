@@ -40,6 +40,9 @@ import chat.simplex.common.views.chat.item.*
 import chat.simplex.res.*
 import dev.icerock.moko.resources.ImageResource
 
+fun reactionPreviewText(r: CIReaction): String =
+  String.format(generalGetString(if (r.chatDir.sent) MR.strings.chat_preview_you_reacted_to else MR.strings.chat_preview_reacted_to), r.reaction.text)
+
 // Spec: spec/client/chat-list.md#ChatPreviewView
 @Composable
 fun ChatPreviewView(
@@ -229,7 +232,8 @@ fun ChatPreviewView(
   @Composable
   fun chatPreviewText() {
     val previewText = chatPreviewInfoText()
-    val ci = chat.chatItems.lastOrNull()
+    val reaction = if (showChatPreviews) chat.previewReaction else null
+    val ci = reaction?.chatItem ?: chat.chatItems.lastOrNull()
     if (chatModelDraftChatId == chat.id && chatModelDraft != null) {
       val sp20 = with(LocalDensity.current) { 20.sp.toDp() }
       val (text: CharSequence, inlineTextContent) = remember(chatModelDraft) { chatModelDraft.message.text to messageDraft(chatModelDraft, sp20) }
@@ -267,8 +271,16 @@ fun ChatPreviewView(
         ci.content.msgContent is MsgContent.MCChat -> null
         else -> ci.formattedText
       }
-      val prefix = when (ci.content.msgContent) {
-        is MsgContent.MCReport ->
+      val prefix = when {
+        reaction != null ->
+          buildAnnotatedString {
+            withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+              append(reactionPreviewText(reaction))
+            }
+            append(" ")
+          }
+
+        ci.content.msgContent is MsgContent.MCReport ->
           buildAnnotatedString {
             withStyle(SpanStyle(color = Color.Red, fontStyle = FontStyle.Italic)) {
               append(itemPrefixText(ci))
@@ -283,6 +295,7 @@ fun ChatPreviewView(
         formattedText,
         if (formattedText == null) null else ci.markdownBlocks,
         sender = when {
+          reaction != null -> (reaction.chatDir as? CIDirection.GroupRcv)?.groupMember?.chatViewName
           cInfo is ChatInfo.Group && !ci.chatDir.sent && !ci.meta.showGroupAsSender -> ci.memberDisplayName
           else -> null
         },
@@ -428,7 +441,8 @@ fun ChatPreviewView(
           Row(Modifier.padding(top = 3.sp.toDp()).weight(1f)) {
             val activeVoicePreview: MutableState<(ActiveVoicePreview)?> = remember(chat.id) { mutableStateOf(null) }
             val chat = activeVoicePreview.value?.chat ?: chat
-            val ci = activeVoicePreview.value?.ci ?: chat.chatItems.lastOrNull()
+            // a reaction is shown as text only, without the media of its item or of the last item
+            val ci = activeVoicePreview.value?.ci ?: chat.chatItems.lastOrNull()?.takeIf { chat.previewReaction == null }
             val mc = ci?.content?.msgContent
             val deleted = ci?.isDeletedContent == true || ci?.meta?.itemDeleted != null
             val showContentPreview = (showChatPreviews && chatModelDraftChatId != chat.id && !deleted) || activeVoicePreview.value != null

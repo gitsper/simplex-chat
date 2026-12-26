@@ -2671,7 +2671,7 @@ struct ChatView: View {
             Task {
                 do {
                     let cInfo = chat.chatInfo
-                    let chatItem = try await apiChatItemReaction(
+                    let chatReaction = try await apiChatItemReaction(
                         type: cInfo.chatType,
                         id: cInfo.apiId,
                         scope: cInfo.groupChatScope(),
@@ -2680,7 +2680,8 @@ struct ChatView: View {
                         reaction: reaction
                     )
                     await MainActor.run {
-                        m.updateChatItem(chat.chatInfo, chatItem)
+                        m.updateChatItem(chat.chatInfo, chatReaction.chatItem)
+                        m.updateLastReaction(chat.chatInfo, chatReaction, added: add)
                     }
                 } catch let error {
                     logger.error("apiChatItemReaction error: \(responseError(error))")

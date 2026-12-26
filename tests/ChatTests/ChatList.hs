@@ -7,13 +7,17 @@ module ChatTests.ChatList where
 import ChatClient
 import ChatTests.DBUtils
 import ChatTests.Utils
+import Control.Concurrent (threadDelay)
+import qualified Data.Text as T
 import Data.Time.Clock (getCurrentTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import Simplex.Chat.Controller (ChatResponse (CRApiChat, CRApiChats))
 import Simplex.Chat.Core (sendChatCmdStr)
-import Simplex.Chat.Messages (AChat (..), Chat (..), ChatStats (..))
+import Simplex.Chat.Messages (AChat (..), CCIReaction (..), CChatItem (..), CIReaction (..), Chat (..), ChatItem (..), ChatStats (..), ChatType (..), JSONCIDirection (..), jsonCIDirection, toChatType)
+import Simplex.Chat.Messages.CIContent (ciContentToText)
 import Simplex.Chat.Options (ChatOpts (..), CoreChatOpts (..))
-import Simplex.Chat.Types (IntDef (..))
+import Simplex.Chat.Protocol (MREmojiChar (..), MsgReaction (..))
+import Simplex.Chat.Types (GroupMember (..), IntDef (..))
 import Test.Hspec hiding (it)
 
 chatListTests :: SpecWith TestParams
@@ -29,6 +33,8 @@ chatListTests = do
   it "counts of a member support scope with silent items" testSupportScopeUnreadSilent
   it "filter favorite or unread" testFilterFavoriteOrUnread
   it "sort and filter chats of all types" testPaginationAllChatTypes
+  it "last reaction in direct chat preview" testPreviewLastReaction
+  it "last reaction in group preview" testGroupPreviewLastReaction
 
 testPaginationLast :: HasCallStack => TestParams -> IO ()
 testPaginationLast =
@@ -229,6 +235,80 @@ testSupportScopeUnreadSilent =
       alice <# "#team (support: bob) bob> done"
       chatUnreadCounts alice "#1(_support:2)" `shouldReturn` (2, 1)
       chatUnreadCounts alice "#1" `shouldReturn` (0, 0)
+
+testPreviewLastReaction :: HasCallStack => TestParams -> IO ()
+testPreviewLastReaction =
+  testChat2 aliceProfile bobProfile $
+    \alice bob -> do
+      connectUsers alice bob
+      alice #> "@bob hi"
+      bob <# "alice> hi"
+      previewReactions alice CTDirect `shouldReturn` [Nothing]
+      -- message times of the server have whole seconds
+      threadDelay 1000000
+      bob ##> "+1 alice hi"
+      bob <## "added 👍"
+      alice <# "bob> >> hi"
+      alice <## "    + 👍"
+      previewReactions alice CTDirect `shouldReturn` [Just ("contact", "👍", "hi")]
+      previewReactions bob CTDirect `shouldReturn` [Just ("you", "👍", "hi")]
+      threadDelay 1000000
+      alice #> "@bob hey"
+      bob <# "alice> hey"
+      previewReactions alice CTDirect `shouldReturn` [Nothing]
+      previewReactions bob CTDirect `shouldReturn` [Nothing]
+      threadDelay 1000000
+      alice ##> "+^ bob hi"
+      alice <## "added 🚀"
+      bob <# "alice> > hi"
+      bob <## "    + 🚀"
+      previewReactions alice CTDirect `shouldReturn` [Just ("you", "🚀", "hi")]
+      previewReactions bob CTDirect `shouldReturn` [Just ("contact", "🚀", "hi")]
+      alice ##> "-^ bob hi"
+      alice <## "removed 🚀"
+      bob <# "alice> > hi"
+      bob <## "    - 🚀"
+      previewReactions alice CTDirect `shouldReturn` [Nothing]
+      previewReactions bob CTDirect `shouldReturn` [Nothing]
+
+testGroupPreviewLastReaction :: HasCallStack => TestParams -> IO ()
+testGroupPreviewLastReaction =
+  testChat3 aliceProfile bobProfile cathProfile $
+    \alice bob cath -> do
+      createGroup3 "team" alice bob cath
+      threadDelay 1000000
+      alice #> "#team hi"
+      bob <# "#team alice> hi"
+      cath <# "#team alice> hi"
+      threadDelay 1000000
+      bob ##> "+1 #team hi"
+      bob <## "added 👍"
+      alice <# "#team bob> > alice hi"
+      alice <## "    + 👍"
+      cath <# "#team bob> > alice hi"
+      cath <## "    + 👍"
+      previewReactions alice CTGroup `shouldReturn` [Just ("bob", "👍", "hi")]
+      previewReactions bob CTGroup `shouldReturn` [Just ("you", "👍", "hi")]
+      -- a reaction of another member to an item of another member
+      previewReactions cath CTGroup `shouldReturn` [Nothing]
+
+previewReactions :: TestCC -> ChatType -> IO [Maybe (String, String, String)]
+previewReactions TestCC {chatController = cc} chatType =
+  sendChatCmdStr cc "/_get chats 1" >>= \case
+    Right (CRApiChats _ cs) -> pure [reactionView <$> lastReaction | AChat cType Chat {lastReaction} <- cs, toChatType cType == chatType]
+    r -> fail $ show r
+  where
+    reactionView (CCIReaction _ CIReaction {chatDir, chatItem = CChatItem _ ChatItem {content}, reaction}) =
+      (reactedBy $ jsonCIDirection chatDir, emojiStr reaction, T.unpack $ ciContentToText content)
+    reactedBy = \case
+      JCIDirectSnd -> "you"
+      JCIGroupSnd -> "you"
+      JCIDirectRcv -> "contact"
+      JCIGroupRcv GroupMember {localDisplayName} -> T.unpack localDisplayName
+      _ -> "other"
+    emojiStr = \case
+      MREmoji (MREmojiChar c) -> [c]
+      MRUnknown {} -> "?"
 
 unreadCounts :: TestCC -> IO [(Int, Int)]
 unreadCounts TestCC {chatController = cc} =
