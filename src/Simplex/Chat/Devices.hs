@@ -3566,6 +3566,18 @@ receiveMainDevice_ user Device {deviceId} m = do
 -- conversations of the profile that it has to the main device, when the main device is another device
 -- (R-SLEEP, R-BG, R-QUIT). A conversation with messages to deliver stays; the user gets it back when they send.
 -- Returns the number of connections given.
+--
+-- Not all at once (E9g4): a grant is one message or more for each connection, in the queue of the connection to
+-- the main device (128 messages on a router), and it is final when it is made. All the connections of a device
+-- with many conversations, given to a main device that is offline, filled that queue: the grants over it waited
+-- on this device, which stops, their conversations were on no device until both devices were online at the same
+-- time, and no request and no notice of a forced takeover reached the main device behind them.
+-- So this device gives deviceGiveMax connections at most before the main device answered: it acknowledged a
+-- numbered message that this device sent after them, so it read them. Then the next ones, a few at a time, each
+-- time when the grants before are sent to the router, for deviceGiveTime at most. The main device does not
+-- answer (it is offline, or its app does not run): the first connections are given as before, it has them when
+-- it is back, and the others stay on this device. They are given when the main device asks for one (the user
+-- writes there, while this device is online), by the next call, or by the idle rule (giveIdleChats).
 giveChatsToMain :: User -> CM Int
 giveChatsToMain user
   | not devicesSupported = pure 0
@@ -3574,20 +3586,106 @@ giveChatsToMain user
         Just dId | dId > 0 -> do
           devices <- withStore' (`getActiveUserDevices` user)
           case filter (\Device {deviceId} -> deviceId == dId) devices of
-            Device {agentConnId = AgentConnId acId} : _ -> give acId (2 :: Int) 0
+            Device {agentConnId = AgentConnId acId} : _ -> do
+              startTs <- liftIO getCurrentTime
+              give dId acId startTs (2 :: Int) 0
             [] -> pure 0
         _ -> pure 0
   where
     -- a connection can stay because a message of the other device was not acknowledged yet: one more try
-    give acId tries n = do
+    give dId acId startTs tries n = do
       connIds <- withStore' (`getUserConnsHeld` user)
-      given <- if null connIds then pure [] else withAgent $ \a -> releaseConnections a acId [cId | AgentConnId cId <- connIds]
-      -- the chat learns of it from the events of the agent too: recorded here so that the next try does not repeat
-      withStore' $ \db -> forM_ given $ \cId -> setConnHeld db (AgentConnId cId) False
-      let n' = n + length given
-      if tries > 1 && length given < length connIds
-        then liftIO (threadDelay 700000) >> give acId (tries - 1) n'
+      (n', refused) <- giveBatches dId acId startTs connIds n
+      if tries > 1 && refused
+        then liftIO (threadDelay 700000) >> give dId acId startTs (tries - 1) n'
         else pure n'
+    -- the number given, and whether the agent refused to give a connection (not: no room, or no time)
+    giveBatches :: Int64 -> ConnId -> UTCTime -> [AgentConnId] -> Int -> CM (Int, Bool)
+    giveBatches _ _ _ [] n = pure (n, False)
+    giveBatches dId acId startTs connIds n = do
+      nowTs <- liftIO getCurrentTime
+      room <- if diffUTCTime nowTs startTs > deviceGiveTime then pure 0 else giveRoom dId acId
+      if room <= 0
+        then pure (n, False)
+        else do
+          let (batch, others) = splitAt (min deviceIdleBatch room) connIds
+          given <- withAgent $ \a -> releaseConnections a acId [cId | AgentConnId cId <- batch]
+          -- the chat learns of it from the events of the agent too: recorded here so that the next try does not repeat
+          withStore' $ \db -> forM_ given $ \cId -> setConnHeld db (AgentConnId cId) False
+          gaveToMain dId acId (length given)
+          let n' = n + length given
+          -- the router does not take the grants (the queue of the main device is full, or this device is offline):
+          -- no more grants behind them
+          accepted <- if null given then pure True else grantsAccepted acId (30 :: Int)
+          (n'', refused) <- if accepted then giveBatches dId acId startTs others n' else pure (n', False)
+          pure (n'', refused || length given < length batch)
+    grantsAccepted acId k = do
+      work <- withAgent (`connectionHasWork` acId) `catchAllErrors` \_ -> pure True
+      if not work
+        then pure True
+        else if k <= 0 then pure False else liftIO (threadDelay 100000) >> grantsAccepted acId (k - 1)
+
+-- The connections that this device gave to its main device and that the main device did not answer for, and the
+-- number of the last numbered message for the main device when the last of them was given: by the connection to
+-- the device (the clients of a test are in one process). In this run of the app: see giveRoom.
+deviceGivenUnanswered :: TVar (M.Map ConnId (Int, Int64))
+deviceGivenUnanswered = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceGivenUnanswered #-}
+
+-- How long giveChatsToMain gives for (seconds): it is called when the app stops.
+deviceGiveTime :: NominalDiffTime
+deviceGiveTime = 15
+
+-- How long giveChatsToMain waits for the answer of the main device, in quarters of a second. A device
+-- acknowledges a numbered message a second after it came (ackDeviceLater).
+deviceGiveAnswerWait :: Int
+deviceGiveAnswerWait = 16
+
+-- | This device gave the connections to the main device (see giveRoom).
+gaveToMain :: Int64 -> ConnId -> Int -> CM ()
+gaveToMain dId mainConn n = when (n > 0) $ do
+  -- a numbered message with a number after this one is behind the grants in the queue of the main device
+  (sentN, _) <- withStore' (`getDeviceSndSeqs` dId)
+  liftIO $ atomically $ modifyTVar' deviceGivenUnanswered $ M.insertWith (\_ (n0, _) -> (n0 + n, sentN)) mainConn (n, sentN)
+
+-- | How many connections this device can give to its main device now: deviceGiveMax (16) less those that it gave
+-- and that the main device did not answer for. The main device answered when it acknowledged a numbered message
+-- that this device sent after the grants: it is in the queue behind them, so the main device read them, and it
+-- reads now. With no room this device sends such a message when none is on its way (an empty DCMHolds, as
+-- mainReachable does; one for the connections that wait for an answer, not one for each call) and waits a few
+-- seconds for the acknowledgement.
+--
+-- No room, and no wait, while the main device is a whole window of numbered messages behind: these are in its
+-- queue already. A main device that does not number and acknowledge (an older version) gets deviceGiveMax
+-- connections in one run of the app.
+--
+-- What is counted is in memory: every run of the app can give deviceGiveMax connections to a main device that
+-- does not answer. A device does not get a conversation back from a main device that is offline, so the runs
+-- give what the device had when the main device went offline, deviceGiveMax at a time.
+giveRoom :: Int64 -> ConnId -> CM Int
+giveRoom dId mainConn = do
+  maxGiven <- asks $ max 1 . deviceGiveMax . config
+  window <- liftIO $ readTVarIO deviceWindow
+  let -- the room, whether an answer can come, and whether a message has to be sent for it
+      room :: CM (Int, Bool, Bool)
+      room = do
+        (behind, (sentN, ackedN)) <- withStore' $ \db -> (,) <$> outboxBehind db dId window <*> getDeviceSndSeqs db dId
+        liftIO $ atomically $ stateTVar deviceGivenUnanswered $ \m -> case M.lookup mainConn m of
+          _ | behind -> ((0, False, False), m)
+          Just (_, seqN) | ackedN > seqN -> ((maxGiven, False, False), M.delete mainConn m)
+          Just (n, seqN) -> ((maxGiven - n, True, sentN <= seqN), m)
+          Nothing -> ((maxGiven, False, False), m)
+      waitAnswer :: Int -> CM Int
+      waitAnswer k = do
+        (r, _, _) <- room
+        if r > 0 || k <= 0 then pure r else liftIO (threadDelay 250000) >> waitAnswer (k - 1)
+  (r, canAnswer, toAsk) <- room
+  numbers <- maybe False snd <$> withStore' (\db -> getDeviceFlow db (AgentConnId mainConn))
+  if r > 0 || not canAnswer || not numbers
+    then pure r
+    else do
+      when toAsk $ sendDeviceChatMsg mainConn (DCMHolds []) `catchAllErrors` \_ -> pure ()
+      waitAnswer deviceGiveAnswerWait
 
 -- | All profiles of the app. Errors are shown, they do not stop the app from stopping.
 giveAllChatsToMain :: CM Int

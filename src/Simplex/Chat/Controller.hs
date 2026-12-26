@@ -202,6 +202,10 @@ data ChatConfig = ChatConfig
     -- conversation that it did not use for this time (seconds; up to half of it more, at random) back to the
     -- main device, when the main device answers. 0: never. See giveIdleChats in Simplex.Chat.Devices.
     deviceIdleAfter :: Int,
+    -- | experimental (simplex-protocol E9g4): the connections that a device gives to its main device, at most,
+    -- before the main device answered (it acknowledged a numbered message that was sent after them). The queue of
+    -- a main device that is offline is not filled with grants. See giveChatsToMain in Simplex.Chat.Devices.
+    deviceGiveMax :: Int,
     chatHooks :: ChatHooks
   }
 

@@ -130,6 +130,8 @@ chatDeviceStressTests = do
     longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
     longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
     longIt 300 "should keep the conversations while the main device is offline, and give them when it is back" testDeviceIdleMainOffline
+  describe "hand-back of a device that stops" $ do
+    longIt 900 "should give a main device that is offline a few conversations, keep the others, and give them when it is back" testDeviceGiveMainOffline
   describe "groups, files, restarts" $ do
     it "should keep a group message while the device with the group is offline, and send it when it is back" testDeviceGroupWaits
     longIt 1800 "should keep all messages of a group, once and in order: 3 devices, 2 members, about 540 messages" $ testDeviceGroupTraffic 3 18 10
@@ -606,6 +608,92 @@ testDeviceIdleMainOffline = withIdleDevices $ \Devs {dev, stopDev, startDev} os 
     labelledFor 30 11 (rcvd d1' "and back") [Only 1]
     d1' `send` "@cath from the main device"
     labelled 12 (rcvd cath "from the main device") [Only 1]
+
+-- | E9g4 (Vikunja #229): a device that stops gave all its conversations to the main device at once, also when the
+-- main device was offline. A grant is one message or more for each connection, in the queue of the connection to
+-- the main device: 20 conversations do not fit the queue of the test router (16 messages; 128 on a real router),
+-- the grants over it waited on the device that stopped, and their conversations were on no device until both
+-- devices were online.
+-- The second device has 20 conversations (the contacts are 20 users of one client) and gives them while the main
+-- device is offline: it gives 3 (its deviceGiveMax here; 16 in the apps) and keeps 17, the router takes every
+-- grant, and the second device sends in a conversation that it kept. The main device comes back and has the 3;
+-- no conversation is on both devices. Then the second device gives the others (the main device answers), and
+-- messages go both ways on the main device.
+testDeviceGiveMainOffline :: HasCallStack => TestParams -> IO ()
+testDeviceGiveMainOffline = withDevicesC (\i -> if i == 2 then testCfgGive giveMax else testCfg) 2 2 id [cathProfile] (manyContacts contacts) $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  idleReady d1 d2
+  -- the user writes in every conversation on the second device: it has them all
+  forM_ [1 .. contacts] $ \i -> do
+    d2 `send` ("@u" <> show i <> " hi-" <> show i)
+    labelledFor 90 3 (rcvd cath ("hi-" <> show i)) [Only 1]
+  labelledFor 30 4 (length <$> heldConns d2) contacts
+  labelledFor 30 4 (length <$> heldConns d1) 0
+  -- the main device has all that the second device sent to it, and goes offline
+  labelledFor 60 5 (query_' d2 "SELECT COUNT(1) FROM device_outbox") [Only 0]
+  stopDev 1
+  threadDelay 1000000
+  d2 `send` "/device give"
+  (`onException` (outboxDiag [d2] >> leaseDiag [d2])) $ do
+    -- it gives what it gives without an answer, and no more when the time to answer is over
+    labelledFor 30 6 (length <$> heldConns d2) (contacts - giveMax)
+    threadDelay 8000000
+    labelledFor 0 7 (length <$> heldConns d2) (contacts - giveMax)
+    -- the router took every grant: nothing waits on the second device for room in the queue of the main device
+    labelledFor 20 8 (withCCAgentTransaction d2 (\db -> DB.query_ db "SELECT COUNT(1) FROM lease_grants") :: IO [Only Int]) [Only 0]
+    labelledFor 20 9 (withCCAgentTransaction d2 (\db -> DB.query_ db "SELECT COUNT(1) FROM snd_message_deliveries WHERE failed = 0 AND conn_id IN (SELECT conn_id FROM device_conns)") :: IO [Only Int]) [Only 0]
+    -- a conversation that stayed is used on the second device
+    [Only kept] <- withCCTransaction d2 (\db -> DB.query_ db "SELECT ct.local_display_name FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE l.held = 1 ORDER BY ct.contact_id LIMIT 1") :: IO [Only String]
+    d2 `send` ("@" <> kept <> " kept on the second")
+    labelledFor 30 10 (rcvd cath "kept on the second") [Only 1]
+    labelledFor 0 11 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+  startDev 1
+  d1' <- dev 1
+  (`onException` (outboxDiag [d1', d2] >> leaseDiag [d1', d2])) $ do
+    -- the main device has what was given to it, and every conversation is on one device
+    labelledFor 90 12 (length <$> heldConns d1') giveMax
+    h1 <- heldConns d1'
+    h2 <- heldConns d2
+    labelledFor 0 13 (pure (length h2, any (`elem` h2) h1)) (contacts - giveMax, False)
+    -- the main device answers: the second device gives the others
+    forM_ [1 .. 4 :: Int] $ \_ -> d2 `send` "/device give"
+    labelledFor 120 14 (length <$> heldConns d1') contacts
+    labelledFor 30 15 (length <$> heldConns d2) 0
+    -- and the main device sends and receives
+    d1' `send` "@u1 from the main device"
+    labelledFor 60 16 (rcvd cath "from the main device") [Only 1]
+    cath `send` "@alice to the main device"
+    labelledFor 60 17 (rcvd d1' "to the main device") [Only 1]
+    labelledFor 60 18 (rcvd d2 "to the main device") [Only 1]
+    labelledFor 20 19 (query_' d1' "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+  where
+    contacts = 20 :: Int
+    giveMax = 3 :: Int
+
+-- the connections of contacts that the device has (as the agent told the chat)
+heldConns :: TestCC -> IO [String]
+heldConns cc = map fromOnly <$> (withCCTransaction cc (\db -> DB.query_ db "SELECT hex(l.agent_conn_id) FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id WHERE l.held = 1 AND c.contact_id IS NOT NULL ORDER BY 1") :: IO [Only String])
+
+-- | The first device has n contacts before it gets other devices: n users of the other client, u1 to un, who
+-- connect to its address. The last one is the active user of that client.
+manyContacts :: HasCallStack => Int -> TestCC -> [TestCC] -> IO ()
+manyContacts n d1 os = do
+  let cath = head os
+      ready cc = query_' cc "SELECT COUNT(1) FROM connections WHERE contact_id IS NOT NULL AND conn_status = 'ready'"
+  d1 ##> "/ad"
+  (shortLink, fullLink) <- getContactLinks d1 True
+  let link = if null fullLink then shortLink else fullLink
+  d1 `send` "/auto_accept on"
+  forM_ [1 .. n] $ \i -> do
+    cath `send` ("/create user u" <> show i)
+    cath `send` ("/c " <> link)
+    labelledFor 90 101 (ready d1) [Only i]
+    labelledFor 90 102 (ready cath) [Only i]
+  -- the lines of the address and of the contacts are not read as the link of a device later (linkOf)
+  threadDelay 1000000
+  drain d1
 
 -- | A device is offline while the other devices have more for it than the window (a device that is offline for
 -- long is the usual case): the other devices give the agent a window of messages and keep the rest, the device

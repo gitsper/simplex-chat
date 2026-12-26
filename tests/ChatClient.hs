@@ -319,6 +319,10 @@ testCfg =
 testCfgIdle :: Int -> ChatConfig
 testCfgIdle secs = testCfg {deviceIdleAfter = secs}
 
+-- a device that gives this many connections to its main device before the main device answered (E9g4)
+testCfgGive :: Int -> ChatConfig
+testCfgGive n = testCfg {deviceGiveMax = n}
+
 testAgentCfgVPrev :: AgentConfig
 testAgentCfgVPrev =
   testAgentCfg
