@@ -153,6 +153,28 @@ private fun showNewChatSheet(oneHandUI: State<Boolean>) {
   }
 }
 
+// experimental (simplex-protocol E9y): the chats of this profile are shown as before, so the list says that the
+// profile was removed from this device; a tap opens the devices of the profile, where the user can delete it here.
+@Composable
+private fun RemovedProfileBanner() {
+  Column(
+    Modifier
+      .fillMaxWidth()
+      .padding(horizontal = 16.dp, vertical = 8.dp)
+      .clip(RoundedCornerShape(18.dp))
+      .background(MaterialTheme.colors.error.copy(alpha = 0.12f))
+      .clickable { ModalManager.start.showModalCloseable { _ -> DevicesView() } }
+      .padding(horizontal = 16.dp, vertical = 12.dp)
+  ) {
+    Text(DeviceState.removedShort, fontWeight = FontWeight.Medium, color = MaterialTheme.colors.error)
+    Text(
+      "Its chats are on your other devices. You can read what is here; this device does not send or receive in this profile. Tap to see what you can do.",
+      fontSize = 14.sp,
+      color = MaterialTheme.colors.secondary
+    )
+  }
+}
+
 @Composable
 fun ToggleChatListCard() {
   val oneHandUI = remember { appPrefs.oneHandUI.state }
@@ -1114,6 +1136,12 @@ private fun BoxScope.ChatList(searchText: MutableState<TextFieldValue>, listStat
           }
           Divider()
         }
+      }
+    }
+    // experimental (simplex-protocol E9y): the active profile was removed from this device on another device
+    if (DeviceState.profileRemoved.value && chatModel.remoteHostId() == null) {
+      item {
+        RemovedProfileBanner()
       }
     }
     if (!oneHandUICardShown.value) {

@@ -303,10 +303,19 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
     | otherwise -> ttyUser u [viewDeviceName d <> ": not confirmed, the code on this device:", plain code]
   CRDeviceMode u enabled -> ttyUser u ["other devices are " <> (if enabled then "allowed" else "not allowed") <> " for this profile"]
   -- the main device and the numbers of conversations are for the apps (the lines of the terminal did not change)
-  CRDevices u ds _ _ _ _ links -> ttyUser u $ if null ds then ["no other devices"] else map (viewDeviceWithLink links) ds
-  CRDeviceChats u _ _ elsewhere waiting holders -> ttyUser u [plain $ "on other devices: " <> T.unpack (T.unwords [c <> maybe "" (\d -> " (" <> d <> ")") (M.lookup c holders) | c <- elsewhere]), plain $ "messages wait: " <> T.unpack (T.unwords waiting)]
+  CRDevices u ds _ _ _ _ links _ -> ttyUser u $ if null ds then ["no other devices"] else map (viewDeviceWithLink links) ds
+  -- the third line only on a device that was removed from the profile (E9y)
+  CRDeviceChats u _ _ elsewhere waiting holders removed ->
+    ttyUser u $
+      [plain $ "on other devices: " <> T.unpack (T.unwords [c <> maybe "" (\d -> " (" <> d <> ")") (M.lookup c holders) | c <- elsewhere]), plain $ "messages wait: " <> T.unpack (T.unwords waiting)]
+        <> ["this device was removed from the profile: it cannot send or receive in this profile" | removed]
   CRDeviceMain u mainId -> ttyUser u [viewMainDevice mainId]
-  CRDeviceHistory u ct d_ done -> ttyUser u [ttyContact' ct <> ": " <> maybe (if done then "no device has earlier messages" else "no device to ask for earlier messages") (\d -> "earlier messages asked from " <> viewDeviceName d) d_]
+  CRDeviceMainPending u d waiting ->
+    ttyUser u
+      [ viewDeviceName d <> ": it is the main device of the profile when all your devices answered" <> (if null waiting then "" else ", waiting for device(s) " <> plain (T.intercalate ", " [tshow i | Device {deviceId = i} <- waiting])),
+        "until then no device is added or removed; to stop it: /device main 0"
+      ]
+  CRDeviceHistory u (AChatInfo _ cInfo) d_ done -> ttyUser u [viewHistoryChat cInfo <> ": " <> maybe (if done then "no device has earlier messages" else "no device to ask for earlier messages") (\d -> "earlier messages asked from " <> viewDeviceName d) d_]
   CRDeviceChatsGiven u n -> ttyUser u [plain $ show n <> " connection(s) given to the main device"]
   CRDeviceRemoved u d@Device {deviceStatus} -> ttyUser u [viewDeviceName d <> case deviceStatus of
     DSRemoving -> ": it is removed when it is online, the conversations that it has stay with it until then"
@@ -548,7 +557,7 @@ chatEventToView hu ChatConfig {logLevel, showReactions, showReceipts, testView} 
   CEvtDeviceHolds _ -> []
   -- an answer without messages is not shown: the background copy asks every conversation of a device that joined
   CEvtDeviceHistory _ _ 0 _ _ -> []
-  CEvtDeviceHistory u ct n more_ done -> ttyUser u [ttyContact' ct <> ": " <> sShow n <> " earlier message(s) from another device" <> (if more_ then ", it has more" else if done then ", no device has more" else "")]
+  CEvtDeviceHistory u (AChatInfo _ cInfo) n more_ done -> ttyUser u [viewHistoryChat cInfo <> ": " <> sShow n <> " earlier message(s) from another device" <> (if more_ then ", it has more" else if done then ", no device has more" else "")]
   CEvtDeviceTags u tags -> ttyUser u [plain $ "the lists of chats changed on another device: " <> T.unpack (T.intercalate ", " [t | ChatTag {chatTagText = t} <- tags])]
   CEvtGroupLease u g held ->
     ttyUser u [ttyGroup' g <> (if held then ": this device has the group now" else ": another device of yours has the group now")]
@@ -1108,6 +1117,14 @@ viewInvalidConnReq =
     "Please ask your contact to check " <> highlight' "/version" <> " and update if needed.",
     plain updateStr
   ]
+
+-- the conversation of a history: a contact, a group or the private notes
+viewHistoryChat :: ChatInfo c -> StyledString
+viewHistoryChat = \case
+  DirectChat ct -> ttyContact' ct
+  GroupChat g _ -> ttyGroup' g
+  LocalChat _ -> "private notes"
+  _ -> "conversation"
 
 viewDeviceName :: Device -> StyledString
 viewDeviceName Device {deviceId, deviceName} = plain $ "device " <> tshow deviceId <> (if T.null deviceName then "" else " (" <> deviceName <> ")")

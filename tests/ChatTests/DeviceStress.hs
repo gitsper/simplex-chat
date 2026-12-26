@@ -16,9 +16,10 @@ import ChatTests.Utils
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently, concurrently_, mapConcurrently_)
 import Control.Exception (bracket, finally, onException)
-import Data.Time.Clock (getCurrentTime)
+import Data.Time.Clock (UTCTime (..), diffUTCTime, getCurrentTime)
 import Control.Monad
 import Control.Monad.Except (runExceptT)
+import Control.Monad.Reader (runReaderT)
 import qualified Data.ByteString.Base64 as B64
 import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy as LB
@@ -33,12 +34,16 @@ import Data.List (transpose, isInfixOf, isPrefixOf, sort)
 import qualified Data.Text as T
 import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
-import Simplex.Chat.Controller (ChatConfig (deviceGaveWait, deviceLeavePause, deviceTakeWait))
+import Simplex.Chat.Controller (ChatConfig (deviceGaveWait, deviceLeavePause, deviceTakeWait), ChatResponse (CRDevices))
 import Control.Exception (bracket_)
 import Simplex.Chat.Devices (setDeviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
-import Simplex.Chat.Devices (setDeviceCopyBundleAfter)
+import Simplex.Chat.Devices (setDeviceCopyBundleAfter, setDeviceOutboxCap)
+import Simplex.Chat.Devices (listDevices)
 import Simplex.Chat.Devices (decodeDeviceMsg, encodeDeviceMsg, setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait)
-import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), DeviceHistoryReq (..))
+import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), DeviceHistoryPage (..), DeviceHistoryReq (..))
+import Simplex.Chat.Devices (setDeviceFenceShut)
+import Simplex.Chat.Devices (setDeviceListResendHeld, setDeviceListResendHeldAfterMe, setDeviceLoseAsk, setDeviceUsersFail)
+import Simplex.Chat.Devices.Types (DeviceIntro (..))
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Store.Profiles (getUsers)
@@ -70,6 +75,9 @@ chatDeviceStressTests = do
   describe "removal" $ do
     longIt 600 "should remove a device on all devices and go on: 3 devices" $ testDeviceRemoval 3
     longIt 900 "should remove a device on all devices and go on: 5 devices" $ testDeviceRemoval 5
+    -- E9y: what the device that was removed knows, says and refuses
+    longIt 300 "should tell a device that is online that it was removed, refuse to send or connect there, and keep that after a restart" testDeviceRemovedState
+    longIt 300 "should tell a device that was offline that it was removed when it is back" testDeviceRemovedStateOffline
   describe "calls" $ do
     longIt 600 "should make a call from a device that does not have the conversation: 3 devices" $ testDeviceCalls 3
     longIt 600 "should ring on all devices and answer on any of them: 3 devices" $ testDeviceIncomingCalls 3
@@ -89,6 +97,10 @@ chatDeviceStressTests = do
     longIt 600 "should give the messages of a bundle as messages when the device does not get the file in the time it is waited for" testDeviceBundleHoldEnds
     longIt 600 "should stop the upload of a bundle that does not end when the device is offline again, and keep nothing of it" testDeviceBundleUploadStopped
     longIt 600 "should give the messages as messages after a short time when the bundle cannot be uploaded: no file server" testDeviceBundleNoFileServer
+    longIt 600 "should delete the bundle that it made for a device that the user forgets, also from the file server" testDeviceBundleForgotten
+    longIt 600 "should keep nothing of a bundle that a device downloads when it is removed from the profile" testDeviceBundleRemoved
+    longIt 600 "should drop what waits for a device that is away when it is more than the cap, and keep nothing for it until it is removed" testDeviceOutboxCap
+    longIt 300 "should drop what waits for a device when its first message is older than the routers keep messages" testDeviceOutboxOld
     longIt 600 "should send and sync when the network of the device with the conversation changes, with the other device online and offline" testDeviceNetworkSwitch
   -- E9m: only the main device of a profile adds and removes its devices, one change at a time
   describe "membership" $ do
@@ -109,12 +121,45 @@ chatDeviceStressTests = do
     longIt 300 "should say that it gave a conversation that it got while it was leaving" testDeviceLeftGaveLate
     longIt 400 "should take by force what a device that left gave after the chat was started again" testDeviceLeftGaveRestart
     longIt 300 "should make no invitation for a device that was removed while its ask was tried again" testDeviceRemovedWhileAsk
+    longIt 300 "should give the role of the main device only on the main device, and when every device answered" testDeviceMainHandOver
+    longIt 300 "should not give the role of the main device to a device that a device of the profile is not connected to" testDeviceMainNotConnected
+    longIt 300 "should not answer the hand-over of a device that is not the main device" testDeviceMainNotFromMain
+    longIt 400 "should make a device the main device without the main device only when the user says that it is lost" testDeviceMainLost
+    longIt 400 "should give the role of the main device before the main device leaves the profile" testDeviceMainLeaves
+    longIt 300 "should give a device the notices in their order when an earlier one was not given to the agent" testDeviceNoticeOrder
+    longIt 300 "should not complete the hand-over of the main device while the router did not accept a notice" testDeviceMainNoticeUnknown
+    longIt 300 "should drop a choice of the main device that comes late" testDeviceMainStale
+    longIt 300 "should keep one main device when two devices were made the main device at the same time" testDeviceMainTwoLost
+    longIt 300 "should not take another device as the main device from a device that is not the main device" testDeviceMainNotNamed
+    longIt 300 "should say again that it is the main device only once while nothing changed" testDeviceMainReassertOnce
+    longIt 300 "should keep the ask of a device that is not the main device, and take it when that device is the main device again" testDeviceHeldAsk
+    longIt 300 "should not make itself the main device or add a device while its fence is closed" testDeviceMainLostFenced
+    longIt 400 "should learn a device that it missed the ask for from the list of the main device after the encryption is agreed again, and not end a forced takeover before" testDeviceLostAskList
+    longIt 600 "should not end a forced takeover on a new device that takes part without a device whose ask aged, also after the chat restarts, until it is connected to it" testDeviceAgedGateWait
+    it "should read the choice of the main device without a version, and write it for an earlier version" $ \_ -> do
+      decodeDeviceMsg "{\"event\":\"main\",\"params\":\"me\"}" `shouldBe` Right (DCMMain "me" Nothing)
+      decodeDeviceMsg "{\"event\":\"main\",\"params\":\"uid:abc\",\"v\":3}" `shouldBe` Right (DCMMain "uid:abc" (Just 3))
+      encodeDeviceMsg (DCMMain "me" Nothing) `shouldBe` "{\"event\":\"main\",\"params\":\"me\"}"
+      decodeDeviceMsg (encodeDeviceMsg (DCMMain "you" (Just 2))) `shouldBe` Right (DCMMain "you" (Just 2))
   describe "history" $ do
     it "should read its history messages, and a message of a later version as an unknown message" $ \_ -> do
       decodeDeviceMsg "{\"event\":\"historyReq9\",\"params\":{\"histReqId\":\"r\"}}" `shouldBe` Right (DCMUnknown "historyReq9")
-      let req = DCMHistoryReq DeviceHistoryReq {histReqId = "r", histConnId = Nothing, histBeforeMsgId = Nothing, histBeforeTs = Nothing, histCount = 20}
-          end = DCMHistoryEnd DeviceHistoryEnd {endReqId = "r", endConnId = Nothing, endCount = 0, endOldestMsgId = Nothing, endOldestTs = Nothing, endMore = False}
+      let req = DCMHistoryReq DeviceHistoryReq {histReqId = "r", histConnId = Nothing, histBeforeMsgId = Nothing, histBeforeTs = Nothing, histCount = 20, histGroup = Nothing, histNotes = Nothing}
+          end = DCMHistoryEnd DeviceHistoryEnd {endReqId = "r", endConnId = Nothing, endCount = 0, endOldestMsgId = Nothing, endOldestTs = Nothing, endMore = False, endGroup = Nothing, endNotes = Nothing}
       forM_ [req, end] $ \m -> decodeDeviceMsg (encodeDeviceMsg m) `shouldBe` Right m
+    it "should read the history messages of the version without groups and notes, and its own for them" $ \_ -> do
+      -- as the version with the conversations of contacts only sends them (H1): without the fields of H2
+      decodeDeviceMsg "{\"event\":\"history\",\"params\":{\"pageReqId\":\"r\",\"pageItems\":[]}}"
+        `shouldBe` Right (DCMHistory DeviceHistoryPage {pageReqId = "r", pageItems = [], pageGroupItems = Nothing, pageNotes = Nothing})
+      decodeDeviceMsg "{\"event\":\"historyEnd\",\"params\":{\"endReqId\":\"r\",\"endCount\":0,\"endMore\":false}}"
+        `shouldBe` Right (DCMHistoryEnd DeviceHistoryEnd {endReqId = "r", endConnId = Nothing, endCount = 0, endOldestMsgId = Nothing, endOldestTs = Nothing, endMore = False, endGroup = Nothing, endNotes = Nothing})
+      decodeDeviceMsg "{\"event\":\"historyReq\",\"params\":{\"histReqId\":\"r\",\"histCount\":20}}"
+        `shouldBe` Right (DCMHistoryReq DeviceHistoryReq {histReqId = "r", histConnId = Nothing, histBeforeMsgId = Nothing, histBeforeTs = Nothing, histCount = 20, histGroup = Nothing, histNotes = Nothing})
+      let reqGroup = DCMHistoryReq DeviceHistoryReq {histReqId = "r", histConnId = Nothing, histBeforeMsgId = Nothing, histBeforeTs = Nothing, histCount = 20, histGroup = Just "g", histNotes = Nothing}
+          reqNotes = DCMHistoryReq DeviceHistoryReq {histReqId = "r", histConnId = Nothing, histBeforeMsgId = Nothing, histBeforeTs = Nothing, histCount = 20, histGroup = Nothing, histNotes = Just True}
+          endGroup' = DCMHistoryEnd DeviceHistoryEnd {endReqId = "r", endConnId = Nothing, endCount = 0, endOldestMsgId = Nothing, endOldestTs = Nothing, endMore = False, endGroup = Just "g", endNotes = Nothing}
+          pageEmpty = DCMHistory DeviceHistoryPage {pageReqId = "r", pageItems = [], pageGroupItems = Just [], pageNotes = Nothing}
+      forM_ [reqGroup, reqNotes, endGroup', pageEmpty] $ \m -> decodeDeviceMsg (encodeDeviceMsg m) `shouldBe` Right m
     longIt 600 "should page back to the start of a conversation on a device that joined with its last messages" testDeviceHistoryPages
     longIt 600 "should keep each message once when a page is asked twice" testDeviceHistoryTwice
     longIt 300 "should answer that there is no more from a device that does not have older messages" testDeviceHistoryNoMore
@@ -125,10 +170,17 @@ chatDeviceStressTests = do
     longIt 280 "should keep the new messages once and in order while the history is copied" testDeviceHistorySyncLive
     longIt 280 "should copy the conversation that the user asked for first" testDeviceHistorySyncAsked
     longIt 280 "should ask the next device when a device does not answer in its time" testDeviceHistorySyncNoAnswer
+    longIt 300 "should page back to the start of a group on a device that joined without its messages" testDeviceHistoryGroup
+    longIt 300 "should page back to the start of the private notes on a device that joined with the last of them" testDeviceHistoryNotes
+    longIt 300 "should give the marks, the reactions and the file of a message with a page of the history" testDeviceHistoryMore
+    longIt 300 "should copy the history of a group and of the private notes to a device that joined, without a command" testDeviceHistorySyncChats
   describe "idle" $ do
     longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
     longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
     longIt 300 "should keep the conversations while the main device is offline, and give them when it is back" testDeviceIdleMainOffline
+  describe "hand-back of a device that stops" $ do
+    longIt 900 "should give a main device that is offline a few conversations, keep the others, and give them when it is back" testDeviceGiveMainOffline
+    longIt 900 "should give all conversations to a new main device, also when it takes longer than a device that stops gives for" testDeviceGiveNewMain
   describe "groups, files, restarts" $ do
     it "should keep a group message while the device with the group is offline, and send it when it is back" testDeviceGroupWaits
     longIt 1800 "should keep all messages of a group, once and in order: 3 devices, 2 members, about 540 messages" $ testDeviceGroupTraffic 3 18 10
@@ -136,9 +188,16 @@ chatDeviceStressTests = do
     longIt 1800 "should send and receive files while the conversation moves: 3 devices, 24 files" $ testDeviceFileTraffic 3 6
     longIt 1800 "should give a device that was offline all that it missed: 600 messages" $ testDeviceOffline 30 10
     longIt 3600 "should lose nothing when a device restarts while the conversation moves: 3 devices, 18 restarts" $ testDeviceRestarts 18
+  describe "stop while copying" $ do
+    longIt 600 "should give a message of the contact to every device when the copy to one device failed" testDeviceStopWhileCopying
   describe "stop after the agent took a message" $ do
     longIt 600 "should not send a waiting message twice when the device stops before it records that the agent took it" $ testDeviceStopAfterTaken False
     longIt 600 "should not send a waiting message twice when its receipt comes before the device starts again" $ testDeviceStopAfterTaken True
+  -- E9o: the command that sends a message that can wait waits a short time for the conversation, then keeps it
+  describe "send wait" $ do
+    longIt 300 "should keep a message after the short wait while the device with the conversation is offline, and send it once when it is back" testDeviceSendShortWait
+    longIt 300 "should keep a group message after the short wait while the device with the group is offline, and send it once when it is back" testDeviceGroupSendShortWait
+    longIt 300 "should send without a waiting message when the device with the conversation is online: 6 sends in turn" testDeviceSendTakes
   describe "traffic" $ do
     longIt 600 "should keep all messages, once and in order: 3 devices, about 170 messages" $ testDeviceTraffic 3 15 5
     longIt 3600 "should keep all messages, once and in order: 5 devices, short rounds, about 500 messages" $ testDeviceTraffic 5 60 3
@@ -319,6 +378,133 @@ testDeviceGroupWaits = withDevicesC (const testCfg {deviceTakeWait = 20}) 2 2 id
     forM_ [cath, dan] $ \c -> labelled 7 (rcvd c t) [Only 1]
     noErrors [d1, d2, cath, dan]
 
+-- | Sends the command and waits until the device has one sent item with the text (the item of the message, or
+-- the item that shows a message that waits): the seconds from the command to the item.
+sendTimed :: HasCallStack => TestCC -> String -> String -> IO Double
+sendTimed d cmd t = do
+  t0 <- getCurrentTime
+  d `send` cmd
+  go (3000 :: Int)
+  t1 <- getCurrentTime
+  pure $ realToFrac $ diffUTCTime t1 t0
+  where
+    go left = do
+      r <- sent d t
+      if r == [Only 1]
+        then pure ()
+        else if left <= 0 then expectationFailure ("no item of \"" <> t <> "\" after a minute") else threadDelay 20000 >> go (left - 1)
+
+-- the second device waits for the conversation as the apps do (1.5 seconds, 3 for a group) when it sends a message
+-- that can wait; the other clients as the other tests (15 seconds)
+shortWaitCfg :: Int -> ChatConfig
+shortWaitCfg i = if i == 2 then testCfgSendWait 15 else testCfg
+
+-- | E9o (Kacper, 2026-12-23, simplex-ux X11: the compose field was blocked for 15 seconds on a bad network). The
+-- device with the conversation is offline. The send of the other device waits the short time (deviceSendWait, 1.5
+-- seconds: not 0 and not the 15 seconds of the other commands), then the message is kept and shown; the next one
+-- is kept after it. When the device with the conversation is back, each is sent once, in order.
+-- The limits of the times are wide (the machine of the tests is loaded): the wait was made (1.4 s at least), and it
+-- was not the long one (under 6 s). Other tests set deviceTakeWait of the process to 2 seconds for a while: to see
+-- this test fail with the long wait, run it alone.
+testDeviceSendShortWait :: HasCallStack => TestParams -> IO ()
+testDeviceSendShortWait = withDevicesC shortWaitCfg 2 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  d1 `send` "@cath on the first"
+  labelled 2 (rcvd cath "on the first") [Only 1]
+  labelled 3 (sent d2 "on the first") [Only 1]
+  labelled 4 (held d1) [Only 1]
+  labelled 5 (held d2) [Only 0]
+  stopDev 1
+  secs1 <- sendTimed d2 "@cath short 1" "short 1"
+  putStrLn $ "E9o measure: send with the other device offline, the item after " <> show secs1 <> " s"
+  labelled 6 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 1]
+  when (secs1 < 1.4) $ expectationFailure $ "check 7: the send did not wait for the conversation: " <> show secs1 <> " s"
+  when (secs1 >= 6) $ expectationFailure $ "check 8: the send waited longer than the short wait: " <> show secs1 <> " s"
+  -- the next message waits after the first, without a wait for the conversation
+  secs2 <- sendTimed d2 "@cath short 2" "short 2"
+  labelled 9 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 2]
+  when (secs2 >= 6) $ expectationFailure $ "check 10: the second send waited: " <> show secs2 <> " s"
+  threadDelay 2000000
+  forM_ ["short 1", "short 2"] $ \t -> labelled 11 (rcvd cath t) [Only 0]
+  startDev 1
+  d1' <- dev 1
+  (forM_ ["short 1", "short 2"] $ \t -> labelledFor 90 12 (rcvd cath t) [Only 1]) `onException` leaseDiag [d1', d2]
+  labelled 13 (withCCTransaction cath (\db -> DB.query_ db "SELECT item_text FROM chat_items WHERE item_text LIKE 'short %' AND item_sent = 0 ORDER BY chat_item_id") :: IO [Only String]) [Only "short 1", Only "short 2"]
+  labelledFor 60 14 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+  forM_ ["short 1", "short 2"] $ \t -> forM_ [d1', d2] $ \d -> labelledFor 60 15 (sent d t) [Only 1]
+  labelledFor 60 16 (query_' d1' "SELECT COUNT(1) FROM device_pending_copies") [Only 0]
+  -- once: nothing comes after it
+  threadDelay 3000000
+  forM_ ["short 1", "short 2"] $ \t -> labelled 17 (rcvd cath t) [Only 1]
+  forM_ ["short 1", "short 2"] $ \t -> forM_ [d1', d2] $ \d -> labelled 18 (sent d t) [Only 1]
+  noErrors [d1', d2, cath]
+
+-- | As testDeviceSendShortWait, for a group (the wait of a group is two times the wait of a contact: 3 seconds, not
+-- the 30 seconds of the other commands).
+testDeviceGroupSendShortWait :: HasCallStack => TestParams -> IO ()
+testDeviceGroupSendShortWait = withDevicesC shortWaitCfg 2 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      dan = os !! 1
+      t = "short for the group"
+  d2 <- dev 2
+  labelled 1 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only (2 :: Int)]
+  stopDev 1
+  secs1 <- sendTimed d2 ("#team " <> t) t
+  putStrLn $ "E9o measure: group send with the other device offline, the item after " <> show secs1 <> " s"
+  labelled 2 (query_' d2 "SELECT COUNT(1) FROM device_pending_group_sends") [Only 1]
+  when (secs1 < 2.8) $ expectationFailure $ "check 3: the send did not wait for the group: " <> show secs1 <> " s"
+  when (secs1 >= 12) $ expectationFailure $ "check 4: the send waited longer than the short wait: " <> show secs1 <> " s"
+  threadDelay 2000000
+  labelled 5 (rcvd cath t) [Only 0]
+  startDev 1
+  d1 <- dev 1
+  (forM_ [cath, dan] $ \c -> labelledFor 90 6 (rcvd c t) [Only 1]) `onException` leaseDiag [d1, d2]
+  labelledFor 60 7 (query_' d2 "SELECT COUNT(1) FROM device_pending_group_sends") [Only 0]
+  forM_ [d1, d2] $ \d -> labelledFor 60 8 (sent d t) [Only 1]
+  threadDelay 3000000
+  forM_ [cath, dan] $ \c -> labelled 9 (rcvd c t) [Only 1]
+  forM_ [d1, d2] $ \d -> labelled 10 (sent d t) [Only 1]
+  noErrors [d1, d2, cath, dan]
+
+-- | E9o: with the device that has the conversation online, a send on the other device takes the conversation and
+-- sends, as before: no message waits, and the other device shows no copy of one. The two devices send in turn, so
+-- every send takes the conversation from the other device. The wait is that of the tests (15 seconds), so the test
+-- does not depend on the load of the machine; it prints the time of every take (the command, the grant on the device
+-- that gave, the accept on the device that took: lease_log of the agents, UTC), which says how many of them the 1.5
+-- seconds of the apps would have kept.
+-- "No message ever waited": device_pending_sends counts its rows (AUTOINCREMENT), also the deleted ones.
+testDeviceSendTakes :: HasCallStack => TestParams -> IO ()
+testDeviceSendTakes = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  times <- forM [1 .. 6 :: Int] $ \i -> do
+    let (d, other) = if odd i then (d2, d1) else (d1, d2)
+        t = "take " <> show i
+    labelled (10 + i) (held d) [Only 0]
+    t0 <- getCurrentTime
+    secs1 <- sendTimed d ("@cath " <> t) t
+    labelledFor 60 (20 + i) (rcvd cath t) [Only 1]
+    labelledFor 60 (30 + i) (sent other t) [Only 1]
+    labelled (40 + i) (held d) [Only 1]
+    labelled (50 + i) (held other) [Only 0]
+    granted <- withCCAgentTransaction other (\db -> DB.query_ db "SELECT log_ts FROM lease_log WHERE log_event = 'granted' ORDER BY lease_log_id DESC LIMIT 1") :: IO [Only String]
+    accepted <- withCCAgentTransaction d (\db -> DB.query_ db "SELECT log_ts FROM lease_log WHERE log_event = 'accepted' ORDER BY lease_log_id DESC LIMIT 1") :: IO [Only String]
+    putStrLn $ "E9o measure: take " <> show i <> ": command at " <> show t0 <> ", granted " <> show (map fromOnly granted) <> ", accepted " <> show (map fromOnly accepted) <> ", the sent item after " <> show secs1 <> " s"
+    threadDelay 1000000
+    pure secs1
+  putStrLn $ "E9o measure: " <> show (length $ filter (>= 1.5) times) <> " of " <> show (length times) <> " sends took 1.5 s or more from the command to the sent item: " <> show times
+  forM_ [d1, d2] $ \d -> do
+    labelled 60 (query_' d "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'device_pending_sends'), 0)") [Only 0]
+    labelled 61 (query_' d "SELECT COUNT(1) FROM device_pending_copies") [Only 0]
+    labelled 62 (query_' d "SELECT COUNT(1) FROM chat_items WHERE item_text LIKE 'take %' AND item_sent = 1") [Only 6]
+  labelled 63 (query_' cath "SELECT COUNT(1) FROM chat_items WHERE item_text LIKE 'take %' AND item_sent = 0") [Only 6]
+  noErrors [d1, d2, cath]
+
 -- | A device is removed while a third device, which has the conversation, is offline: the device that is removed
 -- is online and has no conversation, so it is removed; the conversation stays with the device that is offline.
 testDeviceRemovedWhileOtherOffline :: HasCallStack => TestParams -> IO ()
@@ -492,6 +678,11 @@ testDeviceRemovedWithRequest = withDevicesX 3 id [cathProfile] withCath $ \Devs 
   d3 `send` "@cath on the third"
   labelled 2 (rcvd cath "on the third") [Only 1]
   forM_ [d1, d2] $ \d -> labelled 3 (sent d "on the third") [Only 1]
+  -- When the third device did not get the conversation in the time that a send waits for it, its message was shown
+  -- here as a waiting one first. The device is stopped when the other devices know that it was sent (run n2-3: it was
+  -- stopped between the message and that, and check 41 found the copy of this message beside the copy of the next
+  -- one; it goes when the device is back).
+  forM_ [d1, d2] $ \d -> labelled 32 (query_' d "SELECT COUNT(1) FROM device_pending_copies") [Only 0]
   stopDev 3
   d2 `send` "@cath waits on the second"
   labelledFor 40 4 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 1]
@@ -612,6 +803,115 @@ testDeviceIdleMainOffline = withIdleDevices $ \Devs {dev, stopDev, startDev} os 
     labelledFor 30 11 (rcvd d1' "and back") [Only 1]
     d1' `send` "@cath from the main device"
     labelled 12 (rcvd cath "from the main device") [Only 1]
+
+-- | E9g4 (Vikunja #229): a device that stops gave all its conversations to the main device at once, also when the
+-- main device was offline. A grant is one message or more for each connection, in the queue of the connection to
+-- the main device: 20 conversations do not fit the queue of the test router (16 messages; 128 on a real router),
+-- the grants over it waited on the device that stopped, and their conversations were on no device until both
+-- devices were online.
+-- The second device has 20 conversations (the contacts are 20 users of one client) and gives them while the main
+-- device is offline: it gives 3 (its deviceGiveMax here; 16 in the apps) and keeps 17, the router takes every
+-- grant, and the second device sends in a conversation that it kept. The main device comes back and has the 3;
+-- no conversation is on both devices. Then the second device gives the others (the main device answers), and
+-- messages go both ways on the main device.
+testDeviceGiveMainOffline :: HasCallStack => TestParams -> IO ()
+testDeviceGiveMainOffline = withDevicesC (\i -> if i == 2 then testCfgGive giveMax else testCfg) 2 2 id [cathProfile] (manyContacts contacts) $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  idleReady d1 d2
+  -- the user writes in every conversation on the second device: it has them all
+  forM_ [1 .. contacts] $ \i -> do
+    d2 `send` ("@u" <> show i <> " hi-" <> show i)
+    labelledFor 90 3 (rcvd cath ("hi-" <> show i)) [Only 1]
+  labelledFor 30 4 (length <$> heldConns d2) contacts
+  labelledFor 30 4 (length <$> heldConns d1) 0
+  -- the main device has all that the second device sent to it, and goes offline
+  labelledFor 60 5 (query_' d2 "SELECT COUNT(1) FROM device_outbox") [Only 0]
+  stopDev 1
+  threadDelay 1000000
+  d2 `send` "/device give"
+  (`onException` (outboxDiag [d2] >> leaseDiag [d2])) $ do
+    -- it gives what it gives without an answer, and no more when the time to answer is over
+    labelledFor 30 6 (length <$> heldConns d2) (contacts - giveMax)
+    threadDelay 8000000
+    labelledFor 0 7 (length <$> heldConns d2) (contacts - giveMax)
+    -- the router took every grant: nothing waits on the second device for room in the queue of the main device
+    labelledFor 20 8 (withCCAgentTransaction d2 (\db -> DB.query_ db "SELECT COUNT(1) FROM lease_grants") :: IO [Only Int]) [Only 0]
+    labelledFor 20 9 (withCCAgentTransaction d2 (\db -> DB.query_ db "SELECT COUNT(1) FROM snd_message_deliveries WHERE failed = 0 AND conn_id IN (SELECT conn_id FROM device_conns)") :: IO [Only Int]) [Only 0]
+    -- a conversation that stayed is used on the second device
+    [Only kept] <- withCCTransaction d2 (\db -> DB.query_ db "SELECT ct.local_display_name FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE l.held = 1 ORDER BY ct.contact_id LIMIT 1") :: IO [Only String]
+    d2 `send` ("@" <> kept <> " kept on the second")
+    labelledFor 30 10 (rcvd cath "kept on the second") [Only 1]
+    labelledFor 0 11 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+  startDev 1
+  d1' <- dev 1
+  (`onException` (outboxDiag [d1', d2] >> leaseDiag [d1', d2])) $ do
+    -- the main device has what was given to it, and every conversation is on one device
+    labelledFor 90 12 (length <$> heldConns d1') giveMax
+    h1 <- heldConns d1'
+    h2 <- heldConns d2
+    labelledFor 0 13 (pure (length h2, any (`elem` h2) h1)) (contacts - giveMax, False)
+    -- the main device answers: the second device gives the others
+    forM_ [1 .. 4 :: Int] $ \_ -> d2 `send` "/device give"
+    labelledFor 120 14 (length <$> heldConns d1') contacts
+    labelledFor 30 15 (length <$> heldConns d2) 0
+    -- and the main device sends and receives
+    d1' `send` "@u1 from the main device"
+    labelledFor 60 16 (rcvd cath "from the main device") [Only 1]
+    cath `send` "@alice to the main device"
+    labelledFor 60 17 (rcvd d1' "to the main device") [Only 1]
+    labelledFor 60 18 (rcvd d2 "to the main device") [Only 1]
+    labelledFor 20 19 (query_' d1' "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+  where
+    contacts = 20 :: Int
+    giveMax = 3 :: Int
+
+-- | E9g4, round 3: a device that stops gives for a time at most (15 s in the apps), and the rest stays on it. A
+-- device that gives because the user made another device the main device does not stop: it gives all that it
+-- has, also when that takes longer (the old main device of a large profile has every conversation).
+-- The first device has 20 conversations, gives 3 before each answer of the other device (an answer takes a second
+-- or more) and has 2 seconds as a device that stops. The user makes the second device the main device: it gets
+-- all 20, and sends.
+testDeviceGiveNewMain :: HasCallStack => TestParams -> IO ()
+testDeviceGiveNewMain = withDevicesC (\i -> if i == 1 then testCfgGiveIn 3 2 else testCfg) 2 2 id [cathProfile] (manyContacts contacts) $ \Devs {dev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  idleReady d1 d2
+  labelled 3 (length <$> heldConns d2) 0
+  d1 `send` "/device main 1"
+  (`onException` (outboxDiag [d1, d2] >> leaseDiag [d1, d2])) $ do
+    labelledFor 120 4 (length <$> heldConns d2) contacts
+    labelledFor 30 5 (length <$> heldConns d1) 0
+    d2 `send` "@u1 from the new main device"
+    labelledFor 60 6 (rcvd cath "from the new main device") [Only 1]
+    labelledFor 20 7 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+  where
+    contacts = 20 :: Int
+
+-- the connections of contacts that the device has (as the agent told the chat)
+heldConns :: TestCC -> IO [String]
+heldConns cc = map fromOnly <$> (withCCTransaction cc (\db -> DB.query_ db "SELECT hex(l.agent_conn_id) FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id WHERE l.held = 1 AND c.contact_id IS NOT NULL ORDER BY 1") :: IO [Only String])
+
+-- | The first device has n contacts before it gets other devices: n users of the other client, u1 to un, who
+-- connect to its address. The last one is the active user of that client.
+manyContacts :: HasCallStack => Int -> TestCC -> [TestCC] -> IO ()
+manyContacts n d1 os = do
+  let cath = head os
+      ready cc = query_' cc "SELECT COUNT(1) FROM connections WHERE contact_id IS NOT NULL AND conn_status = 'ready'"
+  d1 ##> "/ad"
+  (shortLink, fullLink) <- getContactLinks d1 True
+  let link = if null fullLink then shortLink else fullLink
+  d1 `send` "/auto_accept on"
+  forM_ [1 .. n] $ \i -> do
+    cath `send` ("/create user u" <> show i)
+    cath `send` ("/c " <> link)
+    labelledFor 90 101 (ready d1) [Only i]
+    labelledFor 90 102 (ready cath) [Only i]
+  -- the lines of the address and of the contacts are not read as the link of a device later (linkOf)
+  threadDelay 1000000
+  drain d1
 
 -- | A device is offline while the other devices have more for it than the window (a device that is offline for
 -- long is the usual case): the other devices give the agent a window of messages and keep the rest, the device
@@ -988,6 +1288,263 @@ testDeviceHistorySyncNoAnswer = withDevicesK 1 3 id [cathProfile, danProfile, ev
     labelledFor 60 9 (rcvd (head os) "after") [Only 1]
     labelledFor 60 10 (sent d1 "after") [Only 1]
 
+-- History of groups and notes, and the richer record (E9h, H2).
+
+-- the requests for a page of a group or of the notes that are not answered, and the groups and notes ('group',
+-- 'local') that the device has the whole history of, as it knows
+historyChatsWaiting :: TestCC -> IO [Only Int]
+historyChatsWaiting cc = query_' cc "SELECT COUNT(1) FROM device_history_chats WHERE req_id IS NOT NULL"
+
+historyChatsDone :: TestCC -> String -> IO [Only Int]
+historyChatsDone cc chatType = withCCTransaction cc $ \db -> DB.query db "SELECT COUNT(1) FROM device_history_chats WHERE complete = 1 AND chat_type = ?" (Only chatType)
+
+-- the messages of the group of the test that the device has, in the order that the group shows them (the apps
+-- read a group by item_ts), and how many of them the user sent
+historyGroupTexts :: TestCC -> IO [String]
+historyGroupTexts cc = map fromOnly <$> withCCTransaction cc (\db -> DB.query_ db "SELECT item_text FROM chat_items WHERE group_id IS NOT NULL AND (item_text LIKE 'g-%' OR item_text LIKE 'c-%') ORDER BY item_ts, chat_item_id")
+
+historyGroupSent :: TestCC -> IO [Only Int]
+historyGroupSent cc = query_' cc "SELECT COUNT(1) FROM chat_items WHERE group_id IS NOT NULL AND item_sent = 1 AND item_text LIKE 'g-%'"
+
+-- the notes of the test, in the order that the notes show them (by created_at)
+historyNoteTexts :: TestCC -> IO [String]
+historyNoteTexts cc = map fromOnly <$> withCCTransaction cc (\db -> DB.query_ db "SELECT item_text FROM chat_items WHERE note_folder_id IS NOT NULL AND item_text LIKE 'note-%' ORDER BY created_at, chat_item_id")
+
+-- Waits for the start of a second: what is sent after it, a few messages, has the time of one second (the time
+-- of a message is in whole seconds). The tests check that it did (the number of the times of the messages).
+historySecondStart :: IO ()
+historySecondStart = do
+  UTCTime {utctDayTime} <- getCurrentTime
+  let s = realToFrac utctDayTime :: Double
+  threadDelay $ round ((1.05 - (s - fromIntegral (floor s :: Int))) * 1000000)
+
+-- The group has n messages before another device joins: three from cath, then the others from the first device,
+-- and the user read them. The texts, in the order of the group. A group is in the order of the times of its
+-- messages, which are in whole seconds (a received message has the time of its router), and the messages of one
+-- second are in the order in which the device got them. The messages of cath are a second apart and before the
+-- others; the messages of the device are sent five in a second, so that the pages of the tests end inside a
+-- second and the test knows which messages have one time.
+historyGroupChat :: HasCallStack => TestCC -> TestCC -> TestCC -> Int -> IO [String]
+historyGroupChat d1 cath dan n = do
+  forM_ [1 .. 3 :: Int] $ \i -> do
+    cath `send` ("#team c-" <> show i)
+    labelledFor 60 301 (rcvd d1 ("c-" <> show i)) [Only 1]
+    threadDelay 1200000
+  let seconds = [[i .. min n (i + 4)] | i <- [4, 9 .. n]]
+  forM_ seconds $ \is -> do
+    historySecondStart
+    forM_ is $ \i -> d1 `send` ("#team g-" <> show i)
+    labelledFor 60 305 (sent d1 ("g-" <> show (last is))) [Only 1]
+  labelled 306 (query_' d1 "SELECT COUNT(DISTINCT item_ts) FROM chat_items WHERE group_id IS NOT NULL AND item_text LIKE 'g-%'") [Only (length seconds)]
+  forM_ [cath, dan] $ \o -> labelledFor 120 302 (rcvd o ("g-" <> show n)) [Only 1]
+  d1 `send` "/_read chat #1"
+  labelledFor 30 303 (query_' d1 "SELECT COUNT(1) FROM chat_items WHERE item_status = 'rcv_new' AND group_id IS NOT NULL") [Only 0]
+  pure $ ["c-" <> show i | i <- [1 .. 3 :: Int]] <> ["g-" <> show i | i <- [4 .. n]]
+
+-- | A device joins a profile that has a group with 45 messages: the copy of the profile has the group without its
+-- messages. The device asks for them, 20 at a time: it gets three pages, has each message once, in the order of
+-- the group, the messages of the user as sent and the messages of the member as received and read, and knows that
+-- it has the whole group. A message that is sent in the group after that comes once.
+-- A page has the whole second of its oldest message (the messages of one second are in the order in which a
+-- device got them, so the rest of the second cannot come later): the first page ends at message 26, which is in
+-- the second of 24 to 28, so it has 22 messages; the second one has 20, to message 4, the first of its second.
+testDeviceHistoryGroup :: HasCallStack => TestParams -> IO ()
+testDeviceHistoryGroup = withDevicesK 1 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev} os -> do
+  let cath = head os
+      dan = os !! 1
+      n = 45 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  withoutHistorySync d2 $ do
+    expected <- historyGroupChat d1 cath dan n
+    pairDevice d1 1 d2
+    forM_ [d1, d2] $ \d -> labelledFor 30 1 (activeDevices d) [Only 1]
+    forM_ [d1, d2] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+    labelledFor 60 3 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+    -- the copy has no message of the group
+    labelled 4 (length <$> historyGroupTexts d2) 0
+    let askPage k total = do
+          d2 `send` "/device history #team 20"
+          labelledFor 60 k (length <$> historyGroupTexts d2) total
+          labelledFor 60 (k + 1) (historyChatsWaiting d2) [Only 0]
+    askPage 5 22
+    labelled 7 (historyGroupTexts d2) (drop 23 expected)
+    labelled 8 (historyChatsDone d2 "group") [Only 0]
+    askPage 9 42
+    askPage 11 45
+    -- the device that gave the pages has nothing older, and there is no other device to ask
+    labelledFor 60 13 (historyChatsDone d2 "group") [Only 1]
+    labelled 14 (historyGroupTexts d2) expected
+    labelled 15 (historyGroupTexts d1) expected
+    labelled 16 (historyGroupSent d2) [Only (n - 3)]
+    forM_ [1 .. 3 :: Int] $ \i -> labelled 16 (rcvd d2 ("c-" <> show i)) [Only 1]
+    labelled 17 (query_' d2 "SELECT COUNT(1) FROM chat_items WHERE item_status = 'rcv_new' AND group_id IS NOT NULL") [Only 0]
+    -- no request was made for a conversation with a contact
+    labelled 18 (historyWaiting d2) [Only 0]
+    -- a request after that asks no device
+    d2 `send` "/device history #team 20"
+    threadDelay 1000000
+    labelled 19 (historyChatsWaiting d2) [Only 0]
+    labelled 20 (length <$> historyGroupTexts d2) n
+    -- the group goes on: a new message is on both devices once, after the history
+    cath `send` "#team c-after"
+    forM_ [d1, d2] $ \d -> labelledFor 60 21 (rcvd d "c-after") [Only 1]
+    labelled 22 (historyGroupTexts d2) (expected <> ["c-after"])
+
+-- | A device joins a profile with 45 private notes: it has the last 30 of them with the copy of the profile. It
+-- asks for the older ones, 8 at a time: it gets them, each note once, at their place before the notes that it had,
+-- and knows that it has all notes.
+-- The notes have no ids and their time is in whole seconds. They are made 3 in the first second, then 5 in a
+-- second: the device has the notes from 16, and the second of 14 to 18 in part. The first page has the notes of
+-- that second that the device does not have (14, 15), 8 notes before it (13 to 6) and the rest of the second
+-- of the last of them (5, 4): the device has 42 notes. The second page has the first 3.
+testDeviceHistoryNotes :: HasCallStack => TestParams -> IO ()
+testDeviceHistoryNotes = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev} _os -> do
+  let n = 45 :: Int
+      expected = ["note-" <> show i | i <- [1 .. n]]
+  d1 <- dev 1
+  d2 <- dev 2
+  withoutHistorySync d2 $ do
+    -- the profile of a test client has no notes until they are made
+    createCCNoteFolder d1
+    let seconds = [1 .. 3] : [[i .. min n (i + 4)] | i <- [4, 9 .. n]]
+    forM_ seconds $ \is -> do
+      historySecondStart
+      forM_ is $ \i -> d1 `send` ("/* note-" <> show i)
+      labelledFor 60 1 (countTextsLike d1 "note-%") [Only (last is)]
+    labelled 2 (historyNoteTexts d1) expected
+    labelled 2 (query_' d1 "SELECT COUNT(DISTINCT item_ts) FROM chat_items WHERE note_folder_id IS NOT NULL AND item_text LIKE 'note-%'") [Only (length seconds)]
+    pairDevice d1 1 d2
+    forM_ [d1, d2] $ \d -> labelledFor 30 3 (activeDevices d) [Only 1]
+    forM_ [d1, d2] $ \d -> labelledFor 30 4 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+    labelledFor 60 5 (countTextsLike d2 "note-%") [Only 30]
+    d2 `send` "/device history * 8"
+    labelledFor 60 6 (countTextsLike d2 "note-%") [Only 42]
+    labelledFor 60 7 (historyChatsWaiting d2) [Only 0]
+    labelled 8 (historyNoteTexts d2) (drop 3 expected)
+    labelled 9 (historyChatsDone d2 "local") [Only 0]
+    d2 `send` "/device history * 8"
+    labelledFor 60 10 (countTextsLike d2 "note-%") [Only n]
+    labelledFor 60 11 (historyChatsDone d2 "local") [Only 1]
+    labelled 12 (historyNoteTexts d2) expected
+    -- a request after that asks no device, and a new note comes once, after the others
+    d2 `send` "/device history * 8"
+    threadDelay 1000000
+    labelled 13 (historyChatsWaiting d2) [Only 0]
+    d1 `send` "/* note-after"
+    labelledFor 60 14 (countTextsLike d2 "note-after") [Only 1]
+    labelled 15 (historyNoteTexts d2) (expected <> ["note-after"])
+
+-- | The older messages of a conversation come with what they have on the device that gives them (H2): a reaction
+-- of the contact and one of the user, the mark of a message that was edited (with its last text), the mark of a
+-- message that the contact deleted, and the name and the size of the file of a message. The copy of the profile
+-- has none of these messages (they are before the last 30), so the device has them from the page only.
+-- The record of the file is written by the test: the tests of the history have no file server.
+testDeviceHistoryMore :: HasCallStack => TestParams -> IO ()
+testDeviceHistoryMore = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev} os -> do
+  let cath = head os
+      n = 40 :: Int
+      itemOf cc t = do
+        [Only i] <- withCCTransaction cc (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only (t :: String))) :: IO [Only Int]
+        pure (show i)
+      ctOf cc name = do
+        [Only i] <- withCCTransaction cc (\db -> DB.query db "SELECT contact_id FROM contacts WHERE local_display_name = ?" (Only (name :: String))) :: IO [Only Int]
+        pure (show i)
+      reactions cc isSent = withCCTransaction cc (\db -> DB.query db "SELECT COUNT(1) FROM chat_item_reactions WHERE reaction_sent = ?" (Only (if isSent then 1 else 0 :: Int))) :: IO [Only Int]
+      textCount cc t = withCCTransaction cc (\db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text = ?" (Only (t :: String))) :: IO [Only Int]
+      edited cc t = withCCTransaction cc (\db -> DB.query db "SELECT COALESCE(item_edited, 0) FROM chat_items WHERE item_text = ?" (Only (t :: String))) :: IO [Only Int]
+      deletedMark cc t = withCCTransaction cc (\db -> DB.query db "SELECT item_deleted FROM chat_items WHERE item_text = ?" (Only (t :: String))) :: IO [Only Int]
+      msgs cc = query_' cc "SELECT COUNT(1) FROM chat_items WHERE contact_id IS NOT NULL AND (item_text LIKE 'm-%' OR item_text LIKE 'c-%')"
+  d1 <- dev 1
+  d2 <- dev 2
+  withoutHistorySync d2 $ do
+    forM_ [1 .. 4 :: Int] $ \i -> d1 `send` ("@cath m-" <> show i)
+    labelledFor 60 1 (rcvd cath "m-4") [Only 1]
+    cath `send` "@alice c-5"
+    labelledFor 60 2 (rcvd d1 "c-5") [Only 1]
+    forM_ [6 .. n] $ \i -> d1 `send` ("@cath m-" <> show i)
+    labelledFor 120 3 (rcvd cath ("m-" <> show n)) [Only 1]
+    ct1 <- ctOf d1 "cath"
+    d1 `send` ("/_read chat @" <> ct1)
+    -- a reaction of the contact to the second message, and one of the user to the third
+    cathAlice <- ctOf cath "alice"
+    cathItem <- itemOf cath "m-2"
+    cath `send` ("/_reaction @" <> cathAlice <> " " <> cathItem <> " on {\"type\":\"emoji\",\"emoji\":\"👍\"}")
+    labelledFor 60 4 (reactions d1 False) [Only 1]
+    item3 <- itemOf d1 "m-3"
+    d1 `send` ("/_reaction @" <> ct1 <> " " <> item3 <> " on {\"type\":\"emoji\",\"emoji\":\"🚀\"}")
+    labelledFor 60 5 (reactions cath False) [Only 1]
+    labelled 6 (reactions d1 True) [Only 1]
+    -- the fourth message is edited
+    item4 <- itemOf d1 "m-4"
+    d1 `send` ("/_update item @" <> ct1 <> " " <> item4 <> " text m-4 edited")
+    labelledFor 60 7 (rcvd cath "m-4 edited") [Only 1]
+    labelled 8 (edited d1 "m-4 edited") [Only 1]
+    -- the contact deletes its message: it stays here, marked as deleted
+    cathItem5 <- itemOf cath "c-5"
+    cath `send` ("/_delete item @" <> cathAlice <> " " <> cathItem5 <> " broadcast")
+    labelledFor 60 9 (deletedMark d1 "c-5") [Only 1]
+    -- the sixth message has a file, as far as the record of the message says
+    item6 <- itemOf d1 "m-6"
+    withCCTransaction d1 $ \db ->
+      DB.execute db "INSERT INTO files (user_id, contact_id, file_name, file_path, file_size, chunk_size, chat_item_id, ci_file_status, protocol, created_at, updated_at) SELECT user_id, contact_id, 'photo.jpg', 'photo.jpg', 12345, 65536, chat_item_id, 'snd_complete', 'xftp', created_at, created_at FROM chat_items WHERE chat_item_id = ?" (Only (read item6 :: Int))
+    pairDevice d1 1 d2
+    forM_ [d1, d2] $ \d -> labelledFor 30 10 (activeDevices d) [Only 1]
+    forM_ [d1, d2] $ \d -> labelledFor 30 11 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+    -- the copy has the last 30 messages: none of the messages above
+    labelledFor 60 12 (msgs d2) [Only 30]
+    labelled 13 (textCount d2 "m-11") [Only 1]
+    labelled 14 (textCount d2 "m-10") [Only 0]
+    labelled 15 (reactions d2 False) [Only 0]
+    labelled 16 (reactions d2 True) [Only 0]
+    d2 `send` "/device history @cath"
+    labelledFor 60 17 (msgs d2) [Only n]
+    labelledFor 60 18 (historyWaiting d2) [Only 0]
+    -- the reactions, as the first device has them
+    labelled 19 (reactions d2 False) [Only 1]
+    labelled 20 (reactions d2 True) [Only 1]
+    labelled 21 (withCCTransaction d2 (\db -> DB.query_ db "SELECT COUNT(1) FROM chat_item_reactions r JOIN chat_items i ON i.shared_msg_id = r.shared_msg_id AND i.contact_id = r.contact_id WHERE (i.item_text = 'm-2' AND r.reaction_sent = 0) OR (i.item_text = 'm-3' AND r.reaction_sent = 1)") :: IO [Only Int]) [Only 2]
+    -- the edited message with its last text and the mark, the deleted one with its mark
+    labelled 22 (edited d2 "m-4 edited") [Only 1]
+    labelled 23 (textCount d2 "m-4") [Only 0]
+    labelled 24 (edited d2 "m-3") [Only 0]
+    labelled 25 (deletedMark d2 "c-5") [Only 1]
+    labelled 26 (deletedMark d2 "m-3") [Only 0]
+    -- what the page said of the file
+    labelled 27 (withCCTransaction d2 (\db -> DB.query_ db "SELECT f.file_size FROM device_history_files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = 'm-6' AND f.file_name = 'photo.jpg' AND f.file_sent = 1 AND f.source_has = 1") :: IO [Only Int]) [Only 12345]
+    labelled 28 (query_' d2 "SELECT COUNT(1) FROM device_history_files") [Only 1]
+    -- the conversation goes on
+    d2 `send` "@cath after"
+    labelledFor 60 29 (rcvd cath "after") [Only 1]
+    labelledFor 60 30 (sent d1 "after") [Only 1]
+
+-- | A device joins a profile with a group of 35 messages and 45 private notes: it gets the messages of the group
+-- and the older notes in the background, 10 at a time, without a command, and knows that it has all of them.
+testDeviceHistorySyncChats :: HasCallStack => TestParams -> IO ()
+testDeviceHistorySyncChats = withDevicesK 1 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev} os -> do
+  let cath = head os
+      dan = os !! 1
+      n = 35 :: Int
+      notes = 45 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  expected <- historyGroupChat d1 cath dan n
+  createCCNoteFolder d1
+  forM_ [1 .. notes] $ \i -> d1 `send` ("/* note-" <> show i)
+  labelledFor 120 1 (countTextsLike d1 "note-%") [Only notes]
+  withHistorySyncPage d2 10 $ do
+    pairDevice d1 1 d2
+    labelledFor 150 2 (length <$> historyGroupTexts d2) n
+    labelledFor 150 3 (countTextsLike d2 "note-%") [Only notes]
+    labelled 4 (historyGroupTexts d2) expected
+    labelled 5 (historyNoteTexts d2) ["note-" <> show i | i <- [1 .. notes]]
+    labelledFor 60 6 (historyChatsDone d2 "group") [Only 1]
+    labelledFor 60 7 (historyChatsDone d2 "local") [Only 1]
+    labelledFor 60 8 (historyChatsWaiting d2) [Only 0]
+    -- the device that has the profile asks for nothing
+    labelled 9 (query_' d1 "SELECT COUNT(1) FROM device_history_chats") [Only 0]
+    forM_ [d1, d2] $ \d -> labelledFor 60 10 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+
 -- | A device is offline while another device has several windows of messages for it. When it is back, the other
 -- device uploads what waits as one file (a bundle, see DeviceBundle), and the device downloads it from the file
 -- server: it has all the messages then, once and in their order, as when they come as messages, and nothing waits.
@@ -1187,6 +1744,151 @@ testDeviceBundleNoFileServer = withDevicesX 2 id [cathProfile] withCath $ \Devs 
     d2' `send` "@cath after"
     labelledFor 60 13 (rcvd cath "after") [Only 1]
     labelledFor 60 14 (sent d1 "after") [Only 1]
+
+-- | The user forgets a device (it is lost) that the first device made a bundle for: the bundle is uploaded, and its
+-- description waits in the queue of the device. The first device deletes the file from the file server and keeps
+-- nothing of the bundle: no row, no record of the file (it has the key of the file), no file in its agent. Before
+-- endDeviceBundles they stayed for the time of a bundle (15 minutes), and when the record of the device was
+-- deleted in that time, the record of the file stayed for good and the file on the server for two days.
+testDeviceBundleForgotten :: HasCallStack => TestParams -> IO ()
+testDeviceBundleForgotten ps = flip (withDevicesX 2 id [cathProfile] withCath) ps $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 160 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  setDeviceBundleUploadWait (chatController d1) (Just 240)
+  (`finally` setDeviceBundleUploadWait (chatController d1) Nothing) $ do
+    bundleAway cath d1 d2 stopDev n
+    bundleMadeDeviceGone d1 startDev stopDev
+    withXFTPServer ps $ (`onException` outboxDiag [d1]) $ do
+      -- the upload ends, and the description waits in the queue of the device
+      labelledFor 120 21 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 1") [Only 1]
+      labelled 22 (null <$> listDirectory (xftpServerFiles ps)) False
+      d1 `send` "/device forget 1"
+      labelledFor 60 23 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+      labelledFor 60 24 (query_' d1 "SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle'") [Only 0]
+      labelledFor 60 25 (agentQuery_' d1 "SELECT COUNT(1) FROM snd_files WHERE deleted = 0") [Only 0]
+      labelledFor 60 26 (null <$> listDirectory (xftpServerFiles ps)) True
+    -- and the first device goes on
+    d1 `send` "@cath after"
+    labelledFor 60 13 (rcvd cath "after") [Only 1]
+
+-- | The main device removes a device while that device downloads a bundle from it (the file server is not there
+-- any more, so the download does not end). The device leaves the profile and deletes its records of the devices:
+-- it stops the download and keeps nothing of the bundle (the record of the file has the key of the file). The main
+-- device keeps nothing of the bundle either, from the moment of the removal.
+testDeviceBundleRemoved :: HasCallStack => TestParams -> IO ()
+testDeviceBundleRemoved ps = flip (withDevicesX 2 id [cathProfile] withCath) ps $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 160 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  setDeviceBundleUploadWait (chatController d1) (Just 240)
+  (`finally` setDeviceBundleUploadWait (chatController d1) Nothing) $ do
+    bundleAway cath d1 d2 stopDev n
+    bundleMadeDeviceGone d1 startDev stopDev
+    -- the upload ends, and the description waits in the queue of the device; then the file server is stopped
+    withXFTPServer ps $ labelledFor 120 21 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 1") [Only 1]
+    startDev 2
+    d2' <- dev 2
+    (`onException` outboxDiag [d1, d2']) $ do
+      -- the device downloads the bundle, and the first device holds its messages (5 minutes without a setting)
+      labelledFor 60 22 (query_' d2' "SELECT COUNT(1) FROM device_rcv_bundles WHERE applied IS NULL") [Only 1]
+      labelled 23 (query_' d2' "SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle'") [Only 1]
+      d1 `send` "/device remove 1"
+      -- the first device keeps nothing of the bundle
+      labelledFor 60 24 (query_' d1 "SELECT COUNT(1) FROM device_snd_bundles") [Only 0]
+      labelledFor 60 25 (query_' d1 "SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle'") [Only 0]
+      labelledFor 60 26 (agentQuery_' d1 "SELECT COUNT(1) FROM snd_files WHERE deleted = 0") [Only 0]
+      -- the device left, and keeps nothing of the bundle
+      labelledFor 90 27 (query_' d2' "SELECT COUNT(1) FROM devices") [Only 0]
+      labelledFor 60 28 (query_' d2' "SELECT COUNT(1) FROM device_rcv_bundles") [Only 0]
+      labelledFor 60 29 (query_' d2' "SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle'") [Only 0]
+      labelledFor 60 30 (agentQuery_' d2' "SELECT COUNT(1) FROM rcv_files WHERE deleted = 0") [Only 0]
+      labelledFor 90 31 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
+    -- and the first device goes on
+    d1 `send` "@cath after"
+    labelledFor 60 13 (rcvd cath "after") [Only 1]
+
+-- | The cap on what waits for a device (60 messages for the first device here; no cap without the setting). The
+-- second device is away (it sent nothing for more than an hour, by the record of the first device) while more
+-- than the cap waits for it: the first device drops what waits and marks the device "to rebuild", and keeps
+-- nothing for it after that. The third device is here: it is not over the cap and gets everything. The second
+-- device comes back: it gets no numbered message (the rebuild is the next increment of E9x), and the profile goes
+-- on. Then the main device removes it: the removal wins, the mark goes with the record.
+testDeviceOutboxCap :: HasCallStack => TestParams -> IO ()
+testDeviceOutboxCap = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 80 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  forM_ [d1, d2, d3] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+  setDeviceOutboxCap (chatController d1) (Just 60)
+  (`finally` setDeviceOutboxCap (chatController d1) Nothing) $ (`onException` outboxDiag [d1]) $ do
+    d1 `send` "@cath before"
+    labelled 3 (rcvd cath "before") [Only 1]
+    forM_ [d2, d3] $ \d -> labelled 4 (sent d "before") [Only 1]
+    labelled 5 (query_' d1 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 0]
+    stopDev 2
+    threadDelay 1000000
+    -- the second device (device 1 of the first one) was not here for long
+    withCCTransaction d1 (`DB.execute_` "UPDATE devices SET last_seen_at = '2020-01-01 00:00:00' WHERE device_id = 1")
+    forM_ [1 .. n] $ \i -> do
+      d1 `send` ("@cath away-" <> show i)
+      -- the third device reads as the messages are sent
+      when (i `mod` 10 == 0) $ labelledFor 60 6 (sent d3 ("away-" <> show i)) [Only 1]
+    labelledFor 120 7 (rcvd cath ("away-" <> show n)) [Only 1]
+    -- what waited for the second device is dropped, and the device is marked; the third device is not
+    labelledFor 30 8 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NOT NULL") [Only 1]
+    labelled 9 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 2 AND rebuild_at IS NULL") [Only 1]
+    -- nothing is kept for the device that is marked
+    d1 `send` "@cath later"
+    labelledFor 60 10 (rcvd cath "later") [Only 1]
+    labelledFor 60 11 (sent d3 "later") [Only 1]
+    labelled 12 (query_' d1 "SELECT COUNT(1) FROM device_outbox WHERE device_id = 1") [Only 0]
+    labelledFor 60 13 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
+    -- the device is back: it has the messages that the agent had for it at most, not the last ones
+    startDev 2
+    d2' <- dev 2
+    threadDelay 5000000
+    labelled 14 (sent d2' "later") [Only 0]
+    labelled 15 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NOT NULL") [Only 1]
+    -- the profile goes on, and the removal of the device wins over the rebuild that waits
+    d1 `send` "/device remove 1"
+    labelledFor 90 16 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1") [Only 0]
+    labelledFor 90 17 (query_' d2' "SELECT COUNT(1) FROM devices") [Only 0]
+    labelledFor 60 18 (activeDevices d3) [Only 1]
+    d1 `send` "@cath after"
+    labelledFor 60 19 (rcvd cath "after") [Only 1]
+    labelledFor 60 20 (sent d3 "after") [Only 1]
+
+-- | The first message that waits for a device is older than the routers keep messages (21 days; the test makes it
+-- old in the database of the first device): the device is over the cap with a few messages waiting, and whether it
+-- was here or not. The cap is far above the number of messages here.
+testDeviceOutboxOld :: HasCallStack => TestParams -> IO ()
+testDeviceOutboxOld = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  forM_ [d1, d2] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+  setDeviceOutboxCap (chatController d1) (Just 100000)
+  (`finally` setDeviceOutboxCap (chatController d1) Nothing) $ (`onException` outboxDiag [d1]) $ do
+    d1 `send` "@cath before"
+    labelled 3 (rcvd cath "before") [Only 1]
+    labelled 4 (sent d2 "before") [Only 1]
+    stopDev 2
+    d1 `send` "@cath away-1"
+    labelledFor 60 5 (rcvd cath "away-1") [Only 1]
+    labelledFor 30 6 (map (\(Only w) -> w > 0) <$> query_' d1 "SELECT COUNT(1) FROM device_outbox") [True]
+    labelled 7 (query_' d1 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 0]
+    withCCTransaction d1 (`DB.execute_` "UPDATE device_outbox SET created_at = '2020-01-01 00:00:00'")
+    d1 `send` "@cath away-2"
+    labelledFor 60 8 (rcvd cath "away-2") [Only 1]
+    labelledFor 30 9 (query_' d1 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 1]
+    labelledFor 30 10 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
 
 -- What the first device has before it gets another device, for the tests of the copy of the profile: the contacts
 -- (the other clients, by their names), in the conversation with each the 20 messages that it sent and the 10 that
@@ -1575,6 +2277,51 @@ testDeviceStopAfterTaken receiptFirst = withDevicesC (const testCfg {deviceTakeW
     d1' <- dev 1
     forM_ [d1', d2'] $ \d -> labelledFor 120 13 (sent d "m1") [Only 1]
     forM_ [d1', d2'] $ \d -> labelledFor 60 14 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+
+-- | E9d3: the device with the conversation keeps a message of the contact and stops while it gives the message to
+-- the other devices (one transaction for each device): a device did not get it. The stop is made with two TEMP
+-- triggers on the connections of the first device to its databases (they end with the connections: the device
+-- starts again without them). The copy for the third device fails, and so does the acknowledgement of the message,
+-- as when the chat stops between the copies (the thread that receives ends, and acknowledges nothing). When the
+-- device starts again the router gives the message again: the device has it, and gives it to the devices again.
+testDeviceStopWhileCopying :: HasCallStack => TestParams -> IO ()
+testDeviceStopWhileCopying = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} _ -> do
+  ds0 <- devs
+  forM_ ds0 $ \d -> labelled 1 (activeDevices d) [Only 2]
+  -- the copies are numbered messages, kept in the outbox, where the trigger is
+  forM_ ds0 $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  cath <- dev 4
+  labelled 3 (held d1) [Only 1]
+  -- the messages of the contacts that the agent of a device has and that the chat did not acknowledge
+  let contactUnacked :: TestCC -> IO Int
+      contactUnacked d = do
+        rows <- withCCAgentTransaction d (`DB.query_` "SELECT COUNT(1) FROM rcv_messages WHERE user_ack = 0 AND conn_id NOT IN (SELECT conn_id FROM device_conns)") :: IO [Only Int]
+        pure $ sum $ map fromOnly rows
+  u0 <- contactUnacked d1
+  -- the third device was added last: its row on the first device has the largest id
+  withCCTransaction d1 (`DB.execute_` "CREATE TEMP TRIGGER e9d3_copy BEFORE INSERT ON device_outbox WHEN NEW.device_id = (SELECT MAX(device_id) FROM devices) BEGIN SELECT RAISE(ABORT, 'E9d3: the chat stops here'); END")
+  withCCAgentTransaction d1 (`DB.execute_` "CREATE TEMP TRIGGER e9d3_ack BEFORE UPDATE OF user_ack ON rcv_messages WHEN NEW.conn_id NOT IN (SELECT conn_id FROM device_conns) BEGIN SELECT RAISE(ABORT, 'E9d3: the chat stops here'); END")
+  cath `send` "@alice x"
+  labelledFor 30 4 (rcvd d1 "x") [Only 1]
+  -- the copy for the second device was kept before the copy for the third device failed
+  labelledFor 60 5 (rcvd d2 "x") [Only 1]
+  threadDelay 3000000
+  -- the stop was made where it was meant: the third device has no copy, and the message is not acknowledged
+  labelled 6 (rcvd d3 "x") [Only 0]
+  labelled 7 ((> u0) <$> contactUnacked d1) True
+  stopDev 1
+  startDev 1
+  d1' <- dev 1
+  -- the message that the router gave again is given to every device
+  forM_ [d2, d3] $ \d -> labelledFor 60 8 (rcvd d "x") [Only 1]
+  -- once on every device: a copy that came again is not kept twice, and the first device did not keep it again
+  threadDelay 3000000
+  forM_ [d1', d2, d3] $ \d -> labelled 9 (rcvd d "x") [Only 1]
+  -- and it is acknowledged now
+  labelledFor 60 10 (contactUnacked d1') u0
 
 -- the numbered messages between the devices, for a test that failed
 outboxDiag :: [TestCC] -> IO ()
@@ -2011,6 +2758,11 @@ testDeviceSync n = withDevices n $ \ds cath -> do
   head ds `send` "@cath to edit"
   everywhere (visible "to edit") [Only 1]
   visible "to edit" cath `shouldEventuallyReturn` [Only 1]
+  -- When the first device does not get the conversation in the time that a send waits for it (the third device
+  -- reacted last), the message is kept and shown, on the other devices too, and its item is replaced when it is
+  -- sent. The item that shows a message that waits cannot be edited (it has no ID of a message yet): the edit is
+  -- made when every device has the one item of the message that was sent (run n2-1).
+  everywhere (\d -> withCCTransaction d (\db -> DB.query db "SELECT COUNT(1), COUNT(shared_msg_id) FROM chat_items WHERE item_text = ?" (Only ("to edit" :: String))) :: IO [(Int, Int)]) [(1, 1)]
   let d2 = ds !! 1
   c2 <- ctId d2
   i2 <- itemOf d2 "to edit"
@@ -2152,6 +2904,100 @@ testDeviceRemoval n = withDevices n $ \ds cath -> do
     errs <- filter (\l -> "error" `isInfixOf` l) <$> allLines cc
     unless (null errs) $ expectationFailure $ "client " <> show i <> " showed errors: " <> show (take 10 errs) <> " (" <> show (length errs) <> ")"
 
+-- | E9y. The main device removes a device that is online. The removed device learns it (the event, and the state
+-- in its database), says so to the apps (the list of the devices and the state of the chats), and refuses to send
+-- and to make a new connection in the profile; the contact gets nothing from it. All of that holds after the
+-- removed device is started again. The profile goes on with the main device.
+testDeviceRemovedState :: HasCallStack => TestParams -> IO ()
+testDeviceRemovedState = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  forM_ [d1, d2] $ \d -> labelled 2 (removedProfiles d) [Only 0]
+  labelled 3 (removedInList d2) False
+  d1 `send` "/device remove 1"
+  labelledFor 60 4 (removedProfiles d2) [Only 1]
+  lineWith d2 "the other device removed this device from the profile"
+  labelledFor 60 5 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 0]
+  labelledFor 60 6 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
+  labelled 7 (removedProfiles d1) [Only 0]
+  labelled 8 (removedInList d1) False
+  removedDeviceRefuses 10 d2 cath "from the removed device"
+  -- the profile goes on with the main device
+  d1 `send` "@cath after the removal"
+  labelledFor 60 20 (rcvd cath "after the removal") [Only 1]
+  cath `send` "@alice to the profile"
+  labelledFor 60 21 (rcvd d1 "to the profile") [Only 1]
+  threadDelay 2000000
+  labelled 22 (rcvd d2 "to the profile") [Only 0]
+  labelled 23 (sent d2 "after the removal") [Only 0]
+  -- the removed device is started again: the same state, and the same refusals
+  stopDev 2
+  startDev 2
+  d2' <- dev 2
+  labelled 30 (removedProfiles d2') [Only 1]
+  removedDeviceRefuses 31 d2' cath "from the removed device after the restart"
+  labelled 40 (removedProfiles d1) [Only 0]
+
+-- | E9y. The main device removes a device that is offline: the device is being removed there. When the device is
+-- back it reads the removal, leaves, and has the state of a removed device; it does not send. The profile goes on.
+testDeviceRemovedStateOffline :: HasCallStack => TestParams -> IO ()
+testDeviceRemovedStateOffline = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  dev 2 >>= \d2 -> labelled 1 (activeDevices d2) [Only 1]
+  labelled 2 (activeDevices d1) [Only 1]
+  stopDev 2
+  d1 `send` "/device remove 1"
+  labelledFor 60 3 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_status = 'removing'") [Only 1]
+  threadDelay 2000000
+  startDev 2
+  d2 <- dev 2
+  -- it did not know before it read the removal
+  labelledFor 90 4 (removedProfiles d2) [Only 1]
+  labelledFor 60 5 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 0]
+  labelledFor 90 6 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
+  removedDeviceRefuses 10 d2 cath "from the device that was offline"
+  d1 `send` "@cath goes on"
+  labelledFor 60 20 (rcvd cath "goes on") [Only 1]
+  cath `send` "@alice to the profile"
+  labelledFor 60 21 (rcvd d1 "to the profile") [Only 1]
+  threadDelay 2000000
+  labelled 22 (rcvd d2 "to the profile") [Only 0]
+
+-- The checks of a device that was removed from the profile of alice (E9y), numbered from k: it says its state to
+-- the apps, it refuses to send to the contact and to make a new connection, and the contact gets nothing.
+removedDeviceRefuses :: HasCallStack => Int -> TestCC -> TestCC -> String -> IO ()
+removedDeviceRefuses k d cath t = do
+  labelled k (removedInList d) True
+  [Only uId] <- query_' d "SELECT user_id FROM users WHERE local_display_name = 'alice'"
+  d `send` ("/_device chats " <> show uId)
+  lineWith d "this device was removed from the profile: it cannot send or receive in this profile"
+  d `send` ("@cath " <> t)
+  lineWith d "this profile was removed from this device on another device of yours"
+  -- no connection is made for an invitation
+  let conns = query_' d "SELECT COUNT(1) FROM connections c JOIN users u ON u.user_id = c.user_id WHERE u.local_display_name = 'alice'"
+  n <- conns
+  d `send` "/connect"
+  lineWith d "this profile was removed from this device on another device of yours"
+  threadDelay 2000000
+  labelled (k + 1) (sent d t) [Only 0]
+  labelled (k + 2) (rcvd cath t) [Only 0]
+  labelled (k + 3) conns n
+
+-- the number of the profiles of the client that another device removed from this device (E9y)
+removedProfiles :: TestCC -> IO [Only Int]
+removedProfiles cc = query_' cc "SELECT COUNT(1) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice' AND p.removed_at IS NOT NULL"
+
+-- what the device says to the apps in the list of the devices of the active profile: it was removed from the profile
+removedInList :: HasCallStack => TestCC -> IO Bool
+removedInList cc = withCCUser cc $ \u ->
+  runExceptT (listDevices u) `runReaderT` chatController cc >>= \case
+    Right (CRDevices _ _ _ _ _ _ _ removed) -> pure removed
+    Right _ -> fail "not the list of the devices"
+    Left e -> fail $ "the list of the devices failed: " <> show e
+
 -- | A call that the user starts on a device that does not have the conversation, whichever device is the main
 -- device: the device takes the conversation, the contact gets the invitation, its offer comes to the calling device,
 -- the call is negotiated and ended from that device. Then the same from another device.
@@ -2182,8 +3028,10 @@ testDeviceCalls n = withDevices n $ \ds cath -> do
         threadDelay 1000000
   -- the first device is the main device and has the conversation: the second device calls
   callFrom 1 (ds !! 1)
-  -- the last device is made the main device; the second device calls again, then the first
-  last ds `send` "/device main 0"
+  -- the last device is made the main device, by the first device (E9m, A5a: only the main device gives its role);
+  -- the second device calls again, then the first
+  head ds `send` ("/device main " <> show (n - 1))
+  labelledFor 30 0 (mainIsHere (last ds)) [Only 1]
   threadDelay 2000000
   callFrom 2 (ds !! 1)
   callFrom 3 (head ds)
@@ -2441,6 +3289,231 @@ removedDeviceUids cc = withCCTransaction cc (`DB.query_` "SELECT device_uid FROM
 -- that it does not know)
 setMainDeviceView :: TestCC -> Maybe Int -> IO ()
 setMainDeviceView cc mainId = withCCTransaction cc $ \db -> DB.execute db "UPDATE device_profiles SET main_device_id = ? WHERE user_id IN (SELECT user_id FROM users WHERE local_display_name = 'alice')" (Only mainId)
+
+-- 1 when the device has itself as the main device of the profile of alice
+mainIsHere :: TestCC -> IO [Only Int]
+mainIsHere cc = query_' cc "SELECT COUNT(1) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice' AND p.main_device_id IS NULL"
+
+-- the uid of the main device of the profile of alice, as the device has it
+mainUidOf :: TestCC -> IO [Only (Maybe String)]
+mainUidOf cc = withCCTransaction cc (`DB.query_` "SELECT COALESCE((SELECT dv.device_uid FROM devices dv WHERE dv.device_id = p.main_device_id), p.device_uid) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'")
+
+-- on the main device: the number of the devices that answered its hand-over that is not complete (E9m, A5a)
+handoverAnswers :: TestCC -> IO [Only Int]
+handoverAnswers cc = query_' cc "SELECT COUNT(1) FROM devices d JOIN device_profiles p ON p.user_id = d.user_id WHERE p.pending_change = 'main' AND d.handover_ack = p.handover_seq"
+
+-- | E9m, A5a with F3: only the main device gives its role to another device, and the other device is the main
+-- device only when every device of the profile answered. The second device, which is not the main device, names no
+-- main device (neither another device nor itself without saying that the main device is lost). The first device
+-- gives its role to the second device while the third device is offline: the second device answers, and nothing
+-- changes; the first device adds and removes no device in that time. When the third device is back and answered,
+-- the second device is the main device on all three, and it removes the third device: the first device, which is
+-- not the main device any more, takes that from it, and adds no device itself.
+-- (Before: the device where the user chose told the others at once, also a device that was not the main device, and
+-- a device that had not read it yet dropped the "ask" of the new main device.)
+testDeviceMainHandOver :: HasCallStack => TestParams -> IO ()
+testDeviceMainHandOver = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  dev 3 >>= \d3 -> forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  [Only uid2] <- ownDeviceUid d2
+  -- a device that is not the main device
+  d2 `send` "/device main 2"
+  d2 `send` "/device main 0"
+  threadDelay 3000000
+  labelled 2 (mainIsHere d2) [Only 0]
+  labelled 3 (mainIsHere d1) [Only 1]
+  lineWith d2 "the main device of the profile is chosen on the main device"
+  lineWith d2 "this device is not the main device of the profile"
+  stopDev 3
+  -- the main device: the hand-over waits for the third device
+  d1 `send` "/device main 1"
+  labelled 4 (pendingChanges d1) [Only 1]
+  labelledFor 30 5 (handoverAnswers d1) [Only 1]
+  lineWith d1 "it is the main device of the profile when all your devices answered, waiting for device(s) 2"
+  labelled 6 (mainIsHere d1) [Only 1]
+  labelled 7 (mainIsHere d2) [Only 0]
+  d1 `send` "/device add"
+  lineWith d1 "is being made the main device of the profile"
+  d1 `send` "/device forget 2"
+  lineWith d1 "is being made the main device of the profile"
+  labelled 8 (activeDevices d1) [Only 2]
+  -- the third device is back and answers
+  startDev 3
+  d3 <- dev 3
+  labelledFor 60 9 (pendingChanges d1) [Only 0]
+  labelledFor 30 10 (mainIsHere d2) [Only 1]
+  labelled 11 (mainIsHere d1) [Only 0]
+  forM_ [d1, d2, d3] $ \d -> labelledFor 30 12 (mainUidOf d) [Only (Just uid2)]
+  -- the first device is not the main device any more
+  d1 `send` "/device add"
+  lineWith d1 "pair new devices on the main device of the profile"
+  -- the new main device removes the third device (its second device), and the first device takes that from it
+  d2 `send` "/device remove 2"
+  labelledFor 90 13 (activeDevices d2) [Only 1]
+  labelledFor 90 14 (activeDevices d1) [Only 1]
+  labelledFor 60 15 (query_' d3 "SELECT COUNT(1) FROM devices") [Only 0]
+  labelledFor 60 16 (pendingChanges d2) [Only 0]
+  cath `send` "@alice after the hand-over"
+  forM_ [d1, d2] $ \d -> labelledFor 60 17 (rcvd d "after the hand-over") [Only 1]
+
+-- | E9m, A5a, rule 3 of the hand-over: every device of the profile is connected to the device that becomes the
+-- main device. The third device is added while the second device is offline, and takes part when the "ask" to the
+-- second device aged (5 s here, set in the test and taken back at its end). Then it does not use the invitation of
+-- the second device (it has another main device for that time, -1, set in its database on purpose and set back: no
+-- command makes two devices of a profile that stay unconnected). The main device gives its role to the third
+-- device: the second device answers that it is not connected to it, and the hand-over ends; the first device is
+-- the main device as before, and adds and removes again.
+testDeviceMainNotConnected :: HasCallStack => TestParams -> IO ()
+testDeviceMainNotConnected = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d1 <- dev 1
+  d3 <- dev 3
+  dev 2 >>= \d2 -> labelled 1 (activeDevices d2) [Only 1]
+  stopDev 2
+  setDeviceAging (chatController d1) (Just 5)
+  (`finally` setDeviceAging (chatController d1) Nothing) $ do
+    pairDeviceNoWait d1 2 d3
+    labelledFor 60 2 (pendingChanges d1) [Only 0]
+    labelledFor 30 3 (joinPending d1) [Only 0]
+    labelled 4 (joinGate d3) [Only 0]
+    setMainDeviceView d3 (Just (-1))
+    startDev 2
+    d2 <- dev 2
+    -- the second device made its invitation for the third device, which does not use it
+    labelledFor 90 5 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 2]
+    threadDelay 8000000
+    labelled 6 (query_' d3 "SELECT COUNT(1) FROM devices") [Only 1]
+    labelled 7 (activeDevices d2) [Only 1]
+    setMainDeviceView d3 (Just 1)
+    d1 `send` "/device main 2"
+    threadDelay 1000000
+    labelledFor 30 8 (pendingChanges d1) [Only 0]
+    labelled 9 (mainIsHere d1) [Only 1]
+    labelled 10 (mainIsHere d3) [Only 0]
+    lineWith d1 "the main device was not changed"
+    -- the first device is the main device: it removes the third device
+    d1 `send` "/device remove 2"
+    labelledFor 90 11 (activeDevices d1) [Only 1]
+
+-- | E9m, A5a: the devices take a hand-over from the device that they have as the main device only. The third device
+-- has itself as the main device (set in its database on purpose: no command makes a second main device without
+-- the confirmation of the user, and an earlier version has no hand-over) and gives "its" role to the second
+-- device: the first and the second device do not answer, the hand-over is not complete, and nothing changes on
+-- them.
+testDeviceMainNotFromMain :: HasCallStack => TestParams -> IO ()
+testDeviceMainNotFromMain = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev} _ -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  [Only uid1] <- ownDeviceUid d1
+  setMainDeviceView d3 Nothing
+  d3 `send` "/device main 2"
+  threadDelay 6000000
+  labelled 2 (pendingChanges d3) [Only 1]
+  labelled 3 (mainIsHere d3) [Only 1]
+  labelled 4 (mainIsHere d1) [Only 1]
+  labelled 5 (mainIsHere d2) [Only 0]
+  labelled 6 (mainUidOf d2) [Only (Just uid1)]
+  lineWith d3 "it is the main device of the profile when all your devices answered, waiting for device(s) 1, 2"
+
+-- | E9m, A5a, the way out when the main device is lost (Kacper, 2026-12-25): a device that is not the main device
+-- makes itself the main device only with the confirmation of the user (lost=on, which the apps send after their
+-- dialog). The first device, the main device, is offline. The second device does not forget it and does not make
+-- itself the main device without the confirmation. With it, it is the main device on the third device too, and
+-- forgets the first device: the third device is told when the notice aged (5 s here, set in the test and taken
+-- back at its end). When the first device is back after all, it reads that the second device is the main device
+-- and that it was removed, and leaves the profile.
+testDeviceMainLost :: HasCallStack => TestParams -> IO ()
+testDeviceMainLost = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d2 <- dev 2
+  d3 <- dev 3
+  dev 1 >>= \d1 -> forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  [Only uid2] <- ownDeviceUid d2
+  -- The second device had the conversation before, so that its agent has the connection: a device takes by force
+  -- only a connection that it had (E8, F9; a conversation that only the lost device ever had stays there).
+  d2 `send` "@cath from the second"
+  labelledFor 60 15 (rcvd cath "from the second") [Only 1]
+  labelled 16 (held d2) [Only 1]
+  -- the first device has the conversation, and the other devices know it
+  dev 1 >>= \d1 -> do
+    d1 `send` "@cath from the first"
+    labelled 13 (rcvd cath "from the first") [Only 1]
+    forM_ [d2, d3] $ \d -> labelled 14 (sent d "from the first") [Only 1]
+    labelled 17 (held d2) [Only 0]
+    d1 `send` "/devices"
+    threadDelay 2000000
+  stopDev 1
+  d2 `send` "/device forget 1"
+  lineWith d2 "remove devices on the main device of the profile"
+  d2 `send` "/device main 0"
+  threadDelay 3000000
+  labelled 2 (mainIsHere d2) [Only 0]
+  labelled 3 (mainUidOf d3) =<< mainUidOf d2
+  lineWith d2 "Only when the main device is lost or broken: /device main 0 lost=on"
+  setDeviceAging (chatController d2) (Just 5)
+  (`finally` setDeviceAging (chatController d2) Nothing) $ do
+    d2 `send` "/device main 0 lost=on"
+    lineWith d2 "this device is the main device of the profile"
+    labelled 4 (mainIsHere d2) [Only 1]
+    labelledFor 30 5 (mainUidOf d3) [Only (Just uid2)]
+    -- the new main device forgets the device that is lost, and takes its conversation
+    d2 `send` "/device forget 1"
+    labelledFor 90 6 (activeDevices d3) [Only 1]
+    labelledFor 60 7 (pendingChanges d2) [Only 0]
+    labelledFor 120 8 (held d2) [Only 1]
+    d2 `send` "@cath from the new main device"
+    labelledFor 60 9 (rcvd cath "from the new main device") [Only 1]
+    -- the old main device comes back
+    startDev 1
+    d1 <- dev 1
+    labelledFor 90 10 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
+    labelled 11 (mainIsHere d2) [Only 1]
+    labelled 12 (activeDevices d2) [Only 1]
+
+-- | E9m, A5a: the main device leaves only after it gave its role to another device, and two hand-overs follow each
+-- other. The first device makes the third device the main device. The profile is deleted on the third device while
+-- the second device is offline: the third device cannot give its role (30 s), stays the main device and keeps the
+-- profile. When the second device is back the profile is deleted there again: the third device gives its role to
+-- its first device (the first device of the test), then its conversations, and leaves. The first device is the main
+-- device on both devices that stay, and has the conversation.
+-- (Before: the main device that left named another device the main device without waiting for any device.)
+testDeviceMainLeaves :: HasCallStack => TestParams -> IO ()
+testDeviceMainLeaves = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d3 <- dev 3
+  dev 2 >>= \d2 -> forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  [Only uid1] <- ownDeviceUid d1
+  d1 `send` "/device main 2"
+  labelledFor 30 2 (mainIsHere d3) [Only 1]
+  labelledFor 30 3 (pendingChanges d1) [Only 0]
+  d3 `send` "@cath from the third"
+  labelled 4 (rcvd cath "from the third") [Only 1]
+  labelled 5 (held d3) [Only 1]
+  stopDev 2
+  d3 `send` "/user dev3"
+  threadDelay 500000
+  d3 `send` "/_delete user 2 del_smp=on"
+  -- the command waits 30 seconds for the answers, and a line of the terminal is awaited for 20
+  threadDelay 20000000
+  lineWith d3 "another device has to be the main device before the profile is deleted here"
+  labelled 6 (pendingChanges d3) [Only 0]
+  labelled 7 (mainIsHere d3) [Only 1]
+  labelled 8 (activeDevices d3) [Only 2]
+  labelled 9 (mainIsHere d1) [Only 0]
+  startDev 2
+  d2 <- dev 2
+  threadDelay 3000000
+  d3 `send` "/_delete user 2 del_smp=on"
+  forM_ [d1, d2] $ \d -> labelledFor 90 10 (activeDevices d) [Only 1]
+  labelled 11 (mainIsHere d1) [Only 1]
+  labelledFor 30 12 (mainUidOf d2) [Only (Just uid1)]
+  labelledFor 60 13 (held d1) [Only 1]
+  d1 `send` "@cath after the third left"
+  labelledFor 60 14 (rcvd cath "after the third left") [Only 1]
 
 -- | Race 1 of E9m (two devices added at the same time on two devices never learnt of each other): a device that is
 -- not the main device adds no device, and the main device adds one device at a time. While the invitation of the
@@ -2704,6 +3777,427 @@ testDeviceLostWindowFull = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {d
     d3 `send` "@cath after the removal"
     labelledFor 60 12 (rcvd cath "after the removal") [Only 1]
 
+-- the number of the version of the choice of the main device that the device has (E8, F15)
+mainSeqOf :: TestCC -> IO [Only Int]
+mainSeqOf cc = query_' cc "SELECT COALESCE(p.main_seq, 0) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'"
+
+-- The device as one that made itself the main device of the profile of alice with this version, set in its database
+-- on purpose: its messages are not sent by this (see craftMainNotice).
+craftMainVersion :: TestCC -> Int -> IO ()
+craftMainVersion cc n = withCCTransaction cc $ \db -> DB.execute db "UPDATE device_profiles SET main_device_id = NULL, main_seq = ?, main_uid = device_uid WHERE user_id IN (SELECT user_id FROM users WHERE local_display_name = 'alice')" (Only n)
+
+-- A choice of the main device for a device of the device (by its number there), put into its notices on purpose.
+-- Without a message of the agent: the notice was not given to the agent (the agent failed, or the chat was stopped),
+-- and is given when the next notice is sent or the chat starts. With one: what happened to it is not known.
+craftMainNotice :: TestCC -> Int -> DeviceChatMsg -> Maybe Int -> IO ()
+craftMainNotice cc dId msg agentMsgId = do
+  ts <- getCurrentTime
+  withCCTransaction cc $ \db -> DB.execute db "INSERT INTO device_notices (user_id, device_id, kind, body, agent_msg_id, created_at) SELECT user_id, ?, 'main', ?, ?, ? FROM users WHERE local_display_name = 'alice'" (dId, DB.Binary (encodeDeviceMsg msg), agentMsgId, ts)
+
+-- | E8, F15 (fix 1): a device gets the notices of another device in the order they were made, also when the agent
+-- did not take an earlier one. The second device is the main device by a choice that the first device did not get:
+-- its "me" was not given to the agent (both set in its database on purpose: no command makes the agent fail). It
+-- gives its role to the first device: the "handover" is sent after the "me", so the first device has the second
+-- device as the main device when it reads the "handover", answers it, and is the main device again, with the
+-- version of the hand-over.
+-- (Before: only the new notice was given to the agent; the first device dropped the "handover" of a device that
+-- was not its main device, and the hand-over waited.)
+testDeviceNoticeOrder :: HasCallStack => TestParams -> IO ()
+testDeviceNoticeOrder = withDevicesK 2 2 id [cathProfile] withCath $ \Devs {dev} _ -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  craftMainVersion d2 1
+  craftMainNotice d2 1 (DCMMain "me" (Just 1)) Nothing
+  d2 `send` "/device main 1"
+  labelledFor 20 2 (mainSeqOf d1) [Only 2]
+  labelled 3 (mainIsHere d1) [Only 1]
+  labelledFor 30 4 (mainIsHere d2) [Only 0]
+  labelledFor 30 5 (pendingChanges d2) [Only 0]
+  labelledFor 30 6 (query_' d2 "SELECT COUNT(1) FROM device_notices WHERE kind IN ('main', 'handover', 'list')") [Only 0]
+
+-- | E8, F15 (fix 2): the main device does not stop being the main device while what happened to one of its notices
+-- is not known. The first device has a notice for the second device with a message of the agent that the agent
+-- does not have (put into its database on purpose: the event of the agent for it was lost). It gives its role to
+-- the second device: the second device answers, and the first device stays the main device until the notice was
+-- sent again and accepted (retryNotices, after 30 seconds); then the second device is the main device.
+testDeviceMainNoticeUnknown :: HasCallStack => TestParams -> IO ()
+testDeviceMainNoticeUnknown = withDevicesK 2 2 id [cathProfile] withCath $ \Devs {dev} _ -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  craftMainNotice d1 1 (DCMMain "me" (Just 0)) (Just 999999)
+  d1 `send` "/device main 1"
+  labelledFor 20 2 (handoverAnswers d1) [Only 1]
+  threadDelay 5000000
+  labelled 3 (mainIsHere d1) [Only 1]
+  labelled 4 (pendingChanges d1) [Only 1]
+  labelledFor 90 5 (mainIsHere d2) [Only 1]
+  labelled 6 (mainIsHere d1) [Only 0]
+  labelled 7 (query_' d1 "SELECT COUNT(1) FROM device_notices WHERE agent_msg_id = 999999") [Only 0]
+
+-- | E8, F15, the version of the choice of the main device: a "me" that comes late changes nothing. The first device
+-- gives its role to the second device (version 1). Then the third device gets two "me" of the first device, one
+-- without a version (as a device with an earlier version of the app sends it) and one with the version 0 (as the
+-- first device said it before the hand-over): they are put into the notices of the first device on purpose, and
+-- sent when its chat starts again. The third device keeps the second device as the main device.
+-- (Before: "me" was taken from every device of the profile.)
+testDeviceMainStale :: HasCallStack => TestParams -> IO ()
+testDeviceMainStale = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d2 <- dev 2
+  d3 <- dev 3
+  [Only uid2] <- ownDeviceUid d2
+  dev 1 >>= \d1 -> do
+    forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+    d1 `send` "/device main 1"
+    forM_ [d1, d2, d3] $ \d -> labelledFor 30 2 (mainUidOf d) [Only (Just uid2)]
+    labelledFor 30 3 (mainSeqOf d3) [Only 1]
+    -- for its second device, the third device of the test
+    craftMainNotice d1 2 (DCMMain "me" Nothing) Nothing
+    craftMainNotice d1 2 (DCMMain "me" (Just 0)) Nothing
+  stopDev 1
+  startDev 1
+  d1 <- dev 1
+  -- they were sent, and the router of the third device accepted them
+  labelledFor 60 4 (query_' d1 "SELECT COUNT(1) FROM device_notices WHERE kind = 'main'") [Only 0]
+  threadDelay 4000000
+  labelled 5 (mainUidOf d3) [Only (Just uid2)]
+  labelled 6 (mainSeqOf d3) [Only 1]
+  labelled 7 (mainIsHere d2) [Only 1]
+
+-- | E8, F15, the version of the choice of the main device: of two devices that the user made the main device at
+-- the same time (the main device is taken for lost on both), the one with the greater uid stays, on every device.
+-- The second device is in that state by its database, set on purpose, with its "me" not sent yet (two commands
+-- cannot be brought to run before either message comes). The third device is made the main device by the command,
+-- with the same number. Then the chat of the second device starts again and sends its "me". All three devices have
+-- the device with the greater uid as the main device, and one of the two is the main device.
+testDeviceMainTwoLost :: HasCallStack => TestParams -> IO ()
+testDeviceMainTwoLost = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d1 <- dev 1
+  d3 <- dev 3
+  [Only uid3] <- ownDeviceUid d3
+  winner <- dev 2 >>= \d2 -> do
+    forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+    [Only uid2] <- ownDeviceUid d2
+    craftMainVersion d2 1
+    forM_ [1, 2 :: Int] $ \i -> craftMainNotice d2 i (DCMMain "me" (Just 1)) Nothing
+    d3 `send` "/device main 0 lost=on"
+    labelledFor 30 2 (mainUidOf d1) [Only (Just uid3)]
+    let later = max uid2 uid3
+    labelledFor 30 3 (mainUidOf d2) [Only (Just later)]
+    pure later
+  stopDev 2
+  startDev 2
+  d2 <- dev 2
+  forM_ [d1, d2, d3] $ \d -> labelledFor 60 4 (mainUidOf d) [Only (Just winner)]
+  labelledFor 60 5 (query_' d2 "SELECT COUNT(1) FROM device_notices WHERE kind = 'main'") [Only 0]
+  threadDelay 4000000
+  forM_ [d1, d2, d3] $ \d -> labelled 6 (mainUidOf d) [Only (Just winner)]
+  mains <- mapM mainIsHere [d2, d3]
+  labelled 7 (pure $ sum [k | [Only k] <- mains]) 1
+
+-- | E8, F16: a device that is not the main device names no other device as the main device, also with a greater
+-- number. The second device has two such messages in its notices (put there on purpose: no command sends them from
+-- a device that is not the main device), sent when its chat starts again: it names itself to the third device and
+-- the third device to the first, with the number 5. The third device drops it. The first device, the main device,
+-- drops it and says "me" again with the number 6: all devices have it as the main device, with that number.
+testDeviceMainNotNamed :: HasCallStack => TestParams -> IO ()
+testDeviceMainNotNamed = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d1 <- dev 1
+  d3 <- dev 3
+  [Only uid1] <- ownDeviceUid d1
+  [Only uid3] <- ownDeviceUid d3
+  dev 2 >>= \d2 -> do
+    forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+    [Only uid2] <- ownDeviceUid d2
+    -- its first device is the first device of the test, its second device the third
+    craftMainNotice d2 2 (DCMMain (T.pack $ "uid:" <> uid2) (Just 5)) Nothing
+    craftMainNotice d2 1 (DCMMain (T.pack $ "uid:" <> uid3) (Just 5)) Nothing
+  stopDev 2
+  startDev 2
+  d2 <- dev 2
+  labelledFor 60 2 (query_' d2 "SELECT COUNT(1) FROM device_notices WHERE kind = 'main'") [Only 0]
+  forM_ [d1, d2, d3] $ \d -> labelledFor 30 3 (mainSeqOf d) [Only 6]
+  forM_ [d1, d2, d3] $ \d -> labelled 4 (mainUidOf d) [Only (Just uid1)]
+  labelled 5 (mainIsHere d1) [Only 1]
+
+-- | E8, F16 (round 4): the main device says "me" again at most once against a device while nothing changed. The first
+-- device, the main device, removes the second device (its record and the removal are set in its database on purpose:
+-- a removal by the command lets the second device leave at once). The second device makes itself the main device
+-- twice before it read its removal, with the numbers 3 and 7 (two notices put into its database on purpose, sent when
+-- its chat starts again). The first device drops both: after the first it says "me" with the number 4, after the
+-- second nothing. The third device has the first device as the main device, with the number 4.
+-- (Before: it said "me" after each, a number above the other; two main devices that each removed the other did so
+-- without end.)
+testDeviceMainReassertOnce :: HasCallStack => TestParams -> IO ()
+testDeviceMainReassertOnce = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d1 <- dev 1
+  d3 <- dev 3
+  [Only uid1] <- ownDeviceUid d1
+  dev 2 >>= \d2 -> do
+    forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+    [Only uid2] <- ownDeviceUid d2
+    ts <- getCurrentTime
+    withCCTransaction d1 $ \db -> do
+      DB.execute db "UPDATE devices SET device_status = 'removing' WHERE device_uid = ?" (Only uid2)
+      DB.execute db "UPDATE device_profiles SET pending_change = 'remove', pending_device_id = (SELECT device_id FROM devices WHERE device_uid = ?), pending_at = ? WHERE user_id IN (SELECT user_id FROM users WHERE local_display_name = 'alice')" (uid2, ts)
+    -- its first device is the first device of the test
+    craftMainNotice d2 1 (DCMMain "me" (Just 3)) Nothing
+    craftMainNotice d2 1 (DCMMain "me" (Just 7)) Nothing
+  stopDev 2
+  startDev 2
+  d2 <- dev 2
+  labelledFor 60 2 (query_' d2 "SELECT COUNT(1) FROM device_notices WHERE kind = 'main'") [Only 0]
+  labelledFor 30 3 (mainSeqOf d1) [Only 4]
+  threadDelay 5000000
+  labelled 4 (mainSeqOf d1) [Only 4]
+  labelled 5 (mainIsHere d1) [Only 1]
+  labelledFor 30 6 (mainSeqOf d3) [Only 4]
+  labelled 7 (mainUidOf d3) [Only (Just uid1)]
+
+-- | E8, F16 (round 4, the open window): an "ask" from a device of the profile that is not the main device here is
+-- kept and not acknowledged, and processed when that device is the main device again. The third device has the
+-- second device as the main device (set in its database on purpose: so it is when it followed a device that made
+-- itself the main device and was removed). The first device, the main device, sends it an "ask" (put into its
+-- notices on purpose, for a device that it does not have: the invitation is made and not used). The third device
+-- makes no invitation and does not acknowledge the message. Then the first device says "me" with a later number (a
+-- notice put there on purpose): the third device has it as the main device, makes the invitation and acknowledges
+-- the "ask".
+-- (Before: the "ask" was dropped and acknowledged; the third device never knew the new device, and its forced
+-- takeovers ended without notifying it.)
+testDeviceHeldAsk :: HasCallStack => TestParams -> IO ()
+testDeviceHeldAsk = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d2 <- dev 2
+  d3 <- dev 3
+  [Only uid2] <- ownDeviceUid d2
+  [Only uid3] <- ownDeviceUid d3
+  uid1 <- dev 1 >>= \d1 -> do
+    forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+    [Only uid1] <- ownDeviceUid d1
+    pure uid1
+  [Only id2] <- deviceIdOf d3 uid2
+  setMainDeviceView d3 (Just id2)
+  threadDelay 3000000
+  base <- unackedDeviceMsgs d3
+  dev 1 >>= \d1 -> do
+    [Only id3] <- deviceIdOf d1 uid3
+    craftNotice d1 id3 "ask" (Just 77) (DCMIntro DeviceIntro {introStep = "ask", introId = 77, introLink = Nothing})
+  stopDev 1
+  startDev 1
+  dev 1 >>= \d1 -> labelledFor 60 2 (query_' d1 "SELECT COUNT(1) FROM device_notices WHERE kind = 'ask' AND agent_msg_id IS NULL") [Only 0]
+  labelledFor 30 3 (unackedDeviceMsgs d3) (map (\(Only n) -> Only (n + 1)) base)
+  labelled 4 (deviceRecords d3) [Only 2]
+  dev 1 >>= \d1 -> do
+    [Only id3] <- deviceIdOf d1 uid3
+    craftNotice d1 id3 "main" Nothing (DCMMain "me" (Just 5))
+  stopDev 1
+  startDev 1
+  labelledFor 60 5 (mainUidOf d3) [Only (Just uid1)]
+  labelledFor 30 6 (deviceRecords d3) [Only 3]
+  labelledFor 30 7 (unackedDeviceMsgs d3) base
+
+-- | E8, F16 (guards 1 and 2): a device makes itself the main device (lost=on), and the main device adds a device,
+-- only while the fence of the device is open. The fence is taken as closed by a setting of the test (a test cannot
+-- close the fence of the agent; taken back at its end): the first device, the main device, makes no invitation, and
+-- the second device does not make itself the main device. With the fence open both work.
+testDeviceMainLostFenced :: HasCallStack => TestParams -> IO ()
+testDeviceMainLostFenced = withDevicesK 2 2 id [cathProfile] withCath $ \Devs {dev} _ -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  let shut d closed = setDeviceFenceShut (chatController d) closed
+  (`finally` (shut d1 False >> shut d2 False)) $ do
+    shut d1 True
+    d1 `send` "/device add"
+    lineWith d1 "did not read everything that your other devices sent it yet"
+    labelled 2 (pendingChanges d1) [Only 0]
+    shut d1 False
+    shut d2 True
+    d2 `send` "/device main 0 lost=on"
+    lineWith d2 "did not read everything that your other devices sent it yet"
+    labelled 3 (mainIsHere d2) [Only 0]
+    shut d2 False
+    d2 `send` "/device main 0 lost=on"
+    lineWith d2 "this device is the main device of the profile"
+    labelled 4 (mainIsHere d2) [Only 1]
+    labelledFor 30 5 (mainIsHere d1) [Only 0]
+
+-- | E9m (E8, F19): a message of the main device that could not be decrypted can be its "ask" for a new device. The
+-- main device takes the "ask" as aged at the router, and the new device takes part without the device that lost it;
+-- that device does not know the new device, and a forced takeover of it would not notify the new device. Here the
+-- second device takes the "ask" for the third device as lost (a setting of the test: a test cannot make the agent
+-- fail to decrypt one message; the encryption is agreed again as after such a failure). It waits for the list of
+-- the devices of the first device, the main device, and the first device does not send it until the test lets it (a
+-- setting of the test). Meanwhile:
+-- - the third device takes part without the second device, which knows only the first device;
+-- - the second device does not make itself the main device (lost=on);
+-- - a forced takeover of the conversation with cath on the second device does not end (it is started by a crafted
+--   message of the first device that says that it abandoned the conversation; the first device gives it to the
+--   agent with its next notice, "me" for /device main 0), well after the wait of the agent (about 35 seconds).
+-- Then the first device sends its list: the second device asks it for the "ask" for the third device, connects to
+-- it, does not wait any more, and the takeover ends.
+-- The aging time of the main device is 10 seconds; all settings are taken back at the end of the test.
+testDeviceLostAskList :: HasCallStack => TestParams -> IO ()
+testDeviceLostAskList = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  -- the second device gets the conversation with cath once and gives it back to the first device: its agent has the
+  -- connection then. A device takes by force only a connection that its agent has (takeConnectionForced, E8 F9),
+  -- and a device has a connection only from a grant, not from the copy of the profile.
+  d2 `send` "@cath from the waiting device"
+  labelledFor 60 101 (rcvd cath "from the waiting device") [Only 1]
+  labelledFor 30 102 (held d2) [Only 1]
+  d1 `send` "@cath back on the first device"
+  labelledFor 60 103 (rcvd cath "back on the first device") [Only 1]
+  labelledFor 30 104 (held d2) [Only 0]
+  setDeviceAging (chatController d1) (Just 10)
+  setDeviceLoseAsk (chatController d2) (Just 1)
+  setDeviceListResendHeld (chatController d1) True
+  let reset = do
+        setDeviceAging (chatController d1) Nothing
+        setDeviceListResendHeld (chatController d1) False
+        setDeviceLoseAsk (chatController d2) Nothing
+  (`finally` reset) $ do
+    pairDeviceNoWait d1 2 d3
+    -- the second device lost the "ask", and waits for the list of the main device
+    labelledFor 30 2 (listWaitOf d2) [Only 1]
+    -- the "ask" aged on the main device: the third device takes part, without the second device
+    labelledFor 60 3 (joinGate d3) [Only 0]
+    labelledFor 30 4 (pendingChanges d1) [Only 0]
+    labelled 5 (activeDevices d2) [Only 1]
+    labelled 6 (activeDevices d3) [Only 1]
+    d2 `send` "/device main 0 lost=on"
+    lineWith d2 "did not get the list of your devices from it again"
+    labelled 7 (mainIsHere d2) [Only 0]
+    -- a forced takeover on the second device: the first device says that it abandoned the conversation with cath
+    [Only cathConn] <- withCCTransaction d2 (`DB.query_` "SELECT c.agent_conn_id FROM connections c JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath'") :: IO [Only AgentConnId]
+    labelled 8 (held d2) [Only 0]
+    [Only uid2] <- ownDeviceUid d2
+    [Only id2] <- deviceIdOf d1 uid2
+    craftNotice d1 id2 "abandoned" Nothing (DCMAbandoned [cathConn])
+    d1 `send` "/device main 0"
+    lineWith d1 "this device is the main device of the profile"
+    labelledFor 60 9 (query_' d1 "SELECT COUNT(1) FROM device_notices WHERE kind = 'abandoned'") [Only 0]
+    -- the takeover does not end while the second device waits, well after the wait of the agent
+    threadDelay 50000000
+    labelled 10 (held d2) [Only 0]
+    labelled 11 (listWaitOf d2) [Only 1]
+    -- the main device sends its list after the encryption was agreed again: the second device connects to the third
+    -- device, and does not wait any more. The list after the "me" above stays held: this is the list at RSOk.
+    setDeviceListResendHeldAfterMe (chatController d1)
+    labelledFor 90 12 (activeDevices d2) [Only 2]
+    labelledFor 60 13 (activeDevices d3) [Only 2]
+    labelledFor 30 14 (listWaitOf d2) [Only 0]
+    -- the takeover ends now (it notifies the third device too)
+    labelledFor 120 15 (held d2) [Only 1]
+
+-- | E9m (E8, F21 Q3): the second device is offline longer than the aging time, so the "ask" of the main device for
+-- the third device aged: the third device takes part without it, and is not connected to it. A forced takeover on
+-- the third device (started by a crafted "abandoned" from the first device) would not notify the second device,
+-- which reads the "ask" when it is back and goes on writing. So the takeover does not end while the third device is
+-- not connected to the second device, also when the chat of the third device starts again (the agent goes on with the
+-- takeover when it starts, and the chat sets the hold before: initListWait); it ends when they are connected (the
+-- second device is back). A chat that starts and cannot read its users subscribes nothing, so the agent does not go
+-- on with the takeover either (E8 F23). One connection between them: the third device's "ask?" for the second device is ignored
+-- by the main device (it is the earlier device).
+testDeviceAgedGateWait :: HasCallStack => TestParams -> IO ()
+testDeviceAgedGateWait = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d3 <- dev 3
+  d2 <- dev 2
+  labelled 1 (activeDevices d2) [Only 1]
+  stopDev 2
+  setDeviceAging (chatController d1) (Just 15)
+  (`finally` setDeviceAging (chatController d1) Nothing) $ do
+    pairDeviceNoWait d1 2 d3
+    labelled 2 (joinGate d3) [Only 2]
+    -- the "ask" to the second device aged: the third device takes part without it, and waits for it
+    labelledFor 60 3 (joinGate d3) [Only 0]
+    labelledFor 30 4 (pendingChanges d1) [Only 0]
+    labelled 5 (listWaitOf d3) [Only 2]
+    labelled 6 (activeDevices d3) [Only 1]
+    -- the third device gets the conversation with cath once and gives it back to the first device: its agent has the
+    -- connection then. A device takes by force only a connection that its agent has (takeConnectionForced, E8 F9),
+    -- and a device has a connection only from a grant, not from the copy of the profile.
+    d3 `send` "@cath from the waiting device"
+    labelledFor 60 101 (rcvd cath "from the waiting device") [Only 1]
+    labelledFor 30 102 (held d3) [Only 1]
+    d1 `send` "@cath back on the first device"
+    labelledFor 60 103 (rcvd cath "back on the first device") [Only 1]
+    labelledFor 30 104 (held d3) [Only 0]
+    d3 `send` "/device main 0 lost=on"
+    lineWith d3 "or it is not connected yet to devices that the main device has"
+    labelled 7 (mainIsHere d3) [Only 0]
+    -- a forced takeover on the third device
+    [Only cathConn] <- withCCTransaction d3 (`DB.query_` "SELECT c.agent_conn_id FROM connections c JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath'") :: IO [Only AgentConnId]
+    labelled 8 (held d3) [Only 0]
+    [Only uid3] <- ownDeviceUid d3
+    [Only id3] <- deviceIdOf d1 uid3
+    craftNotice d1 id3 "abandoned" Nothing (DCMAbandoned [cathConn])
+    d1 `send` "/device main 0"
+    lineWith d1 "this device is the main device of the profile"
+    labelledFor 60 9 (query_' d1 "SELECT COUNT(1) FROM device_notices WHERE kind = 'abandoned'") [Only 0]
+    -- the takeover does not end while the third device is not connected to the second device, well after the wait
+    -- of the agent
+    threadDelay 50000000
+    labelled 10 (held d3) [Only 0]
+    labelled 11 (listWaitOf d3) [Only 2]
+    -- the chat of the third device starts again: the takeover goes on in the agent, and still does not end
+    stopDev 3
+    startDev 3
+    d3' <- dev 3
+    labelled 12 (listWaitOf d3') [Only 2]
+    threadDelay 45000000
+    labelled 13 (held d3') [Only 0]
+    -- the chat of the third device starts again and cannot read its users (set by the test): it does not subscribe,
+    -- so the agent does not go on with the takeover without the hold
+    setDeviceUsersFail (chatController d3') True
+    stopDev 3
+    startDev 3
+    d3u <- dev 3
+    threadDelay 45000000
+    labelled 14 (held d3u) [Only 0]
+    setDeviceUsersFail (chatController d3u) False
+    stopDev 3
+    startDev 3
+    d3'' <- dev 3
+    labelled 15 (listWaitOf d3'') [Only 2]
+    -- the second device is back: it reads the "ask", the devices are connected, and the third device does not wait
+    startDev 2
+    d2' <- dev 2
+    labelledFor 90 16 (activeDevices d3'') [Only 2]
+    labelledFor 60 17 (activeDevices d2') [Only 2]
+    labelledFor 30 18 (listWaitOf d3'') [Only 0]
+    -- the takeover ends now (it notifies the second device too)
+    labelledFor 120 19 (held d3'') [Only 1]
+    -- one connection between the second and the third device
+    threadDelay 10000000
+    labelled 20 (activeDevices d3'') [Only 2]
+    labelled 21 (activeDevices d2') [Only 2]
+
+-- what the device waits for after it lost a message of its main device (0: nothing, 1: the list, 2: its devices)
+listWaitOf :: TestCC -> IO [Only Int]
+listWaitOf cc = query_' cc "SELECT COALESCE((SELECT p.list_wait FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'), 0)"
+
+-- the number of the device with the uid, on the device
+deviceIdOf :: TestCC -> String -> IO [Only Int]
+deviceIdOf cc u = withCCTransaction cc $ \db -> DB.query db "SELECT device_id FROM devices WHERE device_uid = ?" (Only u)
+
+-- the messages from the devices that the client did not acknowledge to the agent
+unackedDeviceMsgs :: TestCC -> IO [Only Int]
+unackedDeviceMsgs cc = agentQuery_' cc "SELECT COUNT(1) FROM rcv_messages WHERE user_ack = 0 AND conn_id IN (SELECT conn_id FROM device_conns)"
+
+-- A notice of the device for a device of the device (by its number there), put into its notices on purpose (see
+-- craftMainNotice), with its kind and its reference.
+craftNotice :: TestCC -> Int -> String -> Maybe Int -> DeviceChatMsg -> IO ()
+craftNotice cc dId kind refId msg = do
+  ts <- getCurrentTime
+  withCCTransaction cc $ \db -> DB.execute db "INSERT INTO device_notices (user_id, device_id, kind, ref_id, body, created_at) SELECT user_id, ?, ?, ?, ?, ? FROM users WHERE local_display_name = 'alice'" (dId, kind, refId, DB.Binary (encodeDeviceMsg msg), ts)
+
 -- | E9m, F5, condition 1: all messages of a device that change the devices of the profile or its main device go
 -- without a number, so a device gets them in the order they were sent. The second device is offline with a full
 -- window (4 messages, set in the test and taken back at its end). The first device says that it is the main device,
@@ -2862,16 +4356,16 @@ testDeviceAskFails = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev} os
     threadDelay 3000000
     -- the "ask" failed and is not acknowledged: there is no invitation
     labelled 5 (deviceRecords d2) [Only 1]
-    labelled 51 (unackedDeviceMsgs d2) [Only 1]
+    labelled 51 (unackedCopyMsgs d2) [Only 1]
     -- the invitation is made and the "ask" is acknowledged: the new device is connected to the second device
     labelledFor 60 6 (deviceRecords d2) [Only 2]
-    labelledFor 30 7 (unackedDeviceMsgs d2) [Only 0]
+    labelledFor 30 7 (unackedCopyMsgs d2) [Only 0]
     forM_ [d2, d3] $ \d -> labelledFor 90 8 (activeDevices d) [Only 2]
     labelledFor 60 9 (pendingChanges d1) [Only 0]
   where
     -- the messages of the devices that the client did not acknowledge to its agent
-    unackedDeviceMsgs :: TestCC -> IO [Only Int]
-    unackedDeviceMsgs cc = withCCAgentTransaction cc (`DB.query_` "SELECT COUNT(1) FROM rcv_messages WHERE user_ack = 0 AND conn_id IN (SELECT conn_id FROM device_conns)")
+    unackedCopyMsgs :: TestCC -> IO [Only Int]
+    unackedCopyMsgs cc = withCCAgentTransaction cc (`DB.query_` "SELECT COUNT(1) FROM rcv_messages WHERE user_ack = 0 AND conn_id IN (SELECT conn_id FROM device_conns)")
 
 -- | E9m, task 237 (E8, F7): the third device has the conversation, from the second device. It deletes the profile
 -- and gives the conversation to the first device, the main device, which is offline: it cannot say that it has it.
@@ -2928,14 +4422,18 @@ gaveWaiting :: TestCC -> IO [Only Int]
 gaveWaiting cc = query_' cc "SELECT COUNT(1) FROM device_gave_waiting"
 
 -- | E9m (E8, F8, point 1): a device that leaves says what it gave, also a conversation that it got from a device
--- while it was leaving. The third device makes itself the main device while the second device, which has the
--- conversation, is offline; it deletes the profile and waits before it gives (20 s, set in the test and taken back
--- at its end, as the wait of the second device, 600 s). In that time the second device is back, reads which device
--- is the main device and gives it the conversation. The third device gives it on to the first device, which is
+-- while it was leaving. The third device asks for the conversation while the second device, which has it, is
+-- offline; it deletes the profile and waits before it gives (20 s, set in the test and taken back at its end, as
+-- the wait of the second device, 600 s). In that time the second device is back, reads the request and gives the
+-- conversation to the third device. The third device gives it on to the first device, the main device, which is
 -- offline, and names the conversation in what it says before it left: the second device waits for the first device
 -- and does not take the conversation by force.
 -- (With the conversations that the device had before it began to give, it named nothing, and the second device
 -- took by force what it had given.)
+-- Until E9m, A5a the third device got the conversation as the main device, which it made itself while the second
+-- device was offline. A device does not make itself the main device any more, and a main device leaves only when
+-- every device answered its hand-over: the first device is offline here. The conversation comes to the device
+-- that leaves by its request now; what is checked is the same.
 testDeviceLeftGaveLate :: HasCallStack => TestParams -> IO ()
 testDeviceLeftGaveLate = withDevicesC (const testCfg {deviceGaveWait = 600, deviceLeavePause = 20}) 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
   let cath = head os
@@ -2947,7 +4445,7 @@ testDeviceLeftGaveLate = withDevicesC (const testCfg {deviceGaveWait = 600, devi
     labelled 3 (held d2) [Only 1]
   do
     stopDev 2
-    d3 `send` "/device main 0"
+    d3 `send` "/device take @cath"
     threadDelay 1000000
     stopDev 1
     d3 `send` "/user dev3"

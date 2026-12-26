@@ -35,7 +35,7 @@ import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy.Char8 as LB
 import Data.Char
 import Data.Constraint (Dict (..))
-import Data.Either (fromRight, partitionEithers, rights)
+import Data.Either (fromRight, isRight, partitionEithers, rights)
 import Data.Foldable (foldr')
 import Data.Functor (($>))
 import Data.Functor.Identity (Identity (..), runIdentity)
@@ -257,13 +257,24 @@ startChatController mainApp enableSndFiles serviceRequests = do
   asks smpAgent >>= liftIO . resumeAgentClient
   chatWriteVar' processServiceRequests serviceRequests
   unless mainApp $ chatWriteVar' subscriptionMode SMOnlyCreate
-  users <- fromRight [] <$> runExceptT (withFastStore' getUsers)
-  runExceptT (syncConnections' users) >>= \case
-    Left e -> liftIO $ putStrLn $ "Error synchronizing connections: " <> show e
-    Right _ -> pure ()
+  users_ <- runExceptT $ do
+    whenM deviceUsersFailForTest $ throwCmdError "the users could not be read (set by a test)"
+    withFastStore' getUsers
+  let users = fromRight [] users_
+      -- E9m (E8, F23): without the users the chat does not know which profile waits for its devices (initListWait),
+      -- and the agent would go on with the forced takeovers of every profile (resumeLeaseGrants, at the end of
+      -- subscribeAllConnections) without the hold: the connections are not subscribed then. The user starts the chat
+      -- again, or resubscribes (/_resubscribe all, which reads the users).
+      usersRead = isRight users_
+  unless usersRead $ logError "the users could not be read: the connections are not subscribed"
+  -- and the connections are not synchronized with no users (the agent would take every connection as one to delete)
+  when usersRead $
+    runExceptT (syncConnections' users) >>= \case
+      Left e -> liftIO $ putStrLn $ "Error synchronizing connections: " <> show e
+      Right _ -> pure ()
   restoreCalls
   s <- asks agentAsync
-  readTVarIO s >>= maybe (start s users) (pure . fst)
+  readTVarIO s >>= maybe (start s users usersRead) (pure . fst)
   where
     syncConnections' users =
       whenM (withFastStore' shouldSyncConnections) $ do
@@ -272,10 +283,10 @@ startChatController mainApp enableSndFiles serviceRequests = do
         (userDiff, connDiff) <- withAgent (\a -> syncConnections a aUserIds connIds)
         withFastStore' setConnectionsSyncTs
         toView $ CEvtConnectionsDiff (AgentUserId <$> userDiff) (AgentConnId <$> connDiff)
-    start s users = do
+    start s users usersRead = do
       a1 <- async agentSubscriber
       a2 <-
-        if mainApp
+        if mainApp && usersRead
           then Just <$> async (subscribeUsers False users)
           else pure Nothing
       atomically . writeTVar s $ Just (a1, a2)
@@ -363,6 +374,10 @@ getConnsToSub user =
 
 subscribeUsers :: Bool -> [User] -> CM' ()
 subscribeUsers onlyNeeded users = do
+  -- E9m (E8, F21 Q1): the hold of the forced takeovers of a device that waits for its devices, before the agent
+  -- subscribes and goes on with the takeovers that did not end (resumeLeaseGrants, at the end of
+  -- subscribeAllConnections); for every caller. Without the users nothing is subscribed (see startChatController).
+  mapM_ (runExceptT . initListWait) users
   let activeUserId_ = (\User {agentUserId = AgentUserId uId} -> uId) <$> find activeUser users
   withAgent (\a -> subscribeAllConnections a onlyNeeded activeUserId_) `catchAllErrors'` eToView'
 
@@ -485,6 +500,8 @@ parseChatCommand = A.parseOnly chatCommandP . B.dropWhileEnd isSpace
 -- with processChatCommand_: it is not sent back.
 processChatCommand :: StoreCxt -> NetworkRequestMode -> ChatCommand -> CM ChatResponse
 processChatCommand cxt nm cmd = do
+  -- a profile that was removed from this device does not send or connect (E9y)
+  checkRemovedProfile cmd
   action_ <- prepareDeviceAction cmd
   r <- processChatCommand_ cxt nm cmd
   forM_ action_ $ \action -> sendDeviceAction action r `catchAllErrors` \_ -> pure ()
@@ -807,11 +824,17 @@ processChatCommand_ cxt nm = \case
       -- Another device can take the conversation after this device got it and before the message is with the agent
       -- (two devices send at the same time): the agent refuses the message then, and this device takes the
       -- conversation again. After three times the message waits as when the other device did not give the conversation.
+      -- A message that can wait waits a short time only for the conversation (E9o, takeContactForMessage: the app
+      -- blocks the compose field while this command runs), then it is kept. The conversation can come between the
+      -- end of that wait and the record of the message, when nothing waited yet for the event of the lease to
+      -- send: so the waiting messages are sent after the record when this device has the conversation by then.
       mode <- pendingSendMode user chatId
-      let queue = queueContactSends cxt user chatId $ if live || isJust itemTTL then Nothing else Just (L.toList cms)
+      let canWait = not (live || isJust itemTTL)
+          queue = queueContactSends cxt user chatId $ if canWait then Just (L.toList cms) else Nothing
+          takeContact = if mode == PSSend && canWait then takeContactForMessage else takeContactForSend
           sendHeld :: Int -> CM ChatResponse
           sendHeld n = do
-            held <- takeContactForSend cxt user chatId
+            held <- takeContact cxt user chatId
             if held
               then
                 withContactLock "sendMessage" chatId (sendContactContentMessages user chatId live itemTTL (L.map composedMessageReq cms))
@@ -822,9 +845,9 @@ processChatCommand_ cxt nm = \case
                     _ -> throwError e
               else queue'
           -- a waiting message that is sent now stays where it is in the order when it cannot be sent
-          queue' = if mode == PSFlush then throwCmdError "another device of yours has this conversation" else queue
+          queue' = if mode == PSFlush then throwCmdError "another device of yours has this conversation" else queue <* sendPendingWhenHeld cxt user chatId
       -- the messages of the contact that wait are sent first: this message waits after them
-      if mode == PSWait && not (live || isJust itemTTL)
+      if mode == PSWait && canWait
         then queue <* sendPendingWhenHeld cxt user chatId
         else sendHeld (3 :: Int)
     SRGroup chatId gsScope asGroup -> do
@@ -836,7 +859,9 @@ processChatCommand_ cxt nm = \case
       mode <- pendingGroupSendMode user chatId
       let canWait = isNothing gsScope && not live && isNothing itemTTL
           queue = queueGroupSends cxt user chatId asGroup sign $ if canWait then Just (L.toList cms) else Nothing
-          queue' = if mode == PSFlush then throwCmdError "another device of yours has this group" else queue
+          queue' = if mode == PSFlush then throwCmdError "another device of yours has this group" else queue <* sendPendingGroupWhenHeld cxt user chatId
+          -- as for a contact: a message that can wait waits a short time only for the group (takeGroupForMessage)
+          takeGroup = if mode == PSSend && canWait then takeGroupForMessage else takeGroupForSend
           sendHeld = withGroupLock "sendMessage" chatId $ do
             (gInfo, cmrs) <- withFastStore $ \db -> do
               gik@(GIK g _) <- getGroupInfoKeys db cxt user chatId
@@ -844,7 +869,7 @@ processChatCommand_ cxt nm = \case
             sendGroupContentMessages user gInfo gsScope asGroup live itemTTL sign cmrs
       if mode == PSWait && canWait
         then queue <* sendPendingGroupWhenHeld cxt user chatId
-        else ifM (takeGroupForSend user chatId) sendHeld queue'
+        else ifM (takeGroup user chatId) sendHeld queue'
   APICreateChatTag (ChatTagData emoji text) -> withUser $ \user -> tagsChanged user $ withFastStore' $ \db -> do
     _ <- createChatTag db user emoji text
     CRChatTags user <$> getUserChatTags db user
@@ -3913,11 +3938,17 @@ processChatCommand_ cxt nm = \case
   TakeContact cName -> withContactName cName APITakeContact
   ListDevices -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIListDevices userId
   APIDeviceChats userId -> withUserId userId deviceChats
-  APIDeviceHistory contactId count_ -> withUser $ \user -> requestDeviceHistory user contactId count_
+  APIDeviceHistory chatRef count_ -> withUser $ \user -> requestDeviceHistory user chatRef count_
   APIDeviceHistorySync userId -> withUserId userId $ \user -> syncDeviceHistory user >> ok user
-  DeviceHistory cName count_ -> withContactName cName $ \ctId -> APIDeviceHistory ctId count_
-  APISetMainDevice userId deviceId -> withUserId userId $ \user -> setProfileMainDevice user deviceId
-  SetMainDevice deviceId -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetMainDevice userId deviceId
+  DeviceHistory cName count_ -> withContactName cName $ \ctId -> APIDeviceHistory (ChatRef CTDirect ctId Nothing) count_
+  DeviceGroupHistory gName count_ -> withUser $ \user -> do
+    groupId <- withFastStore $ \db -> getGroupIdByName db user gName
+    processChatCommand cxt nm $ APIDeviceHistory (ChatRef CTGroup groupId Nothing) count_
+  DeviceNotesHistory count_ -> withUser $ \user -> do
+    folderId <- withFastStore (`getUserNoteFolderId` user)
+    processChatCommand cxt nm $ APIDeviceHistory (ChatRef CTLocal folderId Nothing) count_
+  APISetMainDevice userId deviceId lost -> withUserId userId $ \user -> setProfileMainDevice user deviceId lost
+  SetMainDevice deviceId lost -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetMainDevice userId deviceId lost
   APIGiveDeviceChats userId -> withUserId userId $ \user -> CRDeviceChatsGiven user <$> giveChatsToMain user
   GiveDeviceChats -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIGiveDeviceChats userId
   SetGroupTimedMessages gName ttl_ -> do
@@ -7413,10 +7444,13 @@ chatCommandP =
       "/_devices " *> (APIListDevices <$> A.decimal),
       "/_device chats " *> (APIDeviceChats <$> A.decimal),
       "/_device history sync " *> (APIDeviceHistorySync <$> A.decimal),
-      "/_device history @" *> (APIDeviceHistory <$> A.decimal <*> optional (A.space *> A.decimal)),
+      "/_device history " *> (APIDeviceHistory <$> chatRefP <*> optional (A.space *> A.decimal)),
+      "/device history #" *> (DeviceGroupHistory <$> displayNameP <*> optional (A.space *> A.decimal)),
+      "/device history *" *> (DeviceNotesHistory <$> optional (A.space *> A.decimal)),
       "/device history " *> char_ '@' *> (DeviceHistory <$> displayNameP <*> optional (A.space *> A.decimal)),
-      "/_device main " *> (APISetMainDevice <$> A.decimal <* A.space <*> A.decimal),
-      "/device main " *> (SetMainDevice <$> A.decimal),
+      -- lost=on: on a device that is not the main device, when the main device is lost (see setProfileMainDevice)
+      "/_device main " *> (APISetMainDevice <$> A.decimal <* A.space <*> A.decimal <*> (" lost=" *> onOffP <|> pure False)),
+      "/device main " *> (SetMainDevice <$> A.decimal <*> (" lost=" *> onOffP <|> pure False)),
       "/_device give " *> (APIGiveDeviceChats <$> A.decimal),
       "/device give" $> GiveDeviceChats,
       "/_device remove " *> (APIRemoveDevice <$> A.decimal <* A.space <*> A.decimal),

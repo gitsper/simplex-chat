@@ -165,8 +165,18 @@ data DeviceChatMsg
   | -- | the record of an event of a group (a member left, a role changed, the group was changed)
     DCMGroupEvent DeviceGroupEvent
   | -- | the main device of the profile changed: "you" (the device that gets the message), "me" (the device that
-    -- sends it) or "other" (a third device)
-    DCMMain Text
+    -- sends it), "uid:" and the uid of a third device, or "other" (a third device without a uid).
+    -- Only the main device gives its role to another device (E9m, A5a): "you" and a third device are accepted from
+    -- the device that the receiving device has as the main device only. "me" is accepted from every device of the
+    -- profile: the new main device says it after "you", and a device that the user made the main device because
+    -- the main device is lost says it.
+    -- The number is the version of the choice (E8, F15; "v" beside "params", which a device with a version of the
+    -- app before it does not read): the number of the hand-over, or one more than the device had when the user
+    -- made it the main device because the main device is lost. With the uid of the main device that the message
+    -- names it orders the choices: a device takes a choice only when it is later than the one it has (the greater
+    -- number, then the greater uid), so a message that comes late or twice changes nothing, and of two devices that
+    -- were made the main device at the same time one stays. Nothing: a device with a version of the app before it.
+    DCMMain Text (Maybe Int64)
   | -- | a device of the profile makes two other devices of the profile known to each other (see DeviceIntro)
     DCMIntro DeviceIntro
   | -- | a call of a contact: it rings on all devices of the user (see DeviceCall)
@@ -326,12 +336,19 @@ data DeviceItem = DeviceItem
 -- is of a contact (the connection, the same on all devices). Any device of the profile answers with what it has:
 -- with DCMHistory messages and then with DCMHistoryEnd, which has the same histReqId.
 -- A device with an earlier version does not know the message and does not answer (see DCMUnknown).
+-- From H2 the conversation can also be a group (histGroup: its key, see DeviceGroup; the messages of the group
+-- itself, not of a conversation with a member or with the admins) or the private notes (histNotes; they have no
+-- ids: the notes before the time). A device with the version that has only the conversations with contacts reads
+-- such a request as one without a conversation, and answers with an end that does not name the group or the notes:
+-- the asking device takes it as no answer (see DeviceHistoryEnd).
 data DeviceHistoryReq = DeviceHistoryReq
   { histReqId :: Text,
     histConnId :: Maybe AgentConnId,
     histBeforeMsgId :: Maybe SharedMsgId,
     histBeforeTs :: Maybe UTCTime,
-    histCount :: Int
+    histCount :: Int,
+    histGroup :: Maybe Text,
+    histNotes :: Maybe Bool
   }
   deriving (Eq, Show)
 
@@ -344,14 +361,81 @@ data DeviceHistoryItem = DeviceHistoryItem
     -- | the contact received the message that the user sent: the receipt is correct (True) or not
     histRcvd :: Maybe Bool,
     -- | the user did not read the message of the contact (True)
-    histUnread :: Maybe Bool
+    histUnread :: Maybe Bool,
+    -- | what the message has besides its content, when it has any of it (H2)
+    histMore :: Maybe DeviceHistoryMore
   }
   deriving (Eq, Show)
 
--- | Some messages of a page, as many as fit one message between the devices, from the older to the newer.
+-- | What a message of a page has on the sending device besides its content (H2): it was edited (the content is the
+-- last one), it is marked as deleted, its reactions, and the file of the message (not the file itself).
+-- A device with an earlier version does not read it: it keeps the message without these.
+data DeviceHistoryMore = DeviceHistoryMore
+  { moreEdited :: Maybe Bool,
+    moreDeleted :: Maybe DeviceHistoryDeleted,
+    moreReactions :: Maybe [DeviceHistoryReaction],
+    moreFile :: Maybe DeviceHistoryFile
+  }
+  deriving (Eq, Show)
+
+-- | The message is marked as deleted (it is shown as a deleted message): when, and in a group the moderator that
+-- deleted it (without it the member that sent the message did).
+data DeviceHistoryDeleted = DeviceHistoryDeleted
+  { delTime :: Maybe UTCTime,
+    delByMemberId :: Maybe MemberId
+  }
+  deriving (Eq, Show)
+
+-- | A reaction to a message of a page: of the user (hrSent) or of the contact; in a group of the member
+-- hrByMemberId (the user by the own member id), as the group has the message (hrItemMemberId: the member that sent
+-- the message, as the reaction names it).
+data DeviceHistoryReaction = DeviceHistoryReaction
+  { hrReaction :: MsgReaction,
+    hrSent :: Bool,
+    hrTime :: UTCTime,
+    hrByMemberId :: Maybe MemberId,
+    hrItemMemberId :: Maybe MemberId
+  }
+  deriving (Eq, Show)
+
+-- | The file of a message of a page: its name and size (they are not in the message), its digest when the sender
+-- gave one, and whether the sending device has the whole file (hfHere). The file is asked for separately.
+data DeviceHistoryFile = DeviceHistoryFile
+  { hfName :: String,
+    hfSize :: Integer,
+    hfDigest :: Maybe FileDigest,
+    hfHere :: Bool
+  }
+  deriving (Eq, Show)
+
+-- | A message of a group in a page of the history (H2), as DeviceHistoryItem is for a contact. A group is in the
+-- order of the times of its messages on every device, so it has no place of its own.
+data DeviceGroupHistoryItem = DeviceGroupHistoryItem
+  { ghItem :: DeviceGroupItem,
+    -- | members received the message that the user sent: the receipts are correct (True) or not; all members did
+    ghRcvd :: Maybe Bool,
+    ghRcvdAll :: Maybe Bool,
+    -- | the user did not read the message of the member (True)
+    ghUnread :: Maybe Bool,
+    ghMore :: Maybe DeviceHistoryMore
+  }
+  deriving (Eq, Show)
+
+-- | A private note in a page of the history (H2): the note (text, see DeviceNote) and its place in the notes on
+-- the sending device.
+data DeviceHistoryNote = DeviceHistoryNote
+  { hnNote :: DeviceNote,
+    hnSortTs :: Maybe UTCTime
+  }
+  deriving (Eq, Show)
+
+-- | Some messages of a page, as many as fit one message between the devices, from the older to the newer: of a
+-- conversation with a contact (pageItems), of a group or of the private notes. A page has messages of one kind.
 data DeviceHistoryPage = DeviceHistoryPage
   { pageReqId :: Text,
-    pageItems :: [DeviceHistoryItem]
+    pageItems :: [DeviceHistoryItem],
+    pageGroupItems :: Maybe [DeviceGroupHistoryItem],
+    pageNotes :: Maybe [DeviceHistoryNote]
   }
   deriving (Eq, Show)
 
@@ -364,7 +448,11 @@ data DeviceHistoryEnd = DeviceHistoryEnd
     endCount :: Int,
     endOldestMsgId :: Maybe SharedMsgId,
     endOldestTs :: Maybe UTCTime,
-    endMore :: Bool
+    endMore :: Bool,
+    -- | the group or the notes of the request, as the request named them: a device with the version that does not
+    -- know them answers without them, and says nothing about that conversation by it
+    endGroup :: Maybe Text,
+    endNotes :: Maybe Bool
   }
   deriving (Eq, Show)
 
@@ -463,6 +551,11 @@ data DeviceFile = DeviceFile
 -- receiving device answers with "uid"; "aged" (the main device to the new device) - the "ask" for the new device to
 -- the device with this uid aged, the new device does not wait for that device before it takes part in the profile;
 -- "joined" (the new device to the devices) - it takes part in the profile from now.
+-- The main device gives its role to another device (E9m, A5a): "handover" (the main device to every device, with
+-- the number of the hand-over in introId and the uid of the device that becomes the main device) - the receiving
+-- device has read every message of the main device about the devices of the profile that was sent before it, and
+-- answers "handoverOk" with the number when it is connected to that device (or is that device), "handoverNo" when
+-- it is not. The main device changes when every device answered "handoverOk" (see DCMMain).
 -- Only the main device of the profile adds and removes its devices: "ask", "join" and "removed" are accepted from
 -- the main device only, as "aged" is, "link" by the main device only (each device by what it has as the main device).
 -- The devices do not show a code for this connection: each of them is confirmed with the introducer, and the
@@ -589,14 +682,6 @@ $(JQ.deriveJSON defaultJSON ''DeviceItem)
 
 $(JQ.deriveJSON defaultJSON ''DeviceItemChange)
 
-$(JQ.deriveJSON defaultJSON ''DeviceHistoryReq)
-
-$(JQ.deriveJSON defaultJSON ''DeviceHistoryItem)
-
-$(JQ.deriveJSON defaultJSON ''DeviceHistoryPage)
-
-$(JQ.deriveJSON defaultJSON ''DeviceHistoryEnd)
-
 $(JQ.deriveJSON defaultJSON ''DeviceFile)
 
 $(JQ.deriveJSON defaultJSON ''DeviceRead)
@@ -617,6 +702,27 @@ $(JQ.deriveJSON defaultJSON ''DeviceGroup)
 
 $(JQ.deriveJSON defaultJSON ''DeviceGroupItem)
 
+-- the messages of the history: after the records that they have inside
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryReq)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryDeleted)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryReaction)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryFile)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryMore)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryItem)
+
+$(JQ.deriveJSON defaultJSON ''DeviceGroupHistoryItem)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryNote)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryPage)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryEnd)
+
 $(JQ.deriveJSON defaultJSON ''DeviceGroupMember)
 
 $(JQ.deriveJSON defaultJSON ''DevicePending)
@@ -628,8 +734,8 @@ $(JQ.deriveJSON defaultJSON ''DeviceList)
 $(JQ.deriveJSON defaultJSON ''DeviceGave)
 
 instance ToJSON DeviceChatMsg where
-  toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m)
-  toEncoding m = J.pairs $ ("event" .= deviceChatMsgTag m) <> maybe mempty ("params" .=) (deviceChatMsgParams m)
+  toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m) <> maybe [] (\n -> ["v" .= n]) (deviceChatMsgVersion m)
+  toEncoding m = J.pairs $ ("event" .= deviceChatMsgTag m) <> maybe mempty ("params" .=) (deviceChatMsgParams m) <> maybe mempty ("v" .=) (deviceChatMsgVersion m)
 
 instance FromJSON DeviceChatMsg where
   parseJSON = J.withObject "DeviceChatMsg" $ \o ->
@@ -651,7 +757,7 @@ instance FromJSON DeviceChatMsg where
       "groupChange" -> DCMGroupChange <$> o .: "params"
       "action" -> DCMAction <$> o .: "params"
       "groupEvent" -> DCMGroupEvent <$> o .: "params"
-      "main" -> DCMMain <$> o .: "params"
+      "main" -> DCMMain <$> o .: "params" <*> o .:? "v"
       "intro" -> DCMIntro <$> o .: "params"
       "call" -> DCMCall <$> o .: "params"
       "holds" -> DCMHolds <$> o .: "params"
@@ -690,7 +796,7 @@ deviceChatMsgTag = \case
   DCMGroupChange _ -> "groupChange"
   DCMAction _ -> "action"
   DCMGroupEvent _ -> "groupEvent"
-  DCMMain _ -> "main"
+  DCMMain _ _ -> "main"
   DCMIntro _ -> "intro"
   DCMCall _ -> "call"
   DCMPending _ -> "pending"
@@ -703,6 +809,12 @@ deviceChatMsgTag = \case
   DCMHistoryEnd _ -> "historyEnd"
   DCMGave _ -> "gave"
   DCMUnknown tag -> tag
+
+-- The version of a message, written beside its "params": only the choice of the main device has one (see DCMMain).
+deviceChatMsgVersion :: DeviceChatMsg -> Maybe Int64
+deviceChatMsgVersion = \case
+  DCMMain _ n -> n
+  _ -> Nothing
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
 deviceChatMsgParams = \case
@@ -726,7 +838,7 @@ deviceChatMsgParams = \case
   DCMGroupChange c -> Just $ toJSON c
   DCMAction a -> Just $ toJSON a
   DCMGroupEvent e -> Just $ toJSON e
-  DCMMain m -> Just $ toJSON m
+  DCMMain m _ -> Just $ toJSON m
   DCMPending p -> Just $ toJSON p
   DCMPendingDone u -> Just $ toJSON u
   DCMBundle b -> Just $ toJSON b

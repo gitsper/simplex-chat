@@ -109,6 +109,10 @@ testPairDevices =
     (history2 !! 1) `shouldContain` "it will see this"
     received2 <- getTermLine d2
     received2 `shouldContain` "the profile and 1 contact(s) received from the device"
+    -- The background copy of the history (E9h) runs from here, and shows a line for each page with messages. It
+    -- ends here while the conversations of the profile have nothing older on the first device (its pages are empty:
+    -- no line), before the group gets its messages below; otherwise a page of the group could come between them.
+    historyCopied d2
     d1 ##> "/devices"
     devices1 <- getTermLine d1
     devices1 `shouldContain` ": active"
@@ -782,11 +786,17 @@ testMainDevice =
     mapM_ drain [d1, d2, cath]
     d1 `send` "/device give"
     expect d1 "0 connection(s) given to the main device"
-    -- and takes the role back on the second device ("this device"): the second device gives the conversations
+    -- Only the main device gives its role to another device (E9m, A5a): the first device, which is not the main
+    -- device now, does not take the role back by itself
     mapM_ drain [d1, d2, cath]
     d1 `send` "/device main 0"
-    expect d1 "this device is the main device of the profile"
-    mainOf d2 `shouldEventuallyReturn` [Only (Just 1)]
+    expectWith d1 "this device is not the main device of the profile: the main device gives its role to another device"
+    mainOf d1 `shouldReturn` [Only (Just 1)]
+    -- the second device gives the role back to the first device, and gives it the conversations
+    d2 `send` "/device main 1"
+    expect d2 "device 1 is the main device of the profile"
+    mainOf d1 `shouldEventuallyReturn` [Only Nothing]
+    mainOf d2 `shouldReturn` [Only (Just 1)]
     held d1 `shouldEventuallyReturn` [Only 1]
     mapM_ drain [d1, d2, cath]
     -- the reaction of the user to a message of the contact, made on the second device, is on the first device too
@@ -846,6 +856,7 @@ testMainDevice =
         if "compare this code with the code on the other device:" `isInfixOf` line then getTermLine d else codeOf d
       -- the line comes after the line of the command and the lines of what happened before
       expect cc line = getTermLine cc >>= \l -> if l == line then pure () else expect cc line
+      expectWith cc part = getTermLine cc >>= \l -> if part `isInfixOf` l then pure () else expectWith cc part
       held :: TestCC -> IO [Only Int]
       held cc = withCCTransaction cc (\db -> DB.query_ db "SELECT COALESCE((SELECT l.held FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath'), 1)")
       -- as the app does it: the conversation and the message by their ids on this device
@@ -930,6 +941,20 @@ drainSubscribed :: HasCallStack => TestCC -> IO ()
 drainSubscribed cc = timeout 1500000 (getTermLine cc) >>= mapM_ (\l -> l `shouldContain` "subscribed ") >> pure ()
 
 -- The device that gets a connection subscribes to it: the line of it can come at any moment, or not at all.
+-- | The background copy of the history (E9h) of the profile of alice ended on the device for every conversation:
+-- the direct chats, the groups and the notes. In 60 seconds.
+historyCopied :: HasCallStack => TestCC -> IO ()
+historyCopied cc = go (60 :: Int)
+  where
+    go n = do
+      [Only left] <- withCCTransaction cc (\db -> DB.query_ db "SELECT (SELECT COUNT(1) FROM device_history h JOIN users u ON u.user_id = h.user_id WHERE u.local_display_name = 'alice' AND h.complete = 0) + (SELECT COUNT(1) FROM device_history_chats h JOIN users u ON u.user_id = h.user_id WHERE u.local_display_name = 'alice' AND h.complete = 0)") :: IO [Only Int]
+      if left == 0
+        then pure ()
+        else
+          if n <= 0
+            then expectationFailure $ "the background copy of the history did not end: " <> show left <> " conversation(s) left"
+            else threadDelay 1000000 >> go (n - 1)
+
 skipSubscribed :: HasCallStack => TestCC -> IO String
 skipSubscribed cc = getTermLine cc >>= \l -> if "subscribed " `isInfixOf` l then skipSubscribed cc else pure l
 

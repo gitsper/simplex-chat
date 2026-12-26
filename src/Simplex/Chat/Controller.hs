@@ -220,6 +220,20 @@ data ChatConfig = ChatConfig
     -- only (0 in the apps): a test gives it a conversation in that time (see leaveUserDevices: what it gets while
     -- it leaves is in its DeviceGave).
     deviceLeavePause :: Int,
+    -- | experimental (simplex-protocol E9o): for how long the command that sends a message that can wait (not a
+    -- live message, no timer of its own) waits for the conversation that another device of the user has, in tenths
+    -- of a second (two times as long for a group), before it keeps the message and returns; the message is sent
+    -- when this device gets the conversation. The app blocks the compose field while the command runs.
+    -- See takeContactForMessage in Simplex.Chat.Devices.
+    deviceSendWait :: Int,
+    -- | experimental (simplex-protocol E9g4): the connections that a device gives to its main device, at most,
+    -- before the main device answered (it acknowledged a numbered message that was sent after them). The queue of
+    -- a main device that is offline is not filled with grants. See giveChatsToMain in Simplex.Chat.Devices.
+    deviceGiveMax :: Int,
+    -- | experimental (simplex-protocol E9g4): how long a device that stops (the app is closed, suspended or goes
+    -- to the background) gives its conversations to the main device for, in seconds. Not for a device that gives
+    -- because the main device changed.
+    deviceGiveTime :: Int,
     chatHooks :: ChatHooks
   }
 
@@ -723,11 +737,13 @@ data ChatCommand
   | VerifyDevice Int64 (Maybe Text)
   | APIListDevices {userId :: UserId}
   | APIDeviceChats {userId :: UserId}
-  | APIDeviceHistory {contactId :: ContactId, count :: Maybe Int}
+  | APIDeviceHistory {chatRef :: ChatRef, count :: Maybe Int}
   | DeviceHistory ContactName (Maybe Int)
+  | DeviceGroupHistory GroupName (Maybe Int)
+  | DeviceNotesHistory (Maybe Int)
   | APIDeviceHistorySync {userId :: UserId}
-  | APISetMainDevice {userId :: UserId, deviceId :: Int64}
-  | SetMainDevice Int64
+  | APISetMainDevice {userId :: UserId, deviceId :: Int64, mainLost :: Bool}
+  | SetMainDevice Int64 Bool
   | APIGiveDeviceChats {userId :: UserId}
   | GiveDeviceChats
   | APIRemoveDevice {userId :: UserId, deviceId :: Int64}
@@ -831,7 +847,7 @@ allowRemoteCommand = \case
   APIListDevices {} -> False
   APIDeviceChats {} -> False
   APISetMainDevice {} -> False
-  SetMainDevice _ -> False
+  SetMainDevice {} -> False
   APIGiveDeviceChats {} -> False
   GiveDeviceChats -> False
   APIRemoveDevice {} -> False
@@ -987,12 +1003,17 @@ data ChatResponse
   | CRDeviceInvitation {user :: User, device :: Device, connReqInvitation :: ConnReqInvitation}
   | CRDeviceConnecting {user :: User, device :: Device}
   | CRDeviceVerified {user :: User, device :: Device, verified :: Bool, expectedCode :: Text}
-  | CRDevices {user :: User, devices :: [Device], enabled :: Bool, mainDeviceId :: Maybe Int64, chatCount :: Int, chatsElsewhere :: Int, deviceLinks :: [DeviceLink]}
-  | CRDeviceChats {user :: User, activeDevices :: Int, mainDeviceId :: Maybe Int64, elsewhere :: [Text], waiting :: [Text], holders :: Map Text Text}
+  | -- | profileRemoved (also in CRDeviceChats): another device removed this device from the profile (E9y). The
+    -- profile stays here to read, it does not send or receive, and no device of the profile knows this device.
+    CRDevices {user :: User, devices :: [Device], enabled :: Bool, mainDeviceId :: Maybe Int64, chatCount :: Int, chatsElsewhere :: Int, deviceLinks :: [DeviceLink], profileRemoved :: Bool}
+  | CRDeviceChats {user :: User, activeDevices :: Int, mainDeviceId :: Maybe Int64, elsewhere :: [Text], waiting :: [Text], holders :: Map Text Text, profileRemoved :: Bool}
   | CRDeviceMain {user :: User, mainDeviceId :: Maybe Int64}
+  | -- | the device becomes the main device of the profile when the devices that are waited for answered
+    CRDeviceMainPending {user :: User, device :: Device, waitingDevices :: [Device]}
   | -- | the older messages of the conversation were asked from another device of the user (CEvtDeviceHistory follows),
     -- or (without a device) no device has older messages
-    CRDeviceHistory {user :: User, contact :: Contact, device_ :: Maybe Device, historyComplete :: Bool}
+    -- (chatInfo: a contact, a group or the private notes)
+    CRDeviceHistory {user :: User, chatInfo :: AChatInfo, device_ :: Maybe Device, historyComplete :: Bool}
   | CRDeviceChatsGiven {user :: User, given :: Int}
   | CRDeviceRemoved {user :: User, device :: Device}
   | -- | the connection to another device of the user: its routers, and the change of the receiving address
@@ -1156,7 +1177,8 @@ data ChatEvent
     CEvtDeviceChatsChanged {user :: User}
   | -- | another device gave older messages of the conversation (historyItems of them, not as new messages: the apps
     -- read the conversation again), historyMore: it has more of them; historyComplete: no device has older messages
-    CEvtDeviceHistory {user :: User, contact :: Contact, historyItems :: Int, historyMore :: Bool, historyComplete :: Bool}
+    -- (chatInfo: a contact, a group or the private notes)
+    CEvtDeviceHistory {user :: User, chatInfo :: AChatInfo, historyItems :: Int, historyMore :: Bool, historyComplete :: Bool}
   | -- | another device said which conversations it has: the apps read where the conversations are again
     CEvtDeviceHolds {user :: User}
   | CEvtDeviceProfileCopied {user :: User, device :: Device, contactCount :: Int, sent :: Bool}

@@ -24,7 +24,7 @@ constraints: zip +disable-bzip2 +disable-zstd
 source-repository-package
     type: git
     location: https://github.com/gitsper/simplexmq.git
-    tag: b5be42f102014e73e9baffbfa07994d95ec5042d
+    tag: 741516e466274d712b8cf84466d4b72f9c67f229
 
 source-repository-package
     type: git
