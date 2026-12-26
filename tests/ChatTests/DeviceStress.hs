@@ -3213,11 +3213,21 @@ testDeviceMainLostFenced = withDevicesK 2 2 id [cathProfile] withCath $ \Devs {d
 -- it, does not wait any more, and the takeover ends.
 -- The aging time of the main device is 10 seconds; all settings are taken back at the end of the test.
 testDeviceLostAskList :: HasCallStack => TestParams -> IO ()
-testDeviceLostAskList = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev} _ -> do
+testDeviceLostAskList = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev} os -> do
+  let cath = head os
   d1 <- dev 1
   d2 <- dev 2
   d3 <- dev 3
   forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  -- the second device gets the conversation with cath once and gives it back to the first device: its agent has the
+  -- connection then. A device takes by force only a connection that its agent has (takeConnectionForced, E8 F9),
+  -- and a device has a connection only from a grant, not from the copy of the profile.
+  d2 `send` "@cath from the waiting device"
+  labelledFor 60 101 (rcvd cath "from the waiting device") [Only 1]
+  labelledFor 30 102 (held d2) [Only 1]
+  d1 `send` "@cath back on the first device"
+  labelledFor 60 103 (rcvd cath "back on the first device") [Only 1]
+  labelledFor 30 104 (held d2) [Only 0]
   setDeviceAging (chatController d1) (Just 10)
   setDeviceLoseAsk (chatController d2) (Just 1)
   setDeviceListResendHeld (chatController d1) True
@@ -3268,7 +3278,8 @@ testDeviceLostAskList = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev}
 -- on with the takeover either (E8 F23). One connection between them: the third device's "ask?" for the second device is ignored
 -- by the main device (it is the earlier device).
 testDeviceAgedGateWait :: HasCallStack => TestParams -> IO ()
-testDeviceAgedGateWait = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+testDeviceAgedGateWait = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
   d1 <- dev 1
   d3 <- dev 3
   d2 <- dev 2
@@ -3283,6 +3294,15 @@ testDeviceAgedGateWait = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev
     labelledFor 30 4 (pendingChanges d1) [Only 0]
     labelled 5 (listWaitOf d3) [Only 2]
     labelled 6 (activeDevices d3) [Only 1]
+    -- the third device gets the conversation with cath once and gives it back to the first device: its agent has the
+    -- connection then. A device takes by force only a connection that its agent has (takeConnectionForced, E8 F9),
+    -- and a device has a connection only from a grant, not from the copy of the profile.
+    d3 `send` "@cath from the waiting device"
+    labelledFor 60 101 (rcvd cath "from the waiting device") [Only 1]
+    labelledFor 30 102 (held d3) [Only 1]
+    d1 `send` "@cath back on the first device"
+    labelledFor 60 103 (rcvd cath "back on the first device") [Only 1]
+    labelledFor 30 104 (held d3) [Only 0]
     d3 `send` "/device main 0 lost=on"
     lineWith d3 "or it is not connected yet to devices that the main device has"
     labelled 7 (mainIsHere d3) [Only 0]

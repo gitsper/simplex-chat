@@ -109,6 +109,10 @@ testPairDevices =
     (history2 !! 1) `shouldContain` "it will see this"
     received2 <- getTermLine d2
     received2 `shouldContain` "the profile and 1 contact(s) received from the device"
+    -- The background copy of the history (E9h) runs from here, and shows a line for each page with messages. It
+    -- ends here while the conversations of the profile have nothing older on the first device (its pages are empty:
+    -- no line), before the group gets its messages below; otherwise a page of the group could come between them.
+    historyCopied d2
     d1 ##> "/devices"
     devices1 <- getTermLine d1
     devices1 `shouldContain` ": active"
@@ -937,6 +941,20 @@ drainSubscribed :: HasCallStack => TestCC -> IO ()
 drainSubscribed cc = timeout 1500000 (getTermLine cc) >>= mapM_ (\l -> l `shouldContain` "subscribed ") >> pure ()
 
 -- The device that gets a connection subscribes to it: the line of it can come at any moment, or not at all.
+-- | The background copy of the history (E9h) of the profile of alice ended on the device for every conversation:
+-- the direct chats, the groups and the notes. In 60 seconds.
+historyCopied :: HasCallStack => TestCC -> IO ()
+historyCopied cc = go (60 :: Int)
+  where
+    go n = do
+      [Only left] <- withCCTransaction cc (\db -> DB.query_ db "SELECT (SELECT COUNT(1) FROM device_history h JOIN users u ON u.user_id = h.user_id WHERE u.local_display_name = 'alice' AND h.complete = 0) + (SELECT COUNT(1) FROM device_history_chats h JOIN users u ON u.user_id = h.user_id WHERE u.local_display_name = 'alice' AND h.complete = 0)") :: IO [Only Int]
+      if left == 0
+        then pure ()
+        else
+          if n <= 0
+            then expectationFailure $ "the background copy of the history did not end: " <> show left <> " conversation(s) left"
+            else threadDelay 1000000 >> go (n - 1)
+
 skipSubscribed :: HasCallStack => TestCC -> IO String
 skipSubscribed cc = getTermLine cc >>= \l -> if "subscribed " `isInfixOf` l then skipSubscribed cc else pure l
 
