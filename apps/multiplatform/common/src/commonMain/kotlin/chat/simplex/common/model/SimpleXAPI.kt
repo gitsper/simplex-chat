@@ -3195,6 +3195,11 @@ object ChatController {
             chatModel.secondaryChatsContext.value?.updateChatItem(r.reaction.chatInfo, r.reaction.chatReaction.chatItem)
           }
         }
+        if (r.added) {
+          ntfManager.notifyReactionReceived(rhId, r.user, r.reaction.chatInfo, r.reaction.chatReaction)
+        } else {
+          ntfManager.reactionRemoved(rhId, r.user, r.reaction.chatInfo, r.reaction.chatReaction)
+        }
       }
       is CR.ChatItemsDeleted -> {
         if (!active(r.user)) {

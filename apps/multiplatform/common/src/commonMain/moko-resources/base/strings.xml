@@ -349,6 +349,9 @@
   <string name="notification_display_mode_hidden_desc">Hide contact and message</string>
   <string name="notification_preview_somebody">Contact hidden:</string>
   <string name="notification_preview_new_message">new message</string>
+  <string name="notification_preview_new_reaction">new reaction</string>
+  <string name="notification_reaction">reacted %1$s to: %2$s</string>
+  <string name="notification_member_reaction">%1$s reacted %2$s to: %3$s</string>
   <string name="notification_new_contact_request">New contact request</string>
   <string name="notification_contact_connected">Connected</string>
   <string name="error_showing_desktop_notification">Error showing notification, contact developers.</string>

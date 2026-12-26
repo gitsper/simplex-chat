@@ -99,7 +99,10 @@ object NtfManager {
     }
   }
 
-  fun displayNotification(user: UserLike, chatId: String, displayName: String, msgText: String, image: String? = null, actions: List<NotificationAction> = emptyList()) {
+  fun displayReactionNotification(user: UserLike, chatId: String, displayName: String, msgText: String) =
+    displayNotification(user, chatId, displayName, msgText, hiddenText = generalGetString(MR.strings.notification_preview_new_reaction))
+
+  fun displayNotification(user: UserLike, chatId: String, displayName: String, msgText: String, image: String? = null, actions: List<NotificationAction> = emptyList(), hiddenText: String = generalGetString(MR.strings.notification_preview_new_message)) {
     if (!user.showNotifications) return
     Log.d(TAG, "notifyMessageReceived $chatId")
     val now = Clock.System.now().toEpochMilliseconds()
@@ -107,7 +110,7 @@ object NtfManager {
     prevNtfTime[user.userId to chatId] = now
     val previewMode = appPreferences.notificationPreviewMode.get()
     val title = if (previewMode == NotificationPreviewMode.HIDDEN.name) generalGetString(MR.strings.notification_preview_somebody) else displayName
-    val content = if (previewMode != NotificationPreviewMode.MESSAGE.name) generalGetString(MR.strings.notification_preview_new_message) else msgText
+    val content = if (previewMode != NotificationPreviewMode.MESSAGE.name) hiddenText else msgText
     val largeIcon = when {
       actions.isEmpty() -> null
       image == null || previewMode == NotificationPreviewMode.HIDDEN.name -> BitmapFactory.decodeResource(context.resources, R.drawable.icon)
