@@ -109,6 +109,8 @@ chatDeviceStressTests = do
     longIt 600 "should not complete a hand-over of the main device while a device is marked" testDeviceRebuildHandOver
     longIt 600 "should never cap a device with a version before the rebuild" testDeviceOldNeverCapped
     longIt 600 "should ask the main device for the copy after a reset by another device" testDeviceRebuildAskMain
+    longIt 600 "should ask a main device that took the role for lost to rebuild the device" testDeviceRebuildLostMain
+    longIt 600 "should ask for the rebuild again at the start and when the main device changes" testDeviceRebuildWanted
     longIt 600 "should send and sync when the network of the device with the conversation changes, with the other device online and offline" testDeviceNetworkSwitch
   -- E9m: only the main device of a profile adds and removes its devices, one change at a time
   describe "membership" $ do
@@ -2148,6 +2150,70 @@ testDeviceRebuildAskMain = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev
       labelledFor 60 14 (query_' d3' "SELECT COUNT(1) FROM device_gaps") [Only 0]
       d3' `send` "@cath back"
       labelledFor 60 15 (rcvd cath "back") [Only 1]
+
+-- | E8, F27: the first device, the main device, is lost, and the second device makes itself the main device
+-- (lost=on). The third device takes it as its main device by its "me", before any word of the first device: it
+-- asks it to rebuild it (what the first device dropped for it and only the first device had would come from no
+-- device), and the second device resets it with the copy.
+testDeviceRebuildLostMain :: HasCallStack => TestParams -> IO ()
+testDeviceRebuildLostMain = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d2 <- dev 2
+  d3 <- dev 3
+  dev 1 >>= \d1 -> forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  forM_ [d2, d3] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1 AND can_reset = 1") [Only 2]
+  [Only uid2] <- ownDeviceUid d2
+  stopDev 1
+  d2 `send` "/device main 0 lost=on"
+  lineWith d2 "this device is the main device of the profile"
+  labelled 3 (mainIsHere d2) [Only 1]
+  labelledFor 30 4 (mainUidOf d3) [Only (Just uid2)]
+  -- the request of the third device: the second device reset it, with the copy
+  labelledFor 60 5 (query_' d2 "SELECT COUNT(1) FROM devices WHERE snd_epoch = 1 AND rebuild_at IS NULL AND reset_sent_at IS NULL") [Only 1]
+  labelledFor 60 6 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rcv_epoch = 1") [Only 1]
+  labelledFor 60 7 (rebuildWanted d3) [Only 0]
+  labelledFor 60 8 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rcv_copy = 1") [Only 0]
+  labelled 9 (query_' d3 "SELECT COUNT(1) FROM contacts WHERE local_display_name = 'cath'") [Only 1]
+  labelledFor 60 10 (query_' d3 "SELECT COUNT(1) FROM device_gaps") [Only 0]
+  -- the first device back: it leaves the profile (as in testDeviceMainLost)
+  startDev 1
+  d1 <- dev 1
+  labelledFor 90 11 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
+
+-- | E8, F27: the request of a device to be rebuilt (DCMRebuildReq) is kept until the device takes a copy from its
+-- main device. The second device wants a rebuild (set by the test, as after a reset by a device that is not its main
+-- device): (a) when its chat starts again it asks its main device, the first device, which rebuilds it; (b) it wants
+-- it again, and the first device gives the role of the main device to the third device: the second device asks the
+-- third device (the first one is not the main device any more and would ignore it), which rebuilds it.
+testDeviceRebuildWanted :: HasCallStack => TestParams -> IO ()
+testDeviceRebuildWanted = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d1 <- dev 1
+  d3 <- dev 3
+  dev 2 >>= \d2 -> do
+    forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+    forM_ [d1, d2, d3] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1 AND can_reset = 1") [Only 2]
+    setRebuildWanted d2
+  -- (a) at the start
+  stopDev 2
+  startDev 2
+  d2 <- dev 2
+  (`onException` outboxDiag [d1, d2, d3]) $ do
+    labelledFor 60 3 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND snd_epoch = 1 AND rebuild_at IS NULL") [Only 1]
+    labelledFor 60 4 (rebuildWanted d2) [Only 0]
+    labelledFor 60 5 (query_' d2 "SELECT COUNT(1) FROM devices WHERE rcv_epoch = 1 AND rcv_copy = 0") [Only 1]
+    -- (b) when the main device changes
+    setRebuildWanted d2
+    d1 `send` "/device main 2"
+    labelledFor 120 6 (mainIsHere d3) [Only 1]
+    labelledFor 60 7 (mainIsHere d1) [Only 0]
+    labelledFor 90 8 (query_' d3 "SELECT COUNT(1) FROM devices WHERE snd_epoch = 1 AND rebuild_at IS NULL") [Only 1]
+    labelledFor 60 9 (rebuildWanted d2) [Only 0]
+    labelledFor 60 10 (query_' d2 "SELECT COUNT(1) FROM devices WHERE rcv_epoch = 1 AND rcv_copy = 0") [Only 2]
+  where
+    setRebuildWanted cc = withCCTransaction cc (`DB.execute_` "UPDATE device_profiles SET rebuild_wanted = 1")
+
+-- whether the device wants a rebuild by its main device (see wantMainRebuild)
+rebuildWanted :: TestCC -> IO [Only Int]
+rebuildWanted cc = query_' cc "SELECT p.rebuild_wanted FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'"
 
 -- | A device with a version before the rebuild (set by the test: it does not say that it takes a reset) is never
 -- capped: everything waits for it as before, however much, and it gets everything when it is back.

@@ -81,6 +81,8 @@ module Simplex.Chat.Devices.Store
     setDeviceCanReset,
     getDeviceReset,
     markDeviceRebuild,
+    setRebuildWanted,
+    getRebuildWanted,
     deviceResetEpoch,
     endDeviceReset,
     acceptDeviceReset,
@@ -381,7 +383,11 @@ deviceMigrations_ =
     -- NULL or 0: this device knows the devices of its main device.
     Migration {name = "d20270109_device_list_wait", up = "ALTER TABLE device_profiles ADD COLUMN list_wait INTEGER;\nCREATE TABLE device_list_uids(user_id INTEGER NOT NULL, device_uid TEXT NOT NULL, PRIMARY KEY (user_id, device_uid));", down = Just "DROP TABLE device_list_uids;\nALTER TABLE device_profiles DROP COLUMN list_wait;"},
     -- The rebuild of a device (E9x, increment 5), see d20270110_device_reset.
-    Migration {name = "d20270110_device_reset", up = d20270110_device_reset, down = Just down_d20270110_device_reset}
+    Migration {name = "d20270110_device_reset", up = d20270110_device_reset, down = Just down_d20270110_device_reset},
+    -- device_profiles.rebuild_wanted: this device asked its main device to rebuild it (DCMRebuildReq) and did not take
+    -- a copy from its main device since; the request is sent again when the chat starts and when the main device
+    -- changes (E8, F27).
+    Migration {name = "d20270111_device_rebuild_wanted", up = "ALTER TABLE device_profiles ADD COLUMN rebuild_wanted INTEGER NOT NULL DEFAULT 0;", down = Just "ALTER TABLE device_profiles DROP COLUMN rebuild_wanted;"}
   ]
 
 -- The rebuild of a device that was capped (see outboxCap and DeviceReset).
@@ -858,6 +864,13 @@ outboxBehind db dId window =
 -- older than the time (oldest: the routers do not keep a message for longer): what waits is deleted, and the
 -- device is marked (rebuild_at). True: it was over the cap. Nothing waits for it then (snd_acked = snd_seq); the
 -- numbers go on from snd_seq until the rebuild starts them again.
+-- | This device wants a rebuild by its main device (see d20270111_device_rebuild_wanted).
+setRebuildWanted :: DB.Connection -> User -> Bool -> IO ()
+setRebuildWanted db User {userId} wanted = DB.execute db "UPDATE device_profiles SET rebuild_wanted = ? WHERE user_id = ?" (BI wanted, userId)
+
+getRebuildWanted :: DB.Connection -> User -> IO Bool
+getRebuildWanted db User {userId} = maybe False (\(Only (BI w)) -> w) <$> maybeFirstRow id (DB.query db "SELECT rebuild_wanted FROM device_profiles WHERE user_id = ?" (Only userId))
+
 -- | The device asked to be rebuilt (DCMRebuildReq): marked as by the cap (outboxCap), when it takes a reset and is
 -- not marked already.
 markDeviceRebuild :: DB.Connection -> Int64 -> IO Bool

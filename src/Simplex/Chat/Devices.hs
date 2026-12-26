@@ -2109,16 +2109,23 @@ receiveDeviceReset _user Device {deviceId = dId, agentConnId = AgentConnId acId}
 -- they are not counted against it any more (giveRoom).
 deviceResetOk :: User -> Device -> Int64 -> CM ()
 deviceResetOk user device@Device {deviceId = dId, agentConnId = AgentConnId acId} resetEp = do
-  wasEnded <- withStore' $ \db -> endDeviceReset db dId resetEp
-  when wasEnded $ do
+  -- E8, F27 (C2/C4): under the lock of the outbox of the device, so that no numbered message that another thread
+  -- made after the mark was cleared is given to the agent before DCMResetDone (giveOutbox takes the lock)
+  ended_ <- withOutboxLock acId $ do
+    wasEnded <- withStore' $ \db -> endDeviceReset db dId resetEp
+    if not wasEnded
+      then pure Nothing
+      else do
+        (meMain, mainSeq) <- withStore' $ \db -> do
+          meMain <- isNothing <$> getMainDevice db user
+          (mainSeq, _) <- getMainVersion db user
+          pure (meMain, mainSeq)
+        sendDeviceChatMsg acId $ DCMResetDone DeviceResetDone {doneEpoch = resetEp, doneCopy = meMain, doneMainSeq = if meMain then Just mainSeq else Nothing}
+        pure $ Just meMain
+  forM_ ended_ $ \meMain -> do
     endAckedSndBundles user dId maxBound `catchAllErrors` \_ -> pure ()
     liftIO $ atomically $ modifyTVar' deviceGivenUnanswered $ M.delete acId
-    (meMain, mainSeq) <- withStore' $ \db -> do
-      meMain <- isNothing <$> getMainDevice db user
-      (mainSeq, _) <- getMainVersion db user
-      pure (meMain, mainSeq)
     logWarn $ "device: device " <> T.pack (show dId) <> " answered reset " <> T.pack (show resetEp) <> (if meMain then ", the copy is sent" else "")
-    sendDeviceChatMsg acId $ DCMResetDone DeviceResetDone {doneEpoch = resetEp, doneCopy = meMain, doneMainSeq = if meMain then Just mainSeq else Nothing}
     -- not in the thread that processes the messages of the agent (see withCopyBundle)
     void . forkIO $
       (if meMain then withCopyBundle user device (sendProfileCopy user True device) else withOutboxLock acId (giveOutbox dId acId))
@@ -2134,15 +2141,31 @@ receiveResetDone user Device {deviceId = dId} DeviceResetDone {doneEpoch, doneCo
   when (rcvEp == doneEpoch) $ do
     let copyFromMain = doneCopy && current == Just dId && maybe False (haveSeq <=) doneMainSeq
     if copyFromMain
-      then withStore' $ \db -> setDeviceRcvCopy db dId True >> clearDeviceGaps db user
+      then withStore' $ \db -> setDeviceRcvCopy db dId True >> clearDeviceGaps db user >> setRebuildWanted db user False
       else do
         withStore' $ \db -> addChatGaps db user dId
         askNextGap user `catchAllErrors` eToView
         -- E8, F25 (completeness): what a device that is not the main device dropped for this device and that is not
         -- in the history (a conversation that it deleted, a setting) comes in the copy of the main device only
-        when (current /= Just dId) $ forM_ current $ \mainId ->
-          (withStore (\db -> getDevice db user mainId) >>= \Device {agentConnId = AgentConnId mainAcId} -> sendDeviceChatMsg mainAcId DCMRebuildReq)
-            `catchAllErrors` eToView
+        when (isJust current && current /= Just dId) $ wantMainRebuild user
+
+-- | This device asks its main device to rebuild it (DCMRebuildReq), and keeps that it does until it takes a copy
+-- from its main device (E8, F27): the request is sent again when the chat starts and when the main device changes
+-- (a main device that stopped being it before it answered ignores it).
+wantMainRebuild :: User -> CM ()
+wantMainRebuild user = do
+  withStore' $ \db -> setRebuildWanted db user True
+  askMainRebuild user
+
+askMainRebuild :: User -> CM ()
+askMainRebuild user =
+  (`catchAllErrors` eToView) $
+    whenM (withStore' (`getRebuildWanted` user)) $
+      withStore' (`getMainDevice` user) >>= mapM_ (\mainId -> do
+        Device {deviceStatus, agentConnId = AgentConnId mainAcId} <- withStore $ \db -> getDevice db user mainId
+        when (deviceStatus == DSActive) $ do
+          logWarn $ "device: this device asks its main device " <> T.pack (show mainId) <> " to rebuild it"
+          sendDeviceChatMsg mainAcId DCMRebuildReq)
 
 -- | A device of the profile asks to be rebuilt by this device (DCMRebuildReq): taken only on the main device. It is
 -- marked as by the cap (the bundles for it ended), and gets the reset.
@@ -2743,6 +2766,8 @@ helloDevices user = when devicesSupported $ do
   (`catchAllErrors` \_ -> pure ()) $ do
     withStore' (`clearDeviceGapReqs` user)
     askNextGap user
+  -- a rebuild that this device asked its main device for and did not get (see wantMainRebuild)
+  askMainRebuild user
   syncHeld `catchAllErrors` \_ -> pure ()
   -- A request that a thread of the chat that was stopped was to make later is not waited for (as the acknowledgements
   -- above): requestWaiting made none for 8 seconds after the last one of the chat before, and when the devices were
@@ -4591,6 +4616,14 @@ receiveMainDevice user device@Device {deviceId, agentConnId = AgentConnId fromCo
         receiveMainDevice_ user device m
         forM_ newVer $ \n -> withStore' $ \db -> setMainVersion db user n namedUid
         when (m == "you") $ announceMain user deviceId
+        -- E8, F27: a device that made itself the main device without the old one (lost=on: its "me" comes before
+        -- any word of the old main device, which a hand-over sends first) gets a request to rebuild this device:
+        -- what the old main device had and this device does not (a deletion, a setting) comes from no other device
+        when (m == "me" && isJust current && current /= Just deviceId) $ withStore' $ \db -> setRebuildWanted db user True
+        -- the main device changed, or says "me" (a new main device says it to every device when it is the main device:
+        -- a request that came to it before was ignored): a rebuild that this device asked for is asked of it
+        newMain <- withStore' (`getMainDevice` user)
+        when (newMain /= current || m == "me") $ askMainRebuild user
       later n = isNothing current && (n, namedUid) > have
       -- E8, F16 (round 4): once against this device for one state of both, and with the fence open
       reassertOnce n andThen = do
