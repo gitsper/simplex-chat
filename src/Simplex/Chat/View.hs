@@ -303,8 +303,12 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
     | otherwise -> ttyUser u [viewDeviceName d <> ": not confirmed, the code on this device:", plain code]
   CRDeviceMode u enabled -> ttyUser u ["other devices are " <> (if enabled then "allowed" else "not allowed") <> " for this profile"]
   -- the main device and the numbers of conversations are for the apps (the lines of the terminal did not change)
-  CRDevices u ds _ _ _ _ links -> ttyUser u $ if null ds then ["no other devices"] else map (viewDeviceWithLink links) ds
-  CRDeviceChats u _ _ elsewhere waiting holders -> ttyUser u [plain $ "on other devices: " <> T.unpack (T.unwords [c <> maybe "" (\d -> " (" <> d <> ")") (M.lookup c holders) | c <- elsewhere]), plain $ "messages wait: " <> T.unpack (T.unwords waiting)]
+  CRDevices u ds _ _ _ _ links _ -> ttyUser u $ if null ds then ["no other devices"] else map (viewDeviceWithLink links) ds
+  -- the third line only on a device that was removed from the profile (E9y)
+  CRDeviceChats u _ _ elsewhere waiting holders removed ->
+    ttyUser u $
+      [plain $ "on other devices: " <> T.unpack (T.unwords [c <> maybe "" (\d -> " (" <> d <> ")") (M.lookup c holders) | c <- elsewhere]), plain $ "messages wait: " <> T.unpack (T.unwords waiting)]
+        <> ["this device was removed from the profile: it cannot send or receive in this profile" | removed]
   CRDeviceMain u mainId -> ttyUser u [viewMainDevice mainId]
   CRDeviceHistory u ct d_ done -> ttyUser u [ttyContact' ct <> ": " <> maybe (if done then "no device has earlier messages" else "no device to ask for earlier messages") (\d -> "earlier messages asked from " <> viewDeviceName d) d_]
   CRDeviceChatsGiven u n -> ttyUser u [plain $ show n <> " connection(s) given to the main device"]

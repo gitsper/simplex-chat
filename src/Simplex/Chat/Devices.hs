@@ -20,6 +20,7 @@ module Simplex.Chat.Devices
     verifyDevice,
     listDevices,
     removeDevice,
+    checkRemovedProfile,
     checkDevicesSupported,
     requestContactConnection,
     setProfileDeviceMode,
@@ -3441,6 +3442,39 @@ checkNotRemoved user =
   whenM (withStore' (`getProfileRemoved` user)) $
     throwCmdError "this device was removed from the profile on another device: this conversation is on your other devices"
 
+-- | E9y: the active profile was removed from this device on another device (see leaveProfile, device_profiles.removed_at).
+-- The profile stays on this device to read: the user deletes it here, or adds this device to the profile again
+-- (it gets a new copy of the profile then). Until then this device does not send in the profile and makes no new
+-- connections for it: the agent refuses to send in the conversations that this device left (it does not hold
+-- them and dropped their keys), but a contact, an address or a group that is made here after the removal would be
+-- of this device only, in a profile that the user has on the other devices, and no device of the profile would
+-- know it. The commands that only read, change or delete what is on this device are not refused.
+checkRemovedProfile :: ChatCommand -> CM ()
+checkRemovedProfile cmd = when (devicesSupported && sendsOrConnects) $
+  chatReadVar currentUser >>= mapM_ (\user ->
+    whenM (withStore' (`getProfileRemoved` user)) $
+      throwCmdError "this profile was removed from this device on another device of yours: it cannot send, receive or connect here. Delete the profile from this device, or add this device to the profile again on your main device")
+  where
+    sendsOrConnects = case cmd of
+      APISendMessages {} -> True
+      -- to the private notes: nothing is sent
+      APIForwardChatItems {toChatRef = ChatRef CTLocal _ _} -> False
+      APIForwardChatItems {} -> True
+      APISendCallInvitation {} -> True
+      APIAddContact {} -> True
+      APIConnect {} -> True
+      APIConnectPreparedContact {} -> True
+      APIConnectPreparedGroup {} -> True
+      APIConnectContactViaAddress {} -> True
+      APIAcceptContact {} -> True
+      APICreateMyAddress {} -> True
+      APINewGroup {} -> True
+      APINewPublicGroup {} -> True
+      APIJoinGroup {} -> True
+      APIAddMember {} -> True
+      APICreateGroupLink {} -> True
+      _ -> False
+
 -- | Takes the connections of a device that is not in the profile any more, without it. With no other device in
 -- the profile every connection that this device does not have was on a device that is gone: a profile whose
 -- devices were all removed (also with a version that could not take their conversations) gets them back here.
@@ -3468,17 +3502,18 @@ listDevices user = do
     whenM (isNothing <$> withStore' (`getDeviceUid` dId)) $ sendOwnUid user acId
   -- the user looks at the devices: they learn what this device has (it is said also whenever a connection moves)
   void . forkIO $ tellAllHolds user `catchAllErrors` \_ -> pure ()
-  (ds, enabled, mainId, n, elsewhere) <- withStore' $ \db -> do
+  (ds, enabled, mainId, n, elsewhere, removed) <- withStore' $ \db -> do
     ds <- getDevices db user
     enabled <- getDeviceMode db user
     mainId <- getMainDevice db user
     n <- countUserChats db user
     (cts, gs) <- getChatsElsewhere db user
-    pure (ds, enabled, mainId, n, length cts + length gs)
+    removed <- getProfileRemoved db user
+    pure (ds, enabled, mainId, n, length cts + length gs, removed)
   -- not for a device whose connection has no routers to show (it was forgotten)
   links <- fmap concat . forM ds $ \Device {deviceId = dId, agentConnId = AgentConnId acId} ->
     ((: []) . DeviceLink dId <$> withAgent (`getConnectionServers` acId)) `catchAllErrors` \_ -> pure []
-  pure $ CRDevices user ds enabled mainId n elsewhere links
+  pure $ CRDevices user ds enabled mainId n elsewhere links removed
 
 -- | The conversations of the profile that another device has, and those with messages that wait: for the marks in
 -- the list of chats. The names are the names of chats in the commands ("@1", "#2").
@@ -3494,7 +3529,8 @@ deviceChats user = do
     let ref c i = T.pack $ c : show i
     (hcts, hgs) <- getChatHolders db user
     let holders = M.fromList $ [(ref '@' i, d) | (i, d) <- hcts] <> [(ref '#' i, d) | (i, d) <- hgs]
-    pure $ CRDeviceChats user (length devices) mainId (map (ref '@') cts <> map (ref '#') gs) (map (ref '@') waiting <> map (ref '#') waitingGroups) holders
+    removed <- getProfileRemoved db user
+    pure $ CRDeviceChats user (length devices) mainId (map (ref '@') cts <> map (ref '#') gs) (map (ref '@') waiting <> map (ref '#') waitingGroups) holders removed
 
 -- | The main device of the profile has its conversations while the user does not use another device: the other
 -- devices give them to it when they stop (R-HOME). 0 is this device.

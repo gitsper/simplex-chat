@@ -68,6 +68,8 @@ private data class DevicesInfo(
   val chatCount: Int = 0,
   val chatsElsewhere: Int = 0,
   val links: Map<Long, DeviceLink> = emptyMap(),
+  // another device removed this device from the profile (E9y)
+  val profileRemoved: Boolean = false,
   val loaded: Boolean = false
 ) {
   val activeDevices: List<DeviceRow> get() = devices.filter { it.active }
@@ -111,6 +113,7 @@ private fun devicesInfoOf(res: JsonObject?): DevicesInfo? {
       val l = deviceLinkOf(o)
       if (id != null && l != null) id to l else null
     }?.toMap() ?: emptyMap(),
+    profileRemoved = res.bool("profileRemoved"),
     loaded = true
   )
 }
@@ -246,6 +249,13 @@ fun DevicesView() {
     if (userId == null) return@ColumnWithScrollBar
     val i = info.value
     val others = i.activeDevices
+
+    // 0. the profile was removed from this device: what happened and what the user can do, nothing else
+    if (i.profileRemoved) {
+      RemovedProfileSections(userId, profileName)
+      SectionBottomSpacer()
+      return@ColumnWithScrollBar
+    }
 
     // 1. the state
     SectionView {
@@ -389,6 +399,33 @@ fun DevicesView() {
     SectionTextFooter("A prototype: use it with a profile that you can lose. Turning it off keeps the devices that the profile has.")
     SectionBottomSpacer()
   }
+}
+
+// E9y: the main device removed this device from the profile. The profile is still here, to read. The user deletes
+// it from this device, or gets the profile here again (a new copy, as for a new device).
+@Composable
+private fun RemovedProfileSections(userId: Long, profileName: String) {
+  SectionView {
+    SectionItemView {
+      Column(Modifier.padding(vertical = DEFAULT_PADDING_HALF)) {
+        Text(profileName, fontWeight = FontWeight.Medium, fontSize = 18.sp)
+        Text(DeviceState.removedTitle, color = MaterialTheme.colors.error, fontSize = 14.sp)
+      }
+    }
+  }
+  SectionTextFooter(DeviceState.removedText)
+  SectionTextFooter(DeviceState.removedNotExpected)
+  SectionDividerSpaced()
+  SectionView {
+    SettingsActionItem(painterResource(MR.images.ic_qr_code_scanner), "Use the profile from another device here again", click = {
+      ModalManager.start.showModalCloseable { close -> ConnectDeviceView(userId, close) }
+    }, textColor = MaterialTheme.colors.primary, iconColor = MaterialTheme.colors.primary)
+    SectionItemView({
+      val user = chatModel.users.firstOrNull { it.user.userId == userId }?.user
+      if (user != null) deleteRemovedProfile(chatModel, user)
+    }) { Text("Delete this profile from this device", color = MaterialTheme.colors.error) }
+  }
+  SectionTextFooter("Using the profile here again makes a new copy of it on this device. This copy stays until you delete it.")
 }
 
 @Composable

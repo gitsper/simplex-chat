@@ -485,6 +485,8 @@ parseChatCommand = A.parseOnly chatCommandP . B.dropWhileEnd isSpace
 -- with processChatCommand_: it is not sent back.
 processChatCommand :: StoreCxt -> NetworkRequestMode -> ChatCommand -> CM ChatResponse
 processChatCommand cxt nm cmd = do
+  -- a profile that was removed from this device does not send or connect (E9y)
+  checkRemovedProfile cmd
   action_ <- prepareDeviceAction cmd
   r <- processChatCommand_ cxt nm cmd
   forM_ action_ $ \action -> sendDeviceAction action r `catchAllErrors` \_ -> pure ()

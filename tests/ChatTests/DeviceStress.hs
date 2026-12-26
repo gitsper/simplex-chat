@@ -19,6 +19,7 @@ import Control.Exception (bracket, finally, onException)
 import Data.Time.Clock (getCurrentTime)
 import Control.Monad
 import Control.Monad.Except (runExceptT)
+import Control.Monad.Reader (runReaderT)
 import qualified Data.ByteString.Base64 as B64
 import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy as LB
@@ -34,10 +35,11 @@ import qualified Data.Text as T
 import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Control.Concurrent.STM (atomically, writeTVar)
-import Simplex.Chat.Controller (ChatConfig)
+import Simplex.Chat.Controller (ChatConfig, ChatResponse (CRDevices))
 import Control.Exception (bracket_)
 import Simplex.Chat.Devices (deviceGaveWait, deviceLeavePause, deviceTakeWait, deviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
 import Simplex.Chat.Devices (setDeviceCopyBundleAfter)
+import Simplex.Chat.Devices (listDevices)
 import Simplex.Chat.Devices (decodeDeviceMsg, encodeDeviceMsg, setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait)
 import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), DeviceHistoryReq (..))
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
@@ -71,6 +73,9 @@ chatDeviceStressTests = do
   describe "removal" $ do
     longIt 600 "should remove a device on all devices and go on: 3 devices" $ testDeviceRemoval 3
     longIt 900 "should remove a device on all devices and go on: 5 devices" $ testDeviceRemoval 5
+    -- E9y: what the device that was removed knows, says and refuses
+    longIt 300 "should tell a device that is online that it was removed, refuse to send or connect there, and keep that after a restart" testDeviceRemovedState
+    longIt 300 "should tell a device that was offline that it was removed when it is back" testDeviceRemovedStateOffline
   describe "calls" $ do
     longIt 600 "should make a call from a device that does not have the conversation: 3 devices" $ testDeviceCalls 3
     longIt 600 "should ring on all devices and answer on any of them: 3 devices" $ testDeviceIncomingCalls 3
@@ -2148,6 +2153,100 @@ testDeviceRemoval n = withDevices n $ \ds cath -> do
   forM_ (zip [1 :: Int ..] (ds <> [cath])) $ \(i, cc) -> do
     errs <- filter (\l -> "error" `isInfixOf` l) <$> allLines cc
     unless (null errs) $ expectationFailure $ "client " <> show i <> " showed errors: " <> show (take 10 errs) <> " (" <> show (length errs) <> ")"
+
+-- | E9y. The main device removes a device that is online. The removed device learns it (the event, and the state
+-- in its database), says so to the apps (the list of the devices and the state of the chats), and refuses to send
+-- and to make a new connection in the profile; the contact gets nothing from it. All of that holds after the
+-- removed device is started again. The profile goes on with the main device.
+testDeviceRemovedState :: HasCallStack => TestParams -> IO ()
+testDeviceRemovedState = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  forM_ [d1, d2] $ \d -> labelled 2 (removedProfiles d) [Only 0]
+  labelled 3 (removedInList d2) False
+  d1 `send` "/device remove 1"
+  labelledFor 60 4 (removedProfiles d2) [Only 1]
+  lineWith d2 "the other device removed this device from the profile"
+  labelledFor 60 5 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 0]
+  labelledFor 60 6 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
+  labelled 7 (removedProfiles d1) [Only 0]
+  labelled 8 (removedInList d1) False
+  removedDeviceRefuses 10 d2 cath "from the removed device"
+  -- the profile goes on with the main device
+  d1 `send` "@cath after the removal"
+  labelledFor 60 20 (rcvd cath "after the removal") [Only 1]
+  cath `send` "@alice to the profile"
+  labelledFor 60 21 (rcvd d1 "to the profile") [Only 1]
+  threadDelay 2000000
+  labelled 22 (rcvd d2 "to the profile") [Only 0]
+  labelled 23 (sent d2 "after the removal") [Only 0]
+  -- the removed device is started again: the same state, and the same refusals
+  stopDev 2
+  startDev 2
+  d2' <- dev 2
+  labelled 30 (removedProfiles d2') [Only 1]
+  removedDeviceRefuses 31 d2' cath "from the removed device after the restart"
+  labelled 40 (removedProfiles d1) [Only 0]
+
+-- | E9y. The main device removes a device that is offline: the device is being removed there. When the device is
+-- back it reads the removal, leaves, and has the state of a removed device; it does not send. The profile goes on.
+testDeviceRemovedStateOffline :: HasCallStack => TestParams -> IO ()
+testDeviceRemovedStateOffline = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  dev 2 >>= \d2 -> labelled 1 (activeDevices d2) [Only 1]
+  labelled 2 (activeDevices d1) [Only 1]
+  stopDev 2
+  d1 `send` "/device remove 1"
+  labelledFor 60 3 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_status = 'removing'") [Only 1]
+  threadDelay 2000000
+  startDev 2
+  d2 <- dev 2
+  -- it did not know before it read the removal
+  labelledFor 90 4 (removedProfiles d2) [Only 1]
+  labelledFor 60 5 (query_' d2 "SELECT COUNT(1) FROM devices") [Only 0]
+  labelledFor 90 6 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
+  removedDeviceRefuses 10 d2 cath "from the device that was offline"
+  d1 `send` "@cath goes on"
+  labelledFor 60 20 (rcvd cath "goes on") [Only 1]
+  cath `send` "@alice to the profile"
+  labelledFor 60 21 (rcvd d1 "to the profile") [Only 1]
+  threadDelay 2000000
+  labelled 22 (rcvd d2 "to the profile") [Only 0]
+
+-- The checks of a device that was removed from the profile of alice (E9y), numbered from k: it says its state to
+-- the apps, it refuses to send to the contact and to make a new connection, and the contact gets nothing.
+removedDeviceRefuses :: HasCallStack => Int -> TestCC -> TestCC -> String -> IO ()
+removedDeviceRefuses k d cath t = do
+  labelled k (removedInList d) True
+  [Only uId] <- query_' d "SELECT user_id FROM users WHERE local_display_name = 'alice'"
+  d `send` ("/_device chats " <> show uId)
+  lineWith d "this device was removed from the profile: it cannot send or receive in this profile"
+  d `send` ("@cath " <> t)
+  lineWith d "this profile was removed from this device on another device of yours"
+  -- no connection is made for an invitation
+  let conns = query_' d "SELECT COUNT(1) FROM connections c JOIN users u ON u.user_id = c.user_id WHERE u.local_display_name = 'alice'"
+  n <- conns
+  d `send` "/connect"
+  lineWith d "this profile was removed from this device on another device of yours"
+  threadDelay 2000000
+  labelled (k + 1) (sent d t) [Only 0]
+  labelled (k + 2) (rcvd cath t) [Only 0]
+  labelled (k + 3) conns n
+
+-- the number of the profiles of the client that another device removed from this device (E9y)
+removedProfiles :: TestCC -> IO [Only Int]
+removedProfiles cc = query_' cc "SELECT COUNT(1) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice' AND p.removed_at IS NOT NULL"
+
+-- what the device says to the apps in the list of the devices of the active profile: it was removed from the profile
+removedInList :: HasCallStack => TestCC -> IO Bool
+removedInList cc = withCCUser cc $ \u ->
+  runExceptT (listDevices u) `runReaderT` chatController cc >>= \case
+    Right (CRDevices _ _ _ _ _ _ _ removed) -> pure removed
+    Right _ -> fail "not the list of the devices"
+    Left e -> fail $ "the list of the devices failed: " <> show e
 
 -- | A call that the user starts on a device that does not have the conversation, whichever device is the main
 -- device: the device takes the conversation, the contact gets the invitation, its offer comes to the calling device,

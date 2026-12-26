@@ -2,7 +2,11 @@ package chat.simplex.common.model
 
 import androidx.compose.runtime.mutableStateOf
 import chat.simplex.common.platform.*
+import chat.simplex.common.views.helpers.AlertManager
 import chat.simplex.common.views.helpers.withBGApi
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 
 // Experimental (simplex-protocol E9): what the app knows about the other devices of the active profile.
@@ -21,6 +25,32 @@ object DeviceState {
   val waiting = mutableStateOf<Set<String>>(emptySet())
   // the names of the devices that have the chats of `elsewhere`, where this device knows them
   val holders = mutableStateOf<Map<String, String>>(emptyMap())
+
+  // E9y: another device of the user removed this device from the active profile. The profile stays here to read:
+  // it does not send, receive or connect, until the user deletes it here or adds this device to the profile again.
+  val profileRemoved = mutableStateOf(false)
+
+  val removedTitle = "Removed from this device"
+  val removedShort = "This profile was removed from this device"
+  val removedText =
+    "This profile was removed from this device on your main device. Its chats are on your other devices now.\n\n" +
+      "You can still read the messages that are here. This device does not send or receive in this profile, and it gets no new messages.\n\n" +
+      "To use the profile here again, add this device on your main device (Your devices, Add a device): this device then gets a new copy of the profile. " +
+      "You can delete this copy in Your devices, or in Your chat profiles. Deleting it here changes nothing on your other devices."
+  val removedNotExpected =
+    "If you did not remove this device yourself, check the main device of the profile: whoever has it removed this device."
+
+  // The compose field of a chat of a removed profile: what it shows instead of the field, and the text of the
+  // alert when the user taps it. null: the profile is not removed, or the chat is not of this app's own profile.
+  fun cantSendReason(remoteHostId: Long?): Pair<String, String?>? =
+    if (profileRemoved.value && remoteHostId == null) removedShort to removedText else null
+
+  // Toasts of the devices feature are asked for inside withBGApi, on a background thread. On Android a toast can
+  // only be made on a thread with a Looper (the app crashed with "Can't toast on a thread that has not called
+  // Looper.prepare()"), so they are shown from the main thread.
+  fun toast(text: String, timeout: Long = 2500L) {
+    CoroutineScope(Dispatchers.Main).launch { showToast(text, timeout) }
+  }
 
   // the name of the device that has the chat, or null: this device has it, or does not know which device has it
   fun holderName(chatId: String): String? = holders.value[chatId]?.takeIf { it.isNotBlank() }
@@ -77,6 +107,7 @@ object DeviceState {
     elsewhere.value = res.strings("elsewhere")
     waiting.value = res.strings("waiting")
     holders.value = (res["holders"] as? JsonObject)?.mapNotNull { (k, v) -> (v as? JsonPrimitive)?.contentOrNull?.let { k to it } }?.toMap() ?: emptyMap()
+    profileRemoved.value = (res["profileRemoved"] as? JsonPrimitive)?.booleanOrNull ?: false
   }
 
   private fun clear() {
@@ -85,6 +116,7 @@ object DeviceState {
     elsewhere.value = emptySet()
     waiting.value = emptySet()
     holders.value = emptyMap()
+    profileRemoved.value = false
   }
 
   // A profile that other devices have was not deleted: what happened and what to do, or null for another error.
@@ -104,6 +136,18 @@ object DeviceState {
         if (uId != null) kotlin.runCatching { chatModel.controller.changeActiveUser_(null, uId, null) }
       }
       refresh()
+      // E9y: this device was removed from a profile, the active one or another one of the app: the user is told
+      // once, when it happens (also when it happens while the app runs in the background: the alert waits)
+      if (r.type == "deviceRemoved") {
+        val removedUserId = kotlin.runCatching {
+          ((Json.parseToJsonElement(r.json).jsonObject["user"] as? JsonObject)?.get("userId") as? JsonPrimitive)?.longOrNull
+        }.getOrNull()
+        val name = chatModel.users.firstOrNull { it.user.userId == removedUserId }?.user?.displayName
+        AlertManager.shared.showAlertMsg(
+          title = if (name.isNullOrEmpty()) removedTitle else "$name: removed from this device",
+          text = removedText + "\n\n" + removedNotExpected
+        )
+      }
     }
   }
 
