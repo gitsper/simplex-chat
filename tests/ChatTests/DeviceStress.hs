@@ -16,7 +16,7 @@ import ChatTests.Utils
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently, concurrently_, mapConcurrently_)
 import Control.Exception (bracket, finally, onException)
-import Data.Time.Clock (UTCTime (..), getCurrentTime)
+import Data.Time.Clock (UTCTime (..), addUTCTime, getCurrentTime)
 import Control.Monad
 import Control.Monad.Except (runExceptT)
 import qualified Data.ByteString.Base64 as B64
@@ -143,6 +143,8 @@ chatDeviceStressTests = do
     longIt 300 "should page back to the start of the private notes on a device that joined with the last of them" testDeviceHistoryNotes
     longIt 300 "should give the marks, the reactions and the file of a message with a page of the history" testDeviceHistoryMore
     longIt 300 "should copy the history of a group and of the private notes to a device that joined, without a command" testDeviceHistorySyncChats
+    longIt 300 "should copy the history of the groups after the conversations with contacts and the private notes" testDeviceHistorySyncGroupsLast
+    longIt 300 "should keep the other messages of a page of a group, without an error, when a member is not on the device" testDeviceHistoryGroupUnknown
   describe "idle" $ do
     longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
     longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
@@ -1256,6 +1258,93 @@ testDeviceHistorySyncChats = withDevicesK 1 2 id [cathProfile, danProfile] (\d1 
     -- the device that has the profile asks for nothing
     labelled 9 (query_' d1 "SELECT COUNT(1) FROM device_history_chats") [Only 0]
     forM_ [d1, d2] $ \d -> labelledFor 60 10 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+
+-- | The background copy takes the groups after the conversations with contacts and the private notes (E9h4, H2b):
+-- on the device that joined the group is the newest conversation, the notes are older and the contacts the
+-- oldest, and yet every older message of the group is written after the older messages of the contact and the
+-- notes (the rows of the messages of a device are numbered in the order in which they are written). The copy is
+-- started by the command, after the test set the times of the conversations (on a device that joined they are the
+-- times when the copy of the profile came).
+testDeviceHistorySyncGroupsLast :: HasCallStack => TestParams -> IO ()
+testDeviceHistorySyncGroupsLast = withDevicesK 1 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev} os -> do
+  let cath = head os
+      dan = os !! 1
+      n = 35 :: Int
+      k = 45 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [1 .. k] $ \i -> d1 `send` ("@cath s1-" <> show i)
+  labelledFor 120 1 (rcvd cath ("s1-" <> show k)) [Only 1]
+  createCCNoteFolder d1
+  forM_ [1 .. k] $ \i -> d1 `send` ("/* note-" <> show i)
+  labelledFor 120 2 (countTextsLike d1 "note-%") [Only k]
+  expected <- historyGroupChat d1 cath dan n
+  setDeviceHistorySync (chatController d2) (Just 0)
+  (`finally` setDeviceHistorySync (chatController d2) Nothing) $ withHistorySyncPage d2 10 $ do
+    pairDevice d1 1 d2
+    forM_ [d1, d2] $ \d -> labelledFor 30 3 (activeDevices d) [Only 1]
+    forM_ [d1, d2] $ \d -> labelledFor 30 4 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+    labelledFor 60 5 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+    -- the copy of the profile: the last 30 messages of the contact and the last 30 notes, no message of the group
+    labelledFor 60 6 (historySyncCount d2 1) 30
+    labelledFor 60 7 (countTextsLike d2 "note-%") [Only 30]
+    labelled 8 (length <$> historyGroupTexts d2) 0
+    -- no background copy without the setting
+    labelled 9 (query_' d2 "SELECT COUNT(1) FROM device_history") [Only 0]
+    labelled 10 (query_' d2 "SELECT COUNT(1) FROM device_history_chats") [Only 0]
+    ts <- getCurrentTime
+    withCCTransaction d2 $ \db -> do
+      DB.execute db "UPDATE contacts SET chat_ts = ?" (Only $ addUTCTime (-7200) ts)
+      DB.execute db "UPDATE note_folders SET chat_ts = ?" (Only $ addUTCTime (-3600) ts)
+      DB.execute db "UPDATE groups SET chat_ts = ?" (Only ts)
+    setDeviceHistorySync (chatController d2) Nothing
+    [Only aliceId] <- query_' d2 "SELECT user_id FROM users WHERE local_display_name = 'alice'"
+    d2 `send` ("/_device history sync " <> show aliceId)
+    labelledFor 150 11 (historySyncCount d2 1) k
+    labelledFor 150 12 (countTextsLike d2 "note-%") [Only k]
+    labelledFor 150 13 (length <$> historyGroupTexts d2) n
+    labelled 14 (historyGroupTexts d2) expected
+    labelled 15 (historySyncTexts d2 1) (historySyncExpected 1 k)
+    labelled 16 (historyNoteTexts d2) ["note-" <> show i | i <- [1 .. k]]
+    -- the order: the first older message of the group came after the last older message of the others
+    [Only lastOther] <- query_' d2 "SELECT MAX(chat_item_id) FROM chat_items WHERE item_text LIKE 's1-%' OR item_text LIKE 'note-%'"
+    [Only firstGroup] <- query_' d2 "SELECT MIN(chat_item_id) FROM chat_items WHERE group_id IS NOT NULL AND (item_text LIKE 'g-%' OR item_text LIKE 'c-%')"
+    labelled 17 (pure $ firstGroup > lastOther) True
+    labelledFor 60 18 (historyChatsDone d2 "group") [Only 1]
+    labelledFor 60 19 (historyChatsDone d2 "local") [Only 1]
+    labelledFor 60 20 (historyChatsWaiting d2) [Only 0]
+    labelled 21 (historyWaiting d2) [Only 0]
+
+-- | A page of a group has the messages of a member that the device does not have in the group (here the test
+-- changed the id of the member on the device): the device does not keep them, keeps the others, and shows no
+-- error for them (E9h, 256: there was an error for each message; now the page gives one line of the log).
+testDeviceHistoryGroupUnknown :: HasCallStack => TestParams -> IO ()
+testDeviceHistoryGroupUnknown = withDevicesK 1 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev} os -> do
+  let cath = head os
+      dan = os !! 1
+      n = 45 :: Int
+      unknownId = B.pack "unknown-member-id"
+  d1 <- dev 1
+  d2 <- dev 2
+  withoutHistorySync d2 $ do
+    expected <- historyGroupChat d1 cath dan n
+    pairDevice d1 1 d2
+    forM_ [d1, d2] $ \d -> labelledFor 30 1 (activeDevices d) [Only 1]
+    forM_ [d1, d2] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+    labelledFor 60 3 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+    labelled 4 (length <$> historyGroupTexts d2) 0
+    -- cath is not a member that this device knows
+    withCCTransaction d2 $ \db -> DB.execute db "UPDATE group_members SET member_id = ? WHERE local_display_name = 'cath' AND user_id = (SELECT user_id FROM users WHERE local_display_name = 'alice')" (Only unknownId)
+    labelled 5 (withCCTransaction d2 (\db -> DB.query db "SELECT COUNT(1) FROM group_members WHERE member_id = ?" (Only unknownId)) :: IO [Only Int]) [Only 1]
+    _ <- allLines d2
+    d2 `send` "/device history #team 200"
+    labelledFor 60 6 (length <$> historyGroupTexts d2) (n - 3)
+    labelledFor 60 7 (historyChatsWaiting d2) [Only 0]
+    labelled 8 (historyGroupTexts d2) (drop 3 expected)
+    forM_ [1 .. 3 :: Int] $ \i -> labelled 9 (countTextsLike d2 ("c-" <> show i)) [Only 0]
+    -- no error for the messages that were not kept
+    errs <- filter ("error" `isInfixOf`) <$> allLines d2
+    labelled 10 (pure errs) []
 
 -- | A device is offline while another device has several windows of messages for it. When it is back, the other
 -- device uploads what waits as one file (a bundle, see DeviceBundle), and the device downloads it from the file

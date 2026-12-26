@@ -169,7 +169,7 @@ import Simplex.Chat.Protocol (ChatMsgEvent (..), GrpMemDel (..), ConnectionEntit
 import Simplex.Chat.Store.Connections (getConnectionEntity)
 import Simplex.Chat.Store.Direct (getContact, getUserContacts)
 import Simplex.Chat.Store.Groups (getGroupMemberByMemberId)
-import Simplex.Chat.Store.Shared (StoreError, getGroupInfo, getProfileById, getUserChatTags)
+import Simplex.Chat.Store.Shared (StoreError (SEGroupMemberNotFoundByMemberId), getGroupInfo, getProfileById, getUserChatTags)
 import Control.Monad.Except (ExceptT (..), catchError, throwError)
 import qualified UnliftIO.Exception as UE
 import qualified Simplex.Messaging.Agent.Store.DB as DB
@@ -2910,10 +2910,14 @@ historyParts = go [] 0
         l = fromIntegral $ LB.length $ J.encode i
 
 -- | The messages of a page that this device asked for, of the kind of its conversation.
+-- The messages of a group of members that this device does not have are not kept (receiveDeviceGroupHistoryItem):
+-- they are counted, and the page gives one line of the log for them, not an error for each (E9h4).
 receiveDeviceHistoryPage :: User -> DeviceHistoryPage -> CM ()
 receiveDeviceHistoryPage user DeviceHistoryPage {pageItems, pageGroupItems, pageNotes} = do
   forM_ pageItems $ \i -> receiveDeviceHistoryItem user i `catchAllErrors` eToView
-  forM_ (fromMaybe [] pageGroupItems) $ \i -> receiveDeviceGroupHistoryItem user i `catchAllErrors` eToView
+  skips <- forM (fromMaybe [] pageGroupItems) $ \i -> receiveDeviceGroupHistoryItem user i `catchAllErrors` (\e -> eToView e $> False)
+  let unknown = length $ filter id skips
+  when (unknown > 0) $ logWarn $ "device: " <> T.pack (show unknown) <> " message(s) of a page of the history of a group are not kept: of members that this device does not have in the group"
   forM_ (fromMaybe [] pageNotes) $ \i -> receiveDeviceHistoryNote user i `catchAllErrors` eToView
 
 -- A message of a page that this device asked for. It is kept unless this device has it (by its id: a page that
@@ -2964,55 +2968,66 @@ receiveDeviceHistoryItem user DeviceHistoryItem {histItem = DeviceItem {itemConn
 
 -- A message of a group of a page that this device asked for: as receiveDeviceHistoryItem. A group is in the order
 -- of the times of its messages, so the message has its place by its time. The message of a member that this
--- device does not have in the group is not kept (as a new message of the group from another device is not).
-receiveDeviceGroupHistoryItem :: User -> DeviceGroupHistoryItem -> CM ()
+-- device does not have in the group is not kept (as a new message of the group from another device is not): it is
+-- not an error, the result is True for it (the page counts them, see receiveDeviceHistoryPage).
+receiveDeviceGroupHistoryItem :: User -> DeviceGroupHistoryItem -> CM Bool
 receiveDeviceGroupHistoryItem user DeviceGroupHistoryItem {ghItem = DeviceGroupItem {itemGroupKey, itemMemberId, groupItemMsgId, groupItemContent, groupItemTime, groupItemQuote, groupItemTtl, groupItemDeleteAt}, ghRcvd, ghRcvdAll, ghUnread, ghMore} = do
   cxt <- asks storeCxt
-  withStore' (\db -> localGroupId db user itemGroupKey) >>= mapM_ (\gId -> forM_ groupItemMsgId $ \smId -> do
-    gInfo@GroupInfo {membership} <- withStore $ \db -> getGroupInfo db cxt user gId
-    m_ <- forM itemMemberId $ \mId -> withStore $ \db -> getGroupMemberByMemberId db cxt user gInfo mId
-    cleared <- clearedAt user ("#" <> itemGroupKey) groupItemTime
-    unless cleared $ do
-      let gmId_ = groupMemberId' <$> m_
-      -- the moderator that deleted the message, when this device has that member
-      byGmId_ <- case ghMore >>= moreDeleted >>= delByMemberId of
-        Just mId -> (Just . groupMemberId' <$> withStore (\db -> getGroupMemberByMemberId db cxt user gInfo mId)) `catchAllErrors` \_ -> pure Nothing
-        Nothing -> pure Nothing
-      -- in one transaction, as for a contact
-      itemId_ <- withStore $ \db ->
-        liftIO (runExceptT $ getGroupChatItemBySharedMsgId db user gInfo gmId_ smId) >>= \case
-          Right _ -> pure Nothing
-          Left _ -> do
-            itemId <- case m_ of
-              Nothing -> do
-                let content = CISndMsgContent groupItemContent
-                itemId <- liftIO $ createNewChatItemNoMsg db user (CDGroupSnd gInfo Nothing) False content (Just smId) (ciContentHasLink content Nothing) Nothing groupItemTime groupItemTime
-                void $ updateGroupChatItemStatus db user gInfo itemId $ maybe (CISSndSent SSPComplete) (\ok -> CISSndRcvd (if ok then MROk else MRBadMsgHash) (if ghRcvdAll == Just True then SSPComplete else SSPPartial)) ghRcvd
-                pure itemId
-              Just m -> do
-                let content = CIRcvMsgContent groupItemContent
-                itemId <- liftIO $ createNewChatItemNoMsg db user (CDGroupRcv gInfo Nothing m) False content (Just smId) (ciContentHasLink content Nothing) Nothing groupItemTime groupItemTime
-                unless (ghUnread == Just True) $ void $ updateGroupChatItemStatus db user gInfo itemId CISRcvRead
-                pure itemId
-            liftIO $ forM_ groupItemQuote $ setItemQuote db itemId
-            liftIO $ forM_ groupItemTtl $ \ttl -> setItemTimed db itemId ttl groupItemDeleteAt
-            liftIO $ forM_ ghMore $ \DeviceHistoryMore {moreEdited, moreDeleted, moreFile} -> do
-              when (moreEdited == Just True) $ setItemEdited db itemId
-              forM_ moreDeleted $ \DeviceHistoryDeleted {delTime} -> setItemMarkedDeleted db itemId delTime byGmId_
-              forM_ moreFile $ createHistoryFile db user itemId (isNothing m_)
-            pure $ Just itemId
-      forM_ itemId_ $ \itemId -> do
-        -- the reactions: of the user, and of the members that this device has in the group
-        forM_ (fromMaybe [] $ ghMore >>= moreReactions) $ \DeviceHistoryReaction {hrReaction, hrSent, hrTime, hrByMemberId, hrItemMemberId} -> (`catchAllErrors` \_ -> pure ()) $ do
-          byMember_ <- case hrByMemberId of
-            Just mId
-              | sameMemberId mId membership -> pure $ Just membership
-              | otherwise -> Just <$> withStore (\db -> getGroupMemberByMemberId db cxt user gInfo mId)
-            Nothing -> pure $ if hrSent then Just membership else Nothing
-          forM_ byMember_ $ \byMember ->
-            withStore' $ \db -> setDeviceGroupReaction db gId (groupMemberId' byMember) hrItemMemberId smId hrSent hrReaction True hrTime
-        forM_ (groupItemTtl >> groupItemDeleteAt) $ startProximateTimedItemThread user (ChatRef CTGroup gId Nothing, itemId)
-        applyPendingChanges user (Just smId))
+  gId_ <- withStore' (\db -> localGroupId db user itemGroupKey)
+  case (gId_, groupItemMsgId) of
+    (Just gId, Just smId) -> do
+      gInfo <- withStore $ \db -> getGroupInfo db cxt user gId
+      member_ <- forM itemMemberId $ \mId -> withStore' $ \db -> runExceptT $ getGroupMemberByMemberId db cxt user gInfo mId
+      case member_ of
+        Just (Left SEGroupMemberNotFoundByMemberId {}) -> pure True
+        Just (Left e) -> throwError $ ChatErrorStore e
+        Just (Right m) -> False <$ keepGroupItem cxt gId smId gInfo (Just m)
+        Nothing -> False <$ keepGroupItem cxt gId smId gInfo Nothing
+    _ -> pure False
+  where
+    keepGroupItem cxt gId smId gInfo@GroupInfo {membership} m_ = do
+      cleared <- clearedAt user ("#" <> itemGroupKey) groupItemTime
+      unless cleared $ do
+        let gmId_ = groupMemberId' <$> m_
+        -- the moderator that deleted the message, when this device has that member
+        byGmId_ <- case ghMore >>= moreDeleted >>= delByMemberId of
+          Just mId -> (Just . groupMemberId' <$> withStore (\db -> getGroupMemberByMemberId db cxt user gInfo mId)) `catchAllErrors` \_ -> pure Nothing
+          Nothing -> pure Nothing
+        -- in one transaction, as for a contact
+        itemId_ <- withStore $ \db ->
+          liftIO (runExceptT $ getGroupChatItemBySharedMsgId db user gInfo gmId_ smId) >>= \case
+            Right _ -> pure Nothing
+            Left _ -> do
+              itemId <- case m_ of
+                Nothing -> do
+                  let content = CISndMsgContent groupItemContent
+                  itemId <- liftIO $ createNewChatItemNoMsg db user (CDGroupSnd gInfo Nothing) False content (Just smId) (ciContentHasLink content Nothing) Nothing groupItemTime groupItemTime
+                  void $ updateGroupChatItemStatus db user gInfo itemId $ maybe (CISSndSent SSPComplete) (\ok -> CISSndRcvd (if ok then MROk else MRBadMsgHash) (if ghRcvdAll == Just True then SSPComplete else SSPPartial)) ghRcvd
+                  pure itemId
+                Just m -> do
+                  let content = CIRcvMsgContent groupItemContent
+                  itemId <- liftIO $ createNewChatItemNoMsg db user (CDGroupRcv gInfo Nothing m) False content (Just smId) (ciContentHasLink content Nothing) Nothing groupItemTime groupItemTime
+                  unless (ghUnread == Just True) $ void $ updateGroupChatItemStatus db user gInfo itemId CISRcvRead
+                  pure itemId
+              liftIO $ forM_ groupItemQuote $ setItemQuote db itemId
+              liftIO $ forM_ groupItemTtl $ \ttl -> setItemTimed db itemId ttl groupItemDeleteAt
+              liftIO $ forM_ ghMore $ \DeviceHistoryMore {moreEdited, moreDeleted, moreFile} -> do
+                when (moreEdited == Just True) $ setItemEdited db itemId
+                forM_ moreDeleted $ \DeviceHistoryDeleted {delTime} -> setItemMarkedDeleted db itemId delTime byGmId_
+                forM_ moreFile $ createHistoryFile db user itemId (isNothing m_)
+              pure $ Just itemId
+        forM_ itemId_ $ \itemId -> do
+          -- the reactions: of the user, and of the members that this device has in the group
+          forM_ (fromMaybe [] $ ghMore >>= moreReactions) $ \DeviceHistoryReaction {hrReaction, hrSent, hrTime, hrByMemberId, hrItemMemberId} -> (`catchAllErrors` \_ -> pure ()) $ do
+            byMember_ <- case hrByMemberId of
+              Just mId
+                | sameMemberId mId membership -> pure $ Just membership
+                | otherwise -> Just <$> withStore (\db -> getGroupMemberByMemberId db cxt user gInfo mId)
+              Nothing -> pure $ if hrSent then Just membership else Nothing
+            forM_ byMember_ $ \byMember ->
+              withStore' $ \db -> setDeviceGroupReaction db gId (groupMemberId' byMember) hrItemMemberId smId hrSent hrReaction True hrTime
+          forM_ (groupItemTtl >> groupItemDeleteAt) $ startProximateTimedItemThread user (ChatRef CTGroup gId Nothing, itemId)
+          applyPendingChanges user (Just smId)
 
 -- A private note of a page that this device asked for: it is kept unless this device has a note with this text
 -- and time (as a new note from another device), at its place in the notes of the device that gave it; the notes

@@ -1506,14 +1506,16 @@ createDeviceHistoryRows db User {userId} = do
     (ts, userId)
 
 -- | The conversations that this device does not have the whole history of, in the order in which the background
--- copy asks for them: what the user asked for, then the conversation with the newest message first. With the
--- request that waits for its answer: the device that was asked, and when.
+-- copy asks for them: what the user asked for (also a group), then the conversations with contacts and the private
+-- notes, then the groups (E9h4: a large group can have more messages than all the other conversations together,
+-- and they should not wait for it), each of the two with the newest conversation first. With the request that
+-- waits for its answer: the device that was asked, and when.
 getIncompleteHistoryChats :: DB.Connection -> User -> IO [(HistoryChat, Maybe Int64, Maybe UTCTime)]
 getIncompleteHistoryChats db User {userId} =
   map toChat
     <$> DB.query
       db
-      "SELECT hs.chat_type, hs.chat_id, hs.req_device_id, hs.req_at FROM (SELECT 'direct' AS chat_type, h.contact_id AS chat_id, h.req_device_id AS req_device_id, h.req_at AS req_at, h.asked_at AS asked_at, c.chat_ts AS chat_ts FROM device_history h JOIN contacts c ON c.contact_id = h.contact_id WHERE h.user_id = ? AND h.complete = 0 UNION ALL SELECT h.chat_type AS chat_type, h.chat_id AS chat_id, h.req_device_id AS req_device_id, h.req_at AS req_at, h.asked_at AS asked_at, COALESCE(g.chat_ts, n.chat_ts) AS chat_ts FROM device_history_chats h LEFT JOIN groups g ON h.chat_type = 'group' AND g.group_id = h.chat_id LEFT JOIN note_folders n ON h.chat_type = 'local' AND n.note_folder_id = h.chat_id WHERE h.user_id = ? AND h.complete = 0) AS hs ORDER BY hs.asked_at IS NULL, hs.asked_at DESC, hs.chat_ts DESC, hs.chat_type ASC, hs.chat_id DESC"
+      "SELECT hs.chat_type, hs.chat_id, hs.req_device_id, hs.req_at FROM (SELECT 'direct' AS chat_type, h.contact_id AS chat_id, h.req_device_id AS req_device_id, h.req_at AS req_at, h.asked_at AS asked_at, c.chat_ts AS chat_ts FROM device_history h JOIN contacts c ON c.contact_id = h.contact_id WHERE h.user_id = ? AND h.complete = 0 UNION ALL SELECT h.chat_type AS chat_type, h.chat_id AS chat_id, h.req_device_id AS req_device_id, h.req_at AS req_at, h.asked_at AS asked_at, COALESCE(g.chat_ts, n.chat_ts) AS chat_ts FROM device_history_chats h LEFT JOIN groups g ON h.chat_type = 'group' AND g.group_id = h.chat_id LEFT JOIN note_folders n ON h.chat_type = 'local' AND n.note_folder_id = h.chat_id WHERE h.user_id = ? AND h.complete = 0) AS hs ORDER BY hs.asked_at IS NULL, hs.asked_at DESC, hs.chat_type = 'group', hs.chat_ts DESC, hs.chat_type ASC, hs.chat_id DESC"
       (userId, userId)
   where
     toChat :: (Text, Int64, Maybe Int64, Maybe UTCTime) -> (HistoryChat, Maybe Int64, Maybe UTCTime)
