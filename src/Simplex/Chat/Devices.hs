@@ -2090,6 +2090,12 @@ receiveDeviceReset user Device {deviceId = dId, agentConnId = AgentConnId acId} 
   (_, rcvEp) <- withStore' (`getDeviceRcvSeqEpoch` dId)
   when (rcvEp == resetEpoch) $ do
     sendDeviceChatMsg acId $ DCMResetOk resetEpoch
+    -- A reset without the copy (of a device that is not the main device here, or of a main device that sends no
+    -- copy): what the device dropped for this device is asked for as the gaps of the conversations, from its last
+    -- messages, after the answer (the device reads the answer first, and keeps the pages for this device then).
+    when (tookReset && not copyFromMain) $ do
+      withStore' $ \db -> addChatGaps db user dId
+      askNextGap user `catchAllErrors` eToView
     when tookReset $ whenM (clientFlag deviceStaleAck) $ do
       let (oldN, oldEp) = oldRcv
       void . forkIO $ (liftIO (threadDelay 3000000) >> sendDeviceChatMsg acId (DCMAck oldN False oldEp)) `catchAllErrors` \_ -> pure ()
@@ -2183,14 +2189,19 @@ noteCopiedItem user dId DeviceItem {itemConnId, itemMsgId, itemTime} =
 rebuildCopyEnded :: User -> Int64 -> CM ()
 rebuildCopyEnded user dId = do
   takeRebuildChats dId >>= mapM_ (deleteStaleChats user)
-  cxt <- asks storeCxt
   withStore' $ \db -> do
     setDeviceRcvCopy db dId False
-    contacts <- getUserContacts db cxt user
-    forM_ contacts $ \Contact {contactId, activeConn} -> forM_ activeConn $ \_ -> addDeviceGap db user "contact" contactId dId
-    groups <- getProfileGroupMemberIds db user
-    forM_ groups $ \(groupId, _) -> addDeviceGap db user "group" groupId dId
+    addChatGaps db user dId
   askNextGap user
+
+-- | Every conversation with a contact and every group of the profile gets a gap to fill from the device, when it has
+-- none (a conversation that had no message in the copy, from its last messages).
+addChatGaps :: DB.Connection -> User -> Int64 -> IO ()
+addChatGaps db user dId = do
+  contactIds <- getProfileContactIds db user
+  forM_ contactIds $ \contactId -> addDeviceGap db user "contact" contactId dId
+  groups <- getProfileGroupMemberIds db user
+  forM_ groups $ \(groupId, _) -> addDeviceGap db user "group" groupId dId
 
 -- | Asks for the next page of a gap of a rebuild (see d20270110_device_reset): one request at a time, from the device
 -- that sent the copy, before the oldest message of the copy or of the page before. The pages are the pages of the
@@ -2207,10 +2218,15 @@ askNextGap user = unlessM deviceHistoryIsOff $ withStore' (`nextDeviceGap` user)
         (Just Device {deviceStatus = DSActive, agentConnId = AgentConnId acId}, Just HistoryRef {refConnId, refGroup}) -> do
           reqId <- liftIO $ UUID.toText <$> V4.nextRandom
           withStore' $ \db -> setDeviceGapReq db user gapKind gapChatId (Just reqId)
-          sendDeviceChatMsg acId $ DCMHistoryReq DeviceHistoryReq {histReqId = reqId, histConnId = refConnId, histBeforeMsgId = beforeMsgId, histBeforeTs = beforeTs, histCount = deviceHistoryPage, histGroup = refGroup, histNotes = Nothing}
+          sendDeviceChatMsg acId $ DCMHistoryReq DeviceHistoryReq {histReqId = reqId, histConnId = refConnId, histBeforeMsgId = beforeMsgId, histBeforeTs = beforeTs, histCount = deviceGapPage, histGroup = refGroup, histNotes = Nothing}
         _ -> do
           withStore' $ \db -> deleteDeviceGap db user gapKind gapChatId
           askNextGap user
+
+-- The messages of a page of a gap: a gap is usually small (the device was away for some hours), and every
+-- conversation of the profile gets one, so a page of the history (200) would be mostly what the device has.
+deviceGapPage :: Int
+deviceGapPage = 50
 
 -- | A page of a gap of a rebuild: a message of it was here before the page (by its id): the gap is filled.
 gapPageReached :: User -> DeviceHistoryPage -> CM ()

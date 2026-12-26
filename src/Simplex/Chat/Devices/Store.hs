@@ -87,6 +87,7 @@ module Simplex.Chat.Devices.Store
     getDeviceRcvCopy,
     setDeviceRcvCopy,
     getProfileGroupMemberIds,
+    getProfileContactIds,
     groupHeldHere,
     clearDeviceGaps,
     recordCopiedItem,
@@ -932,6 +933,11 @@ setDeviceRcvCopy db dId copy = DB.execute db "UPDATE devices SET rcv_copy = ? WH
 getProfileGroupMemberIds :: DB.Connection -> User -> IO [(Int64, ByteString)]
 getProfileGroupMemberIds db User {userId} =
   DB.query db "SELECT group_id, member_id FROM group_members WHERE user_id = ? AND member_category = 'user' ORDER BY group_id" (Only userId)
+
+-- | The contacts of the profile that have a connection (the conversations of a gap, see addDeviceGap).
+getProfileContactIds :: DB.Connection -> User -> IO [Int64]
+getProfileContactIds db User {userId} =
+  map fromOnly <$> DB.query db "SELECT DISTINCT ct.contact_id FROM contacts ct JOIN connections c ON c.contact_id = ct.contact_id WHERE ct.user_id = ? AND ct.deleted = 0 AND c.conn_status != 'deleted' ORDER BY ct.contact_id" (Only userId)
 
 -- | This device has a connection of a member of the group (one that no other device has).
 groupHeldHere :: DB.Connection -> Int64 -> IO Bool
