@@ -41,6 +41,7 @@ import Simplex.Chat.Devices (setDeviceCopyBundleAfter)
 import Simplex.Chat.Devices (decodeDeviceMsg, encodeDeviceMsg, setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait)
 import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), DeviceHistoryReq (..))
 import Simplex.Chat.Devices (setDeviceFenceShut)
+import Simplex.Chat.Devices (setDeviceListResendHeld, setDeviceLoseAsk)
 import Simplex.Chat.Devices.Types (DeviceIntro (..))
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
 import Simplex.Chat.Options (ChatOpts (..))
@@ -125,6 +126,7 @@ chatDeviceStressTests = do
     longIt 300 "should say again that it is the main device only once while nothing changed" testDeviceMainReassertOnce
     longIt 300 "should keep the ask of a device that is not the main device, and take it when that device is the main device again" testDeviceHeldAsk
     longIt 300 "should not make itself the main device or add a device while its fence is closed" testDeviceMainLostFenced
+    longIt 400 "should learn a device that it missed the ask for from the list of the main device after the encryption is agreed again, and not end a forced takeover before" testDeviceLostAskList
     it "should read the choice of the main device without a version, and write it for an earlier version" $ \_ -> do
       decodeDeviceMsg "{\"event\":\"main\",\"params\":\"me\"}" `shouldBe` Right (DCMMain "me" Nothing)
       decodeDeviceMsg "{\"event\":\"main\",\"params\":\"uid:abc\",\"v\":3}" `shouldBe` Right (DCMMain "uid:abc" (Just 3))
@@ -3193,6 +3195,71 @@ testDeviceMainLostFenced = withDevicesK 2 2 id [cathProfile] withCath $ \Devs {d
     lineWith d2 "this device is the main device of the profile"
     labelled 4 (mainIsHere d2) [Only 1]
     labelledFor 30 5 (mainIsHere d1) [Only 0]
+
+-- | E9m (E8, F19): a message of the main device that could not be decrypted can be its "ask" for a new device. The
+-- main device takes the "ask" as aged at the router, and the new device takes part without the device that lost it;
+-- that device does not know the new device, and a forced takeover of it would not notify the new device. Here the
+-- second device takes the "ask" for the third device as lost (a setting of the test: a test cannot make the agent
+-- fail to decrypt one message; the encryption is agreed again as after such a failure). It waits for the list of
+-- the devices of the first device, the main device, and the first device does not send it until the test lets it (a
+-- setting of the test). Meanwhile:
+-- - the third device takes part without the second device, which knows only the first device;
+-- - the second device does not make itself the main device (lost=on);
+-- - a forced takeover of the conversation with cath on the second device does not end (it is started by a crafted
+--   message of the first device that says that it abandoned the conversation; the first device gives it to the
+--   agent with its next notice, "me" for /device main 0), well after the wait of the agent (about 35 seconds).
+-- Then the first device sends its list: the second device asks it for the "ask" for the third device, connects to
+-- it, does not wait any more, and the takeover ends.
+-- The aging time of the main device is 10 seconds; all settings are taken back at the end of the test.
+testDeviceLostAskList :: HasCallStack => TestParams -> IO ()
+testDeviceLostAskList = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev} _ -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  setDeviceAging (chatController d1) (Just 10)
+  setDeviceLoseAsk (chatController d2) (Just 1)
+  setDeviceListResendHeld (chatController d1) True
+  let reset = do
+        setDeviceAging (chatController d1) Nothing
+        setDeviceListResendHeld (chatController d1) False
+        setDeviceLoseAsk (chatController d2) Nothing
+  (`finally` reset) $ do
+    pairDeviceNoWait d1 2 d3
+    -- the second device lost the "ask", and waits for the list of the main device
+    labelledFor 30 2 (listWaitOf d2) [Only 1]
+    -- the "ask" aged on the main device: the third device takes part, without the second device
+    labelledFor 60 3 (joinGate d3) [Only 0]
+    labelledFor 30 4 (pendingChanges d1) [Only 0]
+    labelled 5 (activeDevices d2) [Only 1]
+    labelled 6 (activeDevices d3) [Only 1]
+    d2 `send` "/device main 0 lost=on"
+    lineWith d2 "did not get the list of your devices from it again"
+    labelled 7 (mainIsHere d2) [Only 0]
+    -- a forced takeover on the second device: the first device says that it abandoned the conversation with cath
+    [Only cathConn] <- withCCTransaction d2 (`DB.query_` "SELECT c.agent_conn_id FROM connections c JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath'") :: IO [Only AgentConnId]
+    labelled 8 (held d2) [Only 0]
+    [Only uid2] <- ownDeviceUid d2
+    [Only id2] <- deviceIdOf d1 uid2
+    craftNotice d1 id2 "abandoned" Nothing (DCMAbandoned [cathConn])
+    d1 `send` "/device main 0"
+    lineWith d1 "this device is the main device of the profile"
+    labelledFor 60 9 (query_' d1 "SELECT COUNT(1) FROM device_notices WHERE kind = 'abandoned'") [Only 0]
+    -- the takeover does not end while the second device waits, well after the wait of the agent
+    threadDelay 50000000
+    labelled 10 (held d2) [Only 0]
+    labelled 11 (listWaitOf d2) [Only 1]
+    -- the main device sends its list: the second device connects to the third device, and does not wait any more
+    setDeviceListResendHeld (chatController d1) False
+    labelledFor 90 12 (activeDevices d2) [Only 2]
+    labelledFor 60 13 (activeDevices d3) [Only 2]
+    labelledFor 30 14 (listWaitOf d2) [Only 0]
+    -- the takeover ends now (it notifies the third device too)
+    labelledFor 120 15 (held d2) [Only 1]
+
+-- what the device waits for after it lost a message of its main device (0: nothing, 1: the list, 2: its devices)
+listWaitOf :: TestCC -> IO [Only Int]
+listWaitOf cc = query_' cc "SELECT COALESCE((SELECT p.list_wait FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'), 0)"
 
 -- the number of the device with the uid, on the device
 deviceIdOf :: TestCC -> String -> IO [Only Int]

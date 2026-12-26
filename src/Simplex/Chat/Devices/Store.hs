@@ -211,6 +211,9 @@ module Simplex.Chat.Devices.Store
     getNoticesInFlight,
     getMainVersion,
     setMainVersion,
+    getListWait,
+    setListWait,
+    getListWaitUids,
   )
 where
 
@@ -330,7 +333,12 @@ deviceMigrations_ =
     -- device_profiles.main_seq, main_uid: the version of the choice of the main device that this device has (E8,
     -- F15; see DCMMain): the number of the choice and the uid of the main device. A choice of another device is
     -- taken only when it is later. The number of a hand-over is greater than main_seq (see startHandover).
-    Migration {name = "d20270108_device_main_version", up = "ALTER TABLE device_profiles ADD COLUMN main_seq INTEGER;\nALTER TABLE device_profiles ADD COLUMN main_uid TEXT;", down = Just "ALTER TABLE device_profiles DROP COLUMN main_seq;\nALTER TABLE device_profiles DROP COLUMN main_uid;"}
+    Migration {name = "d20270108_device_main_version", up = "ALTER TABLE device_profiles ADD COLUMN main_seq INTEGER;\nALTER TABLE device_profiles ADD COLUMN main_uid TEXT;", down = Just "ALTER TABLE device_profiles DROP COLUMN main_seq;\nALTER TABLE device_profiles DROP COLUMN main_uid;"},
+    -- device_profiles.list_wait: a message of the main device could not be decrypted here (E8, F19; see
+    -- startListWait): 1 while this device waits for the list of the devices from its main device, 2 when the list
+    -- came and this device is not connected to every device in it yet (device_list_uids: the uids of the list).
+    -- NULL or 0: this device knows the devices of its main device.
+    Migration {name = "d20270109_device_list_wait", up = "ALTER TABLE device_profiles ADD COLUMN list_wait INTEGER;\nCREATE TABLE device_list_uids(user_id INTEGER NOT NULL, device_uid TEXT NOT NULL, PRIMARY KEY (user_id, device_uid));", down = Just "DROP TABLE device_list_uids;\nALTER TABLE device_profiles DROP COLUMN list_wait;"}
   ]
 
 -- The messages of this device to its other devices that change who is in the profile and which device is its main
@@ -898,6 +906,7 @@ deleteUserDevices db User {userId} = do
   DB.execute db "DELETE FROM device_intro_removed WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_gave_waiting WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_join_uids WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_list_uids WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM devices WHERE user_id = ?" (Only userId)
 
 -- | The device and the profile that it belongs to.
@@ -1948,3 +1957,21 @@ getMainVersion db User {userId} =
 setMainVersion :: DB.Connection -> User -> Int64 -> Text -> IO ()
 setMainVersion db User {userId} mainSeq mainUid =
   DB.execute db "UPDATE device_profiles SET main_seq = ?, main_uid = ? WHERE user_id = ?" (mainSeq, mainUid, userId)
+
+-- | What this device waits for after it lost a message of its main device (see d20270109_device_list_wait): 0
+-- nothing, 1 the list of the devices, 2 the devices of the list.
+getListWait :: DB.Connection -> User -> IO Int
+getListWait db User {userId} =
+  maybe 0 (fromMaybe 0 . fromOnly) <$> maybeFirstRow id (DB.query db "SELECT list_wait FROM device_profiles WHERE user_id = ?" (Only userId))
+
+-- | With 2, the uids of the list that came (they replace those of an earlier list); with 0 and 1 there are none.
+setListWait :: DB.Connection -> User -> Int -> [Text] -> IO ()
+setListWait db User {userId} wait uids = do
+  DB.execute db "UPDATE device_profiles SET list_wait = ? WHERE user_id = ?" (wait, userId)
+  DB.execute db "DELETE FROM device_list_uids WHERE user_id = ?" (Only userId)
+  forM_ uids $ \deviceUid ->
+    DB.execute db "INSERT INTO device_list_uids (user_id, device_uid) VALUES (?,?) ON CONFLICT (user_id, device_uid) DO NOTHING" (userId, deviceUid)
+
+getListWaitUids :: DB.Connection -> User -> IO [Text]
+getListWaitUids db User {userId} =
+  map fromOnly <$> DB.query db "SELECT device_uid FROM device_list_uids WHERE user_id = ? ORDER BY device_uid" (Only userId)
