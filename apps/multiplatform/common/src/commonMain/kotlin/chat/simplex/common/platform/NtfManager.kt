@@ -9,6 +9,7 @@ import chat.simplex.common.views.helpers.*
 import chat.simplex.common.views.onboarding.OnboardingStage
 import chat.simplex.res.*
 import kotlinx.coroutines.delay
+import java.util.concurrent.ConcurrentHashMap
 
 enum class NotificationAction {
   ACCEPT_CONTACT_REQUEST
@@ -45,6 +46,7 @@ abstract class NtfManager {
               chatModel.chatId.value != cInfo.id ||
               chatModel.remoteHostId() != rhId)
     ) {
+      reactionNtfs.remove(user.userId to cInfo.id)
       displayNotification(user = user, chatId = cInfo.id, displayName = cInfo.displayName, msgText = hideSecrets(cItem, cInfo.isChannel))
     }
   }
@@ -153,4 +155,71 @@ abstract class NtfManager {
       }
     }
   }
+
+  // (userId, chatId) -> the reaction that the notification of the chat was last shown for
+  private val reactionNtfs = ConcurrentHashMap<Pair<Long, ChatId>, CIReaction>()
+
+  // A reaction is not an unread item: it changes no counter, and its notification replaces the notification of the chat.
+  fun notifyReactionReceived(rhId: Long?, user: UserLike, cInfo: ChatInfo, r: CIReaction) {
+    if (
+      reactionNotifies(cInfo, r) &&
+      (
+          allowedToShowNotification() ||
+              chatModel.chatId.value != cInfo.id ||
+              chatModel.remoteHostId() != rhId)
+    ) {
+      reactionNtfs[user.userId to cInfo.id] = r
+      val chatDir = r.chatDir
+      val text = hideSecrets(r.chatItem, cInfo.isChannel)
+      val msgText = if (chatDir is CIDirection.GroupRcv) {
+        generalGetString(MR.strings.notification_member_reaction).format(chatDir.groupMember.chatViewName, r.reaction.text, text)
+      } else {
+        generalGetString(MR.strings.notification_reaction).format(r.reaction.text, text)
+      }
+      displayReactionNotification(user = user, chatId = cInfo.id, displayName = cInfo.displayName, msgText = msgText)
+    }
+  }
+
+  // Removes the notification of the chat while it shows the removed reaction,
+  // and shows the last item again if it is unread, as its notification was replaced.
+  fun reactionRemoved(rhId: Long?, user: UserLike, cInfo: ChatInfo, r: CIReaction) {
+    val key = user.userId to cInfo.id
+    val shown = reactionNtfs[key] ?: return
+    if (!sameReaction(shown, r)) return
+    reactionNtfs.remove(key)
+    if (hasNotificationsForChat(cInfo.id)) {
+      cancelNotificationsForChat(cInfo.id)
+      val ci = if (chatModel.controller.activeUser(rhId, user)) chatModel.getChat(cInfo.id)?.chatItems?.lastOrNull() else null
+      if (ci != null && ci.isRcvNew) notifyMessageReceived(rhId, user, cInfo, ci)
+    }
+  }
+
+  private fun sameReaction(r1: CIReaction, r2: CIReaction): Boolean {
+    val d1 = r1.chatDir
+    val d2 = r2.chatDir
+    return r1.chatItem.id == r2.chatItem.id && r1.reaction.text == r2.reaction.text &&
+        (d1 !is CIDirection.GroupRcv || d2 !is CIDirection.GroupRcv || d1.groupMember.groupMemberId == d2.groupMember.groupMemberId)
+  }
+
+  // Platforms show "new reaction" in place of "new message" when the preview hides the text
+  open fun displayReactionNotification(user: UserLike, chatId: String, displayName: String, msgText: String) =
+    displayNotification(user = user, chatId = chatId, displayName = displayName, msgText = msgText)
+}
+
+// A reaction notifies when another party added it to a message of the user that is not deleted,
+// unless the chat is muted. With "mentions only" it notifies, as a reply to a message of the user does.
+// Reactions to posts sent as a channel do not notify.
+fun reactionNotifies(cInfo: ChatInfo, r: CIReaction): Boolean {
+  val ci = r.chatItem
+  val toUserItem = when (ci.chatDir) {
+    is CIDirection.DirectSnd -> true
+    is CIDirection.GroupSnd -> !ci.meta.showGroupAsSender
+    else -> false
+  }
+  val byOther = when (val d = r.chatDir) {
+    is CIDirection.DirectRcv -> true
+    is CIDirection.GroupRcv -> !d.groupMember.blocked
+    else -> false
+  }
+  return toUserItem && byOther && ci.meta.itemDeleted == null && cInfo.ntfsEnabled(userMention = true)
 }
