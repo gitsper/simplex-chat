@@ -220,6 +220,13 @@ data DeviceChatMsg
     DCMReset DeviceReset
   | -- | the receiving device has the reset with this epoch (see DeviceReset). Not numbered.
     DCMResetOk Int64
+  | -- | the sending device starts its numbers from 1 now, after the answer to its reset (see DeviceResetDone). Not
+    -- numbered.
+    DCMResetDone DeviceResetDone
+  | -- | the sending device was reset by a device that is not its main device (without the copy): it asks its main
+    -- device to rebuild it too (with the copy: what the other device dropped for it that is not in the history, such
+    -- as a conversation that was deleted). Not numbered.
+    DCMRebuildReq
   | -- | the conversations of the profile, in the copy of the profile for a device that is rebuilt (see DeviceChats)
     DCMChats DeviceChats
   | DCMUnknown Text
@@ -279,16 +286,26 @@ data DeviceCaps = DeviceCaps
 
 -- | The sending device dropped what waited for the receiving device (it was away and more waited than the cap, see
 -- outboxCap) and starts its numbers for it again, from 1, in a new epoch (resetEpoch: one more than the last one
--- for this device). The receiving device takes it once for an epoch: it forgets the numbers that it had from the
--- sending device, and answers DCMResetOk with the epoch; the sending device numbers from 1 when the answer came.
--- resetCopy: the sending device is the main device of the profile and sends the copy of the profile after the
--- answer (with the list of the conversations of the profile, DCMChats); resetMainSeq is then the version of the
--- choice of the main device that it has (see DCMMain). Another device sends no copy: what it dropped is in the copy
--- of the main device, or in the history (E9h).
+-- for this device). It sends the reset again, with the same epoch, on every acknowledgement of the device until the
+-- answer comes. The receiving device takes it once for an epoch: it forgets the numbers that it had from the
+-- sending device and stops its downloads from it, and answers DCMResetOk with the epoch (for an epoch that it took
+-- it only answers again); the sending device numbers from 1 when the answer of the current epoch came, and says so
+-- (DCMResetDone).
 data DeviceReset = DeviceReset
-  { resetEpoch :: Int64,
-    resetCopy :: Bool,
-    resetMainSeq :: Maybe Int64
+  { resetEpoch :: Int64
+  }
+  deriving (Eq, Show)
+
+-- | After the answer to the reset of this epoch (see DeviceReset), decided then (the role of the main device can
+-- move between the reset and its answer): doneCopy - the sending device is the main device of the profile and sends
+-- the copy of the profile now (with the list of the conversations of the profile, DCMChats); doneMainSeq is then the
+-- version of the choice of the main device that it has (see DCMMain). The receiving device takes the copy from its
+-- main device at that version or a later one. Without the copy, the receiving device asks the sending device for
+-- the gaps of its conversations (the history, E9h).
+data DeviceResetDone = DeviceResetDone
+  { doneEpoch :: Int64,
+    doneCopy :: Bool,
+    doneMainSeq :: Maybe Int64
   }
   deriving (Eq, Show)
 
@@ -786,6 +803,8 @@ $(JQ.deriveJSON defaultJSON ''DeviceCaps)
 
 $(JQ.deriveJSON defaultJSON ''DeviceReset)
 
+$(JQ.deriveJSON defaultJSON ''DeviceResetDone)
+
 $(JQ.deriveJSON defaultJSON ''DeviceChats)
 
 instance ToJSON DeviceChatMsg where
@@ -830,6 +849,8 @@ instance FromJSON DeviceChatMsg where
       "caps" -> DCMCaps <$> o .: "params"
       "reset" -> DCMReset <$> o .: "params"
       "resetOk" -> DCMResetOk <$> o .: "params"
+      "resetDone" -> DCMResetDone <$> o .: "params"
+      "rebuildReq" -> pure DCMRebuildReq
       "chats" -> DCMChats <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
@@ -870,6 +891,8 @@ deviceChatMsgTag = \case
   DCMCaps _ -> "caps"
   DCMReset _ -> "reset"
   DCMResetOk _ -> "resetOk"
+  DCMResetDone _ -> "resetDone"
+  DCMRebuildReq -> "rebuildReq"
   DCMChats _ -> "chats"
   DCMUnknown tag -> tag
 
@@ -921,6 +944,8 @@ deviceChatMsgParams = \case
   DCMCaps c -> Just $ toJSON c
   DCMReset r -> Just $ toJSON r
   DCMResetOk e -> Just $ toJSON e
+  DCMResetDone d -> Just $ toJSON d
+  DCMRebuildReq -> Nothing
   DCMChats c -> Just $ toJSON c
   _ -> Nothing
 

@@ -38,6 +38,7 @@ import Simplex.Chat.Controller (ChatConfig (deviceGaveWait, deviceLeavePause, de
 import Control.Exception (bracket_)
 import Simplex.Chat.Devices (setDeviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
 import Simplex.Chat.Devices (setDeviceCopyBundleAfter, setDeviceOutboxCap)
+import Simplex.Chat.Devices (setDeviceCapsOff, setDeviceDropResetOk, setDeviceResetHold, setDeviceStaleAck)
 import Simplex.Chat.Devices (listDevices)
 import Simplex.Chat.Devices (decodeDeviceMsg, encodeDeviceMsg, setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait)
 import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), DeviceHistoryPage (..), DeviceHistoryReq (..))
@@ -101,6 +102,13 @@ chatDeviceStressTests = do
     longIt 600 "should keep nothing of a bundle that a device downloads when it is removed from the profile" testDeviceBundleRemoved
     longIt 600 "should drop what waits for a device that is away when it is more than the cap, and keep nothing for it until it is removed" testDeviceOutboxCap
     longIt 300 "should drop what waits for a device when its first message is older than the routers keep messages" testDeviceOutboxOld
+    -- E9x, increment 5: the rebuild of a device that was capped
+    longIt 600 "should rebuild a device that was capped when it is back: the copy, the stale conversations deleted, the gap filled" testDeviceRebuild
+    longIt 600 "should not take an acknowledgement of the numbers before a reset after the reset was answered" testDeviceRebuildStaleAck
+    longIt 600 "should give no conversation to a main device that is marked, and fill its gap when it is back" testDeviceRebuildGiveRoom
+    longIt 600 "should not complete a hand-over of the main device while a device is marked" testDeviceRebuildHandOver
+    longIt 600 "should never cap a device with a version before the rebuild" testDeviceOldNeverCapped
+    longIt 600 "should ask the main device for the copy after a reset by another device" testDeviceRebuildAskMain
     longIt 600 "should send and sync when the network of the device with the conversation changes, with the other device online and offline" testDeviceNetworkSwitch
   -- E9m: only the main device of a profile adds and removes its devices, one change at a time
   describe "membership" $ do
@@ -1826,7 +1834,7 @@ testDeviceOutboxCap = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, sto
   forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
   forM_ [d1, d2, d3] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
   setDeviceOutboxCap (chatController d1) (Just 60)
-  (`finally` setDeviceOutboxCap (chatController d1) Nothing) $ (`onException` outboxDiag [d1]) $ do
+  (`finally` (setDeviceOutboxCap (chatController d1) Nothing >> setDeviceResetHold (chatController d1) False)) $ (`onException` outboxDiag [d1]) $ do
     d1 `send` "@cath before"
     labelled 3 (rcvd cath "before") [Only 1]
     forM_ [d2, d3] $ \d -> labelled 4 (sent d "before") [Only 1]
@@ -1849,7 +1857,9 @@ testDeviceOutboxCap = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, sto
     labelledFor 60 11 (sent d3 "later") [Only 1]
     labelled 12 (query_' d1 "SELECT COUNT(1) FROM device_outbox WHERE device_id = 1") [Only 0]
     labelledFor 60 13 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
-    -- the device is back: it has the messages that the agent had for it at most, not the last ones
+    -- the device is back: it has the messages that the agent had for it at most, not the last ones. Its reset is held
+    -- (set by the test, E9x increment 5): it stays marked, and the removal wins over the rebuild that waits
+    setDeviceResetHold (chatController d1) True
     startDev 2
     d2' <- dev 2
     threadDelay 5000000
@@ -1889,6 +1899,298 @@ testDeviceOutboxOld = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, sto
     labelledFor 60 8 (rcvd cath "away-2") [Only 1]
     labelledFor 30 9 (query_' d1 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 1]
     labelledFor 30 10 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
+
+-- E9x, increment 5: the rebuild (see DeviceReset in the chat). The first device caps what waits for the second one
+-- (60 messages) while the second one is away. While it is away the user writes to cath, and deletes the contact dan
+-- and the group team on the first device. The second device is back: it gets the reset and the copy of the profile
+-- from the first device, its main device; it deletes dan and team (the list of the conversations in the copy), and
+-- fills the gap of the conversation with cath (the 51 messages before the 30 of the copy) by the pages of the
+-- history, until a page has a message that it had. It ends with all messages once and in their order, and the
+-- profile goes on. The first answer of the second device to the reset is lost (set by the test): the first device
+-- stays in "reset sent", and sends the reset again on the next acknowledgement (the device starts again).
+testDeviceRebuild :: HasCallStack => TestParams -> IO ()
+testDeviceRebuild = withDevicesX 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 80 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  rebuildReady d1 d2
+  labelledFor 30 3 (query_' d2 "SELECT COUNT(1) FROM groups WHERE local_display_name = 'team'") [Only 1]
+  labelledFor 30 4 (query_' d2 "SELECT COUNT(1) FROM contacts WHERE local_display_name = 'dan'") [Only 1]
+  setDeviceOutboxCap (chatController d1) (Just 60)
+  (`finally` (setDeviceOutboxCap (chatController d1) Nothing >> setDeviceDropResetOk (chatController d2) False)) $ (`onException` outboxDiag [d1]) $ do
+    forM_ [1 .. 5 :: Int] $ \i -> d1 `send` ("@cath before-" <> show i)
+    labelledFor 60 5 (sent d2 "before-5") [Only 1]
+    stopDev 2
+    threadDelay 1000000
+    rebuildAway d1
+    forM_ [1 .. n] $ \i -> d1 `send` ("@cath gap-" <> show i)
+    labelledFor 120 6 (rcvd cath ("gap-" <> show n)) [Only 1]
+    labelledFor 30 7 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NOT NULL") [Only 1]
+    -- what the user does while the device is away: nothing of it is kept for the device
+    d1 `send` "/d #team"
+    labelledFor 60 8 (query_' d1 "SELECT COUNT(1) FROM groups WHERE local_display_name = 'team'") [Only 0]
+    d1 `send` "/d dan"
+    labelledFor 60 9 (query_' d1 "SELECT COUNT(1) FROM contacts WHERE local_display_name = 'dan'") [Only 0]
+    d1 `send` "@cath later"
+    labelledFor 60 10 (rcvd cath "later") [Only 1]
+    labelled 11 (query_' d1 "SELECT COUNT(1) FROM device_outbox WHERE device_id = 1") [Only 0]
+    setDeviceDropResetOk (chatController d2) True
+    startDev 2
+    -- the answer is lost: the reset waits for it, and nothing numbered goes to the device
+    labelledFor 60 26 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NOT NULL AND reset_sent_at IS NOT NULL AND snd_epoch = 1") [Only 1]
+    threadDelay 3000000
+    labelled 27 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NOT NULL AND snd_epoch = 1") [Only 1]
+    labelled 28 (query_' d1 "SELECT COUNT(1) FROM device_outbox WHERE device_id = 1") [Only 0]
+    setDeviceDropResetOk (chatController d2) False
+    stopDev 2
+    startDev 2
+    d2' <- dev 2
+    (`onException` outboxDiag [d1, d2']) $ do
+      -- the reset was answered: the numbers start again, the mark is cleared
+      labelledFor 60 12 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NULL AND reset_sent_at IS NULL AND snd_epoch = 1") [Only 1]
+      labelledFor 60 13 (query_' d2' "SELECT COUNT(1) FROM devices WHERE rcv_epoch = 1") [Only 1]
+      -- the copy came: the last messages
+      labelledFor 90 14 (sent d2' "later") [Only 1]
+      labelledFor 60 15 (query_' d2' "SELECT COUNT(1) FROM devices WHERE rcv_copy = 1") [Only 0]
+      -- the conversations that the profile does not have any more are deleted, cath stays
+      labelledFor 60 16 (query_' d2' "SELECT COUNT(1) FROM contacts WHERE local_display_name = 'dan'") [Only 0]
+      labelledFor 60 17 (query_' d2' "SELECT COUNT(1) FROM groups WHERE local_display_name = 'team'") [Only 0]
+      labelled 18 (query_' d2' "SELECT COUNT(1) FROM contacts WHERE local_display_name = 'cath'") [Only 1]
+      -- the gap is filled: every message once, in the order of the conversation
+      forM_ [1 .. n] $ \i -> labelledFor 120 19 (sent d2' ("gap-" <> show i)) [Only 1]
+      forM_ [1 .. 5 :: Int] $ \i -> labelled 20 (sent d2' ("before-" <> show i)) [Only 1]
+      labelled 21 (rebuildTexts d2') (["before-" <> show i | i <- [1 .. 5 :: Int]] <> ["gap-" <> show i | i <- [1 .. n]] <> ["later"])
+      labelledFor 60 22 (query_' d2' "SELECT COUNT(1) FROM device_gaps") [Only 0]
+      labelledFor 60 23 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
+    -- and the device goes on
+    d2' `send` "@cath after"
+    labelledFor 60 24 (rcvd cath "after") [Only 1]
+    labelledFor 60 25 (sent d1 "after") [Only 1]
+
+-- | The acknowledgement of the old numbers comes after the reset was answered (the delete-new-messages race): the
+-- second device sends, 3 seconds after its answer, the acknowledgement of its number before the reset (over 80) with
+-- the epoch before it, as a thread that read the number before the reset would. The first device gives the copy 6
+-- messages at a time, so most of it waits there then. It does not take that acknowledgement: without the epoch it
+-- deleted the messages of the copy up to the old number, and the device never got them.
+testDeviceRebuildStaleAck :: HasCallStack => TestParams -> IO ()
+testDeviceRebuildStaleAck = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 80 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  rebuildReady d1 d2
+  setDeviceOutboxCap (chatController d1) (Just 60)
+  (`finally` (setDeviceOutboxCap (chatController d1) Nothing >> setDeviceWindow (chatController d1) Nothing >> setDeviceStaleAck (chatController d2) False)) $ (`onException` outboxDiag [d1]) $ do
+    -- the number of the second device is high before it goes away
+    forM_ [1 .. n] $ \i -> d1 `send` ("@cath on-" <> show i)
+    labelledFor 120 3 (sent d2 ("on-" <> show n)) [Only 1]
+    labelled 4 (map (\(Only k) -> k >= n) <$> query_' d2 "SELECT rcv_seq FROM devices") [True]
+    stopDev 2
+    threadDelay 1000000
+    rebuildAway d1
+    forM_ [1 .. n] $ \i -> d1 `send` ("@cath gap-" <> show i)
+    labelledFor 120 5 (rcvd cath ("gap-" <> show n)) [Only 1]
+    labelledFor 30 6 (query_' d1 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 1]
+    d1 `send` "@cath later"
+    labelledFor 60 7 (rcvd cath "later") [Only 1]
+    setDeviceWindow (chatController d1) (Just 6)
+    setDeviceStaleAck (chatController d2) True
+    startDev 2
+    d2' <- dev 2
+    (`onException` outboxDiag [d1, d2']) $ do
+      labelledFor 60 8 (query_' d1 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
+      -- the whole copy came, and the gap is filled, after the acknowledgement of the old numbers
+      labelledFor 120 9 (sent d2' "later") [Only 1]
+      labelledFor 60 10 (query_' d2' "SELECT COUNT(1) FROM devices WHERE rcv_copy = 1") [Only 0]
+      forM_ [1 .. n] $ \i -> labelledFor 120 11 (sent d2' ("gap-" <> show i)) [Only 1]
+      labelledFor 60 12 (query_' d2' "SELECT COUNT(1) FROM device_gaps") [Only 0]
+      labelledFor 60 13 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
+    d2' `send` "@cath after"
+    labelledFor 60 14 (rcvd cath "after") [Only 1]
+    labelledFor 60 15 (sent d1 "after") [Only 1]
+
+-- | E9g4 with the cap (task 255): the second device has the conversation with cath and caps what waits for the first
+-- device, its main device, while it is away (5 messages). It gives no conversation to a main device that it marked:
+-- that device reads nothing, and its numbers look acknowledged. The main device is back: the second device resets
+-- it without a copy (it is not the main device), the main device fills the gap of the conversation from the second
+-- device (the messages that were dropped for it), and the second device gives the conversation again.
+testDeviceRebuildGiveRoom :: HasCallStack => TestParams -> IO ()
+testDeviceRebuildGiveRoom = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 10 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  rebuildReady d1 d2
+  d2 `send` "@cath hi"
+  labelledFor 60 3 (rcvd cath "hi") [Only 1]
+  labelledFor 30 4 (held d2) [Only 1]
+  labelledFor 30 5 (sent d1 "hi") [Only 1]
+  setDeviceOutboxCap (chatController d2) (Just 5)
+  (`finally` setDeviceOutboxCap (chatController d2) Nothing) $ (`onException` outboxDiag [d2]) $ do
+    stopDev 1
+    threadDelay 1000000
+    withCCTransaction d2 (`DB.execute_` "UPDATE devices SET last_seen_at = '2020-01-01 00:00:00'")
+    forM_ [1 .. n] $ \i -> d2 `send` ("@cath away-" <> show i)
+    labelledFor 60 6 (rcvd cath ("away-" <> show n)) [Only 1]
+    labelledFor 30 7 (query_' d2 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 1]
+    -- no room for the main device that is marked: the conversation stays
+    d2 `send` "/device give"
+    threadDelay 5000000
+    labelled 8 (held d2) [Only 1]
+    labelled 9 (query_' d2 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 1]
+    startDev 1
+    d1' <- dev 1
+    (`onException` outboxDiag [d1', d2]) $ do
+      -- a reset without the copy, answered
+      labelledFor 60 10 (query_' d2 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
+      labelledFor 60 11 (query_' d1' "SELECT COUNT(1) FROM devices WHERE rcv_epoch = 1 AND rcv_copy = 0") [Only 1]
+      -- the main device has what was dropped for it, from the gap, and the new messages
+      forM_ [1 .. n] $ \i -> labelledFor 90 12 (sent d1' ("away-" <> show i)) [Only 1]
+      labelled 13 (sent d1' "hi") [Only 1]
+      labelledFor 60 14 (query_' d1' "SELECT COUNT(1) FROM device_gaps") [Only 0]
+      d2 `send` "@cath back"
+      labelledFor 60 15 (sent d1' "back") [Only 1]
+      -- and the second device gives the conversation to it again
+      d2 `send` "/device give"
+      labelledFor 60 16 (held d1') [Only 1]
+      labelledFor 30 17 (held d2) [Only 0]
+      d1' `send` "@cath from the main device"
+      labelledFor 60 18 (rcvd cath "from the main device") [Only 1]
+
+-- | E9m with the cap (task 255): the first device, the main device, marked the second device (it was away) and holds
+-- its reset (set by the test), so the second device is back and marked. The user gives the role of the main device
+-- to the third device: the second and the third device answer the hand-over, and the hand-over does not complete
+-- while the second device is marked (its numbers look acknowledged, and it read nothing). The reset is let go, the
+-- second device is rebuilt, and the hand-over completes.
+testDeviceRebuildHandOver :: HasCallStack => TestParams -> IO ()
+testDeviceRebuildHandOver = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 40 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  forM_ [d1, d2, d3] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+  labelledFor 30 3 (query_' d1 "SELECT COUNT(1) FROM devices WHERE can_reset = 1") [Only 2]
+  setDeviceOutboxCap (chatController d1) (Just 30)
+  setDeviceResetHold (chatController d1) True
+  (`finally` (setDeviceOutboxCap (chatController d1) Nothing >> setDeviceResetHold (chatController d1) False)) $ (`onException` outboxDiag [d1]) $ do
+    stopDev 2
+    threadDelay 1000000
+    rebuildAway d1
+    forM_ [1 .. n] $ \i -> d1 `send` ("@cath away-" <> show i)
+    labelledFor 120 4 (rcvd cath ("away-" <> show n)) [Only 1]
+    labelledFor 30 5 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NOT NULL") [Only 1]
+    startDev 2
+    d2' <- dev 2
+    threadDelay 3000000
+    labelled 6 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NOT NULL AND reset_sent_at IS NULL") [Only 1]
+    d1 `send` "/device main 2"
+    (`onException` outboxDiag [d1, d2', d3]) $ do
+      -- both devices answered; the hand-over waits for the marked device
+      labelledFor 30 7 (query_' d1 "SELECT COUNT(1) FROM devices WHERE handover_ack IS NOT NULL") [Only 2]
+      threadDelay 8000000
+      labelled 8 (pendingChanges d1) [Only 1]
+      labelled 9 (mainIsHere d1) [Only 1]
+      labelled 10 (mainIsHere d3) [Only 0]
+      -- the reset goes when the device acknowledges next (it starts again)
+      setDeviceResetHold (chatController d1) False
+      stopDev 2
+      startDev 2
+      d2'' <- dev 2
+      labelledFor 60 11 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
+      labelledFor 90 12 (sent d2'' ("away-" <> show n)) [Only 1]
+      -- the hand-over completes
+      labelledFor 120 13 (mainIsHere d3) [Only 1]
+      labelledFor 60 14 (mainIsHere d1) [Only 0]
+      labelledFor 60 15 (pendingChanges d1) [Only 0]
+      d3 `send` "@cath from the new main device"
+      labelledFor 60 16 (rcvd cath "from the new main device") [Only 1]
+
+-- | E8, F25 (completeness): the second device, not the main device, caps what waits for the third device (5
+-- messages) while it is away. The third device is back: the second device resets it without the copy, the third
+-- device fills the gap of the conversation from the second device, and asks the first device, its main device, to
+-- rebuild it too (DCMRebuildReq: what the second device dropped that is not in the history comes in the copy). The
+-- first device resets it with the copy, and the third device ends with every message once.
+testDeviceRebuildAskMain :: HasCallStack => TestParams -> IO ()
+testDeviceRebuildAskMain = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 10 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  forM_ [d1, d2, d3] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1 AND can_reset = 1") [Only 2]
+  d2 `send` "@cath hi"
+  labelledFor 60 3 (rcvd cath "hi") [Only 1]
+  labelledFor 60 4 (sent d3 "hi") [Only 1]
+  setDeviceOutboxCap (chatController d2) (Just 5)
+  (`finally` setDeviceOutboxCap (chatController d2) Nothing) $ (`onException` outboxDiag [d2]) $ do
+    stopDev 3
+    threadDelay 1000000
+    withCCTransaction d2 (`DB.execute_` "UPDATE devices SET last_seen_at = '2020-01-01 00:00:00' WHERE device_id NOT IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)")
+    forM_ [1 .. n] $ \i -> d2 `send` ("@cath away-" <> show i)
+    labelledFor 60 5 (rcvd cath ("away-" <> show n)) [Only 1]
+    labelledFor 30 6 (query_' d2 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL AND device_id NOT IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)") [Only 1]
+    labelled 7 (query_' d2 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 1]
+    startDev 3
+    d3' <- dev 3
+    (`onException` outboxDiag [d1, d2, d3']) $ do
+      -- the reset of the second device, then the reset of the main device
+      labelledFor 60 8 (query_' d2 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
+      labelledFor 90 9 (query_' d1 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
+      labelledFor 60 10 (query_' d3' "SELECT COUNT(1) FROM devices WHERE rcv_epoch = 1") [Only 2]
+      labelledFor 60 11 (query_' d3' "SELECT COUNT(1) FROM devices WHERE rcv_copy = 1") [Only 0]
+      -- every message once
+      forM_ [1 .. n] $ \i -> labelledFor 90 12 (sent d3' ("away-" <> show i)) [Only 1]
+      labelled 13 (sent d3' "hi") [Only 1]
+      labelledFor 60 14 (query_' d3' "SELECT COUNT(1) FROM device_gaps") [Only 0]
+      d3' `send` "@cath back"
+      labelledFor 60 15 (rcvd cath "back") [Only 1]
+
+-- | A device with a version before the rebuild (set by the test: it does not say that it takes a reset) is never
+-- capped: everything waits for it as before, however much, and it gets everything when it is back.
+testDeviceOldNeverCapped :: HasCallStack => TestParams -> IO ()
+testDeviceOldNeverCapped = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 80 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  rebuildReady d1 d2
+  setDeviceOutboxCap (chatController d1) (Just 60)
+  setDeviceCapsOff (chatController d2) True
+  (`finally` (setDeviceOutboxCap (chatController d1) Nothing >> setDeviceCapsOff (chatController d2) False)) $ (`onException` outboxDiag [d1]) $ do
+    stopDev 2
+    threadDelay 1000000
+    -- as the device would be if it never said it (it said it when it was added)
+    withCCTransaction d1 (`DB.execute_` "UPDATE devices SET can_reset = 0")
+    rebuildAway d1
+    forM_ [1 .. n] $ \i -> d1 `send` ("@cath away-" <> show i)
+    labelledFor 120 3 (rcvd cath ("away-" <> show n)) [Only 1]
+    threadDelay 2000000
+    labelled 4 (query_' d1 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 0]
+    labelled 5 (map (\(Only w) -> w >= n) <$> query_' d1 "SELECT COUNT(1) FROM device_outbox") [True]
+    startDev 2
+    d2' <- dev 2
+    (`onException` outboxDiag [d1, d2']) $ do
+      forM_ [1 .. n] $ \i -> labelledFor 120 6 (sent d2' ("away-" <> show i)) [Only 1]
+      labelledFor 60 7 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
+      labelled 8 (query_' d1 "SELECT COUNT(1) FROM devices WHERE can_reset = 0 AND snd_epoch = 0") [Only 1]
+
+-- two devices that number and acknowledge, and know the reset of each other
+rebuildReady :: HasCallStack => TestCC -> TestCC -> IO ()
+rebuildReady d1 d2 = do
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  forM_ [d1, d2] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1 AND can_reset = 1") [Only 1]
+
+-- the other devices were not here for long, by the records of the device
+rebuildAway :: TestCC -> IO ()
+rebuildAway d = withCCTransaction d (`DB.execute_` "UPDATE devices SET last_seen_at = '2020-01-01 00:00:00'")
+
+-- the texts of the messages of the conversation with cath that the user sent, in the order of the conversation
+rebuildTexts :: TestCC -> IO [String]
+rebuildTexts cc = map fromOnly <$> withCCTransaction cc (\db -> DB.query_ db "SELECT i.item_text FROM chat_items i JOIN contacts ct ON ct.contact_id = i.contact_id WHERE ct.local_display_name = 'cath' AND i.item_sent = 1 AND i.item_content_tag = 'sndMsgContent' ORDER BY i.created_at, i.chat_item_id")
 
 -- What the first device has before it gets another device, for the tests of the copy of the profile: the contacts
 -- (the other clients, by their names), in the conversation with each the 20 messages that it sent and the 10 that

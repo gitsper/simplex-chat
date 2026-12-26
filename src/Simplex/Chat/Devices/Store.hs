@@ -80,6 +80,7 @@ module Simplex.Chat.Devices.Store
     deviceToRebuild,
     setDeviceCanReset,
     getDeviceReset,
+    markDeviceRebuild,
     deviceResetEpoch,
     endDeviceReset,
     acceptDeviceReset,
@@ -857,6 +858,17 @@ outboxBehind db dId window =
 -- older than the time (oldest: the routers do not keep a message for longer): what waits is deleted, and the
 -- device is marked (rebuild_at). True: it was over the cap. Nothing waits for it then (snd_acked = snd_seq); the
 -- numbers go on from snd_seq until the rebuild starts them again.
+-- | The device asked to be rebuilt (DCMRebuildReq): marked as by the cap (outboxCap), when it takes a reset and is
+-- not marked already.
+markDeviceRebuild :: DB.Connection -> Int64 -> IO Bool
+markDeviceRebuild db dId = do
+  canMark <- isJust <$> maybeFirstRow (fromOnly :: Only Int -> Int) (DB.query db "SELECT 1 FROM devices WHERE device_id = ? AND can_reset = 1 AND rebuild_at IS NULL" (Only dId))
+  when canMark $ do
+    ts <- getCurrentTime
+    DB.execute db "DELETE FROM device_outbox WHERE device_id = ?" (Only dId)
+    DB.execute db "UPDATE devices SET snd_acked = snd_seq, rebuild_at = ? WHERE device_id = ?" (ts, dId)
+  pure canMark
+
 outboxCap :: DB.Connection -> Int64 -> Int -> UTCTime -> UTCTime -> IO Bool
 outboxCap db dId cap awaySince oldest = do
   over <-
