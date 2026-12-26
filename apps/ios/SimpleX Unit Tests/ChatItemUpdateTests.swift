@@ -204,6 +204,101 @@ final class ChatItemUpdateTests: XCTestCase {
     }
 
     @MainActor
+    func testReactionOfPreviewIsShownOnlyAfterLastItem() async throws {
+        let ci = reactionItem(1, .directSnd, 10)
+        func chat(_ sec: Int) -> Chat {
+            Chat(chatInfo: ChatInfo.sampleData.direct, chatItems: [ci], lastReaction: itemReaction(.directRcv, ci, sec))
+        }
+        XCTAssertEqual(chat(11).previewReaction?.reaction.text, "👍")
+        XCTAssertNil(chat(10).previewReaction)
+        XCTAssertNil(chat(9).previewReaction)
+    }
+
+    @MainActor
+    func testReactionTextSaysWhoReactedAndWithWhat() async throws {
+        let ci = reactionItem(1, .directSnd, 10)
+        XCTAssertEqual(reactionPreviewText(itemReaction(.directRcv, ci, 11)), "reacted 👍 to:")
+        XCTAssertEqual(reactionPreviewText(itemReaction(.directSnd, ci, 11, .launch)), "you reacted 🚀 to:")
+        XCTAssertEqual(reactionPreviewText(itemReaction(.groupRcv(groupMember: GroupMember.sampleData), ci, 11, .check)), "reacted ✅ to:")
+    }
+
+    @MainActor
+    func testDirectChatShowsLastReactionUntilNewerItem() async throws {
+        let m = ChatModel.shared
+        let cInfo = ChatInfo.sampleData.direct
+        m.addChat(Chat(chatInfo: cInfo, chatItems: []))
+        let mine = reactionItem(1, .directSnd, 0)
+        m.addChatItem(cInfo, mine)
+        XCTAssertNil(shownReaction())
+        m.updateLastReaction(cInfo, itemReaction(.directRcv, mine, 10), added: true)
+        XCTAssertEqual(shownReaction(), ["👍", "item 1"])
+        m.addChatItem(cInfo, reactionItem(2, .directRcv, 20))
+        XCTAssertNil(shownReaction())
+        m.updateLastReaction(cInfo, itemReaction(.directSnd, mine, 30, .launch), added: true)
+        XCTAssertEqual(shownReaction(), ["🚀", "item 1"])
+        // the other side removes another reaction: the shown one stays
+        m.updateLastReaction(cInfo, itemReaction(.directRcv, mine, 40), added: false)
+        XCTAssertEqual(shownReaction(), ["🚀", "item 1"])
+        m.updateLastReaction(cInfo, itemReaction(.directSnd, mine, 50, .launch), added: false)
+        XCTAssertNil(shownReaction())
+    }
+
+    @MainActor
+    func testReactionFollowsItsItem() async throws {
+        let m = ChatModel.shared
+        let cInfo = ChatInfo.sampleData.direct
+        m.addChat(Chat(chatInfo: cInfo, chatItems: []))
+        let mine = reactionItem(1, .directSnd, 0)
+        m.addChatItem(cInfo, mine)
+        m.addChatItem(cInfo, reactionItem(2, .directSnd, 5))
+        m.updateLastReaction(cInfo, itemReaction(.directRcv, mine, 10), added: true)
+        _ = m.upsertChatItem(cInfo, reactionItem(1, .directSnd, 0, "edited"))
+        XCTAssertEqual(shownReaction(), ["👍", "edited"])
+        _ = m.upsertChatItem(cInfo, reactionItem(1, .directSnd, 0, itemDeleted: .deleted(deletedTs: nil)))
+        XCTAssertNil(shownReaction())
+        m.updateLastReaction(cInfo, itemReaction(.directRcv, mine, 20), added: true)
+        XCTAssertEqual(shownReaction(), ["👍", "item 1"])
+        m.removeChatItem(cInfo, mine)
+        XCTAssertNil(shownReaction())
+    }
+
+    @MainActor
+    func testGroupShowsOnlyReactionsOfUserAndToItemsOfUser() async throws {
+        let m = ChatModel.shared
+        let cInfo = ChatInfo.sampleData.group
+        let member = CIDirection.groupRcv(groupMember: GroupMember.sampleData)
+        m.addChat(Chat(chatInfo: cInfo, chatItems: []))
+        let mine = reactionItem(1, .groupSnd, 0)
+        let received = reactionItem(2, member, 5)
+        m.addChatItem(cInfo, mine)
+        m.addChatItem(cInfo, received)
+        m.updateLastReaction(cInfo, itemReaction(member, received, 10), added: true)
+        XCTAssertNil(shownReaction())
+        m.updateLastReaction(cInfo, itemReaction(member, mine, 20), added: true)
+        XCTAssertEqual(shownReaction(), ["👍", "item 1"])
+        m.updateLastReaction(cInfo, itemReaction(.groupSnd, received, 30, .check), added: true)
+        XCTAssertEqual(shownReaction(), ["✅", "item 2"])
+    }
+
+    private func reactionTime(_ sec: Int) -> Date {
+        Date(timeIntervalSince1970: 1_700_000_000 + Double(sec))
+    }
+
+    private func reactionItem(_ id: Int64, _ dir: CIDirection, _ sec: Int, _ text: String? = nil, itemDeleted: CIDeleted? = nil) -> ChatItem {
+        ChatItem.getSample(id, dir, reactionTime(sec), text ?? "item \(id)", dir.sent ? .sndNew : .rcvRead, itemDeleted: itemDeleted)
+    }
+
+    private func itemReaction(_ dir: CIDirection, _ ci: ChatItem, _ sec: Int, _ emoji: MREmojiChar = .thumbsup) -> CIReaction {
+        CIReaction(chatDir: dir, chatItem: ci, sentAt: reactionTime(sec), reaction: .emoji(emoji: emoji))
+    }
+
+    // the emoji of the reaction shown in the chat list, and the text of its item
+    @MainActor
+    private func shownReaction() -> [String]? {
+        ChatModel.shared.chats.first?.previewReaction.map { [$0.reaction.text, $0.chatItem.text] }
+    }
+
+    @MainActor
     private func assertReadItemUpdatedAsNew(_ fixture: String, userUnread: Int) async throws {
         let events = try recordedEvents(fixture)
         let cInfo = try chatInfo(events[0])

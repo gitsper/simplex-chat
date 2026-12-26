@@ -670,9 +670,9 @@ func apiUpdateChatItem(type: ChatType, id: Int64, scope: GroupChatScope?, itemId
     }
 }
 
-func apiChatItemReaction(type: ChatType, id: Int64, scope: GroupChatScope?, itemId: Int64, add: Bool, reaction: MsgReaction) async throws -> ChatItem {
+func apiChatItemReaction(type: ChatType, id: Int64, scope: GroupChatScope?, itemId: Int64, add: Bool, reaction: MsgReaction) async throws -> CIReaction {
     let r: ChatResponse1 = try await chatSendCmd(.apiChatItemReaction(type: type, id: id, scope: scope, itemId: itemId, add: add, reaction: reaction), bgDelay: msgDelay)
-    if case let .chatItemReaction(_, _, reaction) = r { return reaction.chatReaction.chatItem }
+    if case let .chatItemReaction(_, _, reaction) = r { return reaction.chatReaction }
     throw r.unexpected
 }
 
@@ -2817,10 +2817,11 @@ func processReceivedMsg(_ res: ChatEvent) async {
         }
     case let .chatItemUpdated(user, update):
         await chatItemUpdate(user, update)
-    case let .chatItemReaction(user, _, r):
+    case let .chatItemReaction(user, added, r):
         if active(user) {
             await MainActor.run {
                 m.updateChatItem(r.chatInfo, r.chatReaction.chatItem)
+                m.updateLastReaction(r.chatInfo, r.chatReaction, added: added)
             }
         }
     case let .chatItemsDeleted(user, items, _):

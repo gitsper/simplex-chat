@@ -312,6 +312,7 @@ Represents a single conversation in the chat list. Each `Chat` is an independent
 | `chatInfo` | `ChatInfo` | Conversation type and metadata | [L1302](../Shared/Model/ChatModel.swift#L1302) |
 | `chatItems` | `[ChatItem]` | Preview items (typically last message) | [L1303](../Shared/Model/ChatModel.swift#L1303) |
 | `chatStats` | `ChatStats` | Unread counts and min unread item ID | [L1304](../Shared/Model/ChatModel.swift#L1304) |
+| `lastReaction` | `CIReaction?` | Last reaction of the chat: from the core's chat preview, then from reaction events (`ChatModel.updateLastReaction`). `previewReaction` returns it while it is newer than the last item | [L1543](../Shared/Model/ChatModel.swift#L1543) |
 | `created` | `Date` | Creation timestamp | [L1305](../Shared/Model/ChatModel.swift#L1305) |
 
 ### [ChatStats](../SimpleXChat/ChatTypes.swift#L1881-L1903)

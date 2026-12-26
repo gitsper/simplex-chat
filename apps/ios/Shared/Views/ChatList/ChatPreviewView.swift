@@ -28,6 +28,7 @@ struct ChatPreviewView: View {
 
     var body: some View {
         let cItem = chat.chatItems.last
+        let reaction = showChatPreviews ? chat.previewReaction : nil
         return ZStack {
             HStack(spacing: 8) {
                 ZStack(alignment: .bottomTrailing) {
@@ -57,7 +58,8 @@ struct ChatPreviewView: View {
 
                     ZStack(alignment: .topTrailing) {
                         let chat = activeContentPreview?.chat ?? chat
-                        let ci = activeContentPreview?.ci ?? chat.chatItems.last
+                        // a reaction is shown as text only, without the media of its item or of the last item
+                        let ci = activeContentPreview?.ci ?? (reaction == nil ? chat.chatItems.last : nil)
                         let mc = ci?.content.msgContent
                         HStack(alignment: .top) {
                             let deleted = ci?.isDeletedContent == true || ci?.meta.itemDeleted != nil
@@ -68,7 +70,7 @@ struct ChatPreviewView: View {
                             let mcIsVoice = switch mc { case .voice: true; default: false }
                             if !mcIsVoice || !showContentPreview || mc?.text != "" || chatModel.draftChatId == chat.id {
                                 let hasFilePreview = if case .file = mc { true } else { false }
-                                chatMessagePreview(cItem, hasFilePreview)
+                                chatMessagePreview(reaction?.chatItem ?? cItem, hasFilePreview, reaction: reaction)
                             } else {
                                 Spacer()
                                 chatInfoIcon(chat).frame(minWidth: 37, alignment: .trailing)
@@ -302,9 +304,9 @@ struct ChatPreviewView: View {
         }
     }
 
-    func chatItemPreview(_ cItem: ChatItem) -> (Text, Bool) {
+    func chatItemPreview(_ cItem: ChatItem, reaction: CIReaction? = nil) -> (Text, Bool) {
         let (itemText, itemFormattedText) = chatItemPreviewText(cItem)
-        let r = messageText(itemText, itemFormattedText, markdownBlocks: itemFormattedText == nil ? nil : cItem.markdownBlocks, sender: cItem.meta.showGroupAsSender ? nil : cItem.memberDisplayName, preview: true, mentions: cItem.mentions, userMemberId: chat.chatInfo.groupInfo?.membership.memberId, messageSigned: cItem.messageSigned, showSecrets: nil, backgroundColor: UIColor(theme.colors.background), prefix: prefix())
+        let r = messageText(itemText, itemFormattedText, markdownBlocks: itemFormattedText == nil ? nil : cItem.markdownBlocks, sender: sender(), preview: true, mentions: cItem.mentions, userMemberId: chat.chatInfo.groupInfo?.membership.memberId, messageSigned: cItem.messageSigned, showSecrets: nil, backgroundColor: UIColor(theme.colors.background), prefix: prefix())
         return (Text(AttributedString(r.string)), r.hasSecrets)
 
         func chatItemPreviewText(_ ci: ChatItem) -> (String, [FormattedText]?) {
@@ -345,23 +347,33 @@ struct ChatPreviewView: View {
             }
         }
 
+        func sender() -> String? {
+            if let reaction {
+                if case let .groupRcv(groupMember) = reaction.chatDir { return groupMember.chatViewName }
+                return nil
+            }
+            return cItem.meta.showGroupAsSender ? nil : cItem.memberDisplayName
+        }
+
         func prefix() -> NSAttributedString? {
+            if let reaction { return reactionPreviewPrefix(reaction) }
             switch cItem.content.msgContent {
-            case let .report(_, reason): reason.attrString
-            default: nil
+            case let .report(_, reason): return reason.attrString
+            default: return nil
             }
         }
     }
 
-    @ViewBuilder private func chatMessagePreview(_ cItem: ChatItem?, _ hasFilePreview: Bool = false) -> some View {
+    @ViewBuilder private func chatMessagePreview(_ cItem: ChatItem?, _ hasFilePreview: Bool = false, reaction: CIReaction? = nil) -> some View {
         if chatModel.draftChatId == chat.id, let draft = chatModel.draft {
             let (t, hasSecrets) = messageDraft(draft)
             chatPreviewLayout(t, draft: true, hasFilePreview: hasFilePreview, hasSecrets: hasSecrets)
         } else if cItem?.content.hasMsgContent != true, let previewText = chatPreviewInfoText() {
             chatPreviewInfoTextLayout(previewText)
         } else if let cItem = cItem {
-            let (t, hasSecrets) = chatItemPreview(cItem)
-            chatPreviewLayout(itemStatusMark(cItem) + t, hasFilePreview: hasFilePreview, hasSecrets: hasSecrets)
+            let (t, hasSecrets) = chatItemPreview(cItem, reaction: reaction)
+            let statusMark = reaction == nil ? itemStatusMark(cItem) : Text("")
+            chatPreviewLayout(statusMark + t, hasFilePreview: hasFilePreview, hasSecrets: hasSecrets)
         }
     }
 
@@ -508,6 +520,23 @@ struct ChatPreviewView: View {
             incognitoIcon(chat.chatInfo.incognito, theme.colors.secondary, size: size)
         }
     }
+}
+
+func reactionPreviewText(_ r: CIReaction) -> String {
+    String.localizedStringWithFormat(
+        r.chatDir.sent
+        ? NSLocalizedString("you reacted %@ to:", comment: "chat list preview of the last reaction")
+        : NSLocalizedString("reacted %@ to:", comment: "chat list preview of the last reaction"),
+        r.reaction.text
+    )
+}
+
+private func reactionPreviewPrefix(_ r: CIReaction) -> NSAttributedString {
+    let descr = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .body)
+    return NSAttributedString(string: reactionPreviewText(r) + " ", attributes: [
+        .font: UIFont(descriptor: descr.withSymbolicTraits(.traitItalic) ?? descr, size: 0),
+        .foregroundColor: UIColor.label
+    ])
 }
 
 @ViewBuilder func incognitoIcon(_ incognito: Bool, _ secondaryColor: Color, size: CGFloat) -> some View {

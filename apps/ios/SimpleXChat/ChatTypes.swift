@@ -2549,13 +2549,15 @@ public struct ChatData: Decodable, Identifiable, Hashable, ChatLike {
     public var chatInfo: ChatInfo
     public var chatItems: [ChatItem]
     public var chatStats: ChatStats
+    public var lastReaction: CIReaction?
 
     public var id: ChatId { get { chatInfo.id } }
 
-    public init(chatInfo: ChatInfo, chatItems: [ChatItem], chatStats: ChatStats = ChatStats()) {
+    public init(chatInfo: ChatInfo, chatItems: [ChatItem], chatStats: ChatStats = ChatStats(), lastReaction: CIReaction? = nil) {
         self.chatInfo = chatInfo
         self.chatItems = chatItems
         self.chatStats = chatStats
+        self.lastReaction = lastReaction
     }
 
     public static func invalidJSON(_ json: Data?) -> ChatData {
@@ -4019,6 +4021,13 @@ public struct CIReaction: Decodable, Hashable {
     public var chatItem: ChatItem
     public var sentAt: Date
     public var reaction: MsgReaction
+
+    public init(chatDir: CIDirection, chatItem: ChatItem, sentAt: Date, reaction: MsgReaction) {
+        self.chatDir = chatDir
+        self.chatItem = chatItem
+        self.sentAt = sentAt
+        self.reaction = reaction
+    }
 }
 
 public struct ChatItem: Identifiable, Decodable, Hashable {
