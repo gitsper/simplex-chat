@@ -15,7 +15,7 @@ import ChatTests.Direct (serialize, testCallType, testWebRTCCallOffer, testWebRT
 import ChatTests.Utils
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently, concurrently_, mapConcurrently_)
-import Control.Exception (bracket, finally, onException)
+import Control.Exception (SomeException, bracket, finally, handle, onException)
 import Data.Time.Clock (UTCTime (..), diffUTCTime, getCurrentTime)
 import Control.Monad
 import Control.Monad.Except (runExceptT)
@@ -2178,7 +2178,12 @@ testDeviceRebuildLostMain = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {
   labelledFor 60 8 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rcv_copy = 1") [Only 0]
   labelled 9 (query_' d3 "SELECT COUNT(1) FROM contacts WHERE local_display_name = 'cath'") [Only 1]
   labelledFor 60 10 (query_' d3 "SELECT COUNT(1) FROM device_gaps") [Only 0]
-  -- the first device back: it leaves the profile (as in testDeviceMainLost)
+  -- the new main device forgets the device that is lost (as in testDeviceMainLost); when it is back it leaves
+  setDeviceAging (chatController d2) (Just 5)
+  (`finally` setDeviceAging (chatController d2) Nothing) $ do
+    d2 `send` "/device forget 1"
+    labelledFor 90 12 (activeDevices d3) [Only 1]
+    labelledFor 60 13 (pendingChanges d2) [Only 0]
   startDev 1
   d1 <- dev 1
   labelledFor 90 11 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
@@ -2245,7 +2250,7 @@ testDeviceRebuildNewContactKept = withDevicesX 3 id [cathProfile, danProfile] wi
   setDeviceOutboxCap (chatController d3) (Just 5)
   setDeviceResetHold (chatController d1) True
   setDeviceResetHold (chatController d3) True
-  (`finally` (setDeviceOutboxCap (chatController d1) Nothing >> setDeviceOutboxCap (chatController d3) Nothing >> setDeviceResetHold (chatController d1) False >> setDeviceResetHold (chatController d3) False)) $ (`onException` outboxDiag [d1, d3]) $ do
+  (`finally` (setDeviceOutboxCap (chatController d1) Nothing >> setDeviceOutboxCap (chatController d3) Nothing >> setDeviceResetHold (chatController d1) False >> setDeviceResetHold (chatController d3) False)) $ (`onException` outboxDiag [d3]) $ do
     -- the second device away: the first device marks it
     stopDev 2
     threadDelay 1000000
@@ -2294,11 +2299,12 @@ testDeviceRebuildNewContactKept = withDevicesX 3 id [cathProfile, danProfile] wi
       stopDev 1
       startDev 1
       d1'' <- dev 1
-      labelledFor 60 18 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
-      labelledFor 60 19 (query_' d1'' "SELECT COUNT(1) FROM contacts WHERE local_display_name = 'dan' AND deleted = 0") [Only 1]
-      forM_ [1 .. n] $ \i -> labelledFor 60 20 (sent d1'' ("new-" <> show i)) [Only 1]
-      labelled 21 (sent d1'' "hi") [Only 1]
-      labelledFor 60 22 (query_' d1'' "SELECT COUNT(1) FROM device_gaps") [Only 0]
+      (`onException` outboxDiag [d1'']) $ do
+       labelledFor 60 18 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
+       labelledFor 60 19 (query_' d1'' "SELECT COUNT(1) FROM contacts WHERE local_display_name = 'dan' AND deleted = 0") [Only 1]
+       forM_ [1 .. n] $ \i -> labelledFor 60 20 (sent d1'' ("new-" <> show i)) [Only 1]
+       labelled 21 (sent d1'' "hi") [Only 1]
+       labelledFor 60 22 (query_' d1'' "SELECT COUNT(1) FROM device_gaps") [Only 0]
 
 -- | A device with a version before the rebuild (set by the test: it does not say that it takes a reset) is never
 -- capped: everything waits for it as before, however much, and it gets everything when it is back.
@@ -2778,7 +2784,7 @@ testDeviceStopWhileCopying = withDevicesX 3 id [cathProfile] withCath $ \Devs {d
 
 -- the numbered messages between the devices, for a test that failed
 outboxDiag :: [TestCC] -> IO ()
-outboxDiag ds = forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
+outboxDiag ds = forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> handle (\e -> putStrLn ("DIAG device " <> show i <> " not read: " <> show (e :: SomeException))) $ do
   devs <- withCCTransaction d (\db -> DB.query_ db "SELECT device_id, CAST(device_status AS TEXT), flow, snd_seq, snd_acked, rcv_seq, (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id), (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id AND o.agent_msg_id IS NOT NULL) FROM devices ORDER BY device_id") :: IO [(Int, String, Int, Int, Int, Int, Int, Int)]
   putStrLn $ "DIAG device " <> show i <> " devices (id, status, flow, sent, acked, received, waiting, given): " <> show devs
   sndBundles <- withCCTransaction d (\db -> DB.query_ db "SELECT b.file_id, b.device_id, b.from_seq, b.to_seq, b.sent, b.hold_until IS NOT NULL, COALESCE(f.cancelled, 0) FROM device_snd_bundles b LEFT JOIN files f ON f.file_id = b.file_id ORDER BY b.file_id") :: IO [(Int, Int, Int, Int, Int, Int, Int)]

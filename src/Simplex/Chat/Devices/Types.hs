@@ -392,7 +392,11 @@ data DeviceItem = DeviceItem
     itemQuote :: Maybe DeviceQuote,
     -- | a disappearing message: the seconds, and when it is deleted (for a received message, when it was read)
     itemTtl :: Maybe Int,
-    itemDeleteAt :: Maybe UTCTime
+    itemDeleteAt :: Maybe UTCTime,
+    -- | the place of the message in the conversation on the sending device (its created_at, by which a direct
+    -- conversation is ordered): the receiving device gives it the same place, as for a message of a page of the
+    -- history (histSortTs). Without it (a device with an earlier version) the message is placed when it comes.
+    itemSortTs :: Maybe UTCTime
   }
   deriving (Eq, Show)
 
