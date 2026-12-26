@@ -52,6 +52,17 @@ On desktop, you can also paste images and files, or drag them into the chat.
 Files can be up to 1 GB, or larger with a [supporter
 badge](./supporter-badges.md).
 
+### Media, files and links of a chat
+
+On Android and desktop, the "Media, files and links" page shows what was sent and received in a chat:
+photos and videos as a grid grouped by month, and lists of files, links and voice messages.
+Open it with the gallery button at the top of the chat (in the menu of direct chats on Android),
+or from the chat's info page.
+Tap a photo or video to view it full screen. Tap a file, a link or a voice message,
+or long-press a photo and choose "Show in chat", to go to its message in the chat.
+
+To see only the messages of one type inside the chat, open the search and tap the gallery button in the search field.
+
 ### Sending voice messages
 
 <img src="./images/send-messages-chat.png" alt="A chat with the message field, the paperclip on the left, and the microphone and lightning buttons on the right" width="288">
