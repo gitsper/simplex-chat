@@ -201,6 +201,7 @@ module Simplex.Chat.Devices.Store
     setJoinUids,
     ageJoinUid,
     joinGateReady,
+    getAgedJoinUids,
     endJoinGate,
     setJoinMain,
     startHandover,
@@ -1883,6 +1884,17 @@ joinGateReady db user@User {userId} = do
               "SELECT COUNT(1) FROM device_join_uids j WHERE j.user_id = ? AND COALESCE(j.aged, 0) = 0 AND NOT EXISTS (SELECT 1 FROM device_removed_uids r WHERE r.user_id = j.user_id AND r.device_uid = j.device_uid) AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.user_id = j.user_id AND d.device_uid = j.device_uid AND d.device_status = ?)"
               (userId, DSActive)
           )
+
+-- | E9m (E8, F21 Q3): when the gate opens (joinGateReady), the devices of the list that it opens without: their "ask"
+-- aged (ageJoinUid), this device is not connected to them, and they were not removed. Before endJoinGate, which
+-- deletes the rows.
+getAgedJoinUids :: DB.Connection -> User -> IO [Text]
+getAgedJoinUids db User {userId} =
+  map fromOnly
+    <$> DB.query
+      db
+      "SELECT j.device_uid FROM device_join_uids j WHERE j.user_id = ? AND COALESCE(j.aged, 0) = 1 AND NOT EXISTS (SELECT 1 FROM device_removed_uids r WHERE r.user_id = j.user_id AND r.device_uid = j.device_uid) AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.user_id = j.user_id AND d.device_uid = j.device_uid AND d.device_status = ?) ORDER BY j.device_uid"
+      (userId, DSActive)
 
 -- | This device takes part from now. Nothing: it took part already. Just True: it was made the main device in the
 -- meantime (setJoinMain).

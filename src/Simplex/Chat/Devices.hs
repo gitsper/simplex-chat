@@ -36,6 +36,7 @@ module Simplex.Chat.Devices
     deviceGaveWait,
     deviceLeavePause,
     helloDevices,
+    initListWait,
     contactLeaseChanged,
     contactSubscriptionEnded,
     connStillHeld,
@@ -2275,8 +2276,8 @@ ackDeviceLater dId acId resend = do
 -- acknowledges, and give what waits. When the chat starts.
 helloDevices :: User -> CM ()
 helloDevices user = when devicesSupported $ do
-  -- E9m (E8, F19): the agent does not store that this device waits for the list of its main device (startListWait)
-  whenM (listWaiting user) $ setAgentListWait user True `catchAllErrors` \_ -> pure ()
+  -- E9m (E8, F19): the hold of the agent while this device waits for the list of its main device (startListWait) is
+  -- set before the agent subscribes (initListWait, E8 F21 Q1)
   recoverMembershipChange user `catchAllErrors` \_ -> pure ()
   recoverGave user `catchAllErrors` \_ -> pure ()
   devices <- withStore' (`getActiveUserDevices` user)
@@ -3317,6 +3318,12 @@ askAged user newId otherId = do
 checkJoinGate :: User -> CM ()
 checkJoinGate user = do
   whenM (withStore' (`joinGateReady` user)) $ do
+    -- E9m (E8, F21 Q3): the devices whose "ask" only aged are not connected to this device, and its forced takeovers
+    -- would not notify them (a device that was offline reads the "ask" later and goes on writing). This device
+    -- waits for them as for the devices of a list after a loss (see listReceived): its forced takeovers do not end
+    -- before. Set before the gate opens.
+    aged <- withStore' (`getAgedJoinUids` user)
+    unless (null aged) $ startAgedWait user aged
     withAgent $ \a -> setLeaseUserLeft a (aUserId user) False
     withStore' (`endJoinGate` user) >>= mapM_ (joinGateOpened user)
   -- the same events end the wait of a device that lost a message of its main device (E9m, E8 F19; see listReceived)
@@ -3885,9 +3892,14 @@ receiveMainDevice user device@Device {deviceId, agentConnId = AgentConnId fromCo
         -- its removal was told already: again, after the "me"
         removing <- withStore' $ \db -> getPendingChange db user
         removedUid <- withStore' (`getDeviceUid` deviceId)
+        -- E8, F22 (d): only a removal that was committed (the uid is kept as removed: tellDeviceRemoved, after the
+        -- notice aged, or the "removed" of the main device). A device that was not removed and is not a device of the
+        -- profile that takes part (not confirmed yet) is not told as removed.
+        committed <- maybe (pure False) (\u -> withStore' $ \db -> isRemovedUid db user u) removedUid
         case removing of
           Just ("remove", removingId, _) | removingId == deviceId -> pure ()
-          _ -> tellDeviceRemoved user deviceId removedUid
+          _ | committed -> tellDeviceRemoved user deviceId removedUid
+          _ -> logWarn $ "device: device " <> T.pack (show deviceId) <> " is not a device of the profile that takes part, and was not removed: its removal is not told"
     Nothing
       | haveSeq > 0 -> dropChoice "it has no version and this device has one"
       | m /= "me" && current /= Just deviceId -> dropChoice "it is not the main device of the profile"
@@ -4068,11 +4080,32 @@ startListWait user = do
   setAgentListWait user True
   logWarn "device: a message of the main device was lost, this device waits for its list of the devices"
 
+-- | E8, F21 Q1: a store error is taken as waiting (what waits is refused or kept, not done).
 listWaiting :: User -> CM Bool
-listWaiting user = (/= 0) <$> withStore' (`getListWait` user)
+listWaiting user = ((/= 0) <$> withStore' (`getListWait` user)) `catchAllErrors` \e -> logWarn ("device: the wait for the list of the devices could not be read, taken as waiting: " <> T.pack (show e)) $> True
+
+-- | E9m (E8, F21 Q3): the gate of this device opens (checkJoinGate) while devices of the list of the main device are
+-- not connected to it, because their "ask" aged. It waits for them (state 2 with their uids; checkListWait ends
+-- it): its forced takeovers do not end before. While it waits for a list after a loss (state 1) nothing changes:
+-- that list has these devices (the main device asked them for this device), or they were removed.
+startAgedWait :: User -> [Text] -> CM ()
+startAgedWait user aged = do
+  withStore' $ \db ->
+    getListWait db user >>= \case
+      1 -> pure ()
+      2 -> getListWaitUids db user >>= \uids -> setListWait db user 2 (S.toList $ S.fromList $ uids <> aged)
+      _ -> setListWait db user 2 aged
+  setAgentListWait user True
+  logWarn $ "device: this device takes part without " <> T.pack (show (length aged)) <> " device(s) of the profile whose ask aged, its forced takeovers wait for them"
+
+-- | E9m (E8, F21 Q1): when the chat starts, before the agent subscribes and goes on with the forced takeovers that did
+-- not end (resumeLeaseGrants of the agent, at the end of subscribeAllConnections): the agent does not store the hold
+-- (setUserDevicesListWait). A store error is taken as waiting.
+initListWait :: User -> CM ()
+initListWait user = when devicesSupported $ listWaiting user >>= setAgentListWait user
 
 listWaitError :: String
-listWaitError = "this device lost a message of the main device and did not get the list of your devices from it again: it cannot be the main device before that. If the main device is lost, make another device the main device (/device main 0 lost=on there)"
+listWaitError = "this device lost a message of the main device and did not get the list of your devices from it again, or it is not connected yet to devices that the main device has: it cannot be the main device before that. If the main device is lost, make another device the main device (/device main 0 lost=on there)"
 
 setAgentListWait :: User -> Bool -> CM ()
 #if defined(dbPostgres)
@@ -4698,7 +4731,12 @@ receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fro
   -- F16). A device with an earlier version does not send this, and a main device with an earlier version ignores it.
   ("ask?", Just deviceUid) -> atMain $
     withStore' (\db -> getDeviceByUid db user deviceUid) >>= mapM_ (\Device {deviceId = otherId, deviceStatus = st} ->
-      when (st == DSActive && otherId /= fromId) $ do
+      -- E8, F21 Q3: only for a device that this device has after the asking device (it was added later, and the
+      -- asking device got an "ask" for it). For an earlier device, the asking device is the one that the "ask" went
+      -- to that device for (its "ask" aged when the asking device was added): an "ask" the other way would make a
+      -- second connection between them. Liveness only: the asking device waits until it is connected, or one of
+      -- them is removed.
+      when (st == DSActive && otherId > fromId) $ do
         let reask = sendNotice user fromId fromConnId "reask" (Just otherId) (Just $ DCMIntro DeviceIntro {introStep = "ask", introId = otherId, introLink = Just deviceUid})
         ifM (membershipFenceOpen user (Just fromConnId)) reask $
           void . forkIO $ whenM (waitMembershipFence user) reask `catchAllErrors` \_ -> pure ())

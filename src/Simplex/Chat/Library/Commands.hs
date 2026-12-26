@@ -258,6 +258,9 @@ startChatController mainApp enableSndFiles serviceRequests = do
   chatWriteVar' processServiceRequests serviceRequests
   unless mainApp $ chatWriteVar' subscriptionMode SMOnlyCreate
   users <- fromRight [] <$> runExceptT (withFastStore' getUsers)
+  -- E9m (E8, F21 Q1): the hold of the forced takeovers of a device that waits for its devices, before the agent
+  -- subscribes and goes on with the takeovers that did not end
+  mapM_ (runExceptT . initListWait) users
   runExceptT (syncConnections' users) >>= \case
     Left e -> liftIO $ putStrLn $ "Error synchronizing connections: " <> show e
     Right _ -> pure ()

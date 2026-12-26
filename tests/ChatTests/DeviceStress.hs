@@ -127,6 +127,7 @@ chatDeviceStressTests = do
     longIt 300 "should keep the ask of a device that is not the main device, and take it when that device is the main device again" testDeviceHeldAsk
     longIt 300 "should not make itself the main device or add a device while its fence is closed" testDeviceMainLostFenced
     longIt 400 "should learn a device that it missed the ask for from the list of the main device after the encryption is agreed again, and not end a forced takeover before" testDeviceLostAskList
+    longIt 500 "should not end a forced takeover on a new device that takes part without a device whose ask aged, also after the chat restarts, until it is connected to it" testDeviceAgedGateWait
     it "should read the choice of the main device without a version, and write it for an earlier version" $ \_ -> do
       decodeDeviceMsg "{\"event\":\"main\",\"params\":\"me\"}" `shouldBe` Right (DCMMain "me" Nothing)
       decodeDeviceMsg "{\"event\":\"main\",\"params\":\"uid:abc\",\"v\":3}" `shouldBe` Right (DCMMain "uid:abc" (Just 3))
@@ -3256,6 +3257,67 @@ testDeviceLostAskList = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev}
     labelledFor 30 14 (listWaitOf d2) [Only 0]
     -- the takeover ends now (it notifies the third device too)
     labelledFor 120 15 (held d2) [Only 1]
+
+-- | E9m (E8, F21 Q3): the second device is offline longer than the aging time, so the "ask" of the main device for
+-- the third device aged: the third device takes part without it, and is not connected to it. A forced takeover on
+-- the third device (started by a crafted "abandoned" from the first device) would not notify the second device,
+-- which reads the "ask" when it is back and goes on writing. So the takeover does not end while the third device is
+-- not connected to the second device, also when the chat of the third device starts again (the agent goes on with the
+-- takeover when it starts, and the chat sets the hold before: initListWait); it ends when they are connected (the
+-- second device is back). One connection between them: the third device's "ask?" for the second device is ignored
+-- by the main device (it is the earlier device).
+testDeviceAgedGateWait :: HasCallStack => TestParams -> IO ()
+testDeviceAgedGateWait = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d1 <- dev 1
+  d3 <- dev 3
+  d2 <- dev 2
+  labelled 1 (activeDevices d2) [Only 1]
+  stopDev 2
+  setDeviceAging (chatController d1) (Just 15)
+  (`finally` setDeviceAging (chatController d1) Nothing) $ do
+    pairDeviceNoWait d1 2 d3
+    labelled 2 (joinGate d3) [Only 2]
+    -- the "ask" to the second device aged: the third device takes part without it, and waits for it
+    labelledFor 60 3 (joinGate d3) [Only 0]
+    labelledFor 30 4 (pendingChanges d1) [Only 0]
+    labelled 5 (listWaitOf d3) [Only 2]
+    labelled 6 (activeDevices d3) [Only 1]
+    d3 `send` "/device main 0 lost=on"
+    lineWith d3 "or it is not connected yet to devices that the main device has"
+    labelled 7 (mainIsHere d3) [Only 0]
+    -- a forced takeover on the third device
+    [Only cathConn] <- withCCTransaction d3 (`DB.query_` "SELECT c.agent_conn_id FROM connections c JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath'") :: IO [Only AgentConnId]
+    labelled 8 (held d3) [Only 0]
+    [Only uid3] <- ownDeviceUid d3
+    [Only id3] <- deviceIdOf d1 uid3
+    craftNotice d1 id3 "abandoned" Nothing (DCMAbandoned [cathConn])
+    d1 `send` "/device main 0"
+    lineWith d1 "this device is the main device of the profile"
+    labelledFor 60 9 (query_' d1 "SELECT COUNT(1) FROM device_notices WHERE kind = 'abandoned'") [Only 0]
+    -- the takeover does not end while the third device is not connected to the second device, well after the wait
+    -- of the agent
+    threadDelay 50000000
+    labelled 10 (held d3) [Only 0]
+    labelled 11 (listWaitOf d3) [Only 2]
+    -- the chat of the third device starts again: the takeover goes on in the agent, and still does not end
+    stopDev 3
+    startDev 3
+    d3' <- dev 3
+    labelled 12 (listWaitOf d3') [Only 2]
+    threadDelay 45000000
+    labelled 13 (held d3') [Only 0]
+    -- the second device is back: it reads the "ask", the devices are connected, and the third device does not wait
+    startDev 2
+    d2' <- dev 2
+    labelledFor 90 14 (activeDevices d3') [Only 2]
+    labelledFor 60 15 (activeDevices d2') [Only 2]
+    labelledFor 30 16 (listWaitOf d3') [Only 0]
+    -- the takeover ends now (it notifies the second device too)
+    labelledFor 120 17 (held d3') [Only 1]
+    -- one connection between the second and the third device
+    threadDelay 10000000
+    labelled 18 (activeDevices d3') [Only 2]
+    labelled 19 (activeDevices d2') [Only 2]
 
 -- what the device waits for after it lost a message of its main device (0: nothing, 1: the list, 2: its devices)
 listWaitOf :: TestCC -> IO [Only Int]
