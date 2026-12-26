@@ -596,6 +596,9 @@ fun ChatInfoLayout(
         // }
       }
 
+      ChatMediaButton {
+        showChatMediaView(chat.remoteHostId, chat.chatInfo, closeOtherModals = false)
+      }
       WallpaperButton {
         ModalManager.end.showModal(cardScreen = true) {
           val chat = remember { derivedStateOf { chatModel.chats.value.firstOrNull { it.id == chat.id } } }
@@ -1231,6 +1234,15 @@ private fun SendReceiptsOption(currentUser: User, state: State<SendReceipts>, on
     icon = painterResource(MR.images.ic_double_check),
     enabled = remember { mutableStateOf(true) },
     onSelected = onSelected
+  )
+}
+
+@Composable
+fun ChatMediaButton(onClick: () -> Unit) {
+  SettingsActionItem(
+    painterResource(MR.images.ic_photo_library),
+    stringResource(MR.strings.chat_media_page),
+    click = onClick
   )
 }
 

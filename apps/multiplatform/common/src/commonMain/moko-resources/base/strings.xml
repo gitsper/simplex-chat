@@ -446,6 +446,14 @@
   <string name="content_filter_files">Files</string>
   <string name="content_filter_links">Links</string>
   <string name="content_filter_all_messages">All messages</string>
+  <string name="chat_media_page">Media, files and links</string>
+  <string name="chat_media_tab_media">Media</string>
+  <string name="chat_media_tab_voice">Voice</string>
+  <string name="chat_media_no_media">No photos or videos</string>
+  <string name="chat_media_no_files">No files</string>
+  <string name="chat_media_no_links">No links</string>
+  <string name="chat_media_no_voice">No voice messages</string>
+  <string name="chat_media_show_in_chat">Show in chat</string>
   <string name="archive_verb">Archive</string>
   <string name="archive_report">Archive report</string>
   <string name="archive_reports">Archive reports</string>

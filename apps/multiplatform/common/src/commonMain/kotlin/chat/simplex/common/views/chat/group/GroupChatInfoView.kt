@@ -834,6 +834,9 @@ fun ModalData.GroupChatInfoLayout(
             SendReceiptsOptionDisabled()
           }
         }
+        ChatMediaButton {
+          showChatMediaView(chat.remoteHostId, chat.chatInfo, closeOtherModals = false)
+        }
         WallpaperButton {
           ModalManager.end.showModal(cardScreen = true) {
             val chat = remember { derivedStateOf { chatModel.chats.value.firstOrNull { it.id == chat.id } } }
