@@ -202,6 +202,24 @@ data ChatConfig = ChatConfig
     -- conversation that it did not use for this time (seconds; up to half of it more, at random) back to the
     -- main device, when the main device answers. 0: never. See giveIdleChats in Simplex.Chat.Devices.
     deviceIdleAfter :: Int,
+    -- | experimental (simplex-protocol E9): the times and sizes of the devices of a profile that the tests change.
+    -- They are of a client (the clients of the tests are in one process), and the apps keep the values of
+    -- defaultChatConfig. See Simplex.Chat.Devices.
+    -- deviceTakeWait: how long a send waits for a conversation that another device has, in tenths of a second
+    -- (takeWaitSetting). deviceWindow: the number of messages for a device that are not acknowledged and are given
+    -- to the agent (windowSetting).
+    deviceTakeWait :: Int,
+    deviceWindow :: Int,
+    -- | How long a device waits for the device that got the connections of a device that left to say that it has
+    -- them, in seconds, before it takes them by force (see DeviceGave, gaveLater). 60: the grants are at the router
+    -- of that device when the device that left says so, and a device that is online says that it has them in a
+    -- second or two; a minute also covers a device that connects again. A longer time costs only when that device
+    -- is lost: the conversation is on no device for that much longer.
+    deviceGaveWait :: Int,
+    -- | A pause of a device that leaves the profile before it gives its conversations, in seconds, for the tests
+    -- only (0 in the apps): a test gives it a conversation in that time (see leaveUserDevices: what it gets while
+    -- it leaves is in its DeviceGave).
+    deviceLeavePause :: Int,
     chatHooks :: ChatHooks
   }
 

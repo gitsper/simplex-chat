@@ -31,10 +31,6 @@ module Simplex.Chat.Devices
     setDeviceCommand,
     setDeviceTakeWait,
     setDeviceWindow,
-    deviceWindow,
-    deviceTakeWait,
-    deviceGaveWait,
-    deviceLeavePause,
     helloDevices,
     contactLeaseChanged,
     contactSubscriptionEnded,
@@ -467,7 +463,7 @@ takeContactForSend cxt user contactId = do
       r <- ifM (held agentConnId) (pure True) $ do
         checkNotRemoved user
         requestContactConnection user ct
-        wait <- liftIO $ readTVarIO deviceTakeWait
+        wait <- takeWaitSetting
         waitHeld ct agentConnId wait wait
       when r $ waitForcedSync agentConnId
       pure r
@@ -483,26 +479,19 @@ takeContactForSend cxt user contactId = do
           when (n < wait && (wait - n) `mod` 110 == 0) $ requestContactConnection user ct'
           ifM (held acId) (pure True) (waitHeld ct' acId wait (n - 1))
 
--- How long a send waits for the conversation, in tenths of a second. A variable for the tests only
--- (`/_device wait`): with 0 every send on a device without the conversation goes to the pending messages.
-deviceTakeWait :: TVar Int
-deviceTakeWait = unsafePerformIO $ newTVarIO 150
-{-# NOINLINE deviceTakeWait #-}
+-- How long a send waits for the conversation, in tenths of a second: deviceTakeWait of the configuration of the
+-- client (150), or what was set for the client while it runs (`/_device wait`, for the tests only): with 0 every
+-- send on a device without the conversation goes to the pending messages.
+-- (The settings of the devices are of a client, not of the process: the clients of the tests are in one process,
+-- and a test that set a variable of the process changed the times of the tests beside it. See also deviceGaveWait,
+-- deviceLeavePause and deviceWindow in ChatConfig.)
+takeWaitSetting :: CM Int
+takeWaitSetting = asks (deviceTakeWait . config) >>= bundleSetting deviceTakeWaitSet
 
--- How long a device waits for the device that got the connections of a device that left to say that it has them,
--- in seconds, before it takes them by force (see DeviceGave, gaveLater). 60: the grants are at the router of that
--- device when the device that left says so, and a device that is online says that it has them in a second or two;
--- a minute also covers a device that connects again. A longer time costs only when that device is lost: the
--- conversation is on no device for that much longer. A variable for the tests.
-deviceGaveWait :: TVar Int
-deviceGaveWait = unsafePerformIO $ newTVarIO 60
-{-# NOINLINE deviceGaveWait #-}
-
--- A pause of a device that leaves the profile before it gives its conversations, in seconds, for the tests only:
--- a test gives it a conversation in that time (see leaveUserDevices: what it gets while it leaves is in its DeviceGave).
-deviceLeavePause :: TVar Int
-deviceLeavePause = unsafePerformIO $ newTVarIO 0
-{-# NOINLINE deviceLeavePause #-}
+-- What was set for the clients (clientKey) while they run, see bundleSetting.
+deviceTakeWaitSet :: TVar (M.Map String Int)
+deviceTakeWaitSet = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceTakeWaitSet #-}
 
 -- | The device with this id got these connections from a device that left (DeviceGave). When it did not say that
 -- it has one of them in time (DCMHolds takes it from the list), and this device still has it as being there, this
@@ -520,7 +509,7 @@ gaveLater user toId acIds = unless (null acIds) $ do
 gaveTimer :: User -> Int64 -> [AgentConnId] -> CM ()
 gaveTimer user toId acIds = do
   thisRun <- fmap fst <$> chatReadVar agentAsync
-  wait <- liftIO $ readTVarIO deviceGaveWait
+  wait <- asks $ deviceGaveWait . config
   void . forkIO $ (`catchAllErrors` eToView) $ do
     liftIO $ threadDelay $ wait * 1000000
     -- a chat that was stopped leaves the list as it is
@@ -535,8 +524,9 @@ recoverGave user = do
   waiting <- withStore' (`getGaveWaiting` user)
   forM_ (M.toList $ M.fromListWith (<>) [(toId, [acId]) | (toId, acId) <- waiting]) $ \(toId, acIds) -> gaveTimer user toId acIds
 
-setDeviceTakeWait :: Int -> CM ()
-setDeviceTakeWait = liftIO . atomically . writeTVar deviceTakeWait
+-- For the tests, and `/_device wait`: Nothing is the value of the configuration of the client.
+setDeviceTakeWait :: ChatController -> Maybe Int -> IO ()
+setDeviceTakeWait = setBundleSetting deviceTakeWaitSet
 
 -- | The other device did not give the conversation in time (it is offline, or busy): text messages are kept and
 -- shown, and they are sent when this device gets the conversation. Other messages are refused.
@@ -1340,7 +1330,7 @@ takeGroupForSend user groupId = do
   -- the user uses the group on this device: its connections stay here for the idle time from now (R-IDLE)
   withFastStore' (`getGroupMemberConns` groupId) >>= connsUsed
   -- a group has many connections, and its members write when they want: it gets two times the wait of a contact
-  wait <- liftIO $ (* 2) <$> readTVarIO deviceTakeWait
+  wait <- (* 2) <$> takeWaitSetting
   waitHeld wait
   where
     notHeld = withFastStore' (`getGroupConnsNotHeld` groupId)
@@ -1822,7 +1812,7 @@ sendDeviceChatMsg acId msg
   | otherwise =
       withStore' (\db -> getDeviceFlow db (AgentConnId acId)) >>= \case
         Just (dId, True) -> do
-          window <- liftIO $ readTVarIO deviceWindow
+          window <- windowSetting
           -- what is of no use later is not kept for a device that is behind: it gets the state when it is back
           skip <- if momentary then withStore' (\db -> outboxBehind db dId window) else pure False
           -- The message is kept at once, and given to the agent after that (encryption takes time): a message
@@ -1857,20 +1847,26 @@ sendDeviceChatMsg acId msg
 -- | Gives the agent the messages of the device that are within the window. With the lock (withOutboxLock).
 giveOutbox :: Int64 -> ConnId -> CM ()
 giveOutbox dId acId = unlessM (copyHeld acId) $ do
-  window <- liftIO $ readTVarIO deviceWindow
+  window <- windowSetting
   msgs <- withStore' $ \db -> outboxToHand db dId window
   forM_ msgs $ \(n, body) -> do
     (mId, _) <- withAgent $ \a -> sendDeviceMessage a acId MsgFlags {notification = False} $ "Q" <> B.pack (show n) <> " " <> body
     withStore' $ \db -> outboxHanded db dId n mId
 
--- The number of messages for a device that are not acknowledged and are given to the agent. A variable for the
--- tests (`/_device window`). A router keeps 128 messages of a queue.
-deviceWindow :: TVar Int
-deviceWindow = unsafePerformIO $ newTVarIO 48
-{-# NOINLINE deviceWindow #-}
+-- The number of messages for a device that are not acknowledged and are given to the agent: deviceWindow of the
+-- configuration of the client (48), or what was set for the client while it runs (`/_device window`, for the
+-- tests only). A router keeps 128 messages of a queue.
+windowSetting :: CM Int
+windowSetting = asks (deviceWindow . config) >>= bundleSetting deviceWindowSet
 
-setDeviceWindow :: Int -> CM ()
-setDeviceWindow = liftIO . atomically . writeTVar deviceWindow
+-- What was set for the clients (clientKey) while they run, see bundleSetting.
+deviceWindowSet :: TVar (M.Map String Int)
+deviceWindowSet = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceWindowSet #-}
+
+-- For the tests, and `/_device window`: Nothing is the value of the configuration of the client.
+setDeviceWindow :: ChatController -> Maybe Int -> IO ()
+setDeviceWindow = setBundleSetting deviceWindowSet
 
 -- The number of messages in a bundle at most: its file is read whole, and its description is one message.
 deviceBundleMsgs :: Int
@@ -1878,7 +1874,7 @@ deviceBundleMsgs = 1000
 
 -- A bundle is made for a device that has more messages waiting than this (four windows of 48): fewer are there
 -- as messages before a file is uploaded and downloaded (run 169: 323 messages were), and the upload would only
--- show a file server that a device is back. A number, not the windows of deviceWindow: the tests that make the
+-- show a file server that a device is back. A number, not the windows of windowSetting: the tests that make the
 -- window small have no file server, and make no bundle.
 deviceBundleAfter :: Int
 deviceBundleAfter = 192
@@ -2958,7 +2954,7 @@ historySyncStep user = withClientLock deviceHistoryLocks $ do
         if null inFlight
           then do
             devices <- withStore' (`getActiveUserDevices` user)
-            window <- liftIO $ readTVarIO deviceWindow
+            window <- windowSetting
             if any (\Device {waiting} -> waiting >= window) devices then pure False else askFirst [contactId | (contactId, _, _) <- chats]
           else pure True
       pure (True, not asked)
@@ -3361,7 +3357,7 @@ removeDevice_ dId = do
         others <- withStore' (`getDevices` user)
         theirs <- withStore' $ \db -> if all (\Device {deviceId = i} -> i == dId) others then getUserConnsNotHeld db user else getConnsOfHolder db user dId
         forM_ theirs $ \(AgentConnId cId) -> requestConn user cId `catchAllErrors` \_ -> pure ()
-        takeWait <- liftIO $ readTVarIO deviceTakeWait
+        takeWait <- takeWaitSetting
         waitTaken theirs takeWait
       -- the notice of the agent (LMRemoved), sent so that this device has its message: see sendNotice
       sendNotice user dId acId "lm-removed" Nothing Nothing `catchAllErrors` eToView
@@ -3369,7 +3365,7 @@ removeDevice_ dId = do
       -- the other devices are told when this notice aged, or the device answered it (see commitRemovalLater)
       when wasMain $ void $ setProfileMainDevice_ user 0
       -- the device answers that it left when it gave its conversations: its record is deleted then
-      wait <- liftIO $ (* 2) <$> readTVarIO deviceTakeWait
+      wait <- (* 2) <$> takeWaitSetting
       gone <- waitGone wait
       pure $ CRDeviceRemoved user (if gone then device else device')
     else do
@@ -3745,7 +3741,7 @@ mainReachable dId mainConn = do
     Nothing -> ask
   where
     ask = do
-      window <- liftIO $ readTVarIO deviceWindow
+      window <- windowSetting
       flow <- withStore' $ \db -> getDeviceFlow db (AgentConnId mainConn)
       behind <- withStore' $ \db -> outboxBehind db dId window
       when (maybe False snd flow && not behind) $ do
@@ -3773,7 +3769,7 @@ leaveUserDevices user = when devicesSupported $ do
       let Device {deviceId = targetId, agentConnId = AgentConnId targetConn} = fromMaybe d0 $ find (\Device {deviceId} -> Just deviceId == mainId) devices
           deviceConns = [acId | Device {agentConnId = AgentConnId acId} <- devices]
       when (mainId /= Just targetId) $ void $ setProfileMainDevice_ user targetId
-      liftIO $ readTVarIO deviceLeavePause >>= \pause -> when (pause > 0) $ threadDelay (pause * 1000000)
+      asks (deviceLeavePause . config) >>= \pause -> when (pause > 0) $ liftIO $ threadDelay (pause * 1000000)
       (gave, left) <- give targetConn (15 :: Int)
       unless (null left) $
         throwCmdError "this device has conversations of the profile that it could not give to your other device: both devices have to be online. The profile was not deleted, try again later"
@@ -4203,7 +4199,7 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
         toView $ CEvtDeviceHolds user
         requestWaiting user
       Right (DCMAck n resend) -> whenActive $ do
-        window <- liftIO $ readTVarIO deviceWindow
+        window <- windowSetting
         (known, behind) <- withStore' $ \db -> do
           known <- maybe False snd <$> getDeviceFlow db (AgentConnId acId)
           behind <- outboxBehind db dId window

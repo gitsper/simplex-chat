@@ -3905,8 +3905,8 @@ processChatCommand_ cxt nm = \case
   APIAbortSwitchDeviceLink userId deviceId -> withUserId userId $ \user -> checkUserDevice user deviceId >> deviceLink user deviceId DLAbort
   APISetDeviceMode userId enable -> withUserId userId $ \user -> setProfileDeviceMode user enable
   SetDeviceMode enable -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetDeviceMode userId enable
-  APISetDeviceTakeWait n -> setDeviceTakeWait n >> ok_
-  APISetDeviceWindow n -> setDeviceWindow n >> ok_
+  APISetDeviceTakeWait n -> ask >>= liftIO . (`setDeviceTakeWait` Just n) >> ok_
+  APISetDeviceWindow n -> ask >>= liftIO . (`setDeviceWindow` Just n) >> ok_
   APITakeContact contactId -> withUser $ \user -> do
     ct <- withFastStore $ \db -> getContact db cxt user contactId
     requestContactConnection user ct >> ok_

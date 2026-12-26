@@ -33,10 +33,9 @@ import Data.List (transpose, isInfixOf, isPrefixOf, sort)
 import qualified Data.Text as T
 import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
-import Control.Concurrent.STM (atomically, writeTVar)
-import Simplex.Chat.Controller (ChatConfig)
+import Simplex.Chat.Controller (ChatConfig (deviceGaveWait, deviceLeavePause, deviceTakeWait))
 import Control.Exception (bracket_)
-import Simplex.Chat.Devices (deviceGaveWait, deviceLeavePause, deviceTakeWait, deviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
+import Simplex.Chat.Devices (setDeviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
 import Simplex.Chat.Devices (setDeviceCopyBundleAfter)
 import Simplex.Chat.Devices (decodeDeviceMsg, encodeDeviceMsg, setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait)
 import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), DeviceHistoryReq (..))
@@ -241,6 +240,14 @@ withDevicesC cfgOf k n setOpts others setup test ps =
   where
     opts = setOpts testOpts {markRead = False}
 
+-- | The window of numbered messages of these clients for the time of the action: a setting of each client, not of
+-- the process (the tests beside this one keep their window), kept when the client is stopped and started.
+-- The other settings of the devices are fields of the configuration of a client (withDevicesC).
+withDeviceWindow :: [TestCC] -> Int -> IO a -> IO a
+withDeviceWindow ccs k = bracket_ (set $ Just k) (set Nothing)
+  where
+    set v = forM_ ccs $ \cc -> setDeviceWindow (chatController cc) v
+
 withCath :: HasCallStack => TestCC -> [TestCC] -> IO ()
 withCath d1 os = connectUsers d1 (head os)
 
@@ -289,14 +296,13 @@ testDeviceAddedWhileOffline = withDevicesK 2 3 id [cathProfile] withCath $ \Devs
 -- waits on the device (it is shown, not sent, no error), and it is sent once when the other device is back and gives
 -- the group. Before 2026-12-19 the send failed with "try again later" (the group tests lost messages).
 testDeviceGroupWaits :: HasCallStack => TestParams -> IO ()
-testDeviceGroupWaits = withDevicesX 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev, stopDev, startDev} os -> do
+testDeviceGroupWaits = withDevicesC (const testCfg {deviceTakeWait = 20}) 2 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev, stopDev, startDev} os -> do
   let cath = head os
       dan = os !! 1
       t = "waits for the group"
   d2 <- dev 2
   labelled 1 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only (2 :: Int)]
-  atomically $ writeTVar deviceTakeWait 20
-  (`finally` atomically (writeTVar deviceTakeWait 150)) $ do
+  do
     stopDev 1
     d2 `send` ("#team " <> t)
     labelled 2 (sent d2 t) [Only 1]
@@ -620,8 +626,7 @@ testDeviceAwayPastWindow = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev
   forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
   -- the devices number and acknowledge for each other
   forM_ [d1, d2, d3] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
-  atomically $ writeTVar deviceWindow 8
-  awayPastWindow cath n d1 d2 d3 dev stopDev startDev `finally` atomically (writeTVar deviceWindow 48)
+  withDeviceWindow [d1, d2, d3] 8 $ awayPastWindow cath n d1 d2 d3 dev stopDev startDev
   where
     awayPastWindow cath n d1 d2 d3 dev stopDev startDev = do
       d1 `send` "@cath before"
@@ -1293,8 +1298,8 @@ testDeviceCopyNoFileServer = withDevicesK 1 2 id [cathProfile, danProfile] (copy
 -- them at once) and, after them, in the bundle, which has all the messages of the copy. The new device processes
 -- each once: it drops the messages of the bundle that it has, by their numbers, and records how many the bundle
 -- brought. That number is smaller than the number of the last message of the bundle by a window at least; the
--- window is 48, and other tests of the suite make it smaller (6 is the smallest) for all clients of the process
--- while they run, so the check asks for 6.
+-- window is 48. The check asks for 6: before E9t2 the window was a variable of the process, and other tests of
+-- the suite made it smaller (6 was the smallest) for all clients while they ran.
 testDeviceCopyOnce :: HasCallStack => TestParams -> IO ()
 testDeviceCopyOnce ps = withXFTPServer ps $ flip (withDevicesK 1 2 id [cathProfile] (copyProfile ["cath"])) ps $ \Devs {dev} _ -> do
   d1 <- dev 1
@@ -1325,8 +1330,7 @@ testDeviceNetworkSwitch = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev,
   d2 <- dev 2
   forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
   forM_ [d1, d2] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
-  atomically $ writeTVar deviceWindow 8
-  switches cath rounds d1 d2 dev stopDev startDev `finally` atomically (writeTVar deviceWindow 48)
+  withDeviceWindow [d1, d2] 8 $ switches cath rounds d1 d2 dev stopDev startDev
   where
     switches cath rounds d1 d2 dev stopDev startDev = do
       let switch i = do
@@ -1420,7 +1424,7 @@ scheduleSteps n seed steps = go steps (rands seed) (replicate n True)
 -- in the order in which they were written; every device has every message once, the messages of the contact in
 -- their order; one device has the conversation, no message waits for a conversation or for a device.
 testDeviceSchedule :: HasCallStack => Int -> Int -> Int -> TestParams -> IO ()
-testDeviceSchedule n seed steps = withDevicesX n id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} os -> do
+testDeviceSchedule n seed steps = withDevicesC (const testCfg {deviceTakeWait = 20}) n n id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} os -> do
   let cath = head os
       schedule = scheduleSteps n seed steps
       diag = do
@@ -1432,13 +1436,12 @@ testDeviceSchedule n seed steps = withDevicesX n id [cathProfile] withCath $ \De
   ds0 <- devs
   forM_ ds0 $ \d -> labelled 1 (activeDevices d) [Only (n - 1)]
   forM_ ds0 $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only (n - 1)]
-  -- a small window, and a short wait for a conversation: a send on a device without it becomes a message that waits
-  atomically $ writeTVar deviceWindow 6
-  atomically $ writeTVar deviceTakeWait 20
+  -- a small window, and a short wait for a conversation (deviceTakeWait in the configuration of the clients): a
+  -- send on a device without it becomes a message that waits
   counters <- newIORef (0 :: Int, [] :: [(Int, String)], [] :: [String])
-  -- the window and the wait are variables of the process: the tests after this one get the usual ones
-  -- (set here and not with the commands: a client that is stopped right after a command does not do it)
-  (`finally` atomically (writeTVar deviceWindow 48 >> writeTVar deviceTakeWait 150)) $ (`onException` diag) $ do
+  -- the window and the wait are settings of the clients of this test: the tests beside this one keep the usual ones
+  -- (the window is set here and not with the command: a client that is stopped right after a command does not do it)
+  withDeviceWindow ds0 6 $ (`onException` diag) $ do
     forM_ schedule $ \case
       StSend i -> do
         d <- dev i
@@ -1495,13 +1498,13 @@ testDeviceSchedule n seed steps = withDevicesX n id [cathProfile] withCath $ \De
 -- the contact comes back before the device starts again: the receipt comes to the device that has no record, and
 -- the agent forgets the message.
 testDeviceStopAfterTaken :: HasCallStack => Bool -> TestParams -> IO ()
-testDeviceStopAfterTaken receiptFirst = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} _ -> do
+testDeviceStopAfterTaken receiptFirst = withDevicesC (const testCfg {deviceTakeWait = 20}) 2 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} _ -> do
   ds0 <- devs
   forM_ ds0 $ \d -> labelled 1 (activeDevices d) [Only 1]
   forM_ ds0 $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
-  -- a short wait for a conversation: the message of the device without it waits
-  atomically $ writeTVar deviceTakeWait 20
-  (`finally` atomically (writeTVar deviceTakeWait 150)) $ do
+  -- a short wait for a conversation (deviceTakeWait in the configuration of the clients): the message of the
+  -- device without it waits
+  do
     d1 <- dev 1
     d2 <- dev 2
     cath <- dev 3
@@ -2678,9 +2681,8 @@ testDeviceLostWindowFull = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {d
   d2 <- dev 2
   labelled 1 (activeDevices d2) [Only 1]
   uid2 <- ownDeviceUid d2
-  atomically $ writeTVar deviceWindow 4
   setDeviceAging (chatController d1) (Just 12)
-  (`finally` (setDeviceAging (chatController d1) Nothing >> atomically (writeTVar deviceWindow 48))) $ do
+  (`finally` setDeviceAging (chatController d1) Nothing) $ withDeviceWindow [d1, d2, d3] 4 $ do
     stopDev 2
     forM_ [1 :: Int .. 8] $ \i -> do
       d1 `send` ("@cath filling " <> show i)
@@ -2719,10 +2721,10 @@ testDeviceMainThenAsk = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev,
   dev 2 >>= \d2 -> do
     labelled 1 (activeDevices d2) [Only 1]
     setMainDeviceView d2 (Just (-1))
-  atomically $ writeTVar deviceWindow 4
+  windowDevs <- mapM dev [1, 2, 3]
   -- the "ask" does not age in this test: the second device answers it
   setDeviceAging (chatController d1) (Just 300)
-  (`finally` (setDeviceAging (chatController d1) Nothing >> atomically (writeTVar deviceWindow 48))) $ do
+  (`finally` setDeviceAging (chatController d1) Nothing) $ withDeviceWindow windowDevs 4 $ do
     stopDev 2
     forM_ [1 :: Int .. 8] $ \i -> do
       d1 `send` ("@cath filling " <> show i)
@@ -2881,7 +2883,7 @@ testDeviceAskFails = withDevicesK 2 3 id [cathProfile] withCath $ \Devs {dev} os
 -- the second device takes it by force and has it.
 -- The wait is set in the test and taken back at its end.
 testDeviceLeftGave :: HasCallStack => Bool -> TestParams -> IO ()
-testDeviceLeftGave fallback = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+testDeviceLeftGave fallback = withDevicesC (const testCfg {deviceGaveWait = if fallback then 5 else 600}) 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
   let cath = head os
   d2 <- dev 2
   d3 <- dev 3
@@ -2891,8 +2893,7 @@ testDeviceLeftGave fallback = withDevicesK 3 3 id [cathProfile] withCath $ \Devs
   d3 `send` "@cath from the third"
   labelled 3 (rcvd cath "from the third") [Only 1]
   labelled 4 (held d3) [Only 1]
-  atomically $ writeTVar deviceGaveWait (if fallback then 5 else 600)
-  (`finally` atomically (writeTVar deviceGaveWait 60)) $ do
+  do
     stopDev 1
     d3 `send` "/user dev3"
     threadDelay 500000
@@ -2936,7 +2937,7 @@ gaveWaiting cc = query_' cc "SELECT COUNT(1) FROM device_gave_waiting"
 -- (With the conversations that the device had before it began to give, it named nothing, and the second device
 -- took by force what it had given.)
 testDeviceLeftGaveLate :: HasCallStack => TestParams -> IO ()
-testDeviceLeftGaveLate = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+testDeviceLeftGaveLate = withDevicesC (const testCfg {deviceGaveWait = 600, deviceLeavePause = 20}) 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
   let cath = head os
   d3 <- dev 3
   dev 2 >>= \d2 -> do
@@ -2944,8 +2945,7 @@ testDeviceLeftGaveLate = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev
     d2 `send` "@cath from the second"
     labelled 2 (rcvd cath "from the second") [Only 1]
     labelled 3 (held d2) [Only 1]
-  atomically $ writeTVar deviceGaveWait 600 >> writeTVar deviceLeavePause 20
-  (`finally` atomically (writeTVar deviceGaveWait 60 >> writeTVar deviceLeavePause 0)) $ do
+  do
     stopDev 2
     d3 `send` "/device main 0"
     threadDelay 1000000
@@ -2967,7 +2967,7 @@ testDeviceLeftGaveLate = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev
 -- starts again, and the second device takes the conversation by force.
 -- (With the list in memory only, nothing took the conversation after the chat started.)
 testDeviceLeftGaveRestart :: HasCallStack => TestParams -> IO ()
-testDeviceLeftGaveRestart = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+testDeviceLeftGaveRestart = withDevicesC (const testCfg {deviceGaveWait = 20}) 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
   let cath = head os
   d3 <- dev 3
   dev 2 >>= \d2 -> do
@@ -2977,8 +2977,7 @@ testDeviceLeftGaveRestart = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {
   d3 `send` "@cath from the third"
   labelled 3 (rcvd cath "from the third") [Only 1]
   labelled 4 (held d3) [Only 1]
-  atomically $ writeTVar deviceGaveWait 20
-  (`finally` atomically (writeTVar deviceGaveWait 60)) $ do
+  do
     stopDev 1
     d3 `send` "/user dev3"
     threadDelay 500000
