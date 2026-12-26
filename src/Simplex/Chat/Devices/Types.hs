@@ -22,6 +22,7 @@ import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Base64 as B64
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text.Encoding (decodeLatin1, encodeUtf8)
 import Data.Time.Clock (UTCTime)
@@ -186,7 +187,10 @@ data DeviceChatMsg
     -- A device gives the other device a limited number of messages that are not acknowledged (the window): the
     -- queue of a device that is offline, for however long, is not filled, the rest waits on the sending device.
     -- A device numbers its messages for a device that sent this message at least once.
-    DCMAck Int64 Bool
+    -- The third number is the epoch of the numbers (see DeviceReset), written beside "params" as "e" (an earlier
+    -- version does not read it, and sends none: 0). The numbers and the epoch are read together, so an
+    -- acknowledgement of the numbers before a reset is not taken for one of the numbers after it.
+    DCMAck Int64 Bool Int64
   | -- | a message that waits on the sending device for its conversation: the receiving device shows it, and sends
     -- it when it removes the sending device (see DevicePending)
     DCMPending DevicePending
@@ -209,6 +213,15 @@ data DeviceChatMsg
   | -- | The sending device leaves the profile (the user deleted it there) and gave these connections to the device
     -- with this uid, before it says that it left (see DeviceGave). Not numbered, as "left" is.
     DCMGave DeviceGave
+  | -- | what the sending device knows (see DeviceCaps). Not numbered: when the chat starts, and when a device
+    -- becomes active.
+    DCMCaps DeviceCaps
+  | -- | the sending device starts its numbers for the receiving device again (see DeviceReset). Not numbered.
+    DCMReset DeviceReset
+  | -- | the receiving device has the reset with this epoch (see DeviceReset). Not numbered.
+    DCMResetOk Int64
+  | -- | the conversations of the profile, in the copy of the profile for a device that is rebuilt (see DeviceChats)
+    DCMChats DeviceChats
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -253,6 +266,42 @@ data DeviceList = DeviceList
 data DeviceGave = DeviceGave
   { gaveTo :: Text,
     gaveConns :: [AgentConnId]
+  }
+  deriving (Eq, Show)
+
+-- | What a device knows, for the other devices (E9x, the rebuild). capsReset: it takes a reset (DCMReset), so the
+-- other devices can cap what waits for it (see outboxCap). A device with an earlier version does not send it, is
+-- never capped and never gets a reset.
+data DeviceCaps = DeviceCaps
+  { capsReset :: Maybe Bool
+  }
+  deriving (Eq, Show)
+
+-- | The sending device dropped what waited for the receiving device (it was away and more waited than the cap, see
+-- outboxCap) and starts its numbers for it again, from 1, in a new epoch (resetEpoch: one more than the last one
+-- for this device). The receiving device takes it once for an epoch: it forgets the numbers that it had from the
+-- sending device, and answers DCMResetOk with the epoch; the sending device numbers from 1 when the answer came.
+-- resetCopy: the sending device is the main device of the profile and sends the copy of the profile after the
+-- answer (with the list of the conversations of the profile, DCMChats); resetMainSeq is then the version of the
+-- choice of the main device that it has (see DCMMain). Another device sends no copy: what it dropped is in the copy
+-- of the main device, or in the history (E9h).
+data DeviceReset = DeviceReset
+  { resetEpoch :: Int64,
+    resetCopy :: Bool,
+    resetMainSeq :: Maybe Int64
+  }
+  deriving (Eq, Show)
+
+-- | The conversations of the profile as its main device has them, in the copy of the profile for a device that is
+-- rebuilt: the connections of the contacts and the keys of the groups (see groupDeviceKey). The device that is
+-- rebuilt deletes the contacts and the groups that are not in it and that it does not have the connections of:
+-- the user deleted them on another device while it was away. A long list comes in parts (chatsPart of chatsOf,
+-- from 1): the device deletes only when it has all parts, when the copy ends.
+data DeviceChats = DeviceChats
+  { chatsConns :: [AgentConnId],
+    chatsGroups :: [Text],
+    chatsPart :: Int,
+    chatsOf :: Int
   }
   deriving (Eq, Show)
 
@@ -733,9 +782,15 @@ $(JQ.deriveJSON defaultJSON ''DeviceList)
 
 $(JQ.deriveJSON defaultJSON ''DeviceGave)
 
+$(JQ.deriveJSON defaultJSON ''DeviceCaps)
+
+$(JQ.deriveJSON defaultJSON ''DeviceReset)
+
+$(JQ.deriveJSON defaultJSON ''DeviceChats)
+
 instance ToJSON DeviceChatMsg where
-  toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m) <> maybe [] (\n -> ["v" .= n]) (deviceChatMsgVersion m)
-  toEncoding m = J.pairs $ ("event" .= deviceChatMsgTag m) <> maybe mempty ("params" .=) (deviceChatMsgParams m) <> maybe mempty ("v" .=) (deviceChatMsgVersion m)
+  toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m) <> maybe [] (\n -> ["v" .= n]) (deviceChatMsgVersion m) <> maybe [] (\e -> ["e" .= e]) (deviceChatMsgEpoch m)
+  toEncoding m = J.pairs $ ("event" .= deviceChatMsgTag m) <> maybe mempty ("params" .=) (deviceChatMsgParams m) <> maybe mempty ("v" .=) (deviceChatMsgVersion m) <> maybe mempty ("e" .=) (deviceChatMsgEpoch m)
 
 instance FromJSON DeviceChatMsg where
   parseJSON = J.withObject "DeviceChatMsg" $ \o ->
@@ -762,7 +817,7 @@ instance FromJSON DeviceChatMsg where
       "call" -> DCMCall <$> o .: "params"
       "holds" -> DCMHolds <$> o .: "params"
       "abandoned" -> DCMAbandoned <$> o .: "params"
-      "ack" -> uncurry DCMAck <$> o .: "params"
+      "ack" -> (\(n, resend) e -> DCMAck n resend (fromMaybe 0 e)) <$> o .: "params" <*> o .:? "e"
       "pending" -> DCMPending <$> o .: "params"
       "pendingDone" -> DCMPendingDone <$> o .: "params"
       "bundle" -> DCMBundle <$> o .: "params"
@@ -772,6 +827,10 @@ instance FromJSON DeviceChatMsg where
       "history" -> DCMHistory <$> o .: "params"
       "historyEnd" -> DCMHistoryEnd <$> o .: "params"
       "gave" -> DCMGave <$> o .: "params"
+      "caps" -> DCMCaps <$> o .: "params"
+      "reset" -> DCMReset <$> o .: "params"
+      "resetOk" -> DCMResetOk <$> o .: "params"
+      "chats" -> DCMChats <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -780,7 +839,7 @@ deviceChatMsgTag = \case
   DCMRemoved -> "removed"
   DCMHolds _ -> "holds"
   DCMAbandoned _ -> "abandoned"
-  DCMAck _ _ -> "ack"
+  DCMAck {} -> "ack"
   DCMProfile _ -> "profile"
   DCMContact _ -> "contact"
   DCMCopyEnd _ -> "copyEnd"
@@ -808,6 +867,10 @@ deviceChatMsgTag = \case
   DCMHistory _ -> "history"
   DCMHistoryEnd _ -> "historyEnd"
   DCMGave _ -> "gave"
+  DCMCaps _ -> "caps"
+  DCMReset _ -> "reset"
+  DCMResetOk _ -> "resetOk"
+  DCMChats _ -> "chats"
   DCMUnknown tag -> tag
 
 -- The version of a message, written beside its "params": only the choice of the main device has one (see DCMMain).
@@ -816,13 +879,20 @@ deviceChatMsgVersion = \case
   DCMMain _ n -> n
   _ -> Nothing
 
+-- The epoch of the numbers of an acknowledgement, written beside its "params" (see DCMAck); none for epoch 0, as a
+-- device with an earlier version sends it.
+deviceChatMsgEpoch :: DeviceChatMsg -> Maybe Int64
+deviceChatMsgEpoch = \case
+  DCMAck _ _ e | e /= 0 -> Just e
+  _ -> Nothing
+
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
 deviceChatMsgParams = \case
   DCMIntro i -> Just $ toJSON i
   DCMCall c -> Just $ toJSON c
   DCMHolds cs -> Just $ toJSON cs
   DCMAbandoned cs -> Just $ toJSON cs
-  DCMAck n resend -> Just $ toJSON (n, resend)
+  DCMAck n resend _ -> Just $ toJSON (n, resend)
   DCMProfile p -> Just $ toJSON p
   DCMContact c -> Just $ toJSON c
   DCMCopyEnd n -> Just $ toJSON n
@@ -848,6 +918,10 @@ deviceChatMsgParams = \case
   DCMHistory p -> Just $ toJSON p
   DCMHistoryEnd e -> Just $ toJSON e
   DCMGave g -> Just $ toJSON g
+  DCMCaps c -> Just $ toJSON c
+  DCMReset r -> Just $ toJSON r
+  DCMResetOk e -> Just $ toJSON e
+  DCMChats c -> Just $ toJSON c
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)

@@ -78,6 +78,26 @@ module Simplex.Chat.Devices.Store
     outboxBehind,
     outboxCap,
     deviceToRebuild,
+    setDeviceCanReset,
+    getDeviceReset,
+    deviceResetEpoch,
+    endDeviceReset,
+    acceptDeviceReset,
+    getDeviceRcvSeqEpoch,
+    getDeviceRcvCopy,
+    setDeviceRcvCopy,
+    getProfileGroupMemberIds,
+    groupHeldHere,
+    clearDeviceGaps,
+    recordCopiedItem,
+    addDeviceGap,
+    nextDeviceGap,
+    setDeviceGapReq,
+    getDeviceGapByReq,
+    setDeviceGapReached,
+    moveDeviceGap,
+    deleteDeviceGap,
+    clearDeviceGapReqs,
     outboxForBundle,
     bundleDue,
     createSndBundle,
@@ -357,8 +377,54 @@ deviceMigrations_ =
     -- startListWait): 1 while this device waits for the list of the devices from its main device, 2 when the list
     -- came and this device is not connected to every device in it yet (device_list_uids: the uids of the list).
     -- NULL or 0: this device knows the devices of its main device.
-    Migration {name = "d20270109_device_list_wait", up = "ALTER TABLE device_profiles ADD COLUMN list_wait INTEGER;\nCREATE TABLE device_list_uids(user_id INTEGER NOT NULL, device_uid TEXT NOT NULL, PRIMARY KEY (user_id, device_uid));", down = Just "DROP TABLE device_list_uids;\nALTER TABLE device_profiles DROP COLUMN list_wait;"}
+    Migration {name = "d20270109_device_list_wait", up = "ALTER TABLE device_profiles ADD COLUMN list_wait INTEGER;\nCREATE TABLE device_list_uids(user_id INTEGER NOT NULL, device_uid TEXT NOT NULL, PRIMARY KEY (user_id, device_uid));", down = Just "DROP TABLE device_list_uids;\nALTER TABLE device_profiles DROP COLUMN list_wait;"},
+    -- The rebuild of a device (E9x, increment 5), see d20270110_device_reset.
+    Migration {name = "d20270110_device_reset", up = d20270110_device_reset, down = Just down_d20270110_device_reset}
   ]
+
+-- The rebuild of a device that was capped (see outboxCap and DeviceReset).
+-- On the device that sends: can_reset - the device said that it takes a reset (DCMCaps); only such a device is
+-- capped. snd_epoch - the epoch of the numbers for the device (the number of the resets sent to it).
+-- reset_sent_at - the reset was sent and the device did not answer yet: with rebuild_at, the state "reset sent";
+-- the acknowledgements of the device are not taken in it (they are of the numbers before the reset).
+-- On the device that receives: rcv_epoch - the epoch of the last reset that it took from the device (its
+-- acknowledgements say it); rcv_copy - the reset said that the device, its main device, sends the copy of the
+-- profile: until its end, this device keeps the oldest message of each conversation in the copy (device_gaps).
+-- device_gaps: the conversations whose messages between what this device had before it was rebuilt and the oldest
+-- message of the copy are asked for from the device (device_id), a page at a time before the message (before_msg_id,
+-- before_ts; none: the last messages); req_id - the request that waits for its answer; reached - a message of its
+-- answer was here before (the gap is filled). chat_kind 'contact' or 'group', chat_id the local id.
+d20270110_device_reset :: Text
+d20270110_device_reset =
+  T.unlines
+    [ "ALTER TABLE devices ADD COLUMN can_reset INTEGER NOT NULL DEFAULT 0;",
+      "ALTER TABLE devices ADD COLUMN snd_epoch INTEGER NOT NULL DEFAULT 0;",
+      "ALTER TABLE devices ADD COLUMN reset_sent_at TEXT;",
+      "ALTER TABLE devices ADD COLUMN rcv_epoch INTEGER NOT NULL DEFAULT 0;",
+      "ALTER TABLE devices ADD COLUMN rcv_copy INTEGER NOT NULL DEFAULT 0;",
+      "CREATE TABLE device_gaps(",
+      "  user_id INTEGER NOT NULL,",
+      "  chat_kind TEXT NOT NULL,",
+      "  chat_id INTEGER NOT NULL,",
+      "  device_id INTEGER NOT NULL,",
+      "  before_msg_id BLOB,",
+      "  before_ts TEXT,",
+      "  req_id TEXT,",
+      "  reached INTEGER NOT NULL DEFAULT 0,",
+      "  PRIMARY KEY (user_id, chat_kind, chat_id)",
+      ");"
+    ]
+
+down_d20270110_device_reset :: Text
+down_d20270110_device_reset =
+  T.unlines
+    [ "DROP TABLE device_gaps;",
+      "ALTER TABLE devices DROP COLUMN can_reset;",
+      "ALTER TABLE devices DROP COLUMN snd_epoch;",
+      "ALTER TABLE devices DROP COLUMN reset_sent_at;",
+      "ALTER TABLE devices DROP COLUMN rcv_epoch;",
+      "ALTER TABLE devices DROP COLUMN rcv_copy;"
+    ]
 
 -- The messages of this device to its other devices that change who is in the profile and which device is its main
 -- device, and are sent without a number (E9m, F5): "ask", "removed" and the main device (kind 'ask', 'removed',
@@ -798,7 +864,7 @@ outboxCap db dId cap awaySince oldest = do
         (fromOnly :: Only Int -> Int)
         ( DB.query
             db
-            "SELECT 1 FROM devices d WHERE d.device_id = ? AND ((d.snd_seq - d.snd_acked > ? AND (d.last_seen_at IS NULL OR d.last_seen_at < ?)) OR (SELECT o.created_at FROM device_outbox o WHERE o.device_id = d.device_id ORDER BY o.seq LIMIT 1) < ?)"
+            "SELECT 1 FROM devices d WHERE d.device_id = ? AND d.can_reset = 1 AND d.rebuild_at IS NULL AND ((d.snd_seq - d.snd_acked > ? AND COALESCE(d.last_seen_at, d.created_at) < ?) OR (SELECT o.created_at FROM device_outbox o WHERE o.device_id = d.device_id ORDER BY o.seq LIMIT 1) < ?)"
             (dId, cap, awaySince, oldest)
         )
   when over $ do
@@ -811,6 +877,129 @@ outboxCap db dId cap awaySince oldest = do
 deviceToRebuild :: DB.Connection -> Int64 -> IO Bool
 deviceToRebuild db dId =
   isJust <$> maybeFirstRow (fromOnly :: Only Int -> Int) (DB.query db "SELECT 1 FROM devices WHERE device_id = ? AND rebuild_at IS NOT NULL" (Only dId))
+
+-- | The device said whether it takes a reset (DCMCaps).
+setDeviceCanReset :: DB.Connection -> Int64 -> Bool -> IO ()
+setDeviceCanReset db dId canReset = DB.execute db "UPDATE devices SET can_reset = ? WHERE device_id = ?" (BI canReset, dId)
+
+-- | The rebuild of the device on this device: it is marked (see outboxCap), when the reset was sent (the state
+-- "reset sent", see DeviceReset), and the epoch of the numbers for it.
+getDeviceReset :: DB.Connection -> Int64 -> IO (Bool, Maybe UTCTime, Int64)
+getDeviceReset db dId =
+  maybe (False, Nothing, 0) (\(rebuildAt, sentAt, epoch) -> (isJust (rebuildAt :: Maybe UTCTime), sentAt, epoch))
+    <$> maybeFirstRow id (DB.query db "SELECT rebuild_at, reset_sent_at, snd_epoch FROM devices WHERE device_id = ?" (Only dId))
+
+-- | The epoch of the reset for a marked device: a new one when no reset was sent for the mark, the one that was sent
+-- otherwise (it is sent again). The time of the reset is now.
+deviceResetEpoch :: DB.Connection -> Int64 -> IO Int64
+deviceResetEpoch db dId = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE devices SET snd_epoch = snd_epoch + 1 WHERE device_id = ? AND rebuild_at IS NOT NULL AND reset_sent_at IS NULL" (Only dId)
+  DB.execute db "UPDATE devices SET reset_sent_at = ? WHERE device_id = ? AND rebuild_at IS NOT NULL" (ts, dId)
+  maybe 0 fromOnly <$> maybeFirstRow id (DB.query db "SELECT snd_epoch FROM devices WHERE device_id = ?" (Only dId))
+
+-- | The device answered the reset of this epoch: the numbers for it start again from 1, and the mark is cleared.
+-- False: no reset of this epoch waits for the answer (it came twice, or late).
+endDeviceReset :: DB.Connection -> Int64 -> Int64 -> IO Bool
+endDeviceReset db dId epoch = do
+  waits <- isJust <$> maybeFirstRow (fromOnly :: Only Int -> Int) (DB.query db "SELECT 1 FROM devices WHERE device_id = ? AND reset_sent_at IS NOT NULL AND rebuild_at IS NOT NULL AND snd_epoch = ?" (dId, epoch))
+  when waits $ do
+    DB.execute db "DELETE FROM device_outbox WHERE device_id = ?" (Only dId)
+    DB.execute db "UPDATE devices SET snd_seq = 0, snd_acked = 0, rebuild_at = NULL, reset_sent_at = NULL WHERE device_id = ?" (Only dId)
+  pure waits
+
+-- | The reset of the device with this epoch, on the device that gets it: taken once for an epoch (True), with the
+-- numbers from the device forgotten (rcv_seq), and whether the copy of the profile comes from it (rcv_copy).
+-- In one transaction with the epoch: an acknowledgement reads both (getDeviceRcvSeqEpoch).
+acceptDeviceReset :: DB.Connection -> Int64 -> Int64 -> Bool -> IO Bool
+acceptDeviceReset db dId epoch copy = do
+  newer <- isJust <$> maybeFirstRow (fromOnly :: Only Int -> Int) (DB.query db "SELECT 1 FROM devices WHERE device_id = ? AND rcv_epoch < ?" (dId, epoch))
+  when newer $ DB.execute db "UPDATE devices SET rcv_epoch = ?, rcv_seq = 0, rcv_copy = ? WHERE device_id = ?" (epoch, BI copy, dId)
+  pure newer
+
+-- | The last number from the device that this device has, and the epoch of the numbers (see DCMAck).
+getDeviceRcvSeqEpoch :: DB.Connection -> Int64 -> IO (Int64, Int64)
+getDeviceRcvSeqEpoch db dId = fromMaybe (0, 0) <$> maybeFirstRow id (DB.query db "SELECT rcv_seq, rcv_epoch FROM devices WHERE device_id = ?" (Only dId))
+
+-- | The copy of the profile of a rebuild comes from the device (see acceptDeviceReset).
+getDeviceRcvCopy :: DB.Connection -> Int64 -> IO Bool
+getDeviceRcvCopy db dId = maybe False (\(Only (BI copy)) -> copy) <$> maybeFirstRow id (DB.query db "SELECT rcv_copy FROM devices WHERE device_id = ?" (Only dId))
+
+setDeviceRcvCopy :: DB.Connection -> Int64 -> Bool -> IO ()
+setDeviceRcvCopy db dId copy = DB.execute db "UPDATE devices SET rcv_copy = ? WHERE device_id = ?" (BI copy, dId)
+
+-- | The groups of the profile and the member id of the user in each (its key for the devices, see groupDeviceKey).
+getProfileGroupMemberIds :: DB.Connection -> User -> IO [(Int64, ByteString)]
+getProfileGroupMemberIds db User {userId} =
+  DB.query db "SELECT group_id, member_id FROM group_members WHERE user_id = ? AND member_category = 'user' ORDER BY group_id" (Only userId)
+
+-- | This device has a connection of a member of the group (one that no other device has).
+groupHeldHere :: DB.Connection -> Int64 -> IO Bool
+groupHeldHere db groupId =
+  isJust
+    <$> maybeFirstRow
+      (fromOnly :: Only Int -> Int)
+      ( DB.query
+          db
+          "SELECT 1 FROM connections c JOIN group_members m ON m.group_member_id = c.group_member_id LEFT JOIN device_leases l ON l.agent_conn_id = c.agent_conn_id WHERE m.group_id = ? AND c.conn_status != 'deleted' AND COALESCE(l.held, 1) = 1 LIMIT 1"
+          (Only groupId)
+      )
+
+-- | A rebuild starts: the gaps of an earlier one are not asked for any more (see d20270110_device_reset).
+clearDeviceGaps :: DB.Connection -> User -> IO ()
+clearDeviceGaps db User {userId} = DB.execute db "DELETE FROM device_gaps WHERE user_id = ?" (Only userId)
+
+-- | A message of the conversation came in the copy of a rebuild: the gap is asked for before the oldest of them.
+recordCopiedItem :: DB.Connection -> User -> Text -> Int64 -> Int64 -> SharedMsgId -> UTCTime -> IO ()
+recordCopiedItem db User {userId} kind chatId dId msgId ts =
+  DB.execute
+    db
+    "INSERT INTO device_gaps (user_id, chat_kind, chat_id, device_id, before_msg_id, before_ts) VALUES (?,?,?,?,?,?) ON CONFLICT (user_id, chat_kind, chat_id) DO UPDATE SET before_msg_id = excluded.before_msg_id, before_ts = excluded.before_ts, device_id = excluded.device_id WHERE device_gaps.before_ts IS NULL OR excluded.before_ts < device_gaps.before_ts"
+    (userId, kind, chatId, dId, msgId, ts)
+
+-- | The copy of a rebuild ended: a conversation that had no message in it is asked for from its last messages.
+addDeviceGap :: DB.Connection -> User -> Text -> Int64 -> Int64 -> IO ()
+addDeviceGap db User {userId} kind chatId dId =
+  DB.execute db "INSERT INTO device_gaps (user_id, chat_kind, chat_id, device_id) VALUES (?,?,?,?) ON CONFLICT (user_id, chat_kind, chat_id) DO NOTHING" (userId, kind, chatId, dId)
+
+-- | The next gap to ask for: none while a request of a gap waits for its answer, or while the copy of a rebuild
+-- comes (its oldest messages are not known yet).
+nextDeviceGap :: DB.Connection -> User -> IO (Maybe (Text, Int64, Int64, Maybe SharedMsgId, Maybe UTCTime))
+nextDeviceGap db User {userId} = do
+  busy <-
+    isJust
+      <$> maybeFirstRow
+        (fromOnly :: Only Int -> Int)
+        (DB.query db "SELECT 1 FROM device_gaps WHERE user_id = ? AND req_id IS NOT NULL UNION ALL SELECT 1 FROM devices WHERE user_id = ? AND rcv_copy = 1 LIMIT 1" (userId, userId))
+  if busy
+    then pure Nothing
+    else maybeFirstRow id $ DB.query db "SELECT chat_kind, chat_id, device_id, before_msg_id, before_ts FROM device_gaps WHERE user_id = ? ORDER BY chat_kind, chat_id LIMIT 1" (Only userId)
+
+setDeviceGapReq :: DB.Connection -> User -> Text -> Int64 -> Maybe Text -> IO ()
+setDeviceGapReq db User {userId} kind chatId reqId =
+  DB.execute db "UPDATE device_gaps SET req_id = ?, reached = 0 WHERE user_id = ? AND chat_kind = ? AND chat_id = ?" (reqId, userId, kind, chatId)
+
+-- | The gap that the request is for, and whether a message of its answer was here before.
+getDeviceGapByReq :: DB.Connection -> User -> Text -> IO (Maybe (Text, Int64, Bool))
+getDeviceGapByReq db User {userId} reqId =
+  maybeFirstRow (\(kind, chatId, BI reached) -> (kind, chatId, reached)) $
+    DB.query db "SELECT chat_kind, chat_id, reached FROM device_gaps WHERE user_id = ? AND req_id = ?" (userId, reqId)
+
+setDeviceGapReached :: DB.Connection -> User -> Text -> IO ()
+setDeviceGapReached db User {userId} reqId = DB.execute db "UPDATE device_gaps SET reached = 1 WHERE user_id = ? AND req_id = ?" (userId, reqId)
+
+-- | The next page of the gap is asked for before the oldest message of the page that came.
+moveDeviceGap :: DB.Connection -> User -> Text -> Int64 -> Maybe SharedMsgId -> Maybe UTCTime -> IO ()
+moveDeviceGap db User {userId} kind chatId msgId ts =
+  DB.execute db "UPDATE device_gaps SET before_msg_id = ?, before_ts = ?, req_id = NULL, reached = 0 WHERE user_id = ? AND chat_kind = ? AND chat_id = ?" (msgId, ts, userId, kind, chatId)
+
+deleteDeviceGap :: DB.Connection -> User -> Text -> Int64 -> IO ()
+deleteDeviceGap db User {userId} kind chatId = DB.execute db "DELETE FROM device_gaps WHERE user_id = ? AND chat_kind = ? AND chat_id = ?" (userId, kind, chatId)
+
+-- | When the chat starts: the requests of the gaps that a chat before it made are not waited for (they are asked
+-- again; an answer to such a request is not counted, its messages are kept once by their ids).
+clearDeviceGapReqs :: DB.Connection -> User -> IO ()
+clearDeviceGapReqs db User {userId} = DB.execute db "UPDATE device_gaps SET req_id = NULL, reached = 0 WHERE user_id = ?" (Only userId)
 
 -- | The first messages that wait for the device, for a bundle.
 outboxForBundle :: DB.Connection -> Int64 -> Int -> IO [(Int64, ByteString)]
@@ -1454,6 +1643,7 @@ deleteDevice db Device {deviceId} = do
   DB.execute db "DELETE FROM device_notices WHERE device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM device_snd_bundles WHERE device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM device_rcv_bundles WHERE device_id = ?" (Only deviceId)
+  DB.execute db "DELETE FROM device_gaps WHERE device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM devices WHERE device_id = ?" (Only deviceId)
 
 -- | The main device of the profile: Nothing is this device.
