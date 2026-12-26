@@ -1958,7 +1958,7 @@ setDeviceWindow :: ChatController -> Maybe Int -> IO ()
 setDeviceWindow = setBundleSetting deviceWindowSet
 
 -- The cap on the numbered messages that wait for a device, for a client (clientKey) when a test set it; 0 is no
--- cap. Only a device that said that it takes a reset (DCMCaps) is capped: it is rebuilt when it is back (see
+-- cap. Without a setting: 5000 (Kacper, 2026-12-26), for a device away for more than an hour (deviceOutboxAway). Only a device that said that it takes a reset (DCMCaps) is capped: it is rebuilt when it is back (see
 -- DeviceReset). A device with an earlier version keeps the outbox without a limit.
 deviceOutboxCap :: TVar (M.Map String Int)
 deviceOutboxCap = unsafePerformIO $ newTVarIO M.empty
@@ -1986,7 +1986,7 @@ deviceOutboxMaxAge = 21 * 86400
 -- the mark goes with its record. When the device is back it is rebuilt (sendDeviceReset).
 capOutbox :: Int64 -> CM Bool
 capOutbox dId = do
-  cap <- bundleSetting deviceOutboxCap 0
+  cap <- bundleSetting deviceOutboxCap 5000
   if cap <= 0
     then pure False
     else do
