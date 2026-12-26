@@ -2,6 +2,7 @@ package chat.simplex.app
 
 import chat.simplex.common.model.*
 import chat.simplex.common.platform.chatModel
+import chat.simplex.common.views.chatlist.reactionPreviewText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -56,6 +57,15 @@ class ChatPreviewReactionTest {
     assertEquals("👍", chat(11).previewReaction?.reaction?.text)
     assertNull(chat(10).previewReaction)
     assertNull(chat(9).previewReaction)
+  }
+
+  // the texts are string resources with the emoji as a positional argument, so that they can be translated
+  @Test
+  fun reactionTextSaysWhoReactedAndWithWhat() {
+    val ci = item(1, CIDirection.DirectSnd(), 10)
+    assertEquals("reacted 👍 to:", reactionPreviewText(reaction(CIDirection.DirectRcv(), ci, 11)))
+    assertEquals("you reacted 🚀 to:", reactionPreviewText(reaction(CIDirection.DirectSnd(), ci, 11, MREmojiChar.Launch)))
+    assertEquals("reacted ✅ to:", reactionPreviewText(reaction(CIDirection.GroupRcv(GroupMember.sampleData), ci, 11, MREmojiChar.Check)))
   }
 
   @Test
