@@ -115,6 +115,8 @@ module Simplex.Chat.Devices
     setDeviceFenceShut,
     setDeviceLoseAsk,
     setDeviceListResendHeld,
+    deviceUsersFailForTest,
+    setDeviceUsersFail,
     syncDeviceContact,
     processDeviceMessage,
   )
@@ -4210,6 +4212,18 @@ deviceLoseAsk = unsafePerformIO $ newTVarIO M.empty
 
 setDeviceLoseAsk :: ChatController -> Maybe Int -> IO ()
 setDeviceLoseAsk = setBundleSetting deviceLoseAsk
+
+-- For the tests only (setDeviceUsersFail): the chat that starts does not read its users (startChatController, E8
+-- F23: a store error there).
+deviceUsersFail :: TVar (M.Map String Int)
+deviceUsersFail = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceUsersFail #-}
+
+setDeviceUsersFail :: ChatController -> Bool -> IO ()
+setDeviceUsersFail cc failing = setBundleSetting deviceUsersFail cc (if failing then Just 1 else Nothing)
+
+deviceUsersFailForTest :: CM Bool
+deviceUsersFailForTest = maybe False (> 0) <$> (M.lookup <$> clientKey <*> liftIO (readTVarIO deviceUsersFail))
 
 -- For the tests only (setDeviceListResendHeld): the main device does not send its list (resendDeviceList) while set.
 deviceListResendHeld :: TVar (M.Map String Int)

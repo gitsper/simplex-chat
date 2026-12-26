@@ -35,7 +35,7 @@ import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy.Char8 as LB
 import Data.Char
 import Data.Constraint (Dict (..))
-import Data.Either (fromRight, partitionEithers, rights)
+import Data.Either (fromRight, isRight, partitionEithers, rights)
 import Data.Foldable (foldr')
 import Data.Functor (($>))
 import Data.Functor.Identity (Identity (..), runIdentity)
@@ -257,16 +257,24 @@ startChatController mainApp enableSndFiles serviceRequests = do
   asks smpAgent >>= liftIO . resumeAgentClient
   chatWriteVar' processServiceRequests serviceRequests
   unless mainApp $ chatWriteVar' subscriptionMode SMOnlyCreate
-  users <- fromRight [] <$> runExceptT (withFastStore' getUsers)
-  -- E9m (E8, F21 Q1): the hold of the forced takeovers of a device that waits for its devices, before the agent
-  -- subscribes and goes on with the takeovers that did not end
-  mapM_ (runExceptT . initListWait) users
-  runExceptT (syncConnections' users) >>= \case
-    Left e -> liftIO $ putStrLn $ "Error synchronizing connections: " <> show e
-    Right _ -> pure ()
+  users_ <- runExceptT $ do
+    whenM deviceUsersFailForTest $ throwCmdError "the users could not be read (set by a test)"
+    withFastStore' getUsers
+  let users = fromRight [] users_
+      -- E9m (E8, F23): without the users the chat does not know which profile waits for its devices (initListWait),
+      -- and the agent would go on with the forced takeovers of every profile (resumeLeaseGrants, at the end of
+      -- subscribeAllConnections) without the hold: the connections are not subscribed then. The user starts the chat
+      -- again, or resubscribes (/_resubscribe all, which reads the users).
+      usersRead = isRight users_
+  unless usersRead $ logError "the users could not be read: the connections are not subscribed"
+  -- and the connections are not synchronized with no users (the agent would take every connection as one to delete)
+  when usersRead $
+    runExceptT (syncConnections' users) >>= \case
+      Left e -> liftIO $ putStrLn $ "Error synchronizing connections: " <> show e
+      Right _ -> pure ()
   restoreCalls
   s <- asks agentAsync
-  readTVarIO s >>= maybe (start s users) (pure . fst)
+  readTVarIO s >>= maybe (start s users usersRead) (pure . fst)
   where
     syncConnections' users =
       whenM (withFastStore' shouldSyncConnections) $ do
@@ -275,10 +283,10 @@ startChatController mainApp enableSndFiles serviceRequests = do
         (userDiff, connDiff) <- withAgent (\a -> syncConnections a aUserIds connIds)
         withFastStore' setConnectionsSyncTs
         toView $ CEvtConnectionsDiff (AgentUserId <$> userDiff) (AgentConnId <$> connDiff)
-    start s users = do
+    start s users usersRead = do
       a1 <- async agentSubscriber
       a2 <-
-        if mainApp
+        if mainApp && usersRead
           then Just <$> async (subscribeUsers False users)
           else pure Nothing
       atomically . writeTVar s $ Just (a1, a2)
@@ -366,6 +374,10 @@ getConnsToSub user =
 
 subscribeUsers :: Bool -> [User] -> CM' ()
 subscribeUsers onlyNeeded users = do
+  -- E9m (E8, F21 Q1): the hold of the forced takeovers of a device that waits for its devices, before the agent
+  -- subscribes and goes on with the takeovers that did not end (resumeLeaseGrants, at the end of
+  -- subscribeAllConnections); for every caller. Without the users nothing is subscribed (see startChatController).
+  mapM_ (runExceptT . initListWait) users
   let activeUserId_ = (\User {agentUserId = AgentUserId uId} -> uId) <$> find activeUser users
   withAgent (\a -> subscribeAllConnections a onlyNeeded activeUserId_) `catchAllErrors'` eToView'
 
