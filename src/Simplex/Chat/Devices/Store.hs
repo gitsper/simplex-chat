@@ -94,6 +94,7 @@ module Simplex.Chat.Devices.Store
     getProfileGroupMemberIds,
     getProfileContactIds,
     getProfileGroupsSince,
+    setItemCreatedAt,
     groupHeldHere,
     clearDeviceGaps,
     recordCopiedItem,
@@ -1002,6 +1003,10 @@ getProfileGroupMemberIds db User {userId} =
 getProfileContactIds :: DB.Connection -> User -> IO [Int64]
 getProfileContactIds db User {userId} =
   map fromOnly <$> DB.query db "SELECT DISTINCT ct.contact_id FROM contacts ct JOIN connections c ON c.contact_id = ct.contact_id WHERE ct.user_id = ? AND ct.deleted = 0 AND c.conn_status != 'deleted' ORDER BY ct.contact_id" (Only userId)
+
+-- | The place of a message of another device in its direct conversation (see receiveDeviceItem).
+setItemCreatedAt :: DB.Connection -> Int64 -> UTCTime -> IO ()
+setItemCreatedAt db itemId ts = DB.execute db "UPDATE chat_items SET created_at = ? WHERE chat_item_id = ?" (ts, itemId)
 
 -- | The groups of the profile made since the time given (see sendMadeHere).
 getProfileGroupsSince :: DB.Connection -> User -> UTCTime -> IO [Int64]

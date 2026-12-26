@@ -3739,16 +3739,19 @@ receiveDeviceItem user DeviceItem {itemConnId, itemSent, itemMsgId, itemContent,
               ci' <- withStore $ \db -> updateDirectChatItemStatus db user ct (chatItemId' ci0) (CISSndSent SSPComplete)
               pure $ AChatItem SCTDirect SMDSnd (DirectChat ct) ci'
             else createChatItem user (CDDirectRcv ct) False (CIRcvMsgContent itemContent) itemMsgId Nothing (Just itemTime)
+        -- A direct conversation is in the order of created_at: the message has its place by its time, not by when it
+        -- came here (as the pages of the history, E9h). A message that waited at the router while this device was
+        -- away came after the later messages of the copy and of the history of a rebuild, and was shown before them
+        -- (candidate c20, testDeviceRebuild check 21). Not later than now (the clock of the other device).
+        rcvTs <- liftIO getCurrentTime
         -- a disappearing message disappears on this device too
-        ci' <-
-          if isNothing itemQuote && isNothing itemTtl
-            then pure ci
-            else do
-              CChatItem md qci <- withStore $ \db -> do
-                liftIO $ forM_ itemQuote $ setItemQuote db (aChatItemId ci)
-                liftIO $ forM_ itemTtl $ \ttl -> setItemTimed db (aChatItemId ci) ttl itemDeleteAt
-                getDirectChatItem db user contactId (aChatItemId ci)
-              pure $ AChatItem SCTDirect md (DirectChat ct) qci
+        ci' <- do
+          CChatItem md qci <- withStore $ \db -> do
+            liftIO $ setItemCreatedAt db (aChatItemId ci) (min rcvTs itemTime)
+            liftIO $ forM_ itemQuote $ setItemQuote db (aChatItemId ci)
+            liftIO $ forM_ itemTtl $ \ttl -> setItemTimed db (aChatItemId ci) ttl itemDeleteAt
+            getDirectChatItem db user contactId (aChatItemId ci)
+          pure $ AChatItem SCTDirect md (DirectChat ct) qci
         forM_ (itemTtl >> itemDeleteAt) $ startProximateTimedItemThread user (ChatRef CTDirect contactId Nothing, aChatItemId ci)
         toView $ CEvtNewChatItems user [ci']
         applyPendingChanges user itemMsgId
