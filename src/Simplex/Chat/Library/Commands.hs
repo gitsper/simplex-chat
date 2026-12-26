@@ -3913,9 +3913,15 @@ processChatCommand_ cxt nm = \case
   TakeContact cName -> withContactName cName APITakeContact
   ListDevices -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIListDevices userId
   APIDeviceChats userId -> withUserId userId deviceChats
-  APIDeviceHistory contactId count_ -> withUser $ \user -> requestDeviceHistory user contactId count_
+  APIDeviceHistory chatRef count_ -> withUser $ \user -> requestDeviceHistory user chatRef count_
   APIDeviceHistorySync userId -> withUserId userId $ \user -> syncDeviceHistory user >> ok user
-  DeviceHistory cName count_ -> withContactName cName $ \ctId -> APIDeviceHistory ctId count_
+  DeviceHistory cName count_ -> withContactName cName $ \ctId -> APIDeviceHistory (ChatRef CTDirect ctId Nothing) count_
+  DeviceGroupHistory gName count_ -> withUser $ \user -> do
+    groupId <- withFastStore $ \db -> getGroupIdByName db user gName
+    processChatCommand cxt nm $ APIDeviceHistory (ChatRef CTGroup groupId Nothing) count_
+  DeviceNotesHistory count_ -> withUser $ \user -> do
+    folderId <- withFastStore (`getUserNoteFolderId` user)
+    processChatCommand cxt nm $ APIDeviceHistory (ChatRef CTLocal folderId Nothing) count_
   APISetMainDevice userId deviceId -> withUserId userId $ \user -> setProfileMainDevice user deviceId
   SetMainDevice deviceId -> withUser $ \User {userId} -> processChatCommand cxt nm $ APISetMainDevice userId deviceId
   APIGiveDeviceChats userId -> withUserId userId $ \user -> CRDeviceChatsGiven user <$> giveChatsToMain user
@@ -7413,7 +7419,9 @@ chatCommandP =
       "/_devices " *> (APIListDevices <$> A.decimal),
       "/_device chats " *> (APIDeviceChats <$> A.decimal),
       "/_device history sync " *> (APIDeviceHistorySync <$> A.decimal),
-      "/_device history @" *> (APIDeviceHistory <$> A.decimal <*> optional (A.space *> A.decimal)),
+      "/_device history " *> (APIDeviceHistory <$> chatRefP <*> optional (A.space *> A.decimal)),
+      "/device history #" *> (DeviceGroupHistory <$> displayNameP <*> optional (A.space *> A.decimal)),
+      "/device history *" *> (DeviceNotesHistory <$> optional (A.space *> A.decimal)),
       "/device history " *> char_ '@' *> (DeviceHistory <$> displayNameP <*> optional (A.space *> A.decimal)),
       "/_device main " *> (APISetMainDevice <$> A.decimal <* A.space <*> A.decimal),
       "/device main " *> (SetMainDevice <$> A.decimal),

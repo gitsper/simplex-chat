@@ -38,6 +38,7 @@ module Simplex.Chat.Devices.Store
     getMainDevice,
     setMainDevice,
     DeviceHistoryState (..),
+    HistoryChat (..),
     getDeviceHistory,
     getDeviceHistoryByReq,
     setDeviceHistory,
@@ -49,6 +50,12 @@ module Simplex.Chat.Devices.Store
     setDeviceHistoryAsked,
     setDeviceHistoryComplete,
     getHistoryItemIds,
+    getHistoryNoteIds,
+    getHistoryReactions,
+    getHistoryFile,
+    createHistoryFile,
+    setItemEdited,
+    setItemMarkedDeleted,
     getUserConnsHeld,
     getGroupMemberConns,
     getConnsSendingFiles,
@@ -220,6 +227,7 @@ import Control.Monad (filterM, forM, forM_, join, when)
 import Simplex.Chat.Store.Direct (createDirectContact, getContact, updateContactUserPreferences)
 import Simplex.Chat.Store.Shared (StoreError (..), createConnection_, createIncognitoProfile_, insertedRowId)
 import Simplex.Chat.Protocol (MsgReaction)
+import Simplex.FileTransfer.Description (FileDigest (..))
 import Simplex.Chat.Types (MemberId, AgentConnId (..), AgentRcvFileId, ConnStatus (..), ConnType (..), Connection (..), Contact (..), SecurityCode (..), SharedMsgId, StoreCxt, User (..))
 import Simplex.Messaging.Protocol (SubscriptionMode (..))
 import Simplex.Messaging.Agent.Protocol (UserId)
@@ -311,7 +319,10 @@ deviceMigrations_ =
     -- device_gave_waiting: the connections that a device that left gave to another device (to_device_id), which did
     -- not say yet that it has them (see DeviceGave): this device takes them by force when it does not say so in
     -- time. Kept, so that the wait starts again when the chat starts (E8, F8).
-    Migration {name = "d20270106_device_gave_waiting", up = "CREATE TABLE device_gave_waiting(agent_conn_id BLOB NOT NULL PRIMARY KEY, user_id INTEGER NOT NULL, to_device_id INTEGER NOT NULL, created_at TEXT NOT NULL);", down = Just "DROP TABLE device_gave_waiting;"}
+    Migration {name = "d20270106_device_gave_waiting", up = "CREATE TABLE device_gave_waiting(agent_conn_id BLOB NOT NULL PRIMARY KEY, user_id INTEGER NOT NULL, to_device_id INTEGER NOT NULL, created_at TEXT NOT NULL);", down = Just "DROP TABLE device_gave_waiting;"},
+    -- The history of the groups and of the private notes (E9h, H2), as device_history is for the conversations with
+    -- contacts, and the files of the messages that came as history (see d20270107_device_history_chats).
+    Migration {name = "d20270107_device_history_chats", up = d20270107_device_history_chats, down = Just "DROP TABLE device_history_files;\nDROP TABLE device_history_chats;"}
   ]
 
 -- The messages of this device to its other devices that change who is in the profile and which device is its main
@@ -620,6 +631,42 @@ d20261231_device_history =
       ");"
     ]
 
+-- device_history_chats: as device_history, for a group (chat_type 'group', chat_id is the group_id) and for the
+-- private notes ('local', the note_folder_id). The conversations with contacts stay in device_history.
+-- device_history_files: the file of a message that came as history (see DeviceHistoryFile): the name, the size and
+-- the digest that the message does not have, whether the user sent the file, and whether the device that gave the
+-- message had the file then. The item has no file record: the file is asked for from a device (E9h, H3).
+d20270107_device_history_chats :: Text
+d20270107_device_history_chats =
+  T.unlines
+    [ "CREATE TABLE device_history_chats(",
+      "  user_id INTEGER NOT NULL,",
+      "  chat_type TEXT NOT NULL,",
+      "  chat_id INTEGER NOT NULL,",
+      "  before_msg_id BLOB,",
+      "  before_ts TEXT,",
+      "  complete INTEGER NOT NULL DEFAULT 0,",
+      "  req_id TEXT,",
+      "  req_device_id INTEGER,",
+      "  req_count INTEGER,",
+      "  req_at TEXT,",
+      "  tried TEXT NOT NULL DEFAULT '',",
+      "  updated_at TEXT NOT NULL,",
+      "  asked_at TEXT,",
+      "  PRIMARY KEY (user_id, chat_type, chat_id)",
+      ");",
+      "CREATE TABLE device_history_files(",
+      "  user_id INTEGER NOT NULL,",
+      "  chat_item_id INTEGER NOT NULL PRIMARY KEY,",
+      "  file_name TEXT NOT NULL,",
+      "  file_size INTEGER NOT NULL,",
+      "  file_digest BLOB,",
+      "  file_sent INTEGER NOT NULL,",
+      "  source_has INTEGER NOT NULL,",
+      "  created_at TEXT NOT NULL",
+      ");"
+    ]
+
 -- | Runs the device migrations on a store that has the main schema. Closes the store on error.
 -- No backup and no vacuum here: both belong to the main list.
 migrateDeviceSchema :: DBOpts -> MigrationConfig -> DBStore -> IO (Either MigrationError DBStore)
@@ -875,6 +922,8 @@ deleteUserDevices db User {userId} = do
   DB.execute db "DELETE FROM device_profiles WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_removed_uids WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_history WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_history_chats WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_history_files WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_notices WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_intro_removed WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_gave_waiting WHERE user_id = ?" (Only userId)
@@ -1352,10 +1401,10 @@ setMainDevice :: DB.Connection -> User -> Maybe Int64 -> IO ()
 setMainDevice db User {userId} mainId =
   DB.execute db "INSERT INTO device_profiles (user_id, enabled, main_device_id) VALUES (?,0,?) ON CONFLICT (user_id) DO UPDATE SET main_device_id = EXCLUDED.main_device_id" (userId, mainId)
 
--- | The history of the conversation with a contact on this device (E9h).
+-- | The history of a conversation on this device (E9h): with a contact, of a group or of the private notes.
 -- hsBeforeMsgId, hsBeforeTs: the message that this device asks the older messages before: the oldest message of the
 -- page that it got last, or its oldest message when it asked first. The messages from it to the newest one are
--- here (the new device got the last messages when it joined, and every message since).
+-- here (the new device got the last messages when it joined, and every message since). The notes have the time only.
 -- hsComplete: every device of the profile said that it has nothing older: this device asks no more.
 -- hsReqId, hsReqDeviceId, hsReqCount: the request that waits for its answer, the device that was asked and the
 -- number of messages. hsTried: the devices that have nothing before the message, their ids with commas.
@@ -1370,35 +1419,75 @@ data DeviceHistoryState = DeviceHistoryState
   }
   deriving (Eq, Show)
 
+-- | The conversation of a history: with a contact (the contact_id), of a group (the group_id), the private notes
+-- (the note_folder_id). The ids are of this device.
+data HistoryChat = HCDirect Int64 | HCGroup Int64 | HCNotes Int64
+  deriving (Eq, Show)
+
+-- The table of the history of the conversation and the condition of its row; the parameters of the condition are
+-- historyChatKey. The conversations with contacts have the table that they had before the groups and the notes.
+historyTable :: HistoryChat -> (Query, Query)
+historyTable = \case
+  HCDirect _ -> ("device_history", "? = 'direct' AND contact_id = ?")
+  _ -> ("device_history_chats", "chat_type = ? AND chat_id = ?")
+
+historyChatKey :: HistoryChat -> (Text, Int64)
+historyChatKey = \case
+  HCDirect contactId -> ("direct", contactId)
+  HCGroup groupId -> ("group", groupId)
+  HCNotes noteFolderId -> ("local", noteFolderId)
+
+toHistoryChat :: Text -> Int64 -> HistoryChat
+toHistoryChat chatType chatId = case chatType of
+  "group" -> HCGroup chatId
+  "local" -> HCNotes chatId
+  _ -> HCDirect chatId
+
 type DeviceHistoryRow = (Maybe SharedMsgId, Maybe UTCTime, BoolInt, Maybe Text, Maybe Int64, Maybe Int, Text)
 
 toDeviceHistory :: DeviceHistoryRow -> DeviceHistoryState
 toDeviceHistory (hsBeforeMsgId, hsBeforeTs, BI hsComplete, hsReqId, hsReqDeviceId, hsReqCount, hsTried) =
   DeviceHistoryState {hsBeforeMsgId, hsBeforeTs, hsComplete, hsReqId, hsReqDeviceId, hsReqCount, hsTried}
 
-getDeviceHistory :: DB.Connection -> User -> Int64 -> IO (Maybe DeviceHistoryState)
-getDeviceHistory db User {userId} contactId =
-  maybeFirstRow toDeviceHistory $ DB.query db "SELECT before_msg_id, before_ts, complete, req_id, req_device_id, req_count, tried FROM device_history WHERE user_id = ? AND contact_id = ?" (userId, contactId)
+getDeviceHistory :: DB.Connection -> User -> HistoryChat -> IO (Maybe DeviceHistoryState)
+getDeviceHistory db User {userId} chat =
+  maybeFirstRow toDeviceHistory $
+    DB.query db ("SELECT before_msg_id, before_ts, complete, req_id, req_device_id, req_count, tried FROM " <> tbl <> " WHERE user_id = ? AND " <> cond) (Only userId :. historyChatKey chat)
+  where
+    (tbl, cond) = historyTable chat
 
--- | The conversation (the contact) of the request that waits for its answer.
-getDeviceHistoryByReq :: DB.Connection -> User -> Text -> IO (Maybe (Int64, DeviceHistoryState))
-getDeviceHistoryByReq db User {userId} reqId =
-  maybeFirstRow (\(Only contactId :. row) -> (contactId, toDeviceHistory row)) $
-    DB.query db "SELECT contact_id, before_msg_id, before_ts, complete, req_id, req_device_id, req_count, tried FROM device_history WHERE user_id = ? AND req_id = ?" (userId, reqId)
+-- | The conversation of the request that waits for its answer.
+getDeviceHistoryByReq :: DB.Connection -> User -> Text -> IO (Maybe (HistoryChat, DeviceHistoryState))
+getDeviceHistoryByReq db User {userId} reqId = do
+  direct <-
+    maybeFirstRow (\(Only contactId :. row) -> (HCDirect contactId, toDeviceHistory row)) $
+      DB.query db "SELECT contact_id, before_msg_id, before_ts, complete, req_id, req_device_id, req_count, tried FROM device_history WHERE user_id = ? AND req_id = ?" (userId, reqId)
+  case direct of
+    Just _ -> pure direct
+    Nothing ->
+      maybeFirstRow (\((chatType, chatId) :. row) -> (toHistoryChat chatType chatId, toDeviceHistory row)) $
+        DB.query db "SELECT chat_type, chat_id, before_msg_id, before_ts, complete, req_id, req_device_id, req_count, tried FROM device_history_chats WHERE user_id = ? AND req_id = ?" (userId, reqId)
 
-setDeviceHistory :: DB.Connection -> User -> Int64 -> DeviceHistoryState -> IO ()
-setDeviceHistory db User {userId} contactId DeviceHistoryState {hsBeforeMsgId, hsBeforeTs, hsComplete, hsReqId, hsReqDeviceId, hsReqCount, hsTried} = do
+setDeviceHistory :: DB.Connection -> User -> HistoryChat -> DeviceHistoryState -> IO ()
+setDeviceHistory db User {userId} chat DeviceHistoryState {hsBeforeMsgId, hsBeforeTs, hsComplete, hsReqId, hsReqDeviceId, hsReqCount, hsTried} = do
   ts <- getCurrentTime
   -- the row stays when it is there: asked_at is not in the state
-  DB.execute
-    db
-    "INSERT INTO device_history (user_id, contact_id, before_msg_id, before_ts, complete, req_id, req_device_id, req_count, req_at, tried, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (user_id, contact_id) DO UPDATE SET before_msg_id = EXCLUDED.before_msg_id, before_ts = EXCLUDED.before_ts, complete = EXCLUDED.complete, req_id = EXCLUDED.req_id, req_device_id = EXCLUDED.req_device_id, req_count = EXCLUDED.req_count, req_at = EXCLUDED.req_at, tried = EXCLUDED.tried, updated_at = EXCLUDED.updated_at"
-    ((userId, contactId, hsBeforeMsgId, hsBeforeTs, BI hsComplete, hsReqId) :. (hsReqDeviceId, hsReqCount, ts <$ hsReqId, hsTried, ts))
+  case chat of
+    HCDirect contactId ->
+      DB.execute
+        db
+        "INSERT INTO device_history (user_id, contact_id, before_msg_id, before_ts, complete, req_id, req_device_id, req_count, req_at, tried, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (user_id, contact_id) DO UPDATE SET before_msg_id = EXCLUDED.before_msg_id, before_ts = EXCLUDED.before_ts, complete = EXCLUDED.complete, req_id = EXCLUDED.req_id, req_device_id = EXCLUDED.req_device_id, req_count = EXCLUDED.req_count, req_at = EXCLUDED.req_at, tried = EXCLUDED.tried, updated_at = EXCLUDED.updated_at"
+        ((userId, contactId, hsBeforeMsgId, hsBeforeTs, BI hsComplete, hsReqId) :. (hsReqDeviceId, hsReqCount, ts <$ hsReqId, hsTried, ts))
+    _ ->
+      DB.execute
+        db
+        "INSERT INTO device_history_chats (user_id, chat_type, chat_id, before_msg_id, before_ts, complete, req_id, req_device_id, req_count, req_at, tried, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (user_id, chat_type, chat_id) DO UPDATE SET before_msg_id = EXCLUDED.before_msg_id, before_ts = EXCLUDED.before_ts, complete = EXCLUDED.complete, req_id = EXCLUDED.req_id, req_device_id = EXCLUDED.req_device_id, req_count = EXCLUDED.req_count, req_at = EXCLUDED.req_at, tried = EXCLUDED.tried, updated_at = EXCLUDED.updated_at"
+        ((Only userId :. historyChatKey chat) :. (hsBeforeMsgId, hsBeforeTs, BI hsComplete, hsReqId) :. (hsReqDeviceId, hsReqCount, ts <$ hsReqId, hsTried, ts))
 
 -- | The conversations of the profile that this device has now can have older messages on another device: the
 -- background copy asks for them (see getIncompleteHistoryChats). For the conversations without a row: the
 -- contacts with a connection, as countUserChats counts them (not the contact of the user, not a contact that
--- has no connection).
+-- has no connection), the groups and the private notes.
 createDeviceHistoryRows :: DB.Connection -> User -> IO ()
 createDeviceHistoryRows db User {userId} = do
   ts <- getCurrentTime
@@ -1406,65 +1495,160 @@ createDeviceHistoryRows db User {userId} = do
     db
     "INSERT INTO device_history (user_id, contact_id, complete, tried, updated_at) SELECT c.user_id, c.contact_id, 0, '', ? FROM contacts c WHERE c.user_id = ? AND c.deleted = 0 AND c.is_user = 0 AND EXISTS (SELECT 1 FROM connections n WHERE n.user_id = c.user_id AND n.contact_id = c.contact_id AND n.conn_status IN ('ready', 'snd-ready')) AND NOT EXISTS (SELECT 1 FROM device_history h WHERE h.user_id = c.user_id AND h.contact_id = c.contact_id)"
     (ts, userId)
+  DB.execute
+    db
+    "INSERT INTO device_history_chats (user_id, chat_type, chat_id, complete, tried, updated_at) SELECT g.user_id, 'group', g.group_id, 0, '', ? FROM groups g WHERE g.user_id = ? AND NOT EXISTS (SELECT 1 FROM device_history_chats h WHERE h.user_id = g.user_id AND h.chat_type = 'group' AND h.chat_id = g.group_id)"
+    (ts, userId)
+  DB.execute
+    db
+    "INSERT INTO device_history_chats (user_id, chat_type, chat_id, complete, tried, updated_at) SELECT n.user_id, 'local', n.note_folder_id, 0, '', ? FROM note_folders n WHERE n.user_id = ? AND NOT EXISTS (SELECT 1 FROM device_history_chats h WHERE h.user_id = n.user_id AND h.chat_type = 'local' AND h.chat_id = n.note_folder_id)"
+    (ts, userId)
 
 -- | The conversations that this device does not have the whole history of, in the order in which the background
 -- copy asks for them: what the user asked for, then the conversation with the newest message first. With the
 -- request that waits for its answer: the device that was asked, and when.
-getIncompleteHistoryChats :: DB.Connection -> User -> IO [(Int64, Maybe Int64, Maybe UTCTime)]
+getIncompleteHistoryChats :: DB.Connection -> User -> IO [(HistoryChat, Maybe Int64, Maybe UTCTime)]
 getIncompleteHistoryChats db User {userId} =
-  DB.query
-    db
-    "SELECT h.contact_id, h.req_device_id, h.req_at FROM device_history h JOIN contacts c ON c.contact_id = h.contact_id WHERE h.user_id = ? AND h.complete = 0 ORDER BY h.asked_at IS NULL, h.asked_at DESC, c.chat_ts DESC, h.contact_id DESC"
-    (Only userId)
+  map toChat
+    <$> DB.query
+      db
+      "SELECT hs.chat_type, hs.chat_id, hs.req_device_id, hs.req_at FROM (SELECT 'direct' AS chat_type, h.contact_id AS chat_id, h.req_device_id AS req_device_id, h.req_at AS req_at, h.asked_at AS asked_at, c.chat_ts AS chat_ts FROM device_history h JOIN contacts c ON c.contact_id = h.contact_id WHERE h.user_id = ? AND h.complete = 0 UNION ALL SELECT h.chat_type AS chat_type, h.chat_id AS chat_id, h.req_device_id AS req_device_id, h.req_at AS req_at, h.asked_at AS asked_at, COALESCE(g.chat_ts, n.chat_ts) AS chat_ts FROM device_history_chats h LEFT JOIN groups g ON h.chat_type = 'group' AND g.group_id = h.chat_id LEFT JOIN note_folders n ON h.chat_type = 'local' AND n.note_folder_id = h.chat_id WHERE h.user_id = ? AND h.complete = 0) AS hs ORDER BY hs.asked_at IS NULL, hs.asked_at DESC, hs.chat_ts DESC, hs.chat_type ASC, hs.chat_id DESC"
+      (userId, userId)
+  where
+    toChat :: (Text, Int64, Maybe Int64, Maybe UTCTime) -> (HistoryChat, Maybe Int64, Maybe UTCTime)
+    toChat (chatType, chatId, reqDeviceId, reqAt) = (toHistoryChat chatType chatId, reqDeviceId, reqAt)
 
 -- | The request was not answered in its time: it does not wait any more (the answer, when it comes, is not counted).
-clearDeviceHistoryReq :: DB.Connection -> User -> Int64 -> IO ()
-clearDeviceHistoryReq db User {userId} contactId =
-  DB.execute db "UPDATE device_history SET req_id = NULL, req_device_id = NULL, req_count = NULL, req_at = NULL WHERE user_id = ? AND contact_id = ?" (userId, contactId)
+clearDeviceHistoryReq :: DB.Connection -> User -> HistoryChat -> IO ()
+clearDeviceHistoryReq db User {userId} chat =
+  DB.execute db ("UPDATE " <> tbl <> " SET req_id = NULL, req_device_id = NULL, req_count = NULL, req_at = NULL WHERE user_id = ? AND " <> cond) (Only userId :. historyChatKey chat)
+  where
+    (tbl, cond) = historyTable chat
 
 -- | The chat starts: the requests that wait have their time from now (the chat was stopped for any time).
 touchDeviceHistoryReqs :: DB.Connection -> User -> IO ()
 touchDeviceHistoryReqs db User {userId} = do
   ts <- getCurrentTime
   DB.execute db "UPDATE device_history SET req_at = ? WHERE user_id = ? AND req_id IS NOT NULL" (ts, userId)
+  DB.execute db "UPDATE device_history_chats SET req_at = ? WHERE user_id = ? AND req_id IS NOT NULL" (ts, userId)
 
-setDeviceHistoryAsked :: DB.Connection -> User -> Int64 -> IO ()
-setDeviceHistoryAsked db User {userId} contactId = do
+setDeviceHistoryAsked :: DB.Connection -> User -> HistoryChat -> IO ()
+setDeviceHistoryAsked db User {userId} chat = do
   ts <- getCurrentTime
-  DB.execute db "UPDATE device_history SET asked_at = ? WHERE user_id = ? AND contact_id = ?" (ts, userId, contactId)
+  DB.execute db ("UPDATE " <> tbl <> " SET asked_at = ? WHERE user_id = ? AND " <> cond) ((ts, userId) :. historyChatKey chat)
+  where
+    (tbl, cond) = historyTable chat
 
-setDeviceHistoryComplete :: DB.Connection -> User -> Int64 -> IO ()
-setDeviceHistoryComplete db User {userId} contactId =
-  DB.execute db "UPDATE device_history SET complete = 1, req_id = NULL, req_device_id = NULL, req_count = NULL, req_at = NULL WHERE user_id = ? AND contact_id = ?" (userId, contactId)
+setDeviceHistoryComplete :: DB.Connection -> User -> HistoryChat -> IO ()
+setDeviceHistoryComplete db User {userId} chat =
+  DB.execute db ("UPDATE " <> tbl <> " SET complete = 1, req_id = NULL, req_device_id = NULL, req_count = NULL, req_at = NULL WHERE user_id = ? AND " <> cond) (Only userId :. historyChatKey chat)
+  where
+    (tbl, cond) = historyTable chat
 
 -- | The oldest message of the conversation that this device has, in the order of the conversation: its id on all
--- devices and its time.
-getOldestHistoryItem :: DB.Connection -> User -> Int64 -> IO (Maybe (SharedMsgId, UTCTime))
-getOldestHistoryItem db User {userId} contactId =
-  maybeFirstRow id $ DB.query db "SELECT shared_msg_id, item_ts FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id IS NOT NULL ORDER BY created_at ASC, chat_item_id ASC LIMIT 1" (userId, contactId)
+-- devices and its time. A group is in the order of the times of its messages; a note has the time only.
+getOldestHistoryItem :: DB.Connection -> User -> HistoryChat -> IO (Maybe (Maybe SharedMsgId, UTCTime))
+getOldestHistoryItem db User {userId} = \case
+  HCDirect contactId ->
+    maybeFirstRow id $ DB.query db "SELECT shared_msg_id, item_ts FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id IS NOT NULL ORDER BY created_at ASC, chat_item_id ASC LIMIT 1" (userId, contactId)
+  HCGroup groupId ->
+    maybeFirstRow id $ DB.query db "SELECT shared_msg_id, item_ts FROM chat_items WHERE user_id = ? AND group_id = ? AND shared_msg_id IS NOT NULL AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL ORDER BY item_ts ASC, chat_item_id ASC LIMIT 1" (userId, groupId)
+  HCNotes noteFolderId ->
+    maybeFirstRow (\(Only ts) -> (Nothing, ts)) $ DB.query db "SELECT item_ts FROM chat_items WHERE user_id = ? AND note_folder_id = ? ORDER BY item_ts ASC, chat_item_id ASC LIMIT 1" (userId, noteFolderId)
 
--- | A page of the history of the conversation: the messages (text and the messages of files, not deleted) before
--- the message with the id, in the order of the conversation on this device, from the newest, n at most. When this
--- device does not have that message: the messages that were sent before the time. Without both: the last ones.
+-- | A page of the history of the conversation: the messages (text and the messages of files; also the ones that
+-- are marked as deleted, they are given with the mark) before the message with the id, in the order of the
+-- conversation on this device (a conversation with a contact: created_at; a group: the times of the messages),
+-- from the newest, n at most. When this device does not have that message: the messages that were sent before the
+-- time. Without both: the last ones.
 -- A message without an id that all devices have (a record of the conversation, a message of a version before the
--- ids) is not in a page: the device that gets it twice could not tell.
-getHistoryItemIds :: DB.Connection -> User -> Int64 -> Maybe SharedMsgId -> Maybe UTCTime -> Int -> IO [Int64]
-getHistoryItemIds db User {userId} contactId beforeMsgId beforeTs n = do
-  beforeItemId <- case beforeMsgId of
-    Just msgId -> maybeFirstRow fromOnly $ DB.query db "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id = ? ORDER BY chat_item_id LIMIT 1" (userId, contactId, msgId)
-    Nothing -> pure Nothing
-  map fromOnly <$> case (beforeItemId :: Maybe Int64, beforeTs) of
-    (Just itemId, _) ->
-      DB.query
-        db
-        (msgs <> " AND (created_at < (SELECT created_at FROM chat_items WHERE chat_item_id = ?) OR (created_at = (SELECT created_at FROM chat_items WHERE chat_item_id = ?) AND chat_item_id < ?))" <> newestFirst)
-        (userId, contactId, itemId, itemId, itemId, n)
-    (Nothing, Just ts) -> DB.query db (msgs <> " AND item_ts < ?" <> newestFirst) (userId, contactId, ts, n)
-    (Nothing, Nothing) -> DB.query db (msgs <> newestFirst) (userId, contactId, n)
+-- ids) is not in a page: the device that gets it twice could not tell. Of a group: the messages of the group
+-- itself, not of the conversations with a member or with the admins; not the messages of a blocked member.
+-- The notes have their own pages (getHistoryNoteIds).
+getHistoryItemIds :: DB.Connection -> User -> HistoryChat -> Maybe SharedMsgId -> Maybe UTCTime -> Int -> IO [Int64]
+getHistoryItemIds db User {userId} chat beforeMsgId beforeTs n = case chat of
+  HCDirect contactId -> page "contact_id = ?" contactId "created_at"
+  HCGroup groupId -> page "group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL" groupId "item_ts"
+  HCNotes _ -> pure []
   where
-    msgs, newestFirst :: Query
-    msgs = "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id IS NOT NULL AND item_deleted = 0 AND item_content_tag IN ('sndMsgContent', 'rcvMsgContent')"
-    newestFirst = " ORDER BY created_at DESC, chat_item_id DESC LIMIT ?"
+    page :: Query -> Int64 -> Query -> IO [Int64]
+    page chatCond chatId f = do
+      beforeItemId <- case beforeMsgId of
+        Just msgId -> maybeFirstRow fromOnly $ DB.query db ("SELECT chat_item_id FROM chat_items WHERE user_id = ? AND " <> chatCond <> " AND shared_msg_id = ? ORDER BY chat_item_id LIMIT 1") (userId, chatId, msgId)
+        Nothing -> pure Nothing
+      let msgs = "SELECT chat_item_id FROM chat_items WHERE user_id = ? AND " <> chatCond <> " AND shared_msg_id IS NOT NULL AND item_deleted IN (0, 1) AND item_content_tag IN ('sndMsgContent', 'rcvMsgContent')"
+          newestFirst = " ORDER BY " <> f <> " DESC, chat_item_id DESC LIMIT ?"
+      map fromOnly <$> case (beforeItemId :: Maybe Int64, beforeTs) of
+        (Just itemId, _) ->
+          DB.query
+            db
+            (msgs <> " AND (" <> f <> " < (SELECT " <> f <> " FROM chat_items WHERE chat_item_id = ?) OR (" <> f <> " = (SELECT " <> f <> " FROM chat_items WHERE chat_item_id = ?) AND chat_item_id < ?))" <> newestFirst)
+            (userId, chatId, itemId, itemId, itemId, n)
+        (Nothing, Just ts) -> DB.query db (msgs <> " AND item_ts < ?" <> newestFirst) (userId, chatId, ts, n)
+        (Nothing, Nothing) -> DB.query db (msgs <> newestFirst) (userId, chatId, n)
+
+-- | A page of the private notes (text, without a file: what the devices give of the notes): the notes before the
+-- time, from the newest, n at most, and all notes with the time of the last of them (notes that were made together
+-- have one time, and the next page is asked before that time). Without a time: the last ones. The second value:
+-- there are notes before the page.
+getHistoryNoteIds :: DB.Connection -> User -> Int64 -> Maybe UTCTime -> Int -> IO ([Int64], Bool)
+getHistoryNoteIds db User {userId} noteFolderId beforeTs n = do
+  rows <- case beforeTs of
+    Just ts -> DB.query db (notes <> " AND i.item_ts < ?" <> newestFirst <> " LIMIT ?") (userId, noteFolderId, ts, n)
+    Nothing -> DB.query db (notes <> newestFirst <> " LIMIT ?") (userId, noteFolderId, n)
+  case reverse (rows :: [(Int64, UTCTime)]) of
+    (lastId, lastTs) : _ -> do
+      same <- DB.query db (notes <> " AND i.item_ts = ? AND i.chat_item_id < ?" <> newestFirst) (userId, noteFolderId, lastTs, lastId)
+      older <- DB.query db (notes <> " AND i.item_ts < ? LIMIT 1") (userId, noteFolderId, lastTs)
+      pure (map fst rows <> map fst (same :: [(Int64, UTCTime)]), not $ null (older :: [(Int64, UTCTime)]))
+    [] -> pure ([], False)
+  where
+    notes, newestFirst :: Query
+    notes = "SELECT i.chat_item_id, i.item_ts FROM chat_items i WHERE i.user_id = ? AND i.note_folder_id = ? AND i.item_content_tag = 'sndMsgContent' AND NOT EXISTS (SELECT 1 FROM files f WHERE f.chat_item_id = i.chat_item_id)"
+    newestFirst = " ORDER BY i.item_ts DESC, i.chat_item_id DESC"
+
+-- | The reactions to the message of a conversation with a contact (Left, the contact_id) or of a group (Right, the
+-- group_id), as this device has them: for a page of the history (see DeviceHistoryReaction).
+getHistoryReactions :: DB.Connection -> Either Int64 Int64 -> SharedMsgId -> IO [DeviceHistoryReaction]
+getHistoryReactions db chat msgId =
+  map toReaction <$> case chat of
+    Left contactId -> DB.query db "SELECT r.reaction, r.reaction_sent, r.reaction_ts, NULL, r.item_member_id FROM chat_item_reactions r WHERE r.contact_id = ? AND r.shared_msg_id = ? ORDER BY r.chat_item_reaction_id" (contactId, msgId)
+    Right groupId -> DB.query db "SELECT r.reaction, r.reaction_sent, r.reaction_ts, m.member_id, r.item_member_id FROM chat_item_reactions r LEFT JOIN group_members m ON m.group_member_id = r.group_member_id WHERE r.group_id = ? AND r.shared_msg_id = ? ORDER BY r.chat_item_reaction_id" (groupId, msgId)
+  where
+    toReaction :: (MsgReaction, BoolInt, UTCTime, Maybe MemberId, Maybe MemberId) -> DeviceHistoryReaction
+    toReaction (hrReaction, BI hrSent, hrTime, hrByMemberId, hrItemMemberId) = DeviceHistoryReaction {hrReaction, hrSent, hrTime, hrByMemberId, hrItemMemberId}
+
+-- | The file of the message, for a page of the history: what the message does not have of it (the name, the size,
+-- the digest), and whether this device has the whole file.
+getHistoryFile :: DB.Connection -> User -> Int64 -> IO (Maybe DeviceHistoryFile)
+getHistoryFile db User {userId} itemId =
+  maybeFirstRow toFile $ DB.query db "SELECT file_name, file_size, file_digest, ci_file_status, file_path FROM files WHERE user_id = ? AND chat_item_id = ? ORDER BY file_id LIMIT 1" (userId, itemId)
+  where
+    toFile :: (String, Int64, Maybe ByteString, Maybe Text, Maybe String) -> DeviceHistoryFile
+    toFile (hfName, size, digest, status, path) =
+      DeviceHistoryFile {hfName, hfSize = fromIntegral size, hfDigest = FileDigest <$> digest, hfHere = isJust path && status `elem` [Just "rcv_complete", Just "snd_stored", Just "snd_complete"]}
+
+-- | Keeps what a page of the history said of the file of the message that this device made from it (the message
+-- has no file record here): to show it, and to ask a device for the file (H3).
+createHistoryFile :: DB.Connection -> User -> Int64 -> Bool -> DeviceHistoryFile -> IO ()
+createHistoryFile db User {userId} itemId fileSent DeviceHistoryFile {hfName, hfSize, hfDigest, hfHere} = do
+  ts <- getCurrentTime
+  DB.execute db "DELETE FROM device_history_files WHERE chat_item_id = ?" (Only itemId)
+  DB.execute
+    db
+    "INSERT INTO device_history_files (user_id, chat_item_id, file_name, file_size, file_digest, file_sent, source_has, created_at) VALUES (?,?,?,?,?,?,?,?)"
+    (userId, itemId, hfName, fromIntegral hfSize :: Int64, hfDigest, BI fileSent, BI hfHere, ts)
+
+-- | The message was edited (for an item that another device of the user gave as history; its content is the last one).
+setItemEdited :: DB.Connection -> Int64 -> IO ()
+setItemEdited db itemId =
+  DB.execute db "UPDATE chat_items SET item_edited = 1 WHERE chat_item_id = ?" (Only itemId)
+
+-- | The message is marked as deleted (for an item that another device of the user gave as history): when, and in
+-- a group the moderator that deleted it (the group_member_id of this device).
+setItemMarkedDeleted :: DB.Connection -> Int64 -> Maybe UTCTime -> Maybe Int64 -> IO ()
+setItemMarkedDeleted db itemId deletedTs byGroupMemberId =
+  DB.execute db "UPDATE chat_items SET item_deleted = 1, item_deleted_ts = ?, item_deleted_by_group_member_id = ? WHERE chat_item_id = ?" (deletedTs, byGroupMemberId, itemId)
 
 -- | The connections of the conversations of the profile that this device has.
 -- | All connections of contacts and members of the profile, whoever holds them (a device that leaves stops holding

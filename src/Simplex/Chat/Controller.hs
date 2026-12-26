@@ -705,8 +705,10 @@ data ChatCommand
   | VerifyDevice Int64 (Maybe Text)
   | APIListDevices {userId :: UserId}
   | APIDeviceChats {userId :: UserId}
-  | APIDeviceHistory {contactId :: ContactId, count :: Maybe Int}
+  | APIDeviceHistory {chatRef :: ChatRef, count :: Maybe Int}
   | DeviceHistory ContactName (Maybe Int)
+  | DeviceGroupHistory GroupName (Maybe Int)
+  | DeviceNotesHistory (Maybe Int)
   | APIDeviceHistorySync {userId :: UserId}
   | APISetMainDevice {userId :: UserId, deviceId :: Int64}
   | SetMainDevice Int64
@@ -974,7 +976,8 @@ data ChatResponse
   | CRDeviceMain {user :: User, mainDeviceId :: Maybe Int64}
   | -- | the older messages of the conversation were asked from another device of the user (CEvtDeviceHistory follows),
     -- or (without a device) no device has older messages
-    CRDeviceHistory {user :: User, contact :: Contact, device_ :: Maybe Device, historyComplete :: Bool}
+    -- (chatInfo: a contact, a group or the private notes)
+    CRDeviceHistory {user :: User, chatInfo :: AChatInfo, device_ :: Maybe Device, historyComplete :: Bool}
   | CRDeviceChatsGiven {user :: User, given :: Int}
   | CRDeviceRemoved {user :: User, device :: Device}
   | -- | the connection to another device of the user: its routers, and the change of the receiving address
@@ -1138,7 +1141,8 @@ data ChatEvent
     CEvtDeviceChatsChanged {user :: User}
   | -- | another device gave older messages of the conversation (historyItems of them, not as new messages: the apps
     -- read the conversation again), historyMore: it has more of them; historyComplete: no device has older messages
-    CEvtDeviceHistory {user :: User, contact :: Contact, historyItems :: Int, historyMore :: Bool, historyComplete :: Bool}
+    -- (chatInfo: a contact, a group or the private notes)
+    CEvtDeviceHistory {user :: User, chatInfo :: AChatInfo, historyItems :: Int, historyMore :: Bool, historyComplete :: Bool}
   | -- | another device said which conversations it has: the apps read where the conversations are again
     CEvtDeviceHolds {user :: User}
   | CEvtDeviceProfileCopied {user :: User, device :: Device, contactCount :: Int, sent :: Bool}

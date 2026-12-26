@@ -131,11 +131,11 @@ import qualified Data.Map.Strict as M
 import qualified Data.Set as S
 import Data.List (find, partition)
 import Data.Maybe (fromMaybe, isJust, isNothing)
-import Data.Maybe (mapMaybe)
+import Data.Maybe (catMaybes, mapMaybe)
 import Text.Read (readMaybe)
 import Control.Concurrent.Async (Async, asyncThreadId)
 import Simplex.Chat.Library.Internal (ciContentHasLink)
-import Simplex.Chat.Store.Messages (createNewChatItemNoMsg)
+import Simplex.Chat.Store.Messages (createNewChatItemNoMsg, getLocalChatItem)
 import qualified Data.UUID as UUID
 import qualified Data.UUID.V4 as V4
 import Simplex.Chat.Call
@@ -2630,9 +2630,12 @@ deviceContact Contact {profile = ctProfile@LocalProfile {localAlias}, activeConn
         Just DeviceContact {contactConnId = agentConnId, contactProfile = fromLocalProfile ctProfile, contactAlias = localAlias, chatVersion = connChatVersion, peerVRange = peerChatVRange, contactPQSupport = pqSupport, contactUserPrefs = Just userPreferences, contactShown = Just contactUsed, contactChatDeleted = Just chatDeleted, contactIncognito = Nothing, contactCode = connectionCode}
   _ -> Nothing
 
--- History by request (E9h, H1): a device asks another device of the profile for the older messages of a
--- conversation with a contact, a page at a time (DCMHistoryReq), and the device that is asked gives what it has
--- (DCMHistory, then DCMHistoryEnd). A device keeps how far back it has each conversation (DeviceHistoryState).
+-- History by request (E9h, H1 and H2): a device asks another device of the profile for the older messages of a
+-- conversation, a page at a time (DCMHistoryReq), and the device that is asked gives what it has (DCMHistory, then
+-- DCMHistoryEnd). A device keeps how far back it has each conversation (DeviceHistoryState).
+-- The conversations: with a contact (H1), a group and the private notes (H2). A message of a page comes with what
+-- it has besides its content: the marks "edited" and "deleted", its reactions, the name and the size of its file
+-- (DeviceHistoryMore, H2).
 -- The contact, its routers and the file routers see nothing of it: the messages go between the devices only.
 
 -- The number of messages of a page that a device asks for when the user does not say, and gives at most.
@@ -2661,57 +2664,104 @@ setDeviceHistoryOff ChatController {chatStore = DBStore {dbFilePath}} off = atom
 deviceHistoryIsOff :: CM Bool
 deviceHistoryIsOff = S.member <$> clientKey <*> liftIO (readTVarIO deviceHistoryOff)
 
+-- The devices of a client (clientKey) that answered a request for a group or for the notes as the version that
+-- has the history of the conversations with contacts only does (see DeviceHistoryEnd): they are not asked for a
+-- group or for the notes again. Not kept when the app stops: such a device can have the next version by then.
+deviceHistoryOld :: TVar (S.Set (String, Int64))
+deviceHistoryOld = unsafePerformIO $ newTVarIO S.empty
+{-# NOINLINE deviceHistoryOld #-}
+
+historyOldDevices :: CM [Int64]
+historyOldDevices = do
+  key <- clientKey
+  olds <- liftIO $ readTVarIO deviceHistoryOld
+  pure [dId | (k, dId) <- S.toList olds, k == key]
+
 historyTried :: Text -> [Int64]
 historyTried = mapMaybe (readMaybe . T.unpack) . T.splitOn ","
+
+-- The conversation of a history as the devices name it in a request (the connection of the contact, the key of
+-- the group, or the notes), and as the apps get it.
+data HistoryRef = HistoryRef
+  { refChat :: HistoryChat,
+    refConnId :: Maybe AgentConnId,
+    refGroup :: Maybe Text,
+    refNotes :: Bool,
+    refInfo :: AChatInfo
+  }
+
+-- Nothing: this device does not have the conversation (any more), or the contact has no connection.
+historyRef :: User -> HistoryChat -> CM (Maybe HistoryRef)
+historyRef user hChat = do
+  cxt <- asks storeCxt
+  case hChat of
+    HCDirect contactId ->
+      withStore' (\db -> runExceptT $ getContact db cxt user contactId) >>= \case
+        Right ct@Contact {activeConn = Just Connection {agentConnId}} ->
+          pure $ Just HistoryRef {refChat = hChat, refConnId = Just agentConnId, refGroup = Nothing, refNotes = False, refInfo = AChatInfo SCTDirect $ DirectChat ct}
+        _ -> pure Nothing
+    HCGroup groupId ->
+      withStore' (\db -> runExceptT $ getGroupInfo db cxt user groupId) >>= \case
+        Right g -> pure $ Just HistoryRef {refChat = hChat, refConnId = Nothing, refGroup = Just $ groupDeviceKey g, refNotes = False, refInfo = AChatInfo SCTGroup $ GroupChat g Nothing}
+        Left _ -> pure Nothing
+    HCNotes noteFolderId ->
+      withStore' (\db -> runExceptT $ getNoteFolder db user noteFolderId) >>= \case
+        Right nf -> pure $ Just HistoryRef {refChat = hChat, refConnId = Nothing, refGroup = Nothing, refNotes = True, refInfo = AChatInfo SCTLocal $ LocalChat nf}
+        Left _ -> pure Nothing
 
 -- | Asks another device of the user for the messages of the conversation that are older than the ones that this
 -- device has. The answer comes later (CEvtDeviceHistory), or when the device is online again: the request waits
 -- for it as every message between the devices does. A command that is repeated before the answer asks again, with
 -- a new id: the answer to the request before it is not counted, and its messages are here once (they have ids).
-requestDeviceHistory :: User -> ContactId -> Maybe Int -> CM ChatResponse
-requestDeviceHistory user contactId count_ = do
+-- The conversation is with a contact, a group (not a conversation with a member or with the admins in it) or the
+-- private notes.
+requestDeviceHistory :: User -> ChatRef -> Maybe Int -> CM ChatResponse
+requestDeviceHistory user (ChatRef cType chatId scope) count_ = do
   checkDevicesSupported
-  cxt <- asks storeCxt
-  ct@Contact {activeConn} <- withStore $ \db -> getContact db cxt user contactId
-  connId <- case activeConn of
-    Just Connection {agentConnId} -> pure agentConnId
-    Nothing -> throwCmdError "the contact has no connection"
-  st_ <- withStore' $ \db -> getDeviceHistory db user contactId
+  hChat <- case (cType, scope) of
+    (CTDirect, _) -> pure $ HCDirect chatId
+    (CTGroup, Nothing) -> pure $ HCGroup chatId
+    (CTLocal, _) -> pure $ HCNotes chatId
+    _ -> throwCmdError "earlier messages can be asked for a contact, a group or the private notes"
+  hRef@HistoryRef {refInfo} <- historyRef user hChat >>= maybe (throwCmdError "no such conversation, or the contact has no connection") pure
+  st_ <- withStore' $ \db -> getDeviceHistory db user hChat
   if maybe False hsComplete st_
-    then pure $ CRDeviceHistory user ct Nothing True
+    then pure $ CRDeviceHistory user refInfo Nothing True
     else do
-      (d_, done) <- withClientLock deviceHistoryLocks $ askDeviceHistory user contactId connId st_ $ max 1 $ min deviceHistoryPage $ fromMaybe deviceHistoryPage count_
+      (d_, done) <- withClientLock deviceHistoryLocks $ askDeviceHistory user hRef st_ $ max 1 $ min deviceHistoryPage $ fromMaybe deviceHistoryPage count_
       -- the background copy goes on with this conversation first, and watches the time of the request
       whenM historySyncOn $ do
-        withStore' $ \db -> setDeviceHistoryAsked db user contactId
+        withStore' $ \db -> setDeviceHistoryAsked db user hChat
         startDeviceHistorySync user
-      pure $ CRDeviceHistory user ct d_ done
+      pure $ CRDeviceHistory user refInfo d_ done
 
 -- | Sends the request for the page before the oldest message that this device has to the next device that did not
 -- say that it has nothing before it: the main device first (it has the conversations while the user does not use
 -- another device), then the others. A device that did not answer a request in its time (deviceHistoryWait) is not
 -- asked for a while. When every device said that it has nothing before the message, no device has more: the
 -- history of the conversation is complete on this device (the second value).
-askDeviceHistory :: User -> ContactId -> AgentConnId -> Maybe DeviceHistoryState -> Int -> CM (Maybe Device, Bool)
-askDeviceHistory user contactId connId st_ n = do
+askDeviceHistory :: User -> HistoryRef -> Maybe DeviceHistoryState -> Int -> CM (Maybe Device, Bool)
+askDeviceHistory user HistoryRef {refChat = hChat, refConnId, refGroup, refNotes} st_ n = do
   devices <- withStore' (`getActiveUserDevices` user)
   mainId <- withStore' (`getMainDevice` user)
   (beforeMsgId, beforeTs) <- case st_ of
-    Just DeviceHistoryState {hsBeforeMsgId = Just msgId, hsBeforeTs} -> pure (Just msgId, hsBeforeTs)
-    _ -> maybe (Nothing, Nothing) (\(msgId, ts) -> (Just msgId, Just ts)) <$> withStore' (\db -> getOldestHistoryItem db user contactId)
+    Just DeviceHistoryState {hsBeforeMsgId, hsBeforeTs} | isJust hsBeforeMsgId || isJust hsBeforeTs -> pure (hsBeforeMsgId, hsBeforeTs)
+    _ -> maybe (Nothing, Nothing) (\(msgId, ts) -> (msgId, Just ts)) <$> withStore' (\db -> getOldestHistoryItem db user hChat)
   skipIds <- historySkipped
+  -- a device that does not know the history of groups and notes is asked for the conversations with contacts only
+  oldIds <- if isJust refConnId then pure [] else historyOldDevices
   let triedIds = maybe [] (historyTried . hsTried) st_
       (mains, others) = partition (\Device {deviceId} -> Just deviceId == mainId) devices
       st' = DeviceHistoryState {hsBeforeMsgId = beforeMsgId, hsBeforeTs = beforeTs, hsComplete = False, hsReqId = Nothing, hsReqDeviceId = Nothing, hsReqCount = Nothing, hsTried = maybe "" hsTried st_}
-  case filter (\Device {deviceId} -> deviceId `notElem` triedIds && deviceId `notElem` skipIds) (mains <> others) of
+  case filter (\Device {deviceId} -> deviceId `notElem` triedIds && deviceId `notElem` skipIds && deviceId `notElem` oldIds) (mains <> others) of
     d@Device {deviceId = dId, agentConnId = AgentConnId acId} : _ -> do
       reqId <- liftIO $ UUID.toText <$> V4.nextRandom
-      withStore' $ \db -> setDeviceHistory db user contactId st' {hsReqId = Just reqId, hsReqDeviceId = Just dId, hsReqCount = Just n}
-      sendDeviceChatMsg acId $ DCMHistoryReq DeviceHistoryReq {histReqId = reqId, histConnId = Just connId, histBeforeMsgId = beforeMsgId, histBeforeTs = beforeTs, histCount = n}
+      withStore' $ \db -> setDeviceHistory db user hChat st' {hsReqId = Just reqId, hsReqDeviceId = Just dId, hsReqCount = Just n}
+      sendDeviceChatMsg acId $ DCMHistoryReq DeviceHistoryReq {histReqId = reqId, histConnId = refConnId, histBeforeMsgId = beforeMsgId, histBeforeTs = beforeTs, histCount = n, histGroup = refGroup, histNotes = if refNotes then Just True else Nothing}
       pure (Just d, False)
     [] -> do
       let done = not (null devices) && all (\Device {deviceId} -> deviceId `elem` triedIds) devices
-      when done $ withStore' $ \db -> setDeviceHistory db user contactId st' {hsComplete = True}
+      when done $ withStore' $ \db -> setDeviceHistory db user hChat st' {hsComplete = True}
       pure (Nothing, done)
 
 -- | Gives the device the page that it asked for: the messages in as few messages between the devices as they fit
@@ -2720,25 +2770,66 @@ askDeviceHistory user contactId connId st_ n = do
 -- is answered with the end alone. In the thread that processes the request: when the chat stops before the request
 -- is recorded as processed, it comes again and is answered again.
 answerDeviceHistory :: User -> Device -> DeviceHistoryReq -> CM ()
-answerDeviceHistory user Device {agentConnId = AgentConnId acId} DeviceHistoryReq {histReqId, histConnId, histBeforeMsgId, histBeforeTs, histCount} = do
-  let n = max 1 $ min deviceHistoryPage histCount
-  (older, items) <- case histConnId of
-    Nothing -> pure (False, [])
-    Just connId ->
-      withStore' (\db -> getContactIdByConn db user connId) >>= \case
+answerDeviceHistory user Device {agentConnId = AgentConnId acId} DeviceHistoryReq {histReqId, histConnId, histBeforeMsgId, histBeforeTs, histCount, histGroup, histNotes} =
+  case (histConnId, histGroup, histNotes) of
+    (Just connId, _, _) -> do
+      (older, hItems) <-
+        withStore' (\db -> getContactIdByConn db user connId) >>= \case
+          Nothing -> pure (False, [])
+          Just contactId -> do
+            itemIds <- withStore' $ \db -> getHistoryItemIds db user (HCDirect contactId) histBeforeMsgId histBeforeTs (n + 1)
+            -- a record that cannot be read is not in the page
+            hItems <- withStore' $ \db -> fmap catMaybes . forM (take n itemIds) $ \itemId ->
+              runExceptT (getDirectChatItem db user contactId itemId) >>= \case
+                Right cci -> forM (deviceHistoryItem connId cci) $ \i -> (\extra -> i {histMore = extra}) <$> itemHistoryMore db user (Left contactId) cci
+                Left _ -> pure Nothing
+            pure (length itemIds > n, hItems)
+      forM_ (historyParts $ reverse hItems) $ \p -> sendPage p Nothing Nothing
+      -- the messages are from the newest: the last one is the oldest
+      case reverse hItems of
+        DeviceHistoryItem {histItem = DeviceItem {itemMsgId, itemTime}} : _ -> sendEnd (length hItems) itemMsgId (Just itemTime) older
+        [] -> sendEnd 0 Nothing Nothing older
+    (_, Just groupKey, _) -> do
+      cxt <- asks storeCxt
+      g_ <- withStore' $ \db ->
+        localGroupId db user groupKey >>= \case
+          Just groupId -> either (const Nothing) Just <$> runExceptT (getGroupInfo db cxt user groupId)
+          Nothing -> pure Nothing
+      (older, hItems) <- case g_ of
         Nothing -> pure (False, [])
-        Just contactId -> do
-          itemIds <- withStore' $ \db -> getHistoryItemIds db user contactId histBeforeMsgId histBeforeTs (n + 1)
-          -- a record that cannot be read is not in the page
-          cis <- rights <$> withStore' (\db -> mapM (runExceptT . getDirectChatItem db user contactId) (take n itemIds))
-          pure (length itemIds > n, mapMaybe (deviceHistoryItem connId) cis)
-  forM_ (historyParts $ reverse items) $ \p ->
-    sendDeviceChatMsg acId (DCMHistory DeviceHistoryPage {pageReqId = histReqId, pageItems = p}) `catchAllErrors` eToView
-  -- the messages are from the newest: the last one is the oldest
-  let (endOldestMsgId, endOldestTs) = case reverse items of
-        DeviceHistoryItem {histItem = DeviceItem {itemMsgId, itemTime}} : _ -> (itemMsgId, Just itemTime)
-        [] -> (Nothing, Nothing)
-  sendDeviceChatMsg acId $ DCMHistoryEnd DeviceHistoryEnd {endReqId = histReqId, endConnId = histConnId, endCount = length items, endOldestMsgId, endOldestTs, endMore = older}
+        Just gInfo@GroupInfo {groupId} -> do
+          itemIds <- withStore' $ \db -> getHistoryItemIds db user (HCGroup groupId) histBeforeMsgId histBeforeTs (n + 1)
+          hItems <- withStore' $ \db -> fmap catMaybes . forM (take n itemIds) $ \itemId ->
+            runExceptT (getGroupChatItem db user gInfo itemId) >>= \case
+              Right cci -> forM (deviceGroupHistoryItem gInfo cci) $ \i -> (\extra -> i {ghMore = extra}) <$> itemHistoryMore db user (Right groupId) cci
+              Left _ -> pure Nothing
+          pure (length itemIds > n, hItems)
+      forM_ (historyParts $ reverse hItems) $ \p -> sendPage [] (Just p) Nothing
+      case reverse hItems of
+        DeviceGroupHistoryItem {ghItem = DeviceGroupItem {groupItemMsgId, groupItemTime}} : _ -> sendEnd (length hItems) groupItemMsgId (Just groupItemTime) older
+        [] -> sendEnd 0 Nothing Nothing older
+    (_, _, Just True) -> do
+      (older, hNotes) <-
+        withStore' (\db -> runExceptT $ getUserNoteFolderId db user) >>= \case
+          Left _ -> pure (False, [])
+          Right noteFolderId -> do
+            (itemIds, older) <- withStore' $ \db -> getHistoryNoteIds db user noteFolderId histBeforeTs n
+            hNotes <- withStore' $ \db -> fmap catMaybes . forM itemIds $ \itemId ->
+              either (const Nothing) deviceHistoryNote <$> runExceptT (getLocalChatItem db user noteFolderId itemId)
+            pure (older, hNotes)
+      forM_ (historyParts $ reverse hNotes) $ \p -> sendPage [] Nothing (Just p)
+      case reverse hNotes of
+        DeviceHistoryNote {hnNote = DeviceNote {noteTime}} : _ -> sendEnd (length hNotes) Nothing (Just noteTime) older
+        [] -> sendEnd 0 Nothing Nothing older
+    _ -> sendEnd 0 Nothing Nothing False
+  where
+    n = max 1 $ min deviceHistoryPage histCount
+    sendPage :: [DeviceHistoryItem] -> Maybe [DeviceGroupHistoryItem] -> Maybe [DeviceHistoryNote] -> CM ()
+    sendPage pageItems pageGroupItems pageNotes =
+      sendDeviceChatMsg acId (DCMHistory DeviceHistoryPage {pageReqId = histReqId, pageItems, pageGroupItems, pageNotes}) `catchAllErrors` eToView
+    sendEnd :: Int -> Maybe SharedMsgId -> Maybe UTCTime -> Bool -> CM ()
+    sendEnd endCount endOldestMsgId endOldestTs endMore =
+      sendDeviceChatMsg acId $ DCMHistoryEnd DeviceHistoryEnd {endReqId = histReqId, endConnId = histConnId, endCount, endOldestMsgId, endOldestTs, endMore, endGroup = histGroup, endNotes = histNotes}
 
 -- A message of the conversation as a message of a page: the same record as a new message has (text, the message
 -- of a file with its preview, the message it answers, the time to disappear), with its place and its state here.
@@ -2748,19 +2839,66 @@ deviceHistoryItem itemConnId = \case
     let histRcvd = case itemStatus of
           CISSndRcvd r _ -> Just (r == MROk)
           _ -> Nothing
-     in Just DeviceHistoryItem {histItem = DeviceItem {itemConnId, itemSent = True, itemMsgId = itemSharedMsgId, itemContent = mc, itemTime = itemTs, itemQuote = directQuote <$> quotedItem, itemTtl = timedTtl itemTimed, itemDeleteAt = timedDeleteAt itemTimed}, histSortTs = Just sortTs, histRcvd, histUnread = Nothing}
+     in Just DeviceHistoryItem {histItem = DeviceItem {itemConnId, itemSent = True, itemMsgId = itemSharedMsgId, itemContent = mc, itemTime = itemTs, itemQuote = directQuote <$> quotedItem, itemTtl = timedTtl itemTimed, itemDeleteAt = timedDeleteAt itemTimed}, histSortTs = Just sortTs, histRcvd, histUnread = Nothing, histMore = Nothing}
   CChatItem SMDRcv ChatItem {meta = CIMeta {itemSharedMsgId, itemTs, itemTimed, itemStatus, createdAt = sortTs}, content = CIRcvMsgContent mc, quotedItem} ->
     let histUnread = case itemStatus of
           CISRcvNew -> Just True
           _ -> Nothing
-     in Just DeviceHistoryItem {histItem = DeviceItem {itemConnId, itemSent = False, itemMsgId = itemSharedMsgId, itemContent = mc, itemTime = itemTs, itemQuote = directQuote <$> quotedItem, itemTtl = timedTtl itemTimed, itemDeleteAt = timedDeleteAt itemTimed}, histSortTs = Just sortTs, histRcvd = Nothing, histUnread}
+     in Just DeviceHistoryItem {histItem = DeviceItem {itemConnId, itemSent = False, itemMsgId = itemSharedMsgId, itemContent = mc, itemTime = itemTs, itemQuote = directQuote <$> quotedItem, itemTtl = timedTtl itemTimed, itemDeleteAt = timedDeleteAt itemTimed}, histSortTs = Just sortTs, histRcvd = Nothing, histUnread, histMore = Nothing}
   _ -> Nothing
 
+-- A message of the group as a message of a page (as deviceHistoryItem): of the user, or of a member. A message
+-- that the group shows without a member (of a channel) is not in a page.
+deviceGroupHistoryItem :: GroupInfo -> CChatItem 'CTGroup -> Maybe DeviceGroupHistoryItem
+deviceGroupHistoryItem gInfo = \case
+  CChatItem SMDSnd ChatItem {meta = CIMeta {itemSharedMsgId, itemTs, itemTimed, itemStatus}, content = CISndMsgContent mc, quotedItem} ->
+    let (ghRcvd, ghRcvdAll) = case itemStatus of
+          CISSndRcvd r progress -> (Just (r == MROk), Just (progress == SSPComplete))
+          _ -> (Nothing, Nothing)
+     in Just DeviceGroupHistoryItem {ghItem = groupItem Nothing itemSharedMsgId mc itemTs quotedItem itemTimed, ghRcvd, ghRcvdAll, ghUnread = Nothing, ghMore = Nothing}
+  CChatItem SMDRcv ChatItem {chatDir = CIGroupRcv GroupMember {memberId}, meta = CIMeta {itemSharedMsgId, itemTs, itemTimed, itemStatus}, content = CIRcvMsgContent mc, quotedItem} ->
+    let ghUnread = case itemStatus of
+          CISRcvNew -> Just True
+          _ -> Nothing
+     in Just DeviceGroupHistoryItem {ghItem = groupItem (Just memberId) itemSharedMsgId mc itemTs quotedItem itemTimed, ghRcvd = Nothing, ghRcvdAll = Nothing, ghUnread, ghMore = Nothing}
+  _ -> Nothing
+  where
+    groupItem :: Maybe MemberId -> Maybe SharedMsgId -> MsgContent -> UTCTime -> Maybe (CIQuote 'CTGroup) -> Maybe CITimed -> DeviceGroupItem
+    groupItem itemMemberId groupItemMsgId groupItemContent groupItemTime quoted timed =
+      DeviceGroupItem {itemGroupKey = groupDeviceKey gInfo, itemMemberId, groupItemMsgId, groupItemContent, groupItemTime, groupItemQuote = groupQuote <$> quoted, groupItemTtl = timedTtl timed, groupItemDeleteAt = timedDeleteAt timed}
+
+-- A private note as a note of a page: a text note without a file, as the devices give the new notes.
+deviceHistoryNote :: CChatItem 'CTLocal -> Maybe DeviceHistoryNote
+deviceHistoryNote = \case
+  CChatItem SMDSnd ChatItem {meta = CIMeta {itemTs, createdAt = sortTs}, content = CISndMsgContent mc, file = Nothing} ->
+    Just DeviceHistoryNote {hnNote = DeviceNote {noteContent = mc, noteTime = itemTs}, hnSortTs = Just sortTs}
+  _ -> Nothing
+
+-- What the message has besides its content on this device (see DeviceHistoryMore), Nothing when it has none of it:
+-- most messages add nothing to a page.
+itemHistoryMore :: DB.Connection -> User -> Either ContactId GroupId -> CChatItem c -> IO (Maybe DeviceHistoryMore)
+itemHistoryMore db user chatId (CChatItem _ ChatItem {meta = CIMeta {itemId, itemSharedMsgId, itemEdited, itemDeleted}}) = do
+  rs <- maybe (pure []) (getHistoryReactions db chatId) itemSharedMsgId
+  f <- getHistoryFile db user itemId
+  let deleted = historyDeleted <$> itemDeleted
+  pure $
+    if not itemEdited && isNothing deleted && null rs && isNothing f
+      then Nothing
+      else Just DeviceHistoryMore {moreEdited = if itemEdited then Just True else Nothing, moreDeleted = deleted, moreReactions = if null rs then Nothing else Just rs, moreFile = f}
+
+-- The mark of a message that is shown as deleted. (The messages of a blocked member are not in a page.)
+historyDeleted :: CIDeleted c -> DeviceHistoryDeleted
+historyDeleted = \case
+  CIDeleted ts -> DeviceHistoryDeleted {delTime = ts, delByMemberId = Nothing}
+  CIBlocked ts -> DeviceHistoryDeleted {delTime = ts, delByMemberId = Nothing}
+  CIBlockedByAdmin ts -> DeviceHistoryDeleted {delTime = ts, delByMemberId = Nothing}
+  CIModerated ts GroupMember {memberId} -> DeviceHistoryDeleted {delTime = ts, delByMemberId = Just memberId}
+
 -- The messages of a page in parts of deviceHistoryPartSize, in their order: a part is one message between the devices.
-historyParts :: [DeviceHistoryItem] -> [[DeviceHistoryItem]]
+historyParts :: forall a. J.ToJSON a => [a] -> [[a]]
 historyParts = go [] 0
   where
-    go :: [DeviceHistoryItem] -> Int -> [DeviceHistoryItem] -> [[DeviceHistoryItem]]
+    go :: [a] -> Int -> [a] -> [[a]]
     go acc _ [] = [reverse acc | not (null acc)]
     go acc len (i : rest)
       | not (null acc) && len + l > deviceHistoryPartSize = reverse acc : go [i] l rest
@@ -2768,14 +2906,23 @@ historyParts = go [] 0
       where
         l = fromIntegral $ LB.length $ J.encode i
 
+-- | The messages of a page that this device asked for, of the kind of its conversation.
+receiveDeviceHistoryPage :: User -> DeviceHistoryPage -> CM ()
+receiveDeviceHistoryPage user DeviceHistoryPage {pageItems, pageGroupItems, pageNotes} = do
+  forM_ pageItems $ \i -> receiveDeviceHistoryItem user i `catchAllErrors` eToView
+  forM_ (fromMaybe [] pageGroupItems) $ \i -> receiveDeviceGroupHistoryItem user i `catchAllErrors` eToView
+  forM_ (fromMaybe [] pageNotes) $ \i -> receiveDeviceHistoryNote user i `catchAllErrors` eToView
+
 -- A message of a page that this device asked for. It is kept unless this device has it (by its id: a page that
 -- comes twice, or from two devices, changes nothing) or the user cleared the conversation after it. It is not a new
 -- message: it gets the place in the conversation that it has on the device that gave it (the conversation is in
 -- the order of created_at, which for a new message is the time when this device got it), it is read unless it is
--- unread there, the conversation does not move in the list of chats, and the user is not notified. The changes
--- of the message that came before it (see keepDeviceChange) are made.
+-- unread there, the conversation does not move in the list of chats, and the user is not notified. It gets the
+-- marks and the reactions that it has there (DeviceHistoryMore); what is known of its file is kept
+-- (createHistoryFile). The changes of the message that came before it (see keepDeviceChange) are made after that:
+-- a change that the device already counted is made twice, and making it twice changes nothing.
 receiveDeviceHistoryItem :: User -> DeviceHistoryItem -> CM ()
-receiveDeviceHistoryItem user DeviceHistoryItem {histItem = DeviceItem {itemConnId, itemSent, itemMsgId, itemContent, itemTime, itemQuote, itemTtl, itemDeleteAt}, histSortTs, histRcvd, histUnread} = do
+receiveDeviceHistoryItem user DeviceHistoryItem {histItem = DeviceItem {itemConnId, itemSent, itemMsgId, itemContent, itemTime, itemQuote, itemTtl, itemDeleteAt}, histSortTs, histRcvd, histUnread, histMore} = do
   cxt <- asks storeCxt
   withStore (\db -> getConnectionEntity db cxt user itemConnId) >>= \case
     RcvDirectMsgConnection _ (Just ct@Contact {contactId}) -> forM_ itemMsgId $ \smId -> do
@@ -2801,33 +2948,113 @@ receiveDeviceHistoryItem user DeviceHistoryItem {histItem = DeviceItem {itemConn
                     pure itemId
               liftIO $ forM_ itemQuote $ setItemQuote db itemId
               liftIO $ forM_ itemTtl $ \ttl -> setItemTimed db itemId ttl itemDeleteAt
+              liftIO $ forM_ histMore $ \DeviceHistoryMore {moreEdited, moreDeleted, moreReactions, moreFile} -> do
+                when (moreEdited == Just True) $ setItemEdited db itemId
+                forM_ moreDeleted $ \DeviceHistoryDeleted {delTime} -> setItemMarkedDeleted db itemId delTime Nothing
+                forM_ (fromMaybe [] moreReactions) $ \DeviceHistoryReaction {hrReaction, hrSent, hrTime} -> addDeviceReaction db contactId smId hrSent hrReaction hrTime
+                forM_ moreFile $ createHistoryFile db user itemId itemSent
               pure $ Just itemId
         forM_ itemId_ $ \itemId -> do
           forM_ (itemTtl >> itemDeleteAt) $ startProximateTimedItemThread user (ChatRef CTDirect contactId Nothing, itemId)
           applyPendingChanges user (Just smId)
     _ -> pure ()
 
+-- A message of a group of a page that this device asked for: as receiveDeviceHistoryItem. A group is in the order
+-- of the times of its messages, so the message has its place by its time. The message of a member that this
+-- device does not have in the group is not kept (as a new message of the group from another device is not).
+receiveDeviceGroupHistoryItem :: User -> DeviceGroupHistoryItem -> CM ()
+receiveDeviceGroupHistoryItem user DeviceGroupHistoryItem {ghItem = DeviceGroupItem {itemGroupKey, itemMemberId, groupItemMsgId, groupItemContent, groupItemTime, groupItemQuote, groupItemTtl, groupItemDeleteAt}, ghRcvd, ghRcvdAll, ghUnread, ghMore} = do
+  cxt <- asks storeCxt
+  withStore' (\db -> localGroupId db user itemGroupKey) >>= mapM_ (\gId -> forM_ groupItemMsgId $ \smId -> do
+    gInfo@GroupInfo {membership} <- withStore $ \db -> getGroupInfo db cxt user gId
+    m_ <- forM itemMemberId $ \mId -> withStore $ \db -> getGroupMemberByMemberId db cxt user gInfo mId
+    cleared <- clearedAt user ("#" <> itemGroupKey) groupItemTime
+    unless cleared $ do
+      let gmId_ = groupMemberId' <$> m_
+      -- the moderator that deleted the message, when this device has that member
+      byGmId_ <- case ghMore >>= moreDeleted >>= delByMemberId of
+        Just mId -> (Just . groupMemberId' <$> withStore (\db -> getGroupMemberByMemberId db cxt user gInfo mId)) `catchAllErrors` \_ -> pure Nothing
+        Nothing -> pure Nothing
+      -- in one transaction, as for a contact
+      itemId_ <- withStore $ \db ->
+        liftIO (runExceptT $ getGroupChatItemBySharedMsgId db user gInfo gmId_ smId) >>= \case
+          Right _ -> pure Nothing
+          Left _ -> do
+            itemId <- case m_ of
+              Nothing -> do
+                let content = CISndMsgContent groupItemContent
+                itemId <- liftIO $ createNewChatItemNoMsg db user (CDGroupSnd gInfo Nothing) False content (Just smId) (ciContentHasLink content Nothing) Nothing groupItemTime groupItemTime
+                void $ updateGroupChatItemStatus db user gInfo itemId $ maybe (CISSndSent SSPComplete) (\ok -> CISSndRcvd (if ok then MROk else MRBadMsgHash) (if ghRcvdAll == Just True then SSPComplete else SSPPartial)) ghRcvd
+                pure itemId
+              Just m -> do
+                let content = CIRcvMsgContent groupItemContent
+                itemId <- liftIO $ createNewChatItemNoMsg db user (CDGroupRcv gInfo Nothing m) False content (Just smId) (ciContentHasLink content Nothing) Nothing groupItemTime groupItemTime
+                unless (ghUnread == Just True) $ void $ updateGroupChatItemStatus db user gInfo itemId CISRcvRead
+                pure itemId
+            liftIO $ forM_ groupItemQuote $ setItemQuote db itemId
+            liftIO $ forM_ groupItemTtl $ \ttl -> setItemTimed db itemId ttl groupItemDeleteAt
+            liftIO $ forM_ ghMore $ \DeviceHistoryMore {moreEdited, moreDeleted, moreFile} -> do
+              when (moreEdited == Just True) $ setItemEdited db itemId
+              forM_ moreDeleted $ \DeviceHistoryDeleted {delTime} -> setItemMarkedDeleted db itemId delTime byGmId_
+              forM_ moreFile $ createHistoryFile db user itemId (isNothing m_)
+            pure $ Just itemId
+      forM_ itemId_ $ \itemId -> do
+        -- the reactions: of the user, and of the members that this device has in the group
+        forM_ (fromMaybe [] $ ghMore >>= moreReactions) $ \DeviceHistoryReaction {hrReaction, hrSent, hrTime, hrByMemberId, hrItemMemberId} -> (`catchAllErrors` \_ -> pure ()) $ do
+          byMember_ <- case hrByMemberId of
+            Just mId
+              | sameMemberId mId membership -> pure $ Just membership
+              | otherwise -> Just <$> withStore (\db -> getGroupMemberByMemberId db cxt user gInfo mId)
+            Nothing -> pure $ if hrSent then Just membership else Nothing
+          forM_ byMember_ $ \byMember ->
+            withStore' $ \db -> setDeviceGroupReaction db gId (groupMemberId' byMember) hrItemMemberId smId hrSent hrReaction True hrTime
+        forM_ (groupItemTtl >> groupItemDeleteAt) $ startProximateTimedItemThread user (ChatRef CTGroup gId Nothing, itemId)
+        applyPendingChanges user (Just smId))
+
+-- A private note of a page that this device asked for: it is kept unless this device has a note with this text
+-- and time (as a new note from another device), at its place in the notes of the device that gave it; the notes
+-- do not move in the list of chats.
+receiveDeviceHistoryNote :: User -> DeviceHistoryNote -> CM ()
+receiveDeviceHistoryNote user DeviceHistoryNote {hnNote = DeviceNote {noteContent, noteTime}, hnSortTs} =
+  withStore $ \db -> do
+    -- a profile that this device got from another device can be without the notes yet
+    nfId_ <- liftIO $ runExceptT $ getUserNoteFolderId db user
+    nfId <- either (const $ createNoteFolder db user >> getUserNoteFolderId db user) pure nfId_
+    nf <- getNoteFolder db user nfId
+    liftIO $ unlessM (noteExists db user (msgContentText noteContent) noteTime) $ do
+      let content = CISndMsgContent noteContent
+      void $ createNewChatItemNoMsg db user (CDLocalSnd nf) False content Nothing (ciContentHasLink content Nothing) Nothing noteTime (fromMaybe noteTime hnSortTs)
+
 -- | The end of a page. The answer to the request that waits (another one is not counted: the user asked again):
 -- this device asks the next page before the oldest message of this one. When the device has nothing older, the
 -- other devices are asked for what is before that message, one after another; when all of them have nothing, the
 -- history of the conversation is complete on this device.
+-- An end for a group or for the notes that does not name them is of a device that does not know their history
+-- (see DeviceHistoryEnd): it says nothing of the conversation, and the device is not asked for groups and notes.
 receiveDeviceHistoryEnd :: User -> Device -> DeviceHistoryEnd -> CM ()
-receiveDeviceHistoryEnd user Device {deviceId = dId} DeviceHistoryEnd {endReqId, endCount, endOldestMsgId, endOldestTs, endMore} = do
+receiveDeviceHistoryEnd user Device {deviceId = dId} DeviceHistoryEnd {endReqId, endCount, endOldestMsgId, endOldestTs, endMore, endGroup, endNotes} = do
   -- the device answers: it is asked again
   clientKey >>= \key -> liftIO $ atomically $ modifyTVar' deviceHistorySkip $ M.delete (key, dId)
-  withClientLock deviceHistoryLocks $ withStore' (\db -> getDeviceHistoryByReq db user endReqId) >>= mapM_ (\(contactId, st@DeviceHistoryState {hsReqDeviceId, hsReqCount}) ->
+  withClientLock deviceHistoryLocks $ withStore' (\db -> getDeviceHistoryByReq db user endReqId) >>= mapM_ (\(hChat, st@DeviceHistoryState {hsReqDeviceId, hsReqCount}) ->
     when (hsReqDeviceId == Just dId) $ do
-      cxt <- asks storeCxt
-      ct@Contact {activeConn} <- withStore $ \db -> getContact db cxt user contactId
-      let st1 = st {hsReqId = Nothing, hsReqDeviceId = Nothing, hsReqCount = Nothing}
+      let named = case hChat of
+            HCDirect _ -> True
+            HCGroup _ -> isJust endGroup
+            HCNotes _ -> endNotes == Just True
+          st1 = st {hsReqId = Nothing, hsReqDeviceId = Nothing, hsReqCount = Nothing}
           -- the devices that had nothing before the message that was the oldest are asked again before the new one
-          st2 = if isJust endOldestMsgId then st1 {hsBeforeMsgId = endOldestMsgId, hsBeforeTs = endOldestTs, hsTried = ""} else st1
+          st2 = if isJust endOldestMsgId || isJust endOldestTs then st1 {hsBeforeMsgId = endOldestMsgId, hsBeforeTs = endOldestTs, hsTried = ""} else st1
           st3 = if endMore then st2 else st2 {hsTried = T.intercalate "," $ map (T.pack . show) $ historyTried (hsTried st2) <> [dId]}
-      withStore' $ \db -> setDeviceHistory db user contactId st3
-      done <- case activeConn of
-        Just Connection {agentConnId = connId} | not endMore -> snd <$> askDeviceHistory user contactId connId (Just st3) (fromMaybe deviceHistoryPage hsReqCount)
-        _ -> pure False
-      toView $ CEvtDeviceHistory user ct endCount endMore done)
+      if named
+        then do
+          withStore' $ \db -> setDeviceHistory db user hChat st3
+          historyRef user hChat >>= mapM_ (\hRef@HistoryRef {refInfo} -> do
+            done <- if endMore then pure False else snd <$> askDeviceHistory user hRef (Just st3) (fromMaybe deviceHistoryPage hsReqCount)
+            toView $ CEvtDeviceHistory user refInfo endCount endMore done)
+        else do
+          key <- clientKey
+          liftIO $ atomically $ modifyTVar' deviceHistoryOld $ S.insert (key, dId)
+          withStore' $ \db -> clearDeviceHistoryReq db user hChat)
   -- the background copy asks for the next page at once
   whenM historySyncOn $ void (historySyncStep user) `catchAllErrors` \_ -> pure ()
 
@@ -2948,26 +3175,26 @@ historySyncStep user = withClientLock deviceHistoryLocks $ do
       secs <- bundleSetting deviceHistoryWait 600
       key <- clientKey
       let late t = diffUTCTime now t > fromIntegral secs
-      forM_ chats $ \(contactId, reqDevice_, reqAt_) -> case (reqDevice_, reqAt_) of
+      forM_ chats $ \(hChat, reqDevice_, reqAt_) -> case (reqDevice_, reqAt_) of
         (Just dId, Just t) | late t -> do
           liftIO $ atomically $ modifyTVar' deviceHistorySkip $ M.insert (key, dId) (addUTCTime (fromIntegral $ 6 * secs) now)
-          withStore' $ \db -> clearDeviceHistoryReq db user contactId
+          withStore' $ \db -> clearDeviceHistoryReq db user hChat
         _ -> pure ()
-      let inFlight = [contactId | (contactId, Just _, Just t) <- chats, not (late t)]
+      let inFlight = [hChat | (hChat, Just _, Just t) <- chats, not (late t)]
       asked <-
         if null inFlight
           then do
             devices <- withStore' (`getActiveUserDevices` user)
             window <- liftIO $ readTVarIO deviceWindow
-            if any (\Device {waiting} -> waiting >= window) devices then pure False else askFirst [contactId | (contactId, _, _) <- chats]
+            if any (\Device {waiting} -> waiting >= window) devices then pure False else askFirst [hChat | (hChat, _, _) <- chats]
           else pure True
       pure (True, not asked)
   where
-    askFirst :: [ContactId] -> CM Bool
+    askFirst :: [HistoryChat] -> CM Bool
     askFirst = \case
       [] -> pure False
-      contactId : rest ->
-        historySyncAsk user contactId >>= \case
+      hChat : rest ->
+        historySyncAsk user hChat >>= \case
           HAAsked -> pure True
           HADone -> askFirst rest
           -- another conversation can have a device to ask: one that answers and did not say that it has no more
@@ -2975,19 +3202,18 @@ historySyncStep user = withClientLock deviceHistoryLocks $ do
 
 data HistoryAsk = HAAsked | HADone | HANoDevice
 
-historySyncAsk :: User -> ContactId -> CM HistoryAsk
-historySyncAsk user contactId = do
-  cxt <- asks storeCxt
-  withStore' (\db -> runExceptT $ getContact db cxt user contactId) >>= \case
-    Right Contact {activeConn = Just Connection {agentConnId = connId}} -> do
-      st_ <- withStore' $ \db -> getDeviceHistory db user contactId
+historySyncAsk :: User -> HistoryChat -> CM HistoryAsk
+historySyncAsk user hChat =
+  historyRef user hChat >>= \case
+    Just hRef -> do
+      st_ <- withStore' $ \db -> getDeviceHistory db user hChat
       n <- bundleSetting deviceHistorySyncPage deviceHistoryPage
-      askDeviceHistory user contactId connId st_ (max 1 $ min deviceHistoryPage n) >>= \case
+      askDeviceHistory user hRef st_ (max 1 $ min deviceHistoryPage n) >>= \case
         (Just _, _) -> pure HAAsked
         (Nothing, True) -> pure HADone
         (Nothing, False) -> pure HANoDevice
     -- a conversation that was deleted, or has no connection, is not asked for again
-    _ -> withStore' (\db -> setDeviceHistoryComplete db user contactId) $> HADone
+    Nothing -> withStore' (\db -> setDeviceHistoryComplete db user hChat) $> HADone
 
 -- The message of another device: it is shown in the conversation unless this device has it already.
 receiveDeviceItem :: User -> DeviceItem -> CM ()
@@ -4306,7 +4532,7 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
           checkJoinGate user
       -- the older messages of a conversation, by request (E9h)
       Right (DCMHistoryReq r) -> whenActive $ unlessM deviceHistoryIsOff $ answerDeviceHistory user device r
-      Right (DCMHistory DeviceHistoryPage {pageItems}) -> whenActive $ unlessM deviceHistoryIsOff $ forM_ pageItems $ \i -> receiveDeviceHistoryItem user i `catchAllErrors` eToView
+      Right (DCMHistory p) -> whenActive $ unlessM deviceHistoryIsOff $ receiveDeviceHistoryPage user p
       Right (DCMHistoryEnd e) -> whenActive $ unlessM deviceHistoryIsOff $ receiveDeviceHistoryEnd user device e
       Right (DCMCopyEnd n) -> whenCopyAllowed $ do
         -- the older messages of the conversations that came are copied in the background (E9h)

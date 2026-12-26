@@ -39,7 +39,7 @@ import Control.Exception (bracket_)
 import Simplex.Chat.Devices (deviceGaveWait, deviceLeavePause, deviceTakeWait, deviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
 import Simplex.Chat.Devices (setDeviceCopyBundleAfter)
 import Simplex.Chat.Devices (decodeDeviceMsg, encodeDeviceMsg, setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait)
-import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), DeviceHistoryReq (..))
+import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), DeviceHistoryPage (..), DeviceHistoryReq (..))
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Store.Profiles (getUsers)
@@ -113,9 +113,22 @@ chatDeviceStressTests = do
   describe "history" $ do
     it "should read its history messages, and a message of a later version as an unknown message" $ \_ -> do
       decodeDeviceMsg "{\"event\":\"historyReq9\",\"params\":{\"histReqId\":\"r\"}}" `shouldBe` Right (DCMUnknown "historyReq9")
-      let req = DCMHistoryReq DeviceHistoryReq {histReqId = "r", histConnId = Nothing, histBeforeMsgId = Nothing, histBeforeTs = Nothing, histCount = 20}
-          end = DCMHistoryEnd DeviceHistoryEnd {endReqId = "r", endConnId = Nothing, endCount = 0, endOldestMsgId = Nothing, endOldestTs = Nothing, endMore = False}
+      let req = DCMHistoryReq DeviceHistoryReq {histReqId = "r", histConnId = Nothing, histBeforeMsgId = Nothing, histBeforeTs = Nothing, histCount = 20, histGroup = Nothing, histNotes = Nothing}
+          end = DCMHistoryEnd DeviceHistoryEnd {endReqId = "r", endConnId = Nothing, endCount = 0, endOldestMsgId = Nothing, endOldestTs = Nothing, endMore = False, endGroup = Nothing, endNotes = Nothing}
       forM_ [req, end] $ \m -> decodeDeviceMsg (encodeDeviceMsg m) `shouldBe` Right m
+    it "should read the history messages of the version without groups and notes, and its own for them" $ \_ -> do
+      -- as the version with the conversations of contacts only sends them (H1): without the fields of H2
+      decodeDeviceMsg "{\"event\":\"history\",\"params\":{\"pageReqId\":\"r\",\"pageItems\":[]}}"
+        `shouldBe` Right (DCMHistory DeviceHistoryPage {pageReqId = "r", pageItems = [], pageGroupItems = Nothing, pageNotes = Nothing})
+      decodeDeviceMsg "{\"event\":\"historyEnd\",\"params\":{\"endReqId\":\"r\",\"endCount\":0,\"endMore\":false}}"
+        `shouldBe` Right (DCMHistoryEnd DeviceHistoryEnd {endReqId = "r", endConnId = Nothing, endCount = 0, endOldestMsgId = Nothing, endOldestTs = Nothing, endMore = False, endGroup = Nothing, endNotes = Nothing})
+      decodeDeviceMsg "{\"event\":\"historyReq\",\"params\":{\"histReqId\":\"r\",\"histCount\":20}}"
+        `shouldBe` Right (DCMHistoryReq DeviceHistoryReq {histReqId = "r", histConnId = Nothing, histBeforeMsgId = Nothing, histBeforeTs = Nothing, histCount = 20, histGroup = Nothing, histNotes = Nothing})
+      let reqGroup = DCMHistoryReq DeviceHistoryReq {histReqId = "r", histConnId = Nothing, histBeforeMsgId = Nothing, histBeforeTs = Nothing, histCount = 20, histGroup = Just "g", histNotes = Nothing}
+          reqNotes = DCMHistoryReq DeviceHistoryReq {histReqId = "r", histConnId = Nothing, histBeforeMsgId = Nothing, histBeforeTs = Nothing, histCount = 20, histGroup = Nothing, histNotes = Just True}
+          endGroup' = DCMHistoryEnd DeviceHistoryEnd {endReqId = "r", endConnId = Nothing, endCount = 0, endOldestMsgId = Nothing, endOldestTs = Nothing, endMore = False, endGroup = Just "g", endNotes = Nothing}
+          pageEmpty = DCMHistory DeviceHistoryPage {pageReqId = "r", pageItems = [], pageGroupItems = Just [], pageNotes = Nothing}
+      forM_ [reqGroup, reqNotes, endGroup', pageEmpty] $ \m -> decodeDeviceMsg (encodeDeviceMsg m) `shouldBe` Right m
     longIt 600 "should page back to the start of a conversation on a device that joined with its last messages" testDeviceHistoryPages
     longIt 600 "should keep each message once when a page is asked twice" testDeviceHistoryTwice
     longIt 300 "should answer that there is no more from a device that does not have older messages" testDeviceHistoryNoMore
@@ -126,6 +139,10 @@ chatDeviceStressTests = do
     longIt 280 "should keep the new messages once and in order while the history is copied" testDeviceHistorySyncLive
     longIt 280 "should copy the conversation that the user asked for first" testDeviceHistorySyncAsked
     longIt 280 "should ask the next device when a device does not answer in its time" testDeviceHistorySyncNoAnswer
+    longIt 300 "should page back to the start of a group on a device that joined without its messages" testDeviceHistoryGroup
+    longIt 300 "should page back to the start of the private notes on a device that joined with the last of them" testDeviceHistoryNotes
+    longIt 300 "should give the marks, the reactions and the file of a message with a page of the history" testDeviceHistoryMore
+    longIt 300 "should copy the history of a group and of the private notes to a device that joined, without a command" testDeviceHistorySyncChats
   describe "idle" $ do
     longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
     longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
@@ -982,6 +999,239 @@ testDeviceHistorySyncNoAnswer = withDevicesK 1 3 id [cathProfile, danProfile, ev
     d3 `send` "@cath after"
     labelledFor 60 9 (rcvd (head os) "after") [Only 1]
     labelledFor 60 10 (sent d1 "after") [Only 1]
+
+-- History of groups and notes, and the richer record (E9h, H2).
+
+-- the requests for a page of a group or of the notes that are not answered, and the groups and notes ('group',
+-- 'local') that the device has the whole history of, as it knows
+historyChatsWaiting :: TestCC -> IO [Only Int]
+historyChatsWaiting cc = query_' cc "SELECT COUNT(1) FROM device_history_chats WHERE req_id IS NOT NULL"
+
+historyChatsDone :: TestCC -> String -> IO [Only Int]
+historyChatsDone cc chatType = withCCTransaction cc $ \db -> DB.query db "SELECT COUNT(1) FROM device_history_chats WHERE complete = 1 AND chat_type = ?" (Only chatType)
+
+-- the messages of the group of the test that the device has, in the order that the group shows them (the apps
+-- read a group by item_ts), and how many of them the user sent
+historyGroupTexts :: TestCC -> IO [String]
+historyGroupTexts cc = map fromOnly <$> withCCTransaction cc (\db -> DB.query_ db "SELECT item_text FROM chat_items WHERE group_id IS NOT NULL AND (item_text LIKE 'g-%' OR item_text LIKE 'c-%') ORDER BY item_ts, chat_item_id")
+
+historyGroupSent :: TestCC -> IO [Only Int]
+historyGroupSent cc = query_' cc "SELECT COUNT(1) FROM chat_items WHERE group_id IS NOT NULL AND item_sent = 1 AND item_text LIKE 'g-%'"
+
+-- the notes of the test, in the order that the notes show them (by created_at)
+historyNoteTexts :: TestCC -> IO [String]
+historyNoteTexts cc = map fromOnly <$> withCCTransaction cc (\db -> DB.query_ db "SELECT item_text FROM chat_items WHERE note_folder_id IS NOT NULL AND item_text LIKE 'note-%' ORDER BY created_at, chat_item_id")
+
+-- The group has n messages before another device joins: three from cath, then the others from the first device,
+-- and the user read them. The texts, in the order of the group. The messages of cath are a second apart and before
+-- the others: a group is in the order of the times of its messages, and a received message has the time of its
+-- router, in whole seconds (two messages of one second, or a sent one in the second of a received one, have no
+-- order that the test can know).
+historyGroupChat :: HasCallStack => TestCC -> TestCC -> TestCC -> Int -> IO [String]
+historyGroupChat d1 cath dan n = do
+  forM_ [1 .. 3 :: Int] $ \i -> do
+    cath `send` ("#team c-" <> show i)
+    labelledFor 60 301 (rcvd d1 ("c-" <> show i)) [Only 1]
+    threadDelay 1200000
+  forM_ [4 .. n] $ \i -> d1 `send` ("#team g-" <> show i)
+  forM_ [cath, dan] $ \o -> labelledFor 120 302 (rcvd o ("g-" <> show n)) [Only 1]
+  d1 `send` "/_read chat #1"
+  labelledFor 30 303 (query_' d1 "SELECT COUNT(1) FROM chat_items WHERE item_status = 'rcv_new' AND group_id IS NOT NULL") [Only 0]
+  pure $ ["c-" <> show i | i <- [1 .. 3 :: Int]] <> ["g-" <> show i | i <- [4 .. n]]
+
+-- | A device joins a profile that has a group with 45 messages: the copy of the profile has the group without its
+-- messages. The device asks for them, 20 at a time: it gets three pages (20, 20 and the first 5), has each
+-- message once, in the order of the group, the messages of the user as sent and the messages of the member as
+-- received and read, and knows that it has the whole group. A message that is sent in the group after that comes
+-- once.
+testDeviceHistoryGroup :: HasCallStack => TestParams -> IO ()
+testDeviceHistoryGroup = withDevicesK 1 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev} os -> do
+  let cath = head os
+      dan = os !! 1
+      n = 45 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  withoutHistorySync d2 $ do
+    expected <- historyGroupChat d1 cath dan n
+    pairDevice d1 1 d2
+    forM_ [d1, d2] $ \d -> labelledFor 30 1 (activeDevices d) [Only 1]
+    forM_ [d1, d2] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+    labelledFor 60 3 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+    -- the copy has no message of the group
+    labelled 4 (length <$> historyGroupTexts d2) 0
+    let askPage k total = do
+          d2 `send` "/device history #team 20"
+          labelledFor 60 k (length <$> historyGroupTexts d2) total
+          labelledFor 60 (k + 1) (historyChatsWaiting d2) [Only 0]
+    askPage 5 20
+    labelled 7 (historyGroupTexts d2) (drop 25 expected)
+    labelled 8 (historyChatsDone d2 "group") [Only 0]
+    askPage 9 40
+    askPage 11 45
+    -- the device that gave the pages has nothing older, and there is no other device to ask
+    labelledFor 60 13 (historyChatsDone d2 "group") [Only 1]
+    labelled 14 (historyGroupTexts d2) expected
+    labelled 15 (historyGroupTexts d1) expected
+    labelled 16 (historyGroupSent d2) [Only (n - 3)]
+    forM_ [1 .. 3 :: Int] $ \i -> labelled 16 (rcvd d2 ("c-" <> show i)) [Only 1]
+    labelled 17 (query_' d2 "SELECT COUNT(1) FROM chat_items WHERE item_status = 'rcv_new' AND group_id IS NOT NULL") [Only 0]
+    -- no request was made for a conversation with a contact
+    labelled 18 (historyWaiting d2) [Only 0]
+    -- a request after that asks no device
+    d2 `send` "/device history #team 20"
+    threadDelay 1000000
+    labelled 19 (historyChatsWaiting d2) [Only 0]
+    labelled 20 (length <$> historyGroupTexts d2) n
+    -- the group goes on: a new message is on both devices once, after the history
+    cath `send` "#team c-after"
+    forM_ [d1, d2] $ \d -> labelledFor 60 21 (rcvd d "c-after") [Only 1]
+    labelled 22 (historyGroupTexts d2) (expected <> ["c-after"])
+
+-- | A device joins a profile with 45 private notes: it has the last 30 of them with the copy of the profile. It
+-- asks for the older ones, 10 at a time: it gets them (10, then the first 5), each note once, at their place
+-- before the notes that it had, and knows that it has all notes.
+testDeviceHistoryNotes :: HasCallStack => TestParams -> IO ()
+testDeviceHistoryNotes = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev} _os -> do
+  let n = 45 :: Int
+      expected = ["note-" <> show i | i <- [1 .. n]]
+  d1 <- dev 1
+  d2 <- dev 2
+  withoutHistorySync d2 $ do
+    -- the profile of a test client has no notes until they are made
+    createCCNoteFolder d1
+    forM_ [1 .. n] $ \i -> d1 `send` ("/* note-" <> show i)
+    labelledFor 120 1 (countTextsLike d1 "note-%") [Only n]
+    labelled 2 (historyNoteTexts d1) expected
+    pairDevice d1 1 d2
+    forM_ [d1, d2] $ \d -> labelledFor 30 3 (activeDevices d) [Only 1]
+    forM_ [d1, d2] $ \d -> labelledFor 30 4 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+    labelledFor 60 5 (countTextsLike d2 "note-%") [Only 30]
+    d2 `send` "/device history * 10"
+    labelledFor 60 6 (countTextsLike d2 "note-%") [Only 40]
+    labelledFor 60 7 (historyChatsWaiting d2) [Only 0]
+    labelled 8 (historyNoteTexts d2) (drop 5 expected)
+    labelled 9 (historyChatsDone d2 "local") [Only 0]
+    d2 `send` "/device history * 10"
+    labelledFor 60 10 (countTextsLike d2 "note-%") [Only n]
+    labelledFor 60 11 (historyChatsDone d2 "local") [Only 1]
+    labelled 12 (historyNoteTexts d2) expected
+    -- a request after that asks no device, and a new note comes once, after the others
+    d2 `send` "/device history * 10"
+    threadDelay 1000000
+    labelled 13 (historyChatsWaiting d2) [Only 0]
+    d1 `send` "/* note-after"
+    labelledFor 60 14 (countTextsLike d2 "note-after") [Only 1]
+    labelled 15 (historyNoteTexts d2) (expected <> ["note-after"])
+
+-- | The older messages of a conversation come with what they have on the device that gives them (H2): a reaction
+-- of the contact and one of the user, the mark of a message that was edited (with its last text), the mark of a
+-- message that the contact deleted, and the name and the size of the file of a message. The copy of the profile
+-- has none of these messages (they are before the last 30), so the device has them from the page only.
+-- The record of the file is written by the test: the tests of the history have no file server.
+testDeviceHistoryMore :: HasCallStack => TestParams -> IO ()
+testDeviceHistoryMore = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev} os -> do
+  let cath = head os
+      n = 40 :: Int
+      itemOf cc t = do
+        [Only i] <- withCCTransaction cc (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only (t :: String))) :: IO [Only Int]
+        pure (show i)
+      ctOf cc name = do
+        [Only i] <- withCCTransaction cc (\db -> DB.query db "SELECT contact_id FROM contacts WHERE local_display_name = ?" (Only (name :: String))) :: IO [Only Int]
+        pure (show i)
+      reactions cc isSent = withCCTransaction cc (\db -> DB.query db "SELECT COUNT(1) FROM chat_item_reactions WHERE reaction_sent = ?" (Only (if isSent then 1 else 0 :: Int))) :: IO [Only Int]
+      textCount cc t = withCCTransaction cc (\db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text = ?" (Only (t :: String))) :: IO [Only Int]
+      edited cc t = withCCTransaction cc (\db -> DB.query db "SELECT COALESCE(item_edited, 0) FROM chat_items WHERE item_text = ?" (Only (t :: String))) :: IO [Only Int]
+      deletedMark cc t = withCCTransaction cc (\db -> DB.query db "SELECT item_deleted FROM chat_items WHERE item_text = ?" (Only (t :: String))) :: IO [Only Int]
+      msgs cc = query_' cc "SELECT COUNT(1) FROM chat_items WHERE contact_id IS NOT NULL AND (item_text LIKE 'm-%' OR item_text LIKE 'c-%')"
+  d1 <- dev 1
+  d2 <- dev 2
+  withoutHistorySync d2 $ do
+    forM_ [1 .. 4 :: Int] $ \i -> d1 `send` ("@cath m-" <> show i)
+    labelledFor 60 1 (rcvd cath "m-4") [Only 1]
+    cath `send` "@alice c-5"
+    labelledFor 60 2 (rcvd d1 "c-5") [Only 1]
+    forM_ [6 .. n] $ \i -> d1 `send` ("@cath m-" <> show i)
+    labelledFor 120 3 (rcvd cath ("m-" <> show n)) [Only 1]
+    ct1 <- ctOf d1 "cath"
+    d1 `send` ("/_read chat @" <> ct1)
+    -- a reaction of the contact to the second message, and one of the user to the third
+    cathAlice <- ctOf cath "alice"
+    cathItem <- itemOf cath "m-2"
+    cath `send` ("/_reaction @" <> cathAlice <> " " <> cathItem <> " on {\"type\":\"emoji\",\"emoji\":\"👍\"}")
+    labelledFor 60 4 (reactions d1 False) [Only 1]
+    item3 <- itemOf d1 "m-3"
+    d1 `send` ("/_reaction @" <> ct1 <> " " <> item3 <> " on {\"type\":\"emoji\",\"emoji\":\"🚀\"}")
+    labelledFor 60 5 (reactions cath False) [Only 1]
+    labelled 6 (reactions d1 True) [Only 1]
+    -- the fourth message is edited
+    item4 <- itemOf d1 "m-4"
+    d1 `send` ("/_update item @" <> ct1 <> " " <> item4 <> " text m-4 edited")
+    labelledFor 60 7 (rcvd cath "m-4 edited") [Only 1]
+    labelled 8 (edited d1 "m-4 edited") [Only 1]
+    -- the contact deletes its message: it stays here, marked as deleted
+    cathItem5 <- itemOf cath "c-5"
+    cath `send` ("/_delete item @" <> cathAlice <> " " <> cathItem5 <> " broadcast")
+    labelledFor 60 9 (deletedMark d1 "c-5") [Only 1]
+    -- the sixth message has a file, as far as the record of the message says
+    item6 <- itemOf d1 "m-6"
+    withCCTransaction d1 $ \db ->
+      DB.execute db "INSERT INTO files (user_id, contact_id, file_name, file_path, file_size, chunk_size, chat_item_id, ci_file_status, protocol, created_at, updated_at) SELECT user_id, contact_id, 'photo.jpg', 'photo.jpg', 12345, 65536, chat_item_id, 'snd_complete', 'xftp', created_at, created_at FROM chat_items WHERE chat_item_id = ?" (Only (read item6 :: Int))
+    pairDevice d1 1 d2
+    forM_ [d1, d2] $ \d -> labelledFor 30 10 (activeDevices d) [Only 1]
+    forM_ [d1, d2] $ \d -> labelledFor 30 11 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+    -- the copy has the last 30 messages: none of the messages above
+    labelledFor 60 12 (msgs d2) [Only 30]
+    labelled 13 (textCount d2 "m-11") [Only 1]
+    labelled 14 (textCount d2 "m-10") [Only 0]
+    labelled 15 (reactions d2 False) [Only 0]
+    labelled 16 (reactions d2 True) [Only 0]
+    d2 `send` "/device history @cath"
+    labelledFor 60 17 (msgs d2) [Only n]
+    labelledFor 60 18 (historyWaiting d2) [Only 0]
+    -- the reactions, as the first device has them
+    labelled 19 (reactions d2 False) [Only 1]
+    labelled 20 (reactions d2 True) [Only 1]
+    labelled 21 (withCCTransaction d2 (\db -> DB.query_ db "SELECT COUNT(1) FROM chat_item_reactions r JOIN chat_items i ON i.shared_msg_id = r.shared_msg_id AND i.contact_id = r.contact_id WHERE (i.item_text = 'm-2' AND r.reaction_sent = 0) OR (i.item_text = 'm-3' AND r.reaction_sent = 1)") :: IO [Only Int]) [Only 2]
+    -- the edited message with its last text and the mark, the deleted one with its mark
+    labelled 22 (edited d2 "m-4 edited") [Only 1]
+    labelled 23 (textCount d2 "m-4") [Only 0]
+    labelled 24 (edited d2 "m-3") [Only 0]
+    labelled 25 (deletedMark d2 "c-5") [Only 1]
+    labelled 26 (deletedMark d2 "m-3") [Only 0]
+    -- what the page said of the file
+    labelled 27 (withCCTransaction d2 (\db -> DB.query_ db "SELECT f.file_size FROM device_history_files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = 'm-6' AND f.file_name = 'photo.jpg' AND f.file_sent = 1 AND f.source_has = 1") :: IO [Only Int]) [Only 12345]
+    labelled 28 (query_' d2 "SELECT COUNT(1) FROM device_history_files") [Only 1]
+    -- the conversation goes on
+    d2 `send` "@cath after"
+    labelledFor 60 29 (rcvd cath "after") [Only 1]
+    labelledFor 60 30 (sent d1 "after") [Only 1]
+
+-- | A device joins a profile with a group of 35 messages and 45 private notes: it gets the messages of the group
+-- and the older notes in the background, 10 at a time, without a command, and knows that it has all of them.
+testDeviceHistorySyncChats :: HasCallStack => TestParams -> IO ()
+testDeviceHistorySyncChats = withDevicesK 1 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev} os -> do
+  let cath = head os
+      dan = os !! 1
+      n = 35 :: Int
+      notes = 45 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  expected <- historyGroupChat d1 cath dan n
+  createCCNoteFolder d1
+  forM_ [1 .. notes] $ \i -> d1 `send` ("/* note-" <> show i)
+  labelledFor 120 1 (countTextsLike d1 "note-%") [Only notes]
+  withHistorySyncPage d2 10 $ do
+    pairDevice d1 1 d2
+    labelledFor 150 2 (length <$> historyGroupTexts d2) n
+    labelledFor 150 3 (countTextsLike d2 "note-%") [Only notes]
+    labelled 4 (historyGroupTexts d2) expected
+    labelled 5 (historyNoteTexts d2) ["note-" <> show i | i <- [1 .. notes]]
+    labelledFor 60 6 (historyChatsDone d2 "group") [Only 1]
+    labelledFor 60 7 (historyChatsDone d2 "local") [Only 1]
+    labelledFor 60 8 (historyChatsWaiting d2) [Only 0]
+    -- the device that has the profile asks for nothing
+    labelled 9 (query_' d1 "SELECT COUNT(1) FROM device_history_chats") [Only 0]
+    forM_ [d1, d2] $ \d -> labelledFor 60 10 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
 
 -- | A device is offline while another device has several windows of messages for it. When it is back, the other
 -- device uploads what waits as one file (a bundle, see DeviceBundle), and the device downloads it from the file
