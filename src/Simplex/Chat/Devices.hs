@@ -3790,9 +3790,21 @@ setProfileMainDevice_ user dId = do
 -- A choice without a version is of a device with a version of the app before this: it is taken by the rule above
 -- ("you" and a third device from the main device, "me" from any device) while this device has no version yet, and
 -- dropped when it has one (it could be late).
+--
+-- Who names a main device (E8, F16): with a version too, "you" and a third device are taken only from the device
+-- that this device has as the main device (the hand-over that it completed); "me" names the device that sends it,
+-- and is taken from a device of the profile that the user confirmed. So no device names another device with a
+-- greater number. A device that this device removed names no main device at all.
+-- The main device does not stay behind a choice that it dropped: when the choice was later than the one it has, it
+-- says "me" again with a greater number (reassertMain), so that the devices that took the choice from the other
+-- device have this device as the main device again, and read what it sends. Two cases: a device that it removes
+-- made itself the main device (it did not read its removal yet; the devices that were told of the removal before
+-- are told again after the "me", they could have dropped it), and a device gave the role to another device
+-- while the user made this device the main device.
 receiveMainDevice :: User -> Device -> Text -> Maybe Int64 -> CM ()
 receiveMainDevice user device@Device {deviceId} m ver_ = do
   ownUid <- ownDeviceUid user
+  Device {deviceStatus = status} <- withStore $ \db -> getDevice db user deviceId
   (current, (haveSeq, haveUid), senderUid) <- withStore' $ \db -> (,,) <$> getMainDevice db user <*> getMainVersion db user <*> getDeviceUid db deviceId
   let dropChoice why = logWarn $ "device: the main device \"" <> m <> "\" of device " <> T.pack (show deviceId) <> " is dropped, " <> why
       -- the uid of the main device that the message names
@@ -3811,14 +3823,36 @@ receiveMainDevice user device@Device {deviceId} m ver_ = do
         receiveMainDevice_ user device m
         forM_ newVer $ \n -> withStore' $ \db -> setMainVersion db user n namedUid
         when (m == "you") $ announceMain user deviceId
+      later n = isNothing current && (n, namedUid) > have
   case ver_ of
+    _ | status /= DSActive -> do
+      dropChoice "it is not a device of the profile that takes part"
+      forM_ ver_ $ \n -> when (later n) $ do
+        reassertMain user n
+        -- its removal was told already: again, after the "me"
+        removing <- withStore' $ \db -> getPendingChange db user
+        removedUid <- withStore' (`getDeviceUid` deviceId)
+        case removing of
+          Just ("remove", removingId, _) | removingId == deviceId -> pure ()
+          _ -> tellDeviceRemoved user deviceId removedUid
     Nothing
       | haveSeq > 0 -> dropChoice "it has no version and this device has one"
       | m /= "me" && current /= Just deviceId -> dropChoice "it is not the main device of the profile"
       | otherwise -> takeChoice Nothing
     Just n
-      | (n, namedUid) > have -> takeChoice $ Just n
-      | otherwise -> dropChoice "this device has a later choice of the main device"
+      | (n, namedUid) <= have -> dropChoice "this device has a later choice of the main device"
+      | current /= Just deviceId && m /= "me" -> do
+          dropChoice "it is not the main device of the profile"
+          when (later n) $ reassertMain user n
+      | otherwise -> takeChoice $ Just n
+
+-- | This device is the main device, and dropped a choice of the main device with this number that was later than
+-- the one it has (see receiveMainDevice): it says "me" to every device with a greater number.
+reassertMain :: User -> Int64 -> CM ()
+reassertMain user n = do
+  ownUid <- ownDeviceUid user
+  withStore' $ \db -> setMainVersion db user (n + 1) ownUid
+  announceMain user 0
 
 -- | This device became the main device of the profile: it says so to its devices, but the device that gave it the
 -- role. Without a number, as the other messages that change the devices of the profile (see sendNotice): in the
@@ -4608,7 +4642,8 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
       Right (DCMRead r) -> whenActive $ receiveDeviceRead user r
       Right (DCMAction a) -> whenActive $ receiveDeviceAction user a
       Right (DCMGroupEvent e) -> whenActive $ receiveDeviceGroupEvent user e
-      Right (DCMMain m ver_) -> whenActive $ receiveMainDevice user device m ver_
+      -- also of a device that this device removed and that did not leave yet: it names no main device, see there
+      Right (DCMMain m ver_) -> whenMember $ receiveMainDevice user device m ver_
       Right (DCMGroupChange c) -> whenActive $ receiveDeviceGroupChange user c
       Right (DCMTags ts) -> whenActive $ do
         tags <- withStore' $ \db -> importDeviceTags db user ts >> getUserChatTags db user

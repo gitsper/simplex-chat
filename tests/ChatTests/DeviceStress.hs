@@ -119,6 +119,7 @@ chatDeviceStressTests = do
     longIt 300 "should not complete the hand-over of the main device while the router did not accept a notice" testDeviceMainNoticeUnknown
     longIt 300 "should drop a choice of the main device that comes late" testDeviceMainStale
     longIt 300 "should keep one main device when two devices were made the main device at the same time" testDeviceMainTwoLost
+    longIt 300 "should not take another device as the main device from a device that is not the main device" testDeviceMainNotNamed
     it "should read the choice of the main device without a version, and write it for an earlier version" $ \_ -> do
       decodeDeviceMsg "{\"event\":\"main\",\"params\":\"me\"}" `shouldBe` Right (DCMMain "me" Nothing)
       decodeDeviceMsg "{\"event\":\"main\",\"params\":\"uid:abc\",\"v\":3}" `shouldBe` Right (DCMMain "uid:abc" (Just 3))
@@ -2597,11 +2598,17 @@ testDeviceMainLost = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, st
   d3 <- dev 3
   dev 1 >>= \d1 -> forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
   [Only uid2] <- ownDeviceUid d2
+  -- The second device had the conversation before, so that its agent has the connection: a device takes by force
+  -- only a connection that it had (E8, F9; a conversation that only the lost device ever had stays there).
+  d2 `send` "@cath from the second"
+  labelledFor 60 15 (rcvd cath "from the second") [Only 1]
+  labelled 16 (held d2) [Only 1]
   -- the first device has the conversation, and the other devices know it
   dev 1 >>= \d1 -> do
     d1 `send` "@cath from the first"
     labelled 13 (rcvd cath "from the first") [Only 1]
     forM_ [d2, d3] $ \d -> labelled 14 (sent d "from the first") [Only 1]
+    labelled 17 (held d2) [Only 0]
     d1 `send` "/devices"
     threadDelay 2000000
   stopDev 1
@@ -2656,6 +2663,8 @@ testDeviceMainLeaves = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, 
   d3 `send` "/user dev3"
   threadDelay 500000
   d3 `send` "/_delete user 2 del_smp=on"
+  -- the command waits 30 seconds for the answers, and a line of the terminal is awaited for 20
+  threadDelay 20000000
   lineWith d3 "another device has to be the main device before the profile is deleted here"
   labelled 6 (pendingChanges d3) [Only 0]
   labelled 7 (mainIsHere d3) [Only 1]
@@ -3053,6 +3062,31 @@ testDeviceMainTwoLost = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev,
   forM_ [d1, d2, d3] $ \d -> labelled 6 (mainUidOf d) [Only (Just winner)]
   mains <- mapM mainIsHere [d2, d3]
   labelled 7 (pure $ sum [k | [Only k] <- mains]) 1
+
+-- | E8, F16: a device that is not the main device names no other device as the main device, also with a greater
+-- number. The second device has two such messages in its notices (put there on purpose: no command sends them from
+-- a device that is not the main device), sent when its chat starts again: it names itself to the third device and
+-- the third device to the first, with the number 5. The third device drops it. The first device, the main device,
+-- drops it and says "me" again with the number 6: all devices have it as the main device, with that number.
+testDeviceMainNotNamed :: HasCallStack => TestParams -> IO ()
+testDeviceMainNotNamed = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d1 <- dev 1
+  d3 <- dev 3
+  [Only uid1] <- ownDeviceUid d1
+  [Only uid3] <- ownDeviceUid d3
+  dev 2 >>= \d2 -> do
+    forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+    [Only uid2] <- ownDeviceUid d2
+    -- its first device is the first device of the test, its second device the third
+    craftMainNotice d2 2 (DCMMain (T.pack $ "uid:" <> uid2) (Just 5)) Nothing
+    craftMainNotice d2 1 (DCMMain (T.pack $ "uid:" <> uid3) (Just 5)) Nothing
+  stopDev 2
+  startDev 2
+  d2 <- dev 2
+  labelledFor 60 2 (query_' d2 "SELECT COUNT(1) FROM device_notices WHERE kind = 'main'") [Only 0]
+  forM_ [d1, d2, d3] $ \d -> labelledFor 30 3 (mainSeqOf d) [Only 6]
+  forM_ [d1, d2, d3] $ \d -> labelled 4 (mainUidOf d) [Only (Just uid1)]
+  labelled 5 (mainIsHere d1) [Only 1]
 
 -- | E9m, F5, condition 1: all messages of a device that change the devices of the profile or its main device go
 -- without a number, so a device gets them in the order they were sent. The second device is offline with a full
