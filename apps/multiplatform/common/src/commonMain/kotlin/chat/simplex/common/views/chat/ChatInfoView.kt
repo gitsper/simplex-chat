@@ -8,6 +8,7 @@ import SectionItemViewSpaceBetween
 import SectionDividerSpaced
 import SectionTextFooter
 import SectionView
+import TextIconSpaced
 import androidx.compose.desktop.ui.tooling.preview.Preview
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -1239,11 +1240,12 @@ private fun SendReceiptsOption(currentUser: User, state: State<SendReceipts>, on
 
 @Composable
 fun ChatMediaButton(onClick: () -> Unit) {
-  SettingsActionItem(
-    painterResource(MR.images.ic_photo_library),
-    stringResource(MR.strings.chat_media_page),
-    click = onClick
-  )
+  SectionItemView(onClick) {
+    // the gallery icon is 24 px, the icons of the other rows are 22 px
+    Icon(painterResource(MR.images.ic_photo_library), stringResource(MR.strings.chat_media_page), Modifier.size(22.dp), tint = MaterialTheme.colors.secondary)
+    TextIconSpaced()
+    Text(stringResource(MR.strings.chat_media_page))
+  }
 }
 
 @Composable

@@ -1,6 +1,7 @@
 package chat.simplex.common.views.chat
 
 import SectionBottomSpacer
+import androidx.compose.desktop.ui.tooling.preview.Preview
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
@@ -30,6 +31,7 @@ import dev.icerock.moko.resources.StringResource
 import dev.icerock.moko.resources.compose.painterResource
 import dev.icerock.moko.resources.compose.stringResource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -188,6 +190,16 @@ private fun BoxScope.ChatMediaLayout(rhId: Long?, chatType: ChatType, apiId: Lon
       }
     }
   }
+  ChatMediaContent(chatType, loaders, selectedTab, showInChat = { ci -> showContentItemInChat(rhId, chatType, apiId, ci.id) })
+}
+
+@Composable
+private fun BoxScope.ChatMediaContent(
+  chatType: ChatType,
+  loaders: Map<ChatMediaTab, ChatMediaLoader>,
+  selectedTab: MutableState<ChatMediaTab>,
+  showInChat: (ChatItem) -> Unit
+) {
   val listStates = remember { ChatMediaTab.entries.associateWith { LazyListState() } }
   val tab = selectedTab.value
   val loader = loaders.getValue(tab)
@@ -196,7 +208,6 @@ private fun BoxScope.ChatMediaLayout(rhId: Long?, chatType: ChatType, apiId: Lon
   val canLoadMore = loader.canLoadMore.value
   val shownItems = remember(tab, loaded) { shownContentItems(tab, loaded) }
   val oneHandUI = remember { appPrefs.oneHandUI.state }
-  val showInChat: (ChatItem) -> Unit = { ci -> showContentItemInChat(rhId, chatType, apiId, ci.id) }
   val view = LocalMultiplatformView()
   val openMedia: (ChatItem) -> Unit = { ci ->
     if (ci.file?.loaded == true && (getLoadedFilePath(ci.file) != null || chatModel.connectedToRemote())) {
@@ -375,6 +386,56 @@ private fun ChatContentRow(tab: ChatMediaTab, ci: ChatItem, showInChat: () -> Un
       Text(details, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colors.secondary, fontSize = 13.sp)
     }
   }
+}
+
+private const val PREVIEW_MEDIA_IMAGE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAeCAIAAADRv8uKAAAAK0lEQVR42u3NMQ0AAAgDsElDB5oQjQw4mvRvavpExGKxWCwWi8VisVj8N16BwmJsLEkbxwAAAABJRU5ErkJggg=="
+
+private fun previewContentItem(id: Long, daysAgo: Int, content: MsgContent, fileName: String, fileSize: Long = 100, fileStatus: CIFileStatus = CIFileStatus.RcvComplete): ChatItem =
+  ChatItem(
+    chatDir = CIDirection.DirectRcv(),
+    meta = CIMeta.getSample(id, Instant.fromEpochSeconds(previewDate.epochSeconds - daysAgo * 86400L), text = content.text),
+    content = CIContent.RcvMsgContent(content),
+    reactions = emptyList(),
+    file = CIFile.getSample(fileId = id, fileName = fileName, fileSize = fileSize, filePath = null, fileStatus = fileStatus)
+  )
+
+@Composable
+private fun ChatMediaPreview(tab: ChatMediaTab, items: List<ChatItem>) {
+  val loaders = remember {
+    ChatMediaTab.entries.associateWith { t ->
+      ChatMediaLoader(ChatType.Direct, t.contentTags) { tag, _ ->
+        if (t == tab && tag == t.contentTags.first()) items else emptyList()
+      }.also { runBlocking { it.loadMore() } }
+    }
+  }
+  SimpleXTheme {
+    Box(Modifier.fillMaxSize()) {
+      ChatMediaContent(ChatType.Direct, loaders, remember { mutableStateOf(tab) }, showInChat = {})
+    }
+  }
+}
+
+@Preview
+@Composable
+fun PreviewChatMediaGrid() {
+  ChatMediaPreview(ChatMediaTab.Media, listOf(
+    previewContentItem(7, 0, MsgContent.MCImage("", PREVIEW_MEDIA_IMAGE), "image7.jpg"),
+    previewContentItem(6, 1, MsgContent.MCVideo("", PREVIEW_MEDIA_IMAGE, 75), "video6.mp4"),
+    previewContentItem(5, 2, MsgContent.MCImage("", PREVIEW_MEDIA_IMAGE), "image5.jpg", fileStatus = CIFileStatus.RcvInvitation),
+    previewContentItem(4, 3, MsgContent.MCImage("", PREVIEW_MEDIA_IMAGE), "image4.jpg"),
+    previewContentItem(3, 20, MsgContent.MCImage("", PREVIEW_MEDIA_IMAGE), "image3.jpg"),
+    previewContentItem(2, 21, MsgContent.MCVideo("", PREVIEW_MEDIA_IMAGE, 3725), "video2.mp4"),
+  ))
+}
+
+@Preview
+@Composable
+fun PreviewChatMediaFiles() {
+  ChatMediaPreview(ChatMediaTab.Files, listOf(
+    previewContentItem(3, 0, MsgContent.MCFile(""), "report.pdf", fileSize = 2_500_000),
+    previewContentItem(2, 2, MsgContent.MCFile(""), "a file with a very long name that does not fit in one line of the list, version 2 (final).tar.gz", fileSize = 1024),
+    previewContentItem(1, 40, MsgContent.MCFile("notes"), "notes.txt", fileSize = 12),
+  ))
 }
 
 private fun showContentItemInChat(rhId: Long?, chatType: ChatType, apiId: Long, itemId: Long) {
