@@ -1968,6 +1968,29 @@ SEARCH m USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 SEARCH g USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 
 Query: 
+          SELECT reaction, reaction_sent, reaction_ts, shared_msg_id
+          FROM chat_item_reactions
+          WHERE contact_id = ? AND reaction_ts > ?
+          ORDER BY reaction_ts DESC, chat_item_reaction_id DESC
+          LIMIT 1
+        
+Plan:
+SEARCH chat_item_reactions USING INDEX idx_chat_item_reactions_contact_id (contact_id=?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: 
+          SELECT reaction, reaction_sent, reaction_ts, shared_msg_id, item_member_id, group_member_id
+          FROM chat_item_reactions
+          WHERE group_id = ? AND reaction_ts > ?
+            AND (reaction_sent = ? OR item_member_id = ?)
+          ORDER BY reaction_ts DESC, chat_item_reaction_id DESC
+          LIMIT 1
+        
+Plan:
+SEARCH chat_item_reactions USING INDEX idx_chat_item_reactions_group_id (group_id=?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: 
           UPDATE chat_items SET item_status = ?, item_viewed = 1, updated_at = ?
           WHERE user_id = ? AND group_id = ?
             AND group_scope_tag = ? AND group_scope_group_member_id IS NOT DISTINCT FROM ?
