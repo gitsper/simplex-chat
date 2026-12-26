@@ -28,6 +28,7 @@ import chat.simplex.common.views.newchat.QRCodeScanner
 import chat.simplex.common.views.newchat.SimpleXLinkQRCode
 import chat.simplex.res.*
 import dev.icerock.moko.resources.compose.painterResource
+import dev.icerock.moko.resources.compose.stringResource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -42,11 +43,14 @@ import kotlinx.serialization.json.*
 // then the devices, then what the user can do, then the one setting. Adding a device and connecting this device
 // are screens of their own, each with its steps, and the pictures to compare are shown where the user is.
 
-private data class DeviceRow(val id: Long, val name: String, val status: String, val localVerified: Boolean, val peerVerified: Boolean, val lastSeen: String? = null) {
+private data class DeviceRow(val id: Long, val name: String, val status: String, val localVerified: Boolean, val peerVerified: Boolean, val lastSeen: String? = null, val routerQueueFull: Boolean = false) {
   val title: String get() = name.ifEmpty { "Device $id" }
   val active: Boolean get() = status == "active"
   // the user removed the device here and it did not leave yet (it is offline)
   val removing: Boolean get() = status == "removing"
+  // E9f3d: the notice of the removal waits for the router of the device, which refuses it: its queue is full
+  // (the field is not there in the JSON of a core before it)
+  val waitsForRouter: Boolean get() = removing && routerQueueFull
   // when this device last heard from the device, in words; null: never
   val lastSeenText: String? get() {
     val ts = lastSeen?.let { runCatching { kotlinx.datetime.Instant.parse(it) }.getOrNull() } ?: return null
@@ -92,7 +96,7 @@ private fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?
 private fun deviceRow(el: JsonElement?): DeviceRow? {
   val o = el as? JsonObject ?: return null
   val id = o.long("deviceId") ?: return null
-  return DeviceRow(id, o.str("deviceName") ?: "", o.str("deviceStatus") ?: "", o.bool("localVerified"), o.bool("peerVerified"), o.str("lastSeen"))
+  return DeviceRow(id, o.str("deviceName") ?: "", o.str("deviceStatus") ?: "", o.bool("localVerified"), o.bool("peerVerified"), o.str("lastSeen"), o.bool("routerQueueFull"))
 }
 
 private suspend fun loadDevices(userId: Long): DevicesInfo? = devicesInfoOf(DeviceState.cmd("/_devices $userId").first)
@@ -327,6 +331,7 @@ fun DevicesView() {
       DeviceItem(painterResource(if (appPlatform.isDesktop) MR.images.ic_desktop else MR.images.ic_smartphone), "This device", if (others.isEmpty()) "" else if (i.thisIsMain) "Main device" else "", null, null)
       i.devices.forEach { d ->
         val status = when {
+          d.waitsForRouter -> stringResource(MR.strings.device_removal_waits_for_router)
           d.removing -> "Being removed: it leaves when it is online"
           d.active && i.mainDeviceId == d.id -> listOfNotNull("Main device", d.lastSeenText).joinToString(" · ")
           d.active -> d.lastSeenText ?: "Connected"
@@ -544,7 +549,7 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
     AppBarTitle(d.title)
     ProgressSection()
     SectionView {
-      StateRow(painterResource(MR.images.ic_desktop), "State", if (d.active) "Connected" else if (d.removing) "Being removed" else if (d.needsCode) "Not confirmed" else "Connecting")
+      StateRow(painterResource(MR.images.ic_desktop), "State", if (d.active) "Connected" else if (d.waitsForRouter) stringResource(MR.strings.device_removal_waits_for_router) else if (d.removing) "Being removed" else if (d.needsCode) "Not confirmed" else "Connecting")
       if (d.active || d.removing) StateRow(painterResource(MR.images.ic_schedule), "Last seen", d.lastSeenText?.removePrefix("Seen ") ?: "Not yet")
       if (d.active) StateRow(painterResource(MR.images.ic_star), "Main device", if (isMain) "Yes" else "No")
     }

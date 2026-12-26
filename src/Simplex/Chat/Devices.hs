@@ -3909,10 +3909,19 @@ listDevices user = do
     (cts, gs) <- getChatsElsewhere db user
     removed <- getProfileRemoved db user
     pure (ds, enabled, mainId, n, length cts + length gs, removed)
+  ds' <- mapM routerWait ds
   -- not for a device whose connection has no routers to show (it was forgotten)
   links <- fmap concat . forM ds $ \Device {deviceId = dId, agentConnId = AgentConnId acId} ->
     ((: []) . DeviceLink dId <$> withAgent (`getConnectionServers` acId)) `catchAllErrors` \_ -> pure []
-  pure $ CRDevices user ds enabled mainId n elsewhere links removed
+  pure $ CRDevices user ds' enabled mainId n elsewhere links removed
+  where
+    -- E9f3d: the notice of the removal (kind 'lm-removed') is not accepted, and the router of the device refused
+    -- the last message with QUOTA (see deviceQueueFull)
+    routerWait :: Device -> CM Device
+    routerWait d@Device {deviceId = dId, agentConnId = AgentConnId acId} = do
+      full <- S.member acId <$> liftIO (readTVarIO deviceQueueFull)
+      waits <- if full then (== Just False) <$> withStore' (\db -> getNoticeSent db dId "lm-removed" Nothing) else pure False
+      pure d {routerQueueFull = if waits then Just True else Nothing}
 
 -- | The conversations of the profile that another device has, and those with messages that wait: for the marks in
 -- the list of chats. The names are the names of chats in the commands ("@1", "#2").
@@ -4891,6 +4900,15 @@ deviceSeenTimes :: TVar (M.Map ConnId UTCTime)
 deviceSeenTimes = unsafePerformIO $ newTVarIO M.empty
 {-# NOINLINE deviceSeenTimes #-}
 
+-- The connections to devices whose router refused the last message with QUOTA (the last MWARN event of the agent
+-- for the connection; the queue of the device is full), in this run of the app (E9f3d). A message that the router
+-- accepted (SENT) or another warning ends it. Not kept: after a start the agent tries again at once, and the first
+-- refusal sets it again. For the line "waiting for the device's router" of a device that is being removed
+-- (routerQueueFull, see listDevices).
+deviceQueueFull :: TVar (S.Set ConnId)
+deviceQueueFull = unsafePerformIO $ newTVarIO S.empty
+{-# NOINLINE deviceQueueFull #-}
+
 -- The connections that this device gives to the main device at one time.
 deviceIdleBatch :: Int
 deviceIdleBatch = 8
@@ -5668,7 +5686,13 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
   MERR mId e -> withStore' (\db -> outboxUnhandMsg db dId mId) >> noticeFailed [mId] e
   MERRS mIds e -> noticeFailed (L.toList mIds) e
   -- the router of the device accepted a message: a notice ages from now (E9m, F2; see sendNotice, waitNoticeAged)
-  SENT mId _ -> withNoticeLock acId $ withStore' $ \db -> noticeMsgSent db dId mId
+  SENT mId _ -> do
+    liftIO $ atomically $ modifyTVar' deviceQueueFull $ S.delete acId
+    withNoticeLock acId $ withStore' $ \db -> noticeMsgSent db dId mId
+  -- the agent tries a message again: QUOTA, the queue of the device is full (E9f3d, see deviceQueueFull)
+  MWARN _ e -> liftIO $ atomically $ modifyTVar' deviceQueueFull $ case e of
+    SMP _ SMP.QUOTA -> S.insert acId
+    _ -> S.delete acId
   QCONT -> giveLater
   -- the receiving address of the connection between the devices is changed, by this device or by the other one
   SWITCH qd phase cStats -> toView $ CEvtDeviceSwitch user device (SwitchProgress qd phase cStats)

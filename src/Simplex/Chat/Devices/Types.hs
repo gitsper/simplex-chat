@@ -108,7 +108,11 @@ data Device = Device
     -- | when this device got the last message from the device (to the minute)
     lastSeen :: Maybe UTCTime,
     -- | the messages for the device that wait on this device (see DCMAck)
-    waiting :: Int
+    waiting :: Int,
+    -- | Just True: the device is being removed, and its notice (kind 'lm-removed') waits for the router of the
+    -- device, which refused the last message with QUOTA (its queue is full: the device is offline for long).
+    -- Only in the list of the devices (listDevices); Nothing otherwise, and in the JSON of a core before it (E9f3d).
+    routerQueueFull :: Maybe Bool
   }
   deriving (Eq, Show)
 

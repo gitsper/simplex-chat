@@ -44,6 +44,7 @@ import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), De
 import Simplex.Chat.Devices (setDeviceFenceShut)
 import Simplex.Chat.Devices (setDeviceListResendHeld, setDeviceListResendHeldAfterMe, setDeviceLoseAsk, setDeviceUsersFail)
 import Simplex.Chat.Devices.Types (DeviceIntro (..))
+import Simplex.Chat.Devices.Types (Device (routerQueueFull))
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Store.Profiles (getUsers)
@@ -78,6 +79,8 @@ chatDeviceStressTests = do
     -- E9y: what the device that was removed knows, says and refuses
     longIt 300 "should tell a device that is online that it was removed, refuse to send or connect there, and keep that after a restart" testDeviceRemovedState
     longIt 300 "should tell a device that was offline that it was removed when it is back" testDeviceRemovedStateOffline
+    -- E9f3d: the line of a removal that waits for the full queue of the device
+    longIt 300 "should show that the removal waits for the router of a device whose queue is full, until it accepts the notice" testDeviceRemovalQueueFull
   describe "calls" $ do
     longIt 600 "should make a call from a device that does not have the conversation: 3 devices" $ testDeviceCalls 3
     longIt 600 "should ring on all devices and answer on any of them: 3 devices" $ testDeviceIncomingCalls 3
@@ -2965,6 +2968,58 @@ testDeviceRemovedStateOffline = withDevicesX 2 id [cathProfile] withCath $ \Devs
   labelledFor 60 21 (rcvd d1 "to the profile") [Only 1]
   threadDelay 2000000
   labelled 22 (rcvd d2 "to the profile") [Only 0]
+
+-- | E9f3d. The main device removes a device that is offline and whose queue is full: the router of the tests keeps
+-- 16 messages of a queue, and the window of the numbered messages for a device is 48. The notice of the removal
+-- waits for the router (E9f3: it does not expire), and the list of the devices says so, until the router accepted
+-- the notice (when the device is back); then the device leaves.
+testDeviceRemovalQueueFull :: HasCallStack => TestParams -> IO ()
+testDeviceRemovalQueueFull = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      count = 24 :: Int
+  d1 <- dev 1
+  dev 2 >>= \d2 -> labelled 1 (activeDevices d2) [Only 1]
+  labelled 2 (activeDevices d1) [Only 1]
+  -- the first device numbers its messages for the second one: they go to the agent within the window
+  labelledFor 30 3 (query_' d1 "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+  stopDev 2
+  forM_ [1 .. count] $ \i -> d1 `send` ("@cath full-" <> show i)
+  labelledFor 60 4 (rcvd cath ("full-" <> show count)) [Only 1]
+  -- the router refuses messages for the device (QUOTA), but nothing is being removed: no line
+  threadDelay 3000000
+  labelled 5 (routerWaitInList d1) [False]
+  d1 `send` "/device remove 1"
+  labelledFor 60 6 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_status = 'removing'") [Only 1]
+  labelledFor 60 7 (routerWaitInList d1) [True]
+  -- the same in the terminal
+  d1 `send` "/devices"
+  lineWith d1 "waiting for the device's router (its queue is full)"
+  -- it stays while the device is offline
+  threadDelay 2000000
+  labelled 8 (routerWaitInList d1) [True]
+  startDev 2
+  -- The router accepts the notice when the device is back: from then the list has no line for the device, until it
+  -- left (it is not in the list any more). The state of the notice is read before the list.
+  let untilLeft :: Int -> IO ()
+      untilLeft left = do
+        accepted <- query_' d1 "SELECT COALESCE(MAX(sent), 0) FROM device_notices WHERE kind = 'lm-removed'"
+        shown <- routerWaitInList d1
+        when (accepted == [Only 1] && shown == [True]) $ expectationFailure "check 9: the line is shown after the router accepted the notice"
+        unless (null shown) $
+          if left == 0
+            then expectationFailure $ "check 10: the device did not leave, the list: " <> show shown
+            else threadDelay 50000 >> untilLeft (left - 1)
+  untilLeft 1800
+  labelledFor 60 11 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
+
+-- E9f3d: for each device in the list of the devices (listDevices), whether it shows that the removal of the device
+-- waits for its router
+routerWaitInList :: HasCallStack => TestCC -> IO [Bool]
+routerWaitInList cc = withCCUser cc $ \u ->
+  runExceptT (listDevices u) `runReaderT` chatController cc >>= \case
+    Right (CRDevices _ ds _ _ _ _ _ _) -> pure $ map ((== Just True) . routerQueueFull) ds
+    Right _ -> fail "not the list of the devices"
+    Left e -> fail $ "the list of the devices failed: " <> show e
 
 -- The checks of a device that was removed from the profile of alice (E9y), numbered from k: it says its state to
 -- the apps, it refuses to send to the contact and to make a new connection, and the contact gets nothing.

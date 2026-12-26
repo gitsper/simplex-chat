@@ -1140,8 +1140,11 @@ viewMainDevice = \case
     | otherwise -> "another device is the main device of the profile"
 
 viewDevice :: Device -> StyledString
-viewDevice d@Device {deviceStatus, localVerified, peerVerified} = viewDeviceName d <> ": " <> plain (textEncode deviceStatus <> verified)
+viewDevice d@Device {deviceStatus, localVerified, peerVerified, routerQueueFull} = viewDeviceName d <> ": " <> plain (textEncode deviceStatus <> verified <> routerWait)
   where
+    -- E9f3d: the notice of the removal waits for the router of the device
+    routerWait :: Text
+    routerWait = if routerQueueFull == Just True then ", waiting for the device's router (its queue is full)" else ""
     verified :: Text
     verified
       | deviceStatus /= DSConnected = ""

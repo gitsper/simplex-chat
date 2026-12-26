@@ -716,7 +716,7 @@ type DeviceRow = (Int64, AgentConnId, Text, DeviceStatus, BoolInt, BoolInt, Bool
 
 toDevice :: DeviceRow -> Device
 toDevice (dId, acId, dName, status, BI lv, BI pv, BI ini, ts, seen, waiting) =
-  Device {deviceId = dId, agentConnId = acId, deviceName = dName, deviceStatus = status, localVerified = lv, peerVerified = pv, initiator = ini, createdAt = ts, lastSeen = seen, waiting}
+  Device {deviceId = dId, agentConnId = acId, deviceName = dName, deviceStatus = status, localVerified = lv, peerVerified = pv, initiator = ini, createdAt = ts, lastSeen = seen, waiting, routerQueueFull = Nothing}
 
 -- | The device numbers and acknowledges its messages (it sent an acknowledgement), and the device of the connection.
 getDeviceFlow :: DB.Connection -> AgentConnId -> IO (Maybe (Int64, Bool))
