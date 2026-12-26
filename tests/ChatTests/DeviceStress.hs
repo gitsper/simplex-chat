@@ -40,6 +40,8 @@ import Simplex.Chat.Devices (deviceGaveWait, deviceLeavePause, deviceTakeWait, d
 import Simplex.Chat.Devices (setDeviceCopyBundleAfter)
 import Simplex.Chat.Devices (decodeDeviceMsg, encodeDeviceMsg, setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait)
 import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), DeviceHistoryReq (..))
+import Simplex.Chat.Devices (setDeviceFenceShut)
+import Simplex.Chat.Devices.Types (DeviceIntro (..))
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Store.Profiles (getUsers)
@@ -120,6 +122,9 @@ chatDeviceStressTests = do
     longIt 300 "should drop a choice of the main device that comes late" testDeviceMainStale
     longIt 300 "should keep one main device when two devices were made the main device at the same time" testDeviceMainTwoLost
     longIt 300 "should not take another device as the main device from a device that is not the main device" testDeviceMainNotNamed
+    longIt 300 "should say again that it is the main device only once while nothing changed" testDeviceMainReassertOnce
+    longIt 300 "should keep the ask of a device that is not the main device, and take it when that device is the main device again" testDeviceHeldAsk
+    longIt 300 "should not make itself the main device or add a device while its fence is closed" testDeviceMainLostFenced
     it "should read the choice of the main device without a version, and write it for an earlier version" $ \_ -> do
       decodeDeviceMsg "{\"event\":\"main\",\"params\":\"me\"}" `shouldBe` Right (DCMMain "me" Nothing)
       decodeDeviceMsg "{\"event\":\"main\",\"params\":\"uid:abc\",\"v\":3}" `shouldBe` Right (DCMMain "uid:abc" (Just 3))
@@ -3087,6 +3092,122 @@ testDeviceMainNotNamed = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev
   forM_ [d1, d2, d3] $ \d -> labelledFor 30 3 (mainSeqOf d) [Only 6]
   forM_ [d1, d2, d3] $ \d -> labelled 4 (mainUidOf d) [Only (Just uid1)]
   labelled 5 (mainIsHere d1) [Only 1]
+
+-- | E8, F16 (round 4): the main device says "me" again at most once against a device while nothing changed. The first
+-- device, the main device, removes the second device (its record and the removal are set in its database on purpose:
+-- a removal by the command lets the second device leave at once). The second device makes itself the main device
+-- twice before it read its removal, with the numbers 3 and 7 (two notices put into its database on purpose, sent when
+-- its chat starts again). The first device drops both: after the first it says "me" with the number 4, after the
+-- second nothing. The third device has the first device as the main device, with the number 4.
+-- (Before: it said "me" after each, a number above the other; two main devices that each removed the other did so
+-- without end.)
+testDeviceMainReassertOnce :: HasCallStack => TestParams -> IO ()
+testDeviceMainReassertOnce = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d1 <- dev 1
+  d3 <- dev 3
+  [Only uid1] <- ownDeviceUid d1
+  dev 2 >>= \d2 -> do
+    forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+    [Only uid2] <- ownDeviceUid d2
+    ts <- getCurrentTime
+    withCCTransaction d1 $ \db -> do
+      DB.execute db "UPDATE devices SET device_status = 'removing' WHERE device_uid = ?" (Only uid2)
+      DB.execute db "UPDATE device_profiles SET pending_change = 'remove', pending_device_id = (SELECT device_id FROM devices WHERE device_uid = ?), pending_at = ? WHERE user_id IN (SELECT user_id FROM users WHERE local_display_name = 'alice')" (uid2, ts)
+    -- its first device is the first device of the test
+    craftMainNotice d2 1 (DCMMain "me" (Just 3)) Nothing
+    craftMainNotice d2 1 (DCMMain "me" (Just 7)) Nothing
+  stopDev 2
+  startDev 2
+  d2 <- dev 2
+  labelledFor 60 2 (query_' d2 "SELECT COUNT(1) FROM device_notices WHERE kind = 'main'") [Only 0]
+  labelledFor 30 3 (mainSeqOf d1) [Only 4]
+  threadDelay 5000000
+  labelled 4 (mainSeqOf d1) [Only 4]
+  labelled 5 (mainIsHere d1) [Only 1]
+  labelledFor 30 6 (mainSeqOf d3) [Only 4]
+  labelled 7 (mainUidOf d3) [Only (Just uid1)]
+
+-- | E8, F16 (round 4, the open window): an "ask" from a device of the profile that is not the main device here is
+-- kept and not acknowledged, and processed when that device is the main device again. The third device has the
+-- second device as the main device (set in its database on purpose: so it is when it followed a device that made
+-- itself the main device and was removed). The first device, the main device, sends it an "ask" (put into its
+-- notices on purpose, for a device that it does not have: the invitation is made and not used). The third device
+-- makes no invitation and does not acknowledge the message. Then the first device says "me" with a later number (a
+-- notice put there on purpose): the third device has it as the main device, makes the invitation and acknowledges
+-- the "ask".
+-- (Before: the "ask" was dropped and acknowledged; the third device never knew the new device, and its forced
+-- takeovers ended without notifying it.)
+testDeviceHeldAsk :: HasCallStack => TestParams -> IO ()
+testDeviceHeldAsk = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} _ -> do
+  d2 <- dev 2
+  d3 <- dev 3
+  [Only uid2] <- ownDeviceUid d2
+  [Only uid3] <- ownDeviceUid d3
+  uid1 <- dev 1 >>= \d1 -> do
+    forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+    [Only uid1] <- ownDeviceUid d1
+    pure uid1
+  [Only id2] <- deviceIdOf d3 uid2
+  setMainDeviceView d3 (Just id2)
+  threadDelay 3000000
+  base <- unackedDeviceMsgs d3
+  dev 1 >>= \d1 -> do
+    [Only id3] <- deviceIdOf d1 uid3
+    craftNotice d1 id3 "ask" (Just 77) (DCMIntro DeviceIntro {introStep = "ask", introId = 77, introLink = Nothing})
+  stopDev 1
+  startDev 1
+  dev 1 >>= \d1 -> labelledFor 60 2 (query_' d1 "SELECT COUNT(1) FROM device_notices WHERE kind = 'ask' AND agent_msg_id IS NULL") [Only 0]
+  labelledFor 30 3 (unackedDeviceMsgs d3) (map (\(Only n) -> Only (n + 1)) base)
+  labelled 4 (deviceRecords d3) [Only 2]
+  dev 1 >>= \d1 -> do
+    [Only id3] <- deviceIdOf d1 uid3
+    craftNotice d1 id3 "main" Nothing (DCMMain "me" (Just 5))
+  stopDev 1
+  startDev 1
+  labelledFor 60 5 (mainUidOf d3) [Only (Just uid1)]
+  labelledFor 30 6 (deviceRecords d3) [Only 3]
+  labelledFor 30 7 (unackedDeviceMsgs d3) base
+
+-- | E8, F16 (guards 1 and 2): a device makes itself the main device (lost=on), and the main device adds a device,
+-- only while the fence of the device is open. The fence is taken as closed by a setting of the test (a test cannot
+-- close the fence of the agent; taken back at its end): the first device, the main device, makes no invitation, and
+-- the second device does not make itself the main device. With the fence open both work.
+testDeviceMainLostFenced :: HasCallStack => TestParams -> IO ()
+testDeviceMainLostFenced = withDevicesK 2 2 id [cathProfile] withCath $ \Devs {dev} _ -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  let shut d closed = setDeviceFenceShut (chatController d) closed
+  (`finally` (shut d1 False >> shut d2 False)) $ do
+    shut d1 True
+    d1 `send` "/device add"
+    lineWith d1 "did not read everything that your other devices sent it yet"
+    labelled 2 (pendingChanges d1) [Only 0]
+    shut d1 False
+    shut d2 True
+    d2 `send` "/device main 0 lost=on"
+    lineWith d2 "did not read everything that your other devices sent it yet"
+    labelled 3 (mainIsHere d2) [Only 0]
+    shut d2 False
+    d2 `send` "/device main 0 lost=on"
+    lineWith d2 "this device is the main device of the profile"
+    labelled 4 (mainIsHere d2) [Only 1]
+    labelledFor 30 5 (mainIsHere d1) [Only 0]
+
+-- the number of the device with the uid, on the device
+deviceIdOf :: TestCC -> String -> IO [Only Int]
+deviceIdOf cc u = withCCTransaction cc $ \db -> DB.query db "SELECT device_id FROM devices WHERE device_uid = ?" (Only u)
+
+-- the messages from the devices that the client did not acknowledge to the agent
+unackedDeviceMsgs :: TestCC -> IO [Only Int]
+unackedDeviceMsgs cc = agentQuery_' cc "SELECT COUNT(1) FROM rcv_messages WHERE user_ack = 0 AND conn_id IN (SELECT conn_id FROM device_conns)"
+
+-- A notice of the device for a device of the device (by its number there), put into its notices on purpose (see
+-- craftMainNotice), with its kind and its reference.
+craftNotice :: TestCC -> Int -> String -> Maybe Int -> DeviceChatMsg -> IO ()
+craftNotice cc dId kind refId msg = do
+  ts <- getCurrentTime
+  withCCTransaction cc $ \db -> DB.execute db "INSERT INTO device_notices (user_id, device_id, kind, ref_id, body, created_at) SELECT user_id, ?, ?, ?, ?, ? FROM users WHERE local_display_name = 'alice'" (dId, kind, refId, DB.Binary (encodeDeviceMsg msg), ts)
 
 -- | E9m, F5, condition 1: all messages of a device that change the devices of the profile or its main device go
 -- without a number, so a device gets them in the order they were sent. The second device is offline with a full

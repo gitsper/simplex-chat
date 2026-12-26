@@ -111,6 +111,7 @@ module Simplex.Chat.Devices
     setDeviceCopyBundleAfter,
     setDeviceAging,
     setDeviceAskFails,
+    setDeviceFenceShut,
     syncDeviceContact,
     processDeviceMessage,
   )
@@ -123,7 +124,7 @@ import Data.Text.Encoding (encodeUtf8)
 import Control.Monad
 import Control.Monad.Except (runExceptT)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.Reader (asks)
+import Control.Monad.Reader (asks, runReaderT)
 import Data.Functor (($>))
 import Data.Either (isLeft, isRight, lefts, rights)
 import qualified Data.List.NonEmpty as L
@@ -197,6 +198,7 @@ import Simplex.Messaging.Crypto.Ratchet (pattern IKPQOn, pattern PQSupportOn)
 import Simplex.Messaging.Agent.Client (AgentClient)
 import Simplex.Messaging.Crypto.Ratchet (PQEncryption, pattern PQEncOn)
 #else
+import Simplex.Messaging.Agent.Client (AgentClient (agentEnv), fenceRelease, fenceSend, leaseFenceOpen)
 import Simplex.Messaging.Agent.Lease.Protocol (DeviceMsg (DMLease), LeaseMsg (LMRemoved))
 import Simplex.Messaging.Agent.Store.SQLite.Common (DBStore (..))
 import Simplex.Messaging.Crypto.Ratchet (pattern PQEncOn)
@@ -3070,6 +3072,8 @@ checkMembershipChange :: User -> String -> CM ()
 checkMembershipChange user notMain = do
   whenM (withStore' (`getProfileRemoved` user)) $ throwCmdError "this device was removed from the profile on another device"
   whenM (isJust <$> withStore' (`getMainDevice` user)) $ throwCmdError notMain
+  -- E8, F16 (guard 2): each step of the main device with its fence open (see membershipFenceOpen)
+  unlessM (membershipFenceOpen user Nothing) $ throwCmdError fenceClosedError
   devices <- withStore' (`getDevices` user)
   noUid <- filterM (\Device {deviceId = i} -> isNothing <$> withStore' (`getDeviceUid` i)) [d | d@Device {deviceStatus = st} <- devices, st == DSActive || st == DSRemoving]
   unless (null noUid) $ do
@@ -3107,6 +3111,10 @@ membershipPending user = do
   forM_ change $ \(kind, dId) ->
     (if kind == "remove" then commitRemovalLater user dId else if kind == "main" then handOverLater user else when (dId /= 0) $ askAgedLater user dId) `catchAllErrors` \_ -> pure ()
   pure change
+
+-- The fence of this device is closed (see membershipFenceOpen).
+fenceClosedError :: String
+fenceClosedError = "this device did not read everything that your other devices sent it yet, or cannot reach their routers now (it may have been removed on another device): try again when it is online and has read it"
 
 pendingChangeError :: (Text, Int64) -> String
 pendingChangeError (kind, dId)
@@ -3155,7 +3163,8 @@ commitRemovalLater user dId = forkAging user "remove" $ do
                 -- it was not told
                 | otherwise -> pure NSGone
           _ -> pure NSGone
-  whenM (waitNoticeAged retry probe) $ do
+  -- E8, F16 (guard 2): the removal is committed only with the fence of this device open
+  whenM (waitNoticeAged retry probe) $ whenM (waitMembershipFence user) $ do
     tellDeviceRemoved user dId removedUid
     withStore' $ \db -> do
       deleteNotices db dId "lm-removed" Nothing
@@ -3379,6 +3388,8 @@ removeDevice_ dId = do
       -- the notice of the agent (LMRemoved), sent so that this device has its message: see sendNotice
       sendNotice user dId acId "lm-removed" Nothing Nothing `catchAllErrors` eToView
       device' <- withStore' $ \db -> updateDeviceStatus db device DSRemoving
+      -- what this device kept of it (see holdIntro)
+      discardHeld acId
       -- the other devices are told when this notice aged, or the device answered it (see commitRemovalLater)
       when wasMain $ void $ setProfileMainDevice_ user 0
       -- the device answers that it left when it gave its conversations: its record is deleted then
@@ -3425,6 +3436,7 @@ forgetDevice_ dId = do
   wasMain <- (== Just dId) <$> withStore' (`getMainDevice` user)
   goneDevicePendings user dId True
   device' <- withStore' $ \db -> updateDeviceStatus db device DSForgotten
+  discardHeld acId
   -- the other devices are told when the notice above aged, or the device answered it (see commitRemovalLater)
   -- the main device was removed: this device is the main device until the user chooses another
   when wasMain $ void $ setProfileMainDevice_ user 0
@@ -3558,6 +3570,9 @@ setProfileMainDevice user dId lost = do
           whenM (withStore' (`getProfileRemoved` user)) $ throwCmdError "this device was removed from the profile on another device"
           -- E9m, A4: a device that was added is the main device only when it takes part (see checkJoinGate)
           whenM (joinGateClosed user) $ throwCmdError "this device is still being connected to your other devices: wait until it is done"
+          -- E8, F16 (guard 1): not while the fence of this device is closed. A device whose removal aged at its router
+          -- and that did not read it yet has its fence closed: it would be the main device of a profile that removed it
+          unlessM (membershipFenceOpen user Nothing) $ throwCmdError fenceClosedError
           setProfileMainDevice_ user 0
 
 -- | The main device gives its role to another device of the profile (E9m, A5a with F3; in the model of E8 the
@@ -3610,6 +3625,8 @@ handOverMain user newId tenths = do
       forM_ devices $ \Device {deviceId = i} ->
         whenM (withStore' (`getJoinPending` i)) $
           throwCmdError $ "device " <> show i <> " did not say yet that it is connected to your other devices (it has to be online, with this version): the main device cannot be changed before that"
+      -- E8, F16 (guard 2)
+      unlessM (membershipFenceOpen user Nothing) $ throwCmdError fenceClosedError
       inFlight <- withStore' (`getRemovalsInFlight` user)
       unless (null inFlight) $
         throwCmdError $ "device " <> unwords (map show inFlight) <> " was not told of the last removal of a device yet (this device has to be online): try again in a moment"
@@ -3662,7 +3679,8 @@ handOverLater user = forkAging user "main" $ do
             Just (h', upTo)
               | h' == h ->
                   if all (\(i, (_, acked)) -> maybe True (acked >=) (lookup i upTo)) seqs
-                    then unlessM (commitHandOver user newId h) $ next Nothing
+                    then -- E8, F16 (guard 2): the commit only with the fence of this device open
+                      ifM (membershipFenceOpen user Nothing) (unlessM (commitHandOver user newId h) $ next Nothing) (next noted)
                     else next noted
             _ -> next $ Just (h, [(i, sndSeq) | (i, (sndSeq, _)) <- seqs])
     -- the number of the hand-over, the device that becomes the main device, the devices that did not answer or
@@ -3727,6 +3745,8 @@ commitHandOver user newId h = do
   forM_ told $ \devices -> do
     forM_ devices $ \Device {deviceId = i, agentConnId = AgentConnId acId} -> resendNotices i acId `catchAllErrors` \_ -> pure ()
     toView $ CEvtDeviceMain user (Just newId)
+    -- E8, F16 (round 4): what this device kept of the new main device (see holdIntro)
+    flushHeld user newId
     -- the conversations that this device has go to the new main device now, so that what the user sees (the main
     -- device and where the conversations are) agrees; a conversation comes back when the user writes in it
     giveChatsToMainAsync user
@@ -3801,8 +3821,14 @@ setProfileMainDevice_ user dId = do
 -- made itself the main device (it did not read its removal yet; the devices that were told of the removal before
 -- are told again after the "me", they could have dropped it), and a device gave the role to another device
 -- while the user made this device the main device.
+--
+-- E8, F16 (round 4): the main device says "me" again at most once against a device while neither the version of this
+-- device nor the status of that device changed (reassertOnce). Two main devices that each removed the other would
+-- otherwise say it without end, each a number above the other; the devices that follow end on the greater of them.
+-- And not while the fence of this device is closed (membershipFenceOpen): a device that cannot be sure that it read
+-- what its devices sent does not act as the main device.
 receiveMainDevice :: User -> Device -> Text -> Maybe Int64 -> CM ()
-receiveMainDevice user device@Device {deviceId} m ver_ = do
+receiveMainDevice user device@Device {deviceId, agentConnId = AgentConnId fromConn} m ver_ = do
   ownUid <- ownDeviceUid user
   Device {deviceStatus = status} <- withStore $ \db -> getDevice db user deviceId
   (current, (haveSeq, haveUid), senderUid) <- withStore' $ \db -> (,,) <$> getMainDevice db user <*> getMainVersion db user <*> getDeviceUid db deviceId
@@ -3824,11 +3850,26 @@ receiveMainDevice user device@Device {deviceId} m ver_ = do
         forM_ newVer $ \n -> withStore' $ \db -> setMainVersion db user n namedUid
         when (m == "you") $ announceMain user deviceId
       later n = isNothing current && (n, namedUid) > have
+      -- E8, F16 (round 4): once against this device for one state of both, and with the fence open
+      reassertOnce n andThen = do
+        ck <- clientKey
+        let key = (ck, fromConn)
+        marked <- M.lookup key <$> liftIO (readTVarIO deviceReasserted)
+        if marked == Just (have, status)
+          then logWarn $ "device: this device said that it is the main device after a choice of device " <> T.pack (show deviceId) <> " already, not again"
+          else
+            ifM
+              (membershipFenceOpen user (Just fromConn))
+              ( do
+                  reassertMain user n
+                  liftIO $ atomically $ modifyTVar' deviceReasserted $ M.insert key ((n + 1, ownUid), status)
+                  andThen
+              )
+              (logWarn "device: the fence of this device is closed, it does not say again that it is the main device")
   case ver_ of
     _ | status /= DSActive -> do
       dropChoice "it is not a device of the profile that takes part"
-      forM_ ver_ $ \n -> when (later n) $ do
-        reassertMain user n
+      forM_ ver_ $ \n -> when (later n) $ reassertOnce n $ do
         -- its removal was told already: again, after the "me"
         removing <- withStore' $ \db -> getPendingChange db user
         removedUid <- withStore' (`getDeviceUid` deviceId)
@@ -3843,7 +3884,7 @@ receiveMainDevice user device@Device {deviceId} m ver_ = do
       | (n, namedUid) <= have -> dropChoice "this device has a later choice of the main device"
       | current /= Just deviceId && m /= "me" -> do
           dropChoice "it is not the main device of the profile"
-          when (later n) $ reassertMain user n
+          when (later n) $ reassertOnce n (pure ())
       | otherwise -> takeChoice $ Just n
 
 -- | This device is the main device, and dropped a choice of the main device with this number that was later than
@@ -3865,6 +3906,150 @@ announceMain user fromId = do
   forM_ devices $ \Device {deviceId = i, agentConnId = AgentConnId acId} ->
     when (i /= fromId) $ sendNotice user i acId "main" Nothing (Just $ DCMMain "me" (Just mainSeq)) `catchAllErrors` \_ -> pure ()
 
+-- After this device said "me" again against a device (see reassertOnce in receiveMainDevice): the version that this
+-- device had then and the status of that device, by the client and the connection to that device.
+deviceReasserted :: TVar (M.Map (String, ConnId) ((Int64, Text), DeviceStatus))
+deviceReasserted = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceReasserted #-}
+
+-- | E8, F16 (round 4, the open window): an "ask" or a "removed" of a device of the profile that takes part, and that
+-- this device does not have as the main device, is kept and not acknowledged to the agent, instead of being dropped
+-- (True). A device that followed another device (one that made itself the main device and was removed before this
+-- device read its removal) dropped what the main device sent: a dropped "ask" left it without the new device, and its
+-- forced takeovers ended without notifying that device (R-ADD). Kept, the message holds them: the agent ends no
+-- forced takeover while the client did not acknowledge a message of a device (F8), as for an "ask" whose invitation
+-- cannot be made yet (askLater). The cost is only on this device: its takeovers wait.
+-- It is processed, in the order the messages came, when that device is the main device here again (flushHeld; and
+-- before the next of its messages), and dropped with its acknowledgement when that device is removed here or leaves
+-- (discardHeld). In memory: after a restart the agent gives the messages that were not acknowledged again.
+-- Not kept: a message of a device that this device removed (it names nothing, see whenActive), and the other steps.
+holdIntro :: User -> Device -> DeviceIntro -> Maybe AgentMsgId -> CM Bool
+holdIntro user device@Device {deviceId, agentConnId = AgentConnId acId} i@DeviceIntro {introStep} msgId_
+  | introStep /= "ask" && introStep /= "removed" = pure False
+  | otherwise = withHeldLock acId $ do
+      mainId <- withStore' (`getMainDevice` user)
+      if mainId == Just deviceId
+        then do
+          -- the device is the main device again: what was kept of it comes first
+          drained <- processHeld user device
+          if drained then pure False else flushHeld user deviceId >> keep
+        else keep
+  where
+    keep = do
+      ck <- clientKey
+      liftIO $ atomically $ modifyTVar' deviceHeldIntros $ M.insertWith (\new old -> old <> new) (ck, acId) [(i, msgId_)]
+      logWarn $ "device: \"" <> introStep <> "\" of device " <> T.pack (show deviceId) <> " is kept, it is not the main device of the profile"
+      pure True
+
+-- The messages that holdIntro kept, by the client and the connection to the device, in the order they came; Nothing:
+-- a message of a bundle, with no message of the agent to acknowledge.
+deviceHeldIntros :: TVar (M.Map (String, ConnId) [(DeviceIntro, Maybe AgentMsgId)])
+deviceHeldIntros = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceHeldIntros #-}
+
+deviceHeldLocks :: TVar (M.Map ConnId (TMVar ()))
+deviceHeldLocks = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceHeldLocks #-}
+
+-- A lock for what is kept of a device: what is kept is processed before the next message of that device.
+withHeldLock :: ConnId -> CM a -> CM a
+withHeldLock acId a = do
+  lock <- liftIO $ do
+    new <- newTMVarIO ()
+    atomically $ stateTVar deviceHeldLocks $ \m -> case M.lookup acId m of
+      Just l -> (l, m)
+      Nothing -> (new, M.insert acId new m)
+  withDeviceLock lock a
+
+-- With the lock: processes what is kept of the device, in order, and acknowledges each message. True: nothing is
+-- kept any more. An "ask" whose invitation cannot be made yet stays, with what came after it.
+processHeld :: User -> Device -> CM Bool
+processHeld user device@Device {agentConnId = AgentConnId acId} = do
+  ck <- clientKey
+  let go =
+        (M.lookup (ck, acId) <$> liftIO (readTVarIO deviceHeldIntros)) >>= \case
+          Just ((i, msgId_) : _) ->
+            tryAllErrors (receiveDeviceIntro user device i) >>= \case
+              Right () -> do
+                forM_ msgId_ $ \mId -> withAgent (\a -> ackMessageAsync a "" acId mId Nothing) `catchAllErrors` \_ -> pure ()
+                liftIO $ atomically $ modifyTVar' deviceHeldIntros $ M.update (\l -> let l' = drop 1 l in if null l' then Nothing else Just l') (ck, acId)
+                go
+              Left _ -> pure False
+          _ -> pure True
+  go
+
+-- | The device is the main device here (again): what this device kept of it is processed (see holdIntro), in a
+-- thread, tried again every 5 seconds while an "ask" cannot be processed yet, until the chat is stopped or the device
+-- is not the main device here any more.
+flushHeld :: User -> Int64 -> CM ()
+flushHeld user mainId = do
+  ck <- clientKey
+  d_ <- withStore' $ \db -> runExceptT $ getDevice db user mainId
+  forM_ d_ $ \mainDevice@Device {agentConnId = AgentConnId acId} ->
+    whenM (M.member (ck, acId) <$> liftIO (readTVarIO deviceHeldIntros)) $ void . forkIO $ (`catchAllErrors` \_ -> pure ()) $ do
+      thisRun <- fmap fst <$> chatReadVar agentAsync
+      let go = do
+            drained <- withHeldLock acId $ do
+              stillMain <- (== Just mainId) <$> withStore' (`getMainDevice` user)
+              if stillMain then processHeld user mainDevice else pure True
+            running <- (== thisRun) . fmap fst <$> chatReadVar agentAsync
+            unless (drained || not running) $ liftIO (threadDelay 5000000) >> go
+      go
+
+-- | The device is removed here, or it left: what this device kept of it is dropped, and acknowledged to the agent
+-- (see holdIntro).
+discardHeld :: ConnId -> CM ()
+discardHeld acId = do
+  ck <- clientKey
+  held <- liftIO $ atomically $ stateTVar deviceHeldIntros $ \m -> (fromMaybe [] $ M.lookup (ck, acId) m, M.delete (ck, acId) m)
+  forM_ [mId | (_, Just mId) <- held] $ \mId -> withAgent (\a -> ackMessageAsync a "" acId mId Nothing) `catchAllErrors` \_ -> pure ()
+
+-- | E8, F16 (guards 1 and 2): the fence of this device for the profile (R-FENCE of the agent) is open: every router
+-- session of a queue from its devices was confirmed live within the fence interval, and no message of a device waits
+-- unread there. A device whose removal aged at its router and that did not read it has its fence closed. So a device
+-- makes itself the main device (lost=on) and does each step of the main device (an add, an "ask", a removal and its
+-- commit, the list, a hand-over and its commit) only with its fence open: the model's MemHolder => ~agedRm, for each
+-- step.
+-- The agent has no call for the fence of a profile; it checks the fence of a connection by the devices of its user
+-- (leaseFenceOpen). This asks it for up to three connections of the profile: a connection that the agent does not
+-- have gives an open fence, so one of them is not enough. A profile without such connections has no conversation that
+-- the fence protects: open. With the connection of a device whose message is being processed (Nothing: a thread of
+-- its own or a command) the fence does not wait for that message.
+membershipFenceOpen :: User -> Maybe ConnId -> CM Bool
+#if defined(dbPostgres)
+membershipFenceOpen _ _ = pure True
+#else
+membershipFenceOpen user except_ = do
+  ck <- clientKey
+  shut <- maybe False (> 0) . M.lookup ck <$> liftIO (readTVarIO deviceFenceShut)
+  if shut
+    then pure False
+    else do
+      conns <- withStore' $ \db -> (\h l -> take 3 $ h <> l) <$> getUserConnsHeld db user <*> getUserLeasedConns db user
+      let chk = maybe fenceSend fenceRelease except_
+      withAgent $ \a -> liftIO $ foldM (\ok (AgentConnId cId) -> if ok then runReaderT (leaseFenceOpen a chk cId) (agentEnv a) else pure False) True conns
+#endif
+
+-- | Waits until the fence of this device is open (True), checked every 3 seconds, or the chat was stopped (False). In
+-- a thread of its own (see membershipFenceOpen).
+waitMembershipFence :: User -> CM Bool
+waitMembershipFence user = do
+  thisRun <- fmap fst <$> chatReadVar agentAsync
+  let go = ifM (membershipFenceOpen user Nothing) (pure True) $ do
+        liftIO $ threadDelay 3000000
+        running <- (== thisRun) . fmap fst <$> chatReadVar agentAsync
+        if running then go else pure False
+  go
+
+-- The fence of a client taken as closed, for the tests only (setDeviceFenceShut): a test cannot close the fence of the
+-- agent (the router is up, the devices answer).
+deviceFenceShut :: TVar (M.Map String Int)
+deviceFenceShut = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceFenceShut #-}
+
+setDeviceFenceShut :: ChatController -> Bool -> IO ()
+setDeviceFenceShut cc shut = setBundleSetting deviceFenceShut cc (if shut then Just 1 else Nothing)
+
 receiveMainDevice_ :: User -> Device -> Text -> CM ()
 receiveMainDevice_ user Device {deviceId} m = do
   current <- withStore' (`getMainDevice` user)
@@ -3880,6 +4065,8 @@ receiveMainDevice_ user Device {deviceId} m = do
           Nothing -> if current == Just deviceId || isNothing current then Just (-1) else current
   withStore' $ \db -> setMainDevice db user mainId
   toView $ CEvtDeviceMain user mainId
+  -- E8, F16 (round 4): what this device kept of that device while it had another main device (see holdIntro)
+  forM_ mainId $ \i -> when (i > 0) $ flushHeld user i
   -- the user made the other device the main device: the conversations that this device has go to it
   when (m == "me") $ giveChatsToMainAsync user
 
@@ -4263,14 +4450,19 @@ activateDevice user dId = do
 -- | The new device gets a connection to each other device of the profile: this device asks each of them for an
 -- invitation and passes it to the new device. Until then the new device and the other device do not know each other.
 introduceDevice :: User -> Device -> CM ()
-introduceDevice user Device {deviceId = newId} = do
+introduceDevice user Device {deviceId = newId, agentConnId = AgentConnId newConn} = do
   others <- filter (\Device {deviceId} -> deviceId /= newId) <$> withStore' (`getActiveUserDevices` user)
   -- the add is complete when the "ask" aged for each of them (see addIntroduced, askAgedLater): recorded for all
   -- before any of them is asked
   withStore' $ \db -> forM_ others $ \Device {deviceId = otherId} -> setIntroPending db otherId (Just newId)
   -- without a number (see sendNotice); an "ask" that could not be given to the agent is given again
-  forM_ others $ \Device {deviceId = otherId, agentConnId = AgentConnId acId} ->
-    sendNotice user otherId acId "ask" (Just newId) (Just $ DCMIntro DeviceIntro {introStep = "ask", introId = newId, introLink = Nothing}) `catchAllErrors` eToView
+  let sendAsks = forM_ others $ \Device {deviceId = otherId, agentConnId = AgentConnId acId} ->
+        sendNotice user otherId acId "ask" (Just newId) (Just $ DCMIntro DeviceIntro {introStep = "ask", introId = newId, introLink = Nothing}) `catchAllErrors` eToView
+  -- E8, F16 (guard 2): only with the fence of this device open; when it is closed, in a thread when it is open (the
+  -- add is not complete before the "ask" aged)
+  unless (null others) $
+    ifM (membershipFenceOpen user (Just newConn)) sendAsks $
+      void . forkIO $ whenM (waitMembershipFence user) sendAsks `catchAllErrors` eToView
   askAgedLater user newId
 
 -- | See DeviceIntro. The device that the message came from is confirmed by the user.
@@ -4339,7 +4531,9 @@ receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fro
   -- the main device.
   ("removed", Just deviceUid) -> fromMain $ do
     withStore' $ \db -> addRemovedUid db user deviceUid
-    withStore' (\db -> getDeviceByUid db user deviceUid) >>= mapM_ (\d@Device {deviceId = i, agentConnId = AgentConnId acId, deviceStatus = st} ->
+    withStore' (\db -> getDeviceByUid db user deviceUid) >>= mapM_ (\d@Device {deviceId = i, agentConnId = AgentConnId acId, deviceStatus = st} -> do
+      -- E8, F16 (round 4): what this device kept of the removed device is dropped (see holdIntro)
+      discardHeld acId
       when (st `notElem` [DSForgotten, DSRemoved]) $ do
         withAgent (`sendDeviceRemoved` acId) `catchAllErrors` \_ -> pure ()
         goneDevicePendings user i False
@@ -4439,6 +4633,11 @@ sendProfileCopy user@User {profile = userProfile} device@Device {agentConnId = A
   (`catchAllErrors` eToView) $ withStore' (\db -> exportDeviceTags db user) >>= \tags -> unless (null tags) $ send $ DCMTags tags
   -- The devices of the profile as this device, its main device, has them (E9m, A3; see DeviceList): the new device
   -- keeps the removed uids and connects to no device with such a uid. A device with an earlier version ignores it.
+  -- E8, F16 (guard 2): the list only with the fence of this device open, tried for some seconds. Without it the copy
+  -- does not end: the new device does not take part, and the user removes it and adds it again.
+  let fenceFor :: Int -> CM Bool
+      fenceFor tries = ifM (membershipFenceOpen user (Just acId)) (pure True) $ if tries <= 1 then pure False else liftIO (threadDelay 2000000) >> fenceFor (tries - 1)
+  unlessM (fenceFor 3) $ throwCmdError fenceClosedError
   (`catchAllErrors` eToView) $ do
     let Device {deviceId = newId} = device
     (activeUids, removedUids) <- withStore' $ \db -> do
@@ -4511,6 +4710,12 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
   MSG MsgMeta {recipient = (msgId, _)} _msgFlags msgBody -> do
     -- an "ask" that failed: the message is not acknowledged yet (see askLater)
     askHeld <- liftIO $ newTVarIO False
+    -- E8, F16 (round 4): an "ask" or a "removed" of a device that is not the main device here is kept, not
+    -- acknowledged (see holdIntro)
+    let heldIntro i = do
+          kept <- holdIntro user device i (if fromAgent then Just msgId else Nothing)
+          when kept $ liftIO $ atomically $ writeTVar askHeld True
+          pure kept
     withStore' (`setDeviceSeen` dId) `catchAllErrors` \_ -> pure ()
     liftIO $ getCurrentTime >>= \ts -> atomically $ modifyTVar' deviceSeenTimes $ M.insert acId ts
     -- A numbered message is accepted when its number is the next one. A message that this device has is dropped;
@@ -4534,6 +4739,8 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
       -- the sending device was removed from the profile on another device
       Right (DCMIntro DeviceIntro {introStep = "left"}) -> whenMember $ do
         when fromAgent $ withAgent $ \a -> ackMessageAsync a "" acId msgId Nothing
+        -- what this device kept of it (see holdIntro)
+        discardHeld acId
         -- What this device gave to it and that it did not give on: a grant that came after it left was refused, and
         -- one that came before is in its list of what it abandoned. This device takes it by force (E8, #199 comment
         -- 511; a second takeover of a connection that is taken already does nothing).
@@ -4657,12 +4864,12 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
       -- client). The later messages of the main device come as usual: the agent acknowledges a message of a device
       -- to the router when it stores it. The invitation is tried again every 5 seconds, see askLater; after a
       -- restart the agent gives the message again.
-      Right (DCMIntro i@DeviceIntro {introStep = "ask"}) -> whenActive $
+      Right (DCMIntro i@DeviceIntro {introStep = "ask"}) -> whenActive $ unlessM (heldIntro i) $
         receiveDeviceIntro user device i `catchAllErrors` \e -> do
           liftIO $ atomically $ writeTVar askHeld True
           askLater i msgId
           throwError e
-      Right (DCMIntro i) -> whenActive $ receiveDeviceIntro user device i
+      Right (DCMIntro i) -> whenActive $ unlessM (heldIntro i) $ receiveDeviceIntro user device i
       Right (DCMCall c) -> whenActive $ receiveDeviceCall user c
       -- The list of the main device (see DeviceList), in the copy of the profile: the removed uids are kept, and a
       -- device with such a uid that this device has is removed here, as when the main device says that it removed it.
