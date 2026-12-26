@@ -44,6 +44,8 @@ The global `ntfManager` instance is declared at [line 18](../../common/src/commo
 | `notifyContactConnected` | [L21](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L21) | Displays "contact connected" notification for a `Contact` |
 | `notifyContactRequestReceived` | [L28](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L28) | Shows contact request notification with an "Accept" action button |
 | `notifyMessageReceived` | [L39](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L39) | Conditionally shows message notification based on `ntfsEnabled`, `showNotification`, and whether user is viewing that chat; `showNotification` is false for a silent item (`CIMeta.silent`, priority -1). A high priority item has `userMention`, so it notifies also in mode "Mentions". For `chatItemUpdated`, `chatItemUpdateNotify` calls it for a raise to high priority (the new item is high priority and the previous one is not) and for an update as new (`ChatItem.isAsNew`: `itemTs` differs from the previous item), and in the active profile also when the update added the chat; a raise and an update as new notify once, for an unread and for a read item |
+| `notifyReactionReceived` | [L163](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L163) | Shows a notification for a reaction that `reactionNotifies` accepts (added by another party to a message of the user that is not deleted; not by a blocked member; not to a post sent as a channel; the chat not muted, and "Mentions" counts it as a reply), under the same condition on the open chat as `notifyMessageReceived`. The text is "reacted 👍 to: text" with secrets hidden, with the member's name in a group; platforms show "new reaction" when the preview mode hides the text (`displayReactionNotification`). No unread counter changes. It replaces the notification of the chat and records the reaction in `reactionNtfs` |
+| `reactionRemoved` | [L185](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L185) | When the removed reaction is the one recorded for the chat (a message notification clears the record) and the chat has a notification, cancels it and shows the last item of the chat again if it is unread |
 | `acceptContactRequestAction` | [L52](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L52) | Accepts a contact request from a notification action |
 | `openChatAction` | [L59](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L59) | Opens a specific chat from a notification tap, switching user if needed |
 | `showChatsAction` | [L74](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L74) | Opens the chat list, switching user if needed |
@@ -241,6 +243,7 @@ enum class NotificationPreviewMode {
 Privacy mode affects:
 - **Notification title**: `HIDDEN` uses `"Somebody"` instead of contact name.
 - **Notification content**: Only `MESSAGE` mode shows actual message text.
+- **Reaction notifications**: Only `MESSAGE` mode shows the emoji and the text of the message; the other modes show "new reaction".
 - **Large icon**: `HIDDEN` uses the app icon instead of the contact's profile image.
 - **Call notifications**: `HIDDEN` hides the caller's name and profile image.
 

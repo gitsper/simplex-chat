@@ -125,6 +125,14 @@ The option also applies to notifications of calls and contact requests. On iOS,
 you can set the lock screen preview in the system settings, and **Open
 Settings** opens them.
 
+## Notifications of reactions
+
+On Android and desktop, you get a notification when a contact or a group member
+adds a reaction to your message. With the preview **Message text** it shows the
+reaction and your message, otherwise "new reaction".
+A reaction is not counted as an unread message. If the reaction is removed, the
+Android app removes its notification.
+
 ## Mute chats and profiles
 
 When you mute a chat, its notifications are turned off. In groups and channels,
@@ -135,7 +143,7 @@ In a direct chat, **Mute** turns notifications off and **Unmute** turns them on.
 In groups and channels, the same menu item switches between three states:
 
 - **Mute**: notifications only for messages that mention you or reply to your
-  messages.
+  messages, and for reactions to your messages.
 - **Mute all**: no notifications.
 - **Unmute**: notifications for all messages.
 
