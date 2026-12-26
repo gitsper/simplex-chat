@@ -68,6 +68,8 @@ module Simplex.Chat.Devices.Store
     outboxUnhand,
     outboxUnhandMsg,
     outboxBehind,
+    outboxCap,
+    deviceToRebuild,
     outboxForBundle,
     bundleDue,
     createSndBundle,
@@ -311,7 +313,11 @@ deviceMigrations_ =
     -- device_gave_waiting: the connections that a device that left gave to another device (to_device_id), which did
     -- not say yet that it has them (see DeviceGave): this device takes them by force when it does not say so in
     -- time. Kept, so that the wait starts again when the chat starts (E8, F8).
-    Migration {name = "d20270106_device_gave_waiting", up = "CREATE TABLE device_gave_waiting(agent_conn_id BLOB NOT NULL PRIMARY KEY, user_id INTEGER NOT NULL, to_device_id INTEGER NOT NULL, created_at TEXT NOT NULL);", down = Just "DROP TABLE device_gave_waiting;"}
+    Migration {name = "d20270106_device_gave_waiting", up = "CREATE TABLE device_gave_waiting(agent_conn_id BLOB NOT NULL PRIMARY KEY, user_id INTEGER NOT NULL, to_device_id INTEGER NOT NULL, created_at TEXT NOT NULL);", down = Just "DROP TABLE device_gave_waiting;"},
+    -- devices.rebuild_at: this device dropped the numbered messages that waited for the device (see outboxCap), at
+    -- this time. It keeps no numbered message for the device until the state of the profile is given to it again
+    -- (E9x: the rebuild). NULL: the device gets its messages as usual. The mark goes with the record of the device.
+    Migration {name = "d20270108_device_rebuild", up = "ALTER TABLE devices ADD COLUMN rebuild_at TEXT;", down = Just "ALTER TABLE devices DROP COLUMN rebuild_at;"}
   ]
 
 -- The messages of this device to its other devices that change who is in the profile and which device is its main
@@ -701,6 +707,34 @@ outboxUnhandMsg db dId agentMsgId =
 outboxBehind :: DB.Connection -> Int64 -> Int -> IO Bool
 outboxBehind db dId window =
   maybe False (>= (fromIntegral window :: Int64)) <$> maybeFirstRow fromOnly (DB.query db "SELECT snd_seq - snd_acked FROM devices WHERE device_id = ?" (Only dId))
+
+-- | The cap on what waits for a device (E9x). When more numbered messages than the cap wait for the device and it
+-- was not here since the time (awaySince: a device that is here and reads is never over the cap, however much
+-- waits: the copy of a large profile has more messages than the cap), or when the first message that waits is
+-- older than the time (oldest: the routers do not keep a message for longer): what waits is deleted, and the
+-- device is marked (rebuild_at). True: it was over the cap. Nothing waits for it then (snd_acked = snd_seq); the
+-- numbers go on from snd_seq until the rebuild starts them again.
+outboxCap :: DB.Connection -> Int64 -> Int -> UTCTime -> UTCTime -> IO Bool
+outboxCap db dId cap awaySince oldest = do
+  over <-
+    isJust
+      <$> maybeFirstRow
+        (fromOnly :: Only Int -> Int)
+        ( DB.query
+            db
+            "SELECT 1 FROM devices d WHERE d.device_id = ? AND ((d.snd_seq - d.snd_acked > ? AND (d.last_seen_at IS NULL OR d.last_seen_at < ?)) OR (SELECT o.created_at FROM device_outbox o WHERE o.device_id = d.device_id ORDER BY o.seq LIMIT 1) < ?)"
+            (dId, cap, awaySince, oldest)
+        )
+  when over $ do
+    ts <- getCurrentTime
+    DB.execute db "DELETE FROM device_outbox WHERE device_id = ?" (Only dId)
+    DB.execute db "UPDATE devices SET snd_acked = snd_seq, rebuild_at = ? WHERE device_id = ?" (ts, dId)
+  pure over
+
+-- | This device dropped what waited for the device, and keeps nothing for it until it is rebuilt (see outboxCap).
+deviceToRebuild :: DB.Connection -> Int64 -> IO Bool
+deviceToRebuild db dId =
+  isJust <$> maybeFirstRow (fromOnly :: Only Int -> Int) (DB.query db "SELECT 1 FROM devices WHERE device_id = ? AND rebuild_at IS NOT NULL" (Only dId))
 
 -- | The first messages that wait for the device, for a bundle.
 outboxForBundle :: DB.Connection -> Int64 -> Int -> IO [(Int64, ByteString)]

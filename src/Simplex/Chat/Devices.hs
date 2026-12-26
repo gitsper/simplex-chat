@@ -109,6 +109,7 @@ module Simplex.Chat.Devices
     setDeviceBundleUploadWait,
     setDeviceBundleLimit,
     setDeviceCopyBundleAfter,
+    setDeviceOutboxCap,
     setDeviceAging,
     setDeviceAskFails,
     syncDeviceContact,
@@ -1825,15 +1826,18 @@ sendDeviceChatMsg acId msg
           window <- liftIO $ readTVarIO deviceWindow
           -- what is of no use later is not kept for a device that is behind: it gets the state when it is back
           skip <- if momentary then withStore' (\db -> outboxBehind db dId window) else pure False
+          -- nothing is kept for a device that is to be rebuilt: it gets the state of the profile then (see capOutbox)
+          toRebuild <- withStore' (`deviceToRebuild` dId)
           -- The message is kept at once, and given to the agent after that (encryption takes time): a message
           -- for all devices is kept for all of them in a moment. When the chat stopped between the devices, some
           -- devices did not get the message at all (the random schedules of the tests found it). What is kept
           -- and not given is given when the chat starts (helloDevices).
-          unless skip $ do
+          unless (skip || toRebuild) $ do
             -- without the lock: a thread that gives messages to the agent has it for long, and the number is
             -- given in a transaction of the database
             void $ withStore' $ \db -> outboxAdd db dId (encodeDeviceMsg msg)
-            void . forkIO $ withOutboxLock acId (giveOutbox dId acId) `catchAllErrors` \_ -> pure ()
+            capped <- capOutbox dId `catchAllErrors` \_ -> pure False
+            unless capped $ void . forkIO $ withOutboxLock acId (giveOutbox dId acId) `catchAllErrors` \_ -> pure ()
         _ -> sendNow
   where
     sendNow = void $ withAgent $ \a -> sendDeviceMessage a acId MsgFlags {notification = False} $ encodeDeviceMsg msg
@@ -1871,6 +1875,48 @@ deviceWindow = unsafePerformIO $ newTVarIO 48
 
 setDeviceWindow :: Int -> CM ()
 setDeviceWindow = liftIO . atomically . writeTVar deviceWindow
+
+-- The cap on the numbered messages that wait for a device, for a client (clientKey); 0, the value without a
+-- setting, is no cap. Until the rebuild is made (E9x, the next increment: the device gets the state of the profile
+-- again from the main device, with its numbers started again) only a test sets it: a device that is over the cap
+-- has no way yet to get what was dropped. The number that is planned with the rebuild is 5000.
+deviceOutboxCap :: TVar (M.Map String Int)
+deviceOutboxCap = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceOutboxCap #-}
+
+-- For the tests: Nothing is the value without a setting.
+setDeviceOutboxCap :: ChatController -> Maybe Int -> IO ()
+setDeviceOutboxCap = setBundleSetting deviceOutboxCap
+
+-- A device that sent nothing for this time is away: the cap counts what waits for it. A device that is here is
+-- not over the cap by the number of its messages (the copy of a large profile is more than the cap).
+deviceOutboxAway :: NominalDiffTime
+deviceOutboxAway = 3600
+
+-- The routers keep a message for 21 days: a device whose first waiting message is older was away for longer, and
+-- lost what the agent had for it at its router. It is over the cap whatever the number.
+deviceOutboxMaxAge :: NominalDiffTime
+deviceOutboxMaxAge = 21 * 86400
+
+-- | After a message was kept for the device: when the device is over the cap (see outboxCap), what waits for it is
+-- dropped and the device is marked "to rebuild"; True then. The bundles that this device made for it are ended:
+-- their messages are not wanted any more. The messages that the agent has already are not taken back. From here
+-- no numbered message is kept for the device (sendDeviceChatMsg); the messages without a number (the
+-- acknowledgements, the notices of the main device, the removal) go as before, and a removal of the device wins:
+-- the mark goes with its record.
+capOutbox :: Int64 -> CM Bool
+capOutbox dId = do
+  cap <- bundleSetting deviceOutboxCap 0
+  if cap <= 0
+    then pure False
+    else do
+      ts <- liftIO getCurrentTime
+      capped <- withStore' $ \db -> outboxCap db dId cap (addUTCTime (negate deviceOutboxAway) ts) (addUTCTime (negate deviceOutboxMaxAge) ts)
+      when capped $ do
+        logWarn $ "device: more waits for device " <> T.pack (show dId) <> " than is kept, it is to be rebuilt"
+        (user, _) <- withStore $ \db -> getDeviceUser db dId
+        endAckedSndBundles user dId maxBound `catchAllErrors` \_ -> pure ()
+      pure capped
 
 -- The number of messages in a bundle at most: its file is read whole, and its description is one message.
 deviceBundleMsgs :: Int

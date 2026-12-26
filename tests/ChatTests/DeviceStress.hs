@@ -37,7 +37,7 @@ import Control.Concurrent.STM (atomically, writeTVar)
 import Simplex.Chat.Controller (ChatConfig)
 import Control.Exception (bracket_)
 import Simplex.Chat.Devices (deviceGaveWait, deviceLeavePause, deviceTakeWait, deviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
-import Simplex.Chat.Devices (setDeviceCopyBundleAfter)
+import Simplex.Chat.Devices (setDeviceCopyBundleAfter, setDeviceOutboxCap)
 import Simplex.Chat.Devices (decodeDeviceMsg, encodeDeviceMsg, setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait)
 import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), DeviceHistoryReq (..))
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
@@ -92,6 +92,8 @@ chatDeviceStressTests = do
     longIt 600 "should give the messages as messages after a short time when the bundle cannot be uploaded: no file server" testDeviceBundleNoFileServer
     longIt 600 "should delete the bundle that it made for a device that the user forgets, also from the file server" testDeviceBundleForgotten
     longIt 600 "should keep nothing of a bundle that a device downloads when it is removed from the profile" testDeviceBundleRemoved
+    longIt 600 "should drop what waits for a device that is away when it is more than the cap, and keep nothing for it until it is removed" testDeviceOutboxCap
+    longIt 300 "should drop what waits for a device when its first message is older than the routers keep messages" testDeviceOutboxOld
     longIt 600 "should send and sync when the network of the device with the conversation changes, with the other device online and offline" testDeviceNetworkSwitch
   -- E9m: only the main device of a profile adds and removes its devices, one change at a time
   describe "membership" $ do
@@ -1249,6 +1251,86 @@ testDeviceBundleRemoved ps = flip (withDevicesX 2 id [cathProfile] withCath) ps 
     -- and the first device goes on
     d1 `send` "@cath after"
     labelledFor 60 13 (rcvd cath "after") [Only 1]
+
+-- | The cap on what waits for a device (60 messages for the first device here; no cap without the setting). The
+-- second device is away (it sent nothing for more than an hour, by the record of the first device) while more
+-- than the cap waits for it: the first device drops what waits and marks the device "to rebuild", and keeps
+-- nothing for it after that. The third device is here: it is not over the cap and gets everything. The second
+-- device comes back: it gets no numbered message (the rebuild is the next increment of E9x), and the profile goes
+-- on. Then the main device removes it: the removal wins, the mark goes with the record.
+testDeviceOutboxCap :: HasCallStack => TestParams -> IO ()
+testDeviceOutboxCap = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      n = 80 :: Int
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  forM_ [d1, d2, d3] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+  setDeviceOutboxCap (chatController d1) (Just 60)
+  (`finally` setDeviceOutboxCap (chatController d1) Nothing) $ (`onException` outboxDiag [d1]) $ do
+    d1 `send` "@cath before"
+    labelled 3 (rcvd cath "before") [Only 1]
+    forM_ [d2, d3] $ \d -> labelled 4 (sent d "before") [Only 1]
+    labelled 5 (query_' d1 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 0]
+    stopDev 2
+    threadDelay 1000000
+    -- the second device (device 1 of the first one) was not here for long
+    withCCTransaction d1 (`DB.execute_` "UPDATE devices SET last_seen_at = '2020-01-01 00:00:00' WHERE device_id = 1")
+    forM_ [1 .. n] $ \i -> do
+      d1 `send` ("@cath away-" <> show i)
+      -- the third device reads as the messages are sent
+      when (i `mod` 10 == 0) $ labelledFor 60 6 (sent d3 ("away-" <> show i)) [Only 1]
+    labelledFor 120 7 (rcvd cath ("away-" <> show n)) [Only 1]
+    -- what waited for the second device is dropped, and the device is marked; the third device is not
+    labelledFor 30 8 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NOT NULL") [Only 1]
+    labelled 9 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 2 AND rebuild_at IS NULL") [Only 1]
+    -- nothing is kept for the device that is marked
+    d1 `send` "@cath later"
+    labelledFor 60 10 (rcvd cath "later") [Only 1]
+    labelledFor 60 11 (sent d3 "later") [Only 1]
+    labelled 12 (query_' d1 "SELECT COUNT(1) FROM device_outbox WHERE device_id = 1") [Only 0]
+    labelledFor 60 13 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
+    -- the device is back: it has the messages that the agent had for it at most, not the last ones
+    startDev 2
+    d2' <- dev 2
+    threadDelay 5000000
+    labelled 14 (sent d2' "later") [Only 0]
+    labelled 15 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NOT NULL") [Only 1]
+    -- the profile goes on, and the removal of the device wins over the rebuild that waits
+    d1 `send` "/device remove 1"
+    labelledFor 90 16 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1") [Only 0]
+    labelledFor 90 17 (query_' d2' "SELECT COUNT(1) FROM devices") [Only 0]
+    labelledFor 60 18 (activeDevices d3) [Only 1]
+    d1 `send` "@cath after"
+    labelledFor 60 19 (rcvd cath "after") [Only 1]
+    labelledFor 60 20 (sent d3 "after") [Only 1]
+
+-- | The first message that waits for a device is older than the routers keep messages (21 days; the test makes it
+-- old in the database of the first device): the device is over the cap with a few messages waiting, and whether it
+-- was here or not. The cap is far above the number of messages here.
+testDeviceOutboxOld :: HasCallStack => TestParams -> IO ()
+testDeviceOutboxOld = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  forM_ [d1, d2] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+  setDeviceOutboxCap (chatController d1) (Just 100000)
+  (`finally` setDeviceOutboxCap (chatController d1) Nothing) $ (`onException` outboxDiag [d1]) $ do
+    d1 `send` "@cath before"
+    labelled 3 (rcvd cath "before") [Only 1]
+    labelled 4 (sent d2 "before") [Only 1]
+    stopDev 2
+    d1 `send` "@cath away-1"
+    labelledFor 60 5 (rcvd cath "away-1") [Only 1]
+    labelledFor 30 6 (map (\(Only w) -> w > 0) <$> query_' d1 "SELECT COUNT(1) FROM device_outbox") [True]
+    labelled 7 (query_' d1 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 0]
+    withCCTransaction d1 (`DB.execute_` "UPDATE device_outbox SET created_at = '2020-01-01 00:00:00'")
+    d1 `send` "@cath away-2"
+    labelledFor 60 8 (rcvd cath "away-2") [Only 1]
+    labelledFor 30 9 (query_' d1 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 1]
+    labelledFor 30 10 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
 
 -- What the first device has before it gets another device, for the tests of the copy of the profile: the contacts
 -- (the other clients, by their names), in the conversation with each the 20 messages that it sent and the 10 that
