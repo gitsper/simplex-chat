@@ -2973,8 +2973,10 @@ testDeviceRemovedStateOffline = withDevicesX 2 id [cathProfile] withCath $ \Devs
 -- 16 messages of a queue, and the window of the numbered messages for a device is 48. The notice of the removal
 -- waits for the router (E9f3: it does not expire), and the list of the devices says so, until the router accepted
 -- the notice (when the device is back); then the device leaves.
+-- The command of the removal waits for the offline device for twice deviceTakeWait (15 s by default) before it
+-- answers, and the commands after it wait for it: deviceTakeWait is 2 s here (4 s for the removal).
 testDeviceRemovalQueueFull :: HasCallStack => TestParams -> IO ()
-testDeviceRemovalQueueFull = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+testDeviceRemovalQueueFull = withDevicesC (const testCfg {deviceTakeWait = 20}) 2 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
   let cath = head os
       count = 24 :: Int
   d1 <- dev 1
@@ -2991,7 +2993,8 @@ testDeviceRemovalQueueFull = withDevicesX 2 id [cathProfile] withCath $ \Devs {d
   d1 `send` "/device remove 1"
   labelledFor 60 6 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_status = 'removing'") [Only 1]
   labelledFor 60 7 (routerWaitInList d1) [True]
-  -- the same in the terminal
+  -- the same in the terminal, after the answer to the removal
+  lineWith d1 "it is removed when it is online"
   d1 `send` "/devices"
   lineWith d1 "waiting for the device's router (its queue is full)"
   -- it stays while the device is offline
