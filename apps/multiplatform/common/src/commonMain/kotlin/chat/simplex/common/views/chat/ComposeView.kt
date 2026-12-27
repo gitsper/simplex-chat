@@ -1304,7 +1304,10 @@ fun ComposeView(
   val ownerRelayState = ownerRelayState(chat, chatModel)
   val subscriberRelayState = subscriberRelayState(chat, chatModel)
 
-  val userCantSendReason = rememberUpdatedState(chat.chatInfo.userCantSendReason((ownerRelayState?.noActiveRelays ?: subscriberRelayState?.noActiveRelays) == true))
+  // experimental (simplex-protocol E9y): a profile that was removed from this device does not send (the core refuses
+  // it too); the private notes are of this device and stay as they are
+  val removedProfileReason = if (chat.chatInfo is ChatInfo.Local) null else DeviceState.cantSendReason(rhId)
+  val userCantSendReason = rememberUpdatedState(removedProfileReason ?: chat.chatInfo.userCantSendReason((ownerRelayState?.noActiveRelays ?: subscriberRelayState?.noActiveRelays) == true))
   val sendMsgEnabled = rememberUpdatedState(userCantSendReason.value == null)
   val nextSendGrpInv = rememberUpdatedState(chat.nextSendGrpInv)
   val emojiEnabled = sendMsgEnabled.value && composeState.value.preview !is ComposePreview.VoicePreview

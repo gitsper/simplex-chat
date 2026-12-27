@@ -642,7 +642,8 @@ fun ChatInfoLayout(
           SectionItemView({
             withBGApi {
               DeviceState.cmd("/_device take @${contact.contactId}")
-              showToast("Asked the other device for this chat.")
+              // from the main thread: a toast made on the thread of withBGApi stops the app on Android
+              DeviceState.toast("Asked the other device for this chat.")
             }
           }) { Text("Move here", color = MaterialTheme.colors.primary) }
         }

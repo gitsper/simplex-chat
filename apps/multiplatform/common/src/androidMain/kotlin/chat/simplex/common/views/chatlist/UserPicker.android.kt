@@ -19,6 +19,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import chat.simplex.common.model.DeviceState
 import chat.simplex.common.model.User
 import chat.simplex.common.model.UserInfo
 import chat.simplex.common.platform.*
@@ -95,13 +96,18 @@ fun UserPickerUserBox(
       }
     }
     val user = userInfo.user
-    NameWithBadge(
-      user.displayName,
-      user.profile.localBadge,
-      fontWeight = if (user.activeUser) FontWeight.Bold else FontWeight.Normal,
-      maxLines = 1,
-      overflow = TextOverflow.Ellipsis,
-    )
+    // E9y: a profile that was removed from this device has a small grey mark after its name
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      NameWithBadge(
+        user.displayName,
+        user.profile.localBadge,
+        Modifier.weight(1f, fill = false),
+        fontWeight = if (user.activeUser) FontWeight.Bold else FontWeight.Normal,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      if (DeviceState.isRemoved(user)) RemovedFromDeviceLabel(Modifier.padding(start = 6.dp))
+    }
   }
 }
 

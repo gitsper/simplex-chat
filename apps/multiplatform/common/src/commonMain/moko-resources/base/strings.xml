@@ -3477,4 +3477,5 @@
   <string name="v7_1_4_security_audit">Security audit by Trail of Bits!</string>
   <string name="v7_1_4_security_audit_descr">Please ask your contacts to upgrade.</string>
   <string name="v7_1_4_security_audit_link">The report is published here.</string>
+  <string name="device_removal_waits_for_router">Being removed: waiting for the device\'s router (its queue is full)</string>
 </resources>
