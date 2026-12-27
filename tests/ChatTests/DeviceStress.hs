@@ -105,8 +105,11 @@ chatDeviceStressTests = do
     -- E9x, increment 5: the rebuild of a device that was capped
     longIt 600 "should rebuild a device that was capped when it is back: the copy, the stale conversations deleted, the gap filled" testDeviceRebuild
     longIt 600 "should not take an acknowledgement of the numbers before a reset after the reset was answered" testDeviceRebuildStaleAck
-    longIt 600 "should give no conversation to a main device that is marked, and fill its gap when it is back" testDeviceRebuildGiveRoom
-    longIt 600 "should not complete a hand-over of the main device while a device is marked" testDeviceRebuildHandOver
+    longIt 600 "should give no conversation to a main device that is marked, and fill its gap when it is back" $ testDeviceRebuildGiveRoom (Just 5)
+    longIt 600 "should not complete a hand-over of the main device while a device is marked" $ testDeviceRebuildHandOver (Just 30)
+    -- E9xb (task 255): the same with the cap of the default (no setting), which marks by the age of what waits
+    longIt 600 "should give no conversation to a main device that the default cap marked, and fill its gap when it is back" $ testDeviceRebuildGiveRoom Nothing
+    longIt 600 "should not complete a hand-over of the main device while the default cap marked a device" $ testDeviceRebuildHandOver Nothing
     longIt 600 "should never cap a device with a version before the rebuild" testDeviceOldNeverCapped
     longIt 600 "should ask the main device for the copy after a reset by another device" testDeviceRebuildAskMain
     longIt 600 "should ask a main device that took the role for lost to rebuild the device" testDeviceRebuildLostMain
@@ -2021,8 +2024,11 @@ testDeviceRebuildStaleAck = withDevicesX 2 id [cathProfile] withCath $ \Devs {de
 -- that device reads nothing, and its numbers look acknowledged. The main device is back: the second device resets
 -- it without a copy (it is not the main device), the main device fills the gap of the conversation from the second
 -- device (the messages that were dropped for it), and the second device gives the conversation again.
-testDeviceRebuildGiveRoom :: HasCallStack => TestParams -> IO ()
-testDeviceRebuildGiveRoom = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+-- With Nothing (E9xb) the test sets no cap: the cap of the default (5000) is not reached by the number of messages
+-- (check 20), and the second device marks the main device because the first message that waits for it is old (the
+-- test makes it old, as testDeviceOutboxOld does).
+testDeviceRebuildGiveRoom :: HasCallStack => Maybe Int -> TestParams -> IO ()
+testDeviceRebuildGiveRoom cap_ = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
   let cath = head os
       n = 10 :: Int
   d1 <- dev 1
@@ -2032,12 +2038,18 @@ testDeviceRebuildGiveRoom = withDevicesX 2 id [cathProfile] withCath $ \Devs {de
   labelledFor 60 3 (rcvd cath "hi") [Only 1]
   labelledFor 30 4 (held d2) [Only 1]
   labelledFor 30 5 (sent d1 "hi") [Only 1]
-  setDeviceOutboxCap (chatController d2) (Just 5)
+  setDeviceOutboxCap (chatController d2) cap_
   (`finally` setDeviceOutboxCap (chatController d2) Nothing) $ (`onException` outboxDiag [d2]) $ do
     stopDev 1
     threadDelay 1000000
     withCCTransaction d2 (`DB.execute_` "UPDATE devices SET last_seen_at = '2020-01-01 00:00:00'")
-    forM_ [1 .. n] $ \i -> d2 `send` ("@cath away-" <> show i)
+    forM_ [1 .. n] $ \i -> do
+      d2 `send` ("@cath away-" <> show i)
+      when (i == 1 && isNothing cap_) $ do
+        labelledFor 60 19 (rcvd cath "away-1") [Only 1]
+        labelledFor 30 19 (map (\(Only w) -> w > 0) <$> query_' d2 "SELECT COUNT(1) FROM device_outbox") [True]
+        labelled 20 (query_' d2 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 0]
+        withCCTransaction d2 (`DB.execute_` "UPDATE device_outbox SET created_at = '2020-01-01 00:00:00'")
     labelledFor 60 6 (rcvd cath ("away-" <> show n)) [Only 1]
     labelledFor 30 7 (query_' d2 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 1]
     -- no room for the main device that is marked: the conversation stays
@@ -2069,8 +2081,10 @@ testDeviceRebuildGiveRoom = withDevicesX 2 id [cathProfile] withCath $ \Devs {de
 -- to the third device: the second and the third device answer the hand-over, and the hand-over does not complete
 -- while the second device is marked (its numbers look acknowledged, and it read nothing). The reset is let go, the
 -- second device is rebuilt, and the hand-over completes.
-testDeviceRebuildHandOver :: HasCallStack => TestParams -> IO ()
-testDeviceRebuildHandOver = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+-- With Nothing (E9xb) the test sets no cap: the first device marks the second device by the cap of the default, because
+-- the first message that waits for it is old (made old by the test; not by the number: check 18).
+testDeviceRebuildHandOver :: HasCallStack => Maybe Int -> TestParams -> IO ()
+testDeviceRebuildHandOver cap_ = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
   let cath = head os
       n = 40 :: Int
   d1 <- dev 1
@@ -2079,13 +2093,19 @@ testDeviceRebuildHandOver = withDevicesX 3 id [cathProfile] withCath $ \Devs {de
   forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
   forM_ [d1, d2, d3] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
   labelledFor 30 3 (query_' d1 "SELECT COUNT(1) FROM devices WHERE can_reset = 1") [Only 2]
-  setDeviceOutboxCap (chatController d1) (Just 30)
+  setDeviceOutboxCap (chatController d1) cap_
   setDeviceResetHold (chatController d1) True
   (`finally` (setDeviceOutboxCap (chatController d1) Nothing >> setDeviceResetHold (chatController d1) False)) $ (`onException` outboxDiag [d1]) $ do
     stopDev 2
     threadDelay 1000000
     rebuildAway d1
-    forM_ [1 .. n] $ \i -> d1 `send` ("@cath away-" <> show i)
+    forM_ [1 .. n] $ \i -> do
+      d1 `send` ("@cath away-" <> show i)
+      when (i == 1 && isNothing cap_) $ do
+        labelledFor 60 17 (rcvd cath "away-1") [Only 1]
+        labelledFor 30 17 (map (\(Only w) -> w > 0) <$> query_' d1 "SELECT COUNT(1) FROM device_outbox WHERE device_id = 1") [True]
+        labelled 18 (query_' d1 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 0]
+        withCCTransaction d1 (`DB.execute_` "UPDATE device_outbox SET created_at = '2020-01-01 00:00:00' WHERE device_id = 1")
     labelledFor 120 4 (rcvd cath ("away-" <> show n)) [Only 1]
     labelledFor 30 5 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NOT NULL") [Only 1]
     startDev 2
