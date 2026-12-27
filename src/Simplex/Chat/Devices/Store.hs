@@ -94,6 +94,7 @@ module Simplex.Chat.Devices.Store
     getProfileGroupMemberIds,
     getProfileContactIds,
     getProfileGroupsSince,
+    countContactsNamed,
     setItemCreatedAt,
     groupHeldHere,
     clearDeviceGaps,
@@ -1013,6 +1014,11 @@ setItemCreatedAt db itemId ts = DB.execute db "UPDATE chat_items SET created_at 
 getProfileGroupsSince :: DB.Connection -> User -> UTCTime -> IO [Int64]
 getProfileGroupsSince db User {userId} since =
   map fromOnly <$> DB.query db "SELECT group_id FROM groups WHERE user_id = ? AND created_at >= ? ORDER BY group_id" (userId, since)
+
+-- | For the tests (E9x5b, see deviceMsgWatch): the contacts of the profile with this name that are not deleted.
+countContactsNamed :: DB.Connection -> User -> Text -> IO Int
+countContactsNamed db User {userId} name =
+  maybe 0 fromOnly <$> maybeFirstRow id (DB.query db "SELECT COUNT(1) FROM contacts WHERE user_id = ? AND local_display_name = ? AND deleted = 0" (userId, name))
 
 -- | This device has a connection of a member of the group (one that no other device has).
 groupHeldHere :: DB.Connection -> Int64 -> IO Bool

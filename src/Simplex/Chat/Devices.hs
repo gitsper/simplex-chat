@@ -114,6 +114,8 @@ module Simplex.Chat.Devices
     setDeviceResetHold,
     setDeviceStaleAck,
     setDeviceDropResetOk,
+    setDeviceMsgWatch,
+    getDeviceMsgWatch,
     setDeviceAging,
     setDeviceAskFails,
     setDeviceFenceShut,
@@ -2034,6 +2036,47 @@ setDeviceDropResetOk = setClientFlag deviceDropResetOk
 deviceStaleAck :: TVar (S.Set String)
 deviceStaleAck = unsafePerformIO $ newTVarIO S.empty
 {-# NOINLINE deviceStaleAck #-}
+
+-- For the tests (E9x5b): the clients (clientKey) that note the messages of the devices that name a contact with this
+-- name, or after which the profile has more or fewer contacts with it (not deleted): the time, the kind of the
+-- message, the device that sent it, its number, and whether it came as a message or in a bundle. At most 50, in
+-- the order they came. A contact that comes otherwise (not with a message of a device) is not noted.
+deviceMsgWatch :: TVar (M.Map String (Text, [Text]))
+deviceMsgWatch = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceMsgWatch #-}
+
+-- Nothing: no more notes, and the notes are forgotten.
+setDeviceMsgWatch :: ChatController -> Maybe Text -> IO ()
+#if defined(dbPostgres)
+setDeviceMsgWatch _ _ = pure ()
+#else
+setDeviceMsgWatch ChatController {chatStore = DBStore {dbFilePath}} name_ = atomically $ modifyTVar' deviceMsgWatch $ M.alter (const $ (\name -> (name, [])) <$> name_) dbFilePath
+#endif
+
+getDeviceMsgWatch :: ChatController -> IO [Text]
+#if defined(dbPostgres)
+getDeviceMsgWatch _ = pure []
+#else
+getDeviceMsgWatch ChatController {chatStore = DBStore {dbFilePath}} = maybe [] (reverse . snd) . M.lookup dbFilePath <$> readTVarIO deviceMsgWatch
+#endif
+
+watchDeviceMsg :: User -> Int64 -> Bool -> Maybe Int64 -> Either String DeviceChatMsg -> CM () -> CM ()
+watchDeviceMsg user dId fromAgent seq_ msg_ process = do
+  ck <- clientKey
+  liftIO (M.lookup ck <$> readTVarIO deviceMsgWatch) >>= \case
+    Nothing -> process
+    Just (name, _) -> do
+      let named = withStore' $ \db -> countContactsNamed db user name
+          quoted = B.concat ["\"", encodeUtf8 name, "\""]
+          mentions = either (const False) (B.isInfixOf quoted . LB.toStrict . J.encode) msg_
+      had <- named
+      r <- tryAllErrors process
+      has <- named
+      when (mentions || had /= has) $ do
+        ts <- liftIO getCurrentTime
+        let note = T.pack $ show ts <> " " <> either (const "undecoded") (T.unpack . deviceChatMsgTag) msg_ <> " from device " <> show dId <> " number " <> maybe "-" show seq_ <> (if fromAgent then " (message)" else " (bundle)") <> " names it " <> show mentions <> ", contacts " <> show had <> " -> " <> show has
+        liftIO $ atomically $ modifyTVar' deviceMsgWatch $ M.adjust (\(n, notes) -> (n, if length notes < 50 then note : notes else notes)) ck
+      either throwError pure r
 
 setClientFlag :: TVar (S.Set String) -> ChatController -> Bool -> IO ()
 #if defined(dbPostgres)
@@ -5914,7 +5957,7 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
           then pure (Just n, Right body)
           else when fromAgent (ackDeviceLater dId acId (n > rcvd + 1)) $> (Nothing, Left "not the next message")
     -- the message is acknowledged also when it fails: the agent does not send to contacts while a device message waits
-    (`catchAllErrors` eToView) $ case accepted >>= decodeDeviceMsg of
+    (`catchAllErrors` eToView) $ watchDeviceMsg user dId fromAgent seq_ (accepted >>= decodeDeviceMsg) $ case accepted >>= decodeDeviceMsg of
       -- the other device took the conversations before this message: this device keeps the records of the profile
       -- from a device before e9a40 (the agent processes LMRemoved now, see DEV_REMOVED)
       Right DCMRemoved -> whenActive $ do
