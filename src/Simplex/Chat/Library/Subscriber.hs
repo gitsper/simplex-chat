@@ -36,7 +36,7 @@ import qualified Data.IntSet as IS
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe, maybeToList)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeLatin1)
@@ -83,7 +83,7 @@ import Simplex.FileTransfer.Protocol (FileParty (..), FilePartyI, GrantedStorage
 import qualified Simplex.FileTransfer.Transport as XFTP
 import Simplex.FileTransfer.Types (FileErrorType (..), RcvFileId, SndFileId)
 import Simplex.Messaging.Agent
-import Simplex.Messaging.Agent.Client (getAgentWorker, temporaryOrHostError, waitForUserNetwork, waitForWork, waitWhileSuspended, withWorkItems, withWork_)
+import Simplex.Messaging.Agent.Client (getAgentWorker, temporaryOrHostError, waitForUserNetwork, waitForWork, waitWhileSuspended, whileHasWork, withWorkItems, withWork_)
 import Simplex.Messaging.Agent.Env.SQLite (Worker (..))
 import Simplex.Messaging.Agent.Protocol
 import qualified Simplex.Messaging.Agent.Protocol as AP (AgentErrorType (..))
@@ -278,11 +278,11 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
             Nothing -> do
               withStore' $ \db -> createExtraSndFTDescrs db user fileId (map fileDescrText rfds)
               case rfds of
-                [] -> sendFileError (FileErrOther "no receiver descriptions") "no receiver descriptions" cxt ft
+                [] -> void $ sendFileError (FileErrOther "no receiver descriptions") "no receiver descriptions" cxt ft
                 rfd : _ -> case [fd | fd@(FD.ValidFileDescription FD.FileDescription {chunks = [_]}) <- rfds] of
                   [] -> case xftpRedirectFor of
                     Nothing -> xftpSndFileRedirect user fileId rfd >>= toView . CEvtSndFileRedirectStartXFTP user ft
-                    Just _ -> sendFileError (FileErrOther "chaining redirects") "Prohibit chaining redirects" cxt ft
+                    Just _ -> void $ sendFileError (FileErrOther "chaining redirects") "Prohibit chaining redirects" cxt ft
                   rfds' -> do
                     -- we have 1 chunk - use it as URI whether it is redirect or not
                     ft' <- maybe (pure ft) (\fId -> withStore $ \db -> getFileTransferMeta db user fId) xftpRedirectFor
@@ -353,8 +353,10 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
             liftIO $ updateCIFileStatus db user fileId (CIFSSndWarning $ agentFileError e)
             lookupChatItemByFileId db cxt user fileId
           toView $ CEvtSndFileWarning user ci ft err
-        SFERR e ->
-          sendFileError (agentFileError e) (tshow e) cxt ft
+        SFERR e -> do
+          ci_ <- sendFileError (agentFileError e) (tshow e) cxt ft
+          forM_ ci_ $ \(AChatItem _ _ cInfo ChatItem {meta = CIMeta {itemSharedMsgId}}) ->
+            sendSndFileCancels user cInfo (maybeToList itemSharedMsgId)
       where
         fileDescrText :: FilePartyI p => ValidFileDescription p -> T.Text
         fileDescrText = safeDecodeUtf8 . strEncode
@@ -379,13 +381,13 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
             toMsgReq :: (Connection, (ConnOrGroupId, Maybe MsgSigning, ChatMsgEvent 'Json)) -> SndMessage -> ChatMsgReq
             toMsgReq (conn, _) SndMessage {msgId, msgBody} =
               (conn, MsgFlags {notification = hasNotification XMsgFileDescr_}, (vrValue msgBody, [msgId]))
-        sendFileError :: FileError -> Text -> StoreCxt -> FileTransferMeta -> CM ()
+        sendFileError :: FileError -> Text -> StoreCxt -> FileTransferMeta -> CM (Maybe AChatItem)
         sendFileError ferr err cxt ft = do
           logError $ "Sent file error: " <> err
           ci <- withStore $ \db -> do
             liftIO $ updateFileCancelled db user fileId (CIFSSndError ferr)
             lookupChatItemByFileId db cxt user fileId
-          toView $ CEvtSndFileError user ci ft err
+          ci <$ toView (CEvtSndFileError user ci ft err)
 
 agentFileError :: AgentErrorType -> FileError
 agentFileError = \case
@@ -2278,7 +2280,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
 
     groupMsgReaction :: GroupInfo -> GroupMember -> SharedMsgId -> Maybe MemberId -> Maybe MsgScope -> MsgReaction -> Bool -> RcvMessage -> UTCTime -> CM (Maybe DeliveryTaskContext)
     groupMsgReaction g m sharedMsgId itemMemberId scope_ reaction add RcvMessage {msgId} brokerTs
-      | groupFeatureAllowed SGFReactions g = do
+      | groupFeatureAllowed SGFReactions g && (not add || groupReactionAllowed g reaction) = do
           rs <- withStore' $ \db -> getGroupReactions db g m itemMemberId sharedMsgId False
           if reactionAllowed add reaction rs
             then
@@ -4384,7 +4386,7 @@ groupDeleted :: GroupId -> CM Bool
 groupDeleted groupId = isLeft <$> withStore' (\db -> runExceptT $ getUserByGroupId db groupId)
 
 runDeliveryTaskWorker :: AgentClient -> DeliveryWorkerKey -> Worker -> CM ()
-runDeliveryTaskWorker a deliveryKey Worker {doWork} = do
+runDeliveryTaskWorker a deliveryKey w@Worker {doWork} = do
   delay <- asks $ deliveryWorkerDelay . config
   cxt <- chatStoreCxt
   -- TODO [relays] in future may be required to read groupInfo and user on each iteration for up to date state
@@ -4392,9 +4394,8 @@ runDeliveryTaskWorker a deliveryKey Worker {doWork} = do
   gInfo <- withStore $ \db -> do
     user <- getUserByGroupId db groupId
     getGroupInfo db cxt user groupId
-  forever $ do
+  whileHasWork w $ do
     unless (delay == 0) $ liftIO $ threadDelay' delay
-    lift $ waitForWork doWork
     runDeliveryTaskOperation cxt gInfo
   where
     (groupId, workerScope) = deliveryKey
@@ -4478,16 +4479,15 @@ encodeMemberNew vr gInfo member = case encodeChatMessage maxBatchElementSize cha
         }
 
 runDeliveryJobWorker :: AgentClient -> DeliveryWorkerKey -> Worker -> CM ()
-runDeliveryJobWorker a deliveryKey Worker {doWork} = do
+runDeliveryJobWorker a deliveryKey w@Worker {doWork} = do
   delay <- asks $ deliveryWorkerDelay . config
   cxt <- chatStoreCxt
   (user, gInfo) <- withStore $ \db -> do
     user <- getUserByGroupId db groupId
     gInfo <- getGroupInfo db cxt user groupId
     pure (user, gInfo)
-  forever $ do
+  whileHasWork w $ do
     unless (delay == 0) $ liftIO $ threadDelay' delay
-    lift $ waitForWork doWork
     runDeliveryJobOperation cxt user gInfo
   where
     (groupId, workerScope) = deliveryKey

@@ -251,7 +251,8 @@ toTypeInfo tr =
         "ReactionsGroupPreference",
         "ReportsGroupPreference",
         "HistoryGroupPreference",
-        "SignMessagesGroupPreference"
+        "SignMessagesGroupPreference",
+        "AnyEmojiReactionsGroupPreference"
       ]
     roleGroupPrefTypes =
       [ "DirectMessagesGroupPreference",

@@ -1626,7 +1626,15 @@ struct ComposeView: View {
                 if msgs.isEmpty {
                     msgs = [ComposedMessage(quotedItemId: quoted, msgContent: .text(msgText))]
                 }
-                sent = await send(msgs, live: live, ttl: ttl, sign: sign).last
+                if live && msgs.count > 1 {
+                    // core sends a live message only on its own: the live caption item goes in a separate call
+                    let firstSent = await send(Array(msgs.dropLast()), live: false, ttl: ttl, sign: sign)
+                    if !firstSent.isEmpty {
+                        sent = await send([msgs[msgs.count - 1]], live: true, ttl: ttl, sign: sign).last
+                    }
+                } else {
+                    sent = await send(msgs, live: live, ttl: ttl, sign: sign).last
+                }
 
             case let .voicePreview(recordingFileName, duration):
                 stopPlayback.toggle()

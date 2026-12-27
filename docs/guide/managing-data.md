@@ -60,6 +60,19 @@ files and the app settings. The app stops the chat to export the database, and
 the chat stays stopped after the export. To start it again, turn on the toggle
 under **Run chat**.
 
+### Automatic backup
+
+On Android and desktop, **Automatic backup** saves the newest chat database to a
+folder you choose, once a day: on Android while the device is charging and not in
+use, on desktop while the app is running in the background. Choose a folder that
+is copied off the device, for example one that a file sync app syncs, so that you
+can restore your chats if you lose the device. Only the newest automatic backup is
+kept: the previous one is deleted after the new one is saved.
+
+The chat stops for the time of the backup, and messages are received after it
+starts again. Automatic backup needs your own database passphrase, and you need
+this passphrase to import the backup. **Back up now** saves a backup immediately.
+
 ### Import database
 
 Here you can import the chat database from a file. Your current chat database is

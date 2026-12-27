@@ -89,6 +89,7 @@ class SimplexApp: Application(), LifecycleEventObserver {
       initChatControllerOnStart()
     }
     ProcessLifecycleOwner.get().lifecycle.addObserver(this@SimplexApp)
+    CallTelecom.start()
   }
 
   override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
@@ -209,6 +210,7 @@ class SimplexApp: Application(), LifecycleEventObserver {
       override fun cancelNotificationsForChat(chatId: String) = NtfManager.cancelNotificationsForChat(chatId)
       override fun cancelNotificationsForUser(userId: Long) = NtfManager.cancelNotificationsForUser(userId)
       override fun displayNotification(user: UserLike, chatId: String, displayName: String, msgText: String, image: String?, actions: List<Pair<NotificationAction, () -> Unit>>) = NtfManager.displayNotification(user, chatId, displayName, msgText, image, actions.map { it.first })
+      override fun displayMessageNotification(user: UserLike, chatId: String, displayName: String, msgText: String, chatActions: List<NotificationAction>) = NtfManager.displayNotification(user, chatId, displayName, msgText, chatActions = chatActions)
       override fun androidCreateNtfChannelsMaybeShowAlert() = NtfManager.createNtfChannelsMaybeShowAlert()
       override fun cancelCallNotification() = NtfManager.cancelCallNotification()
       override fun cancelAllNotifications() = NtfManager.cancelAllNotifications()
@@ -221,6 +223,15 @@ class SimplexApp: Application(), LifecycleEventObserver {
 
       override fun androidServiceSafeStop() {
         SimplexService.safeStopService()
+      }
+
+      override fun androidCallServiceStart() {
+        try {
+          CallService.startService()
+        } catch (e: Exception) {
+          Log.e(TAG, "CallService was not started: ${e.stackTraceToString()}")
+          NtfManager.cancelCallNotification()
+        }
       }
 
       override fun androidCallServiceSafeStop() {

@@ -191,6 +191,7 @@ chatDirectTests = do
 #endif
   describe "message reactions" $ do
     it "set message reactions" testSetMessageReactions
+    it "set any emoji as reactions" testSetAnyEmojiReactions
   describe "delivery receipts" $ do
     it "should send delivery receipts" testSendDeliveryReceipts
     it "should send delivery receipts depending on configuration" testConfigureDeliveryReceipts
@@ -1565,7 +1566,7 @@ testFullAsyncFast ps = do
     bob <### ["subscribed 1 connections on server localhost", "alice (Alice): contact is connected"]
 
 testCallType :: CallType
-testCallType = CallType {media = CMVideo, capabilities = CallCapabilities {encryption = True}}
+testCallType = CallType {media = CMVideo, capabilities = CallCapabilities {encryption = True, videoCodecs = Just ["h264", "vp8"]}}
 
 testWebRTCSession :: WebRTCSession
 testWebRTCSession =
@@ -3667,6 +3668,49 @@ testSetMessageReactions =
       bob ##> "/tail @alice 1"
       bob <# "alice> hi"
       bob <## "      👍 1"
+
+testSetAnyEmojiReactions :: HasCallStack => TestParams -> IO ()
+testSetAnyEmojiReactions =
+  testChat2 aliceProfile bobProfile $
+    \alice bob -> do
+      connectUsers alice bob
+      alice #> "@bob hi"
+      bob <# "alice> hi"
+      bob ##> "+\x1F64F\x1F3FD alice hi"
+      bob <## "added \x1F64F\x1F3FD"
+      alice <# "bob> >> hi"
+      alice <## "    + \x1F64F\x1F3FD"
+      -- one emoji has one spelling, with U+FE0F where it is fully-qualified
+      bob ##> "+\x263A alice hi"
+      bob <## "added \x263A\xFE0F"
+      alice <# "bob> >> hi"
+      alice <## "    + \x263A\xFE0F"
+      bob ##> "+\x263A\xFE0F alice hi"
+      bob <## "bad chat command: reaction already added"
+      -- the reactions of earlier versions keep their form
+      itemId' <- lastItemId alice
+      alice ##> ("/_reaction @2 " <> itemId' <> " on {\"type\": \"emoji\", \"emoji\": \"\x2764\xFE0F\"}")
+      alice <## "added \x2764"
+      bob <# "alice> > hi"
+      bob <## "    + \x2764"
+      bob ##> "+* alice hi"
+      bob <## "added \x2764"
+      alice <# "bob> >> hi"
+      alice <## "    + \x2764"
+      bob ##> "-\x1F64F\x1F3FD alice hi"
+      bob <## "removed \x1F64F\x1F3FD"
+      alice <# "bob> >> hi"
+      alice <## "    - \x1F64F\x1F3FD"
+      bob ##> "-\x263A\xFE0F alice hi"
+      bob <## "removed \x263A\xFE0F"
+      alice <# "bob> >> hi"
+      alice <## "    - \x263A\xFE0F"
+      alice ##> "/tail @bob 1"
+      alice <# "@bob hi"
+      alice <## "      \x2764 2"
+      bob ##> "/tail @alice 1"
+      bob <# "alice> hi"
+      bob <## "      \x2764 2"
 
 testSendDeliveryReceipts :: HasCallStack => TestParams -> IO ()
 testSendDeliveryReceipts ps =

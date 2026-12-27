@@ -1,27 +1,31 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TemplateHaskell #-}
 
 module JSONTests where
 
+import qualified Data.Aeson as J
+import JSONFixtures
+import Simplex.Chat.Markdown (Format (Bold), MarkdownBlock (UnknownBlock), ParsedMarkdown (..), parsedMarkdown)
+import Simplex.Chat.Types (BoolDef (..))
+import Test.Hspec
+#if !defined(noRemote)
 import Control.Monad (join)
 import Data.Aeson (FromJSON, ToJSON)
-import qualified Data.Aeson as J
 import qualified Data.Aeson.TH as JQ
 import qualified Data.Aeson.Types as JT
 import Data.ByteString.Builder (toLazyByteString)
 import qualified Data.ByteString.Lazy.Char8 as LB
 import GHC.Generics (Generic)
 import Generic.Random (genericArbitraryU)
-import JSONFixtures
-import Simplex.Chat.Markdown (Format (Bold), MarkdownBlock (UnknownBlock), ParsedMarkdown (..), parsedMarkdown)
 import Simplex.Chat.Remote.Protocol (owsf2tagged)
-import Simplex.Chat.Types (BoolDef (..))
 import Simplex.Messaging.Parsers
-import Test.Hspec
 import Test.Hspec.QuickCheck (modifyMaxSuccess)
 import Test.QuickCheck (Arbitrary (..), property)
+#endif
 
+#if !defined(noRemote)
 owsf2TaggedJSONTest :: IO ()
 owsf2TaggedJSONTest = do
   noActiveUserSwift `to` noActiveUserTagged
@@ -80,6 +84,7 @@ owsf2TaggedSomeTypeTests = modifyMaxSuccess (const 10000) $ do
     (JT.parseMaybe thParseJSON . owsf2tagged . thToJSON) x == Just (x :: SomeType)
   it "should convert to tagged via TH encoding" $ property $ \x ->
     (join . fmap (JT.parseMaybe thParseJSON . owsf2tagged) . J.decode . toLazyByteString . J.fromEncoding . thToEncoding) x == Just (x :: SomeType)
+#endif
 
 markdownBlocksJSONTests :: Spec
 markdownBlocksJSONTests = do
@@ -99,11 +104,15 @@ markdownBlocksJSONTests = do
     J.eitherDecode "{\"type\":\"future\"}" `shouldBe` Right (UnknownBlock $ J.object ["type" J..= ("future" :: String)])
   it "should decode bold without singleStar" $ do
     J.eitherDecode "{\"type\":\"bold\"}" `shouldBe` Right (Bold $ BoolDef False)
+#if !defined(noRemote)
     (JT.parseEither J.parseJSON . owsf2tagged =<< J.eitherDecode "{\"_owsf\":true,\"bold\":{}}") `shouldBe` Right (Bold $ BoolDef False)
+#endif
 
 jsonTests :: Spec
 jsonTests = do
+#if !defined(noRemote)
   describe "owsf2tagged" $ do
     it "should convert chat types" owsf2TaggedJSONTest
     describe "SomeType" owsf2TaggedSomeTypeTests
+#endif
   describe "Markdown blocks" markdownBlocksJSONTests
