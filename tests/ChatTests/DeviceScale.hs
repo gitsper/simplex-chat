@@ -32,7 +32,7 @@ import qualified Data.Set as S
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime (..), addUTCTime, diffUTCTime, getCurrentTime)
 import Database.SQLite.Simple (Only (..), Query)
-import Simplex.Chat.Devices (setDeviceHistoryOff, setDeviceHistorySync)
+import Simplex.Chat.Devices (setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import System.Environment (lookupEnv)
 #endif
@@ -43,15 +43,25 @@ chatDeviceScaleTests = pure ()
 #else
 chatDeviceScaleTests = do
   full <- runIO $ (== Just "full") <$> lookupEnv "E9H5_SCALE"
-  let ScaleSizes {szOneMsgs, szDevMsgs, szChats, szChatMsgs, szGroupMsgs, szGroups, szProfileMsgs, szLimit} = scaleSizes full
+  let ScaleSizes {szOneMsgs, szDevMsgs, szChats, szChatMsgs, szGroupMsgs, szGroups, szProfileMsgs, szIntMsgs, szLimit} = scaleSizes full
   describe "history" $ do
     longIt szLimit ("should copy the history of one conversation to each device that joins: 2 devices, " <> show szOneMsgs <> " messages") $ testScaleDevices 2 szOneMsgs
     longIt szLimit ("should copy the history of one conversation to each device that joins: 4 devices, " <> show szDevMsgs <> " messages, a device removed during the copy") $ testScaleDevices 4 szDevMsgs
     longIt szLimit ("should copy the history of one conversation to each device that joins: 6 devices, " <> show szDevMsgs <> " messages, a device removed during the copy") $ testScaleDevices 6 szDevMsgs
     longIt szLimit ("should copy the history of many conversations to a device that joins: " <> show szChats <> " conversations of " <> show szChatMsgs <> " messages") $ testScaleChats szChats szChatMsgs
     forM_ szGroups $ \g ->
-      longIt szLimit ("should copy the history of a large group to a device that joins, without the messages of members that it does not have: " <> show g <> " members, " <> show szGroupMsgs <> " messages") $ testScaleGroup g szGroupMsgs
+      longIt szLimit ("should copy the history of a large group to a device that joins, without the messages of members that it does not have: " <> show g <> " members, " <> show szGroupMsgs <> " messages") $ testScaleGroup False g szGroupMsgs
     longIt szLimit ("should copy the histories of two profiles to one device at the same time: " <> show szProfileMsgs <> " messages each") $ testScaleTwoProfiles szProfileMsgs
+  describe "interruptions" $ do
+    longIt szLimit ("should go on with the copy when the device that joined restarts during it, also when the answer to its request was lost: " <> show szIntMsgs <> " messages") $ testScaleRestarts szIntMsgs
+    longIt szLimit ("should go on with the copy when new messages come while the device that joined is offline and its queue is full: " <> show szIntMsgs <> " messages") $ testScaleNewWhileAway szIntMsgs
+    longIt szLimit ("should go on with the copy when the main device hands over to the device that joined during it: " <> show szIntMsgs <> " messages") $ testScaleHandover szIntMsgs
+  describe "concurrency" $ do
+    longIt szLimit ("should copy the history to two devices that join at once: " <> show szIntMsgs <> " messages") $ testScaleTwoJoins szIntMsgs
+    longIt szLimit ("should keep each message once when the source stops during a page and another device gives the same pages: " <> show szIntMsgs <> " messages") $ testScaleTwoSources szIntMsgs
+    longIt szLimit ("should keep each message once when the pages of a conversation are asked twice: " <> show szIntMsgs <> " messages") $ testScaleAskedTwice szIntMsgs
+    forM_ (take 1 szGroups) $ \g ->
+      longIt szLimit ("should keep each message of a large group once when its pages are asked twice: " <> show g <> " members, " <> show szGroupMsgs <> " messages") $ testScaleGroup True g szGroupMsgs
 
 -- | The sizes of the scale tests: small ones that run in a few minutes, and the sizes of the card (E9H5_SCALE=full).
 data ScaleSizes = ScaleSizes
@@ -67,14 +77,16 @@ data ScaleSizes = ScaleSizes
     szGroups :: [Int],
     -- | the messages of each profile of the test of two profiles
     szProfileMsgs :: Int,
+    -- | the messages of the conversation of the tests of interruptions and of concurrency
+    szIntMsgs :: Int,
     -- | the time limit of a test, in seconds
     szLimit :: Int
   }
 
 scaleSizes :: Bool -> ScaleSizes
 scaleSizes full
-  | full = ScaleSizes {szOneMsgs = 10000, szDevMsgs = 2000, szChats = 200, szChatMsgs = 50, szGroupMsgs = 2000, szGroups = [50, 200], szProfileMsgs = 1000, szLimit = 7200}
-  | otherwise = ScaleSizes {szOneMsgs = 600, szDevMsgs = 300, szChats = 6, szChatMsgs = 50, szGroupMsgs = 300, szGroups = [12], szProfileMsgs = 200, szLimit = 900}
+  | full = ScaleSizes {szOneMsgs = 10000, szDevMsgs = 2000, szChats = 200, szChatMsgs = 50, szGroupMsgs = 2000, szGroups = [50, 200], szProfileMsgs = 1000, szIntMsgs = 2000, szLimit = 7200}
+  | otherwise = ScaleSizes {szOneMsgs = 600, szDevMsgs = 300, szChats = 6, szChatMsgs = 50, szGroupMsgs = 300, szGroups = [12], szProfileMsgs = 200, szIntMsgs = 200, szLimit = 900}
 
 -- the window of numbered messages of a device (deviceWindow of the configuration of the tests)
 scaleWindow :: Int
@@ -103,8 +115,7 @@ testScaleDevices k n = withDevicesK 1 k id [cathProfile] withCath $ \Devs {dev} 
         name = "devices-" <> show k <> " join-" <> show i
     when lastJoin $ setDeviceHistoryOff (chatController r) True
     (`finally` when lastJoin (setDeviceHistoryOff (chatController r) False)) $ do
-      pairDevice d1 (i - 1) j
-      start <- copyStart srcs j "alice" "b-%"
+      start <- heldJoin srcs j "alice" "b-%" (pairDevice d1 (i - 1) j)
       if lastJoin
         then do
           [Only rUid] <- ownDeviceUid r
@@ -135,8 +146,7 @@ testScaleChats c m = withDevicesK 1 2 id [cathProfile] (scaleChatsSetup c) $ \De
   base <- scaleBase (c * m + 100)
   insertScaleItems d1 tmpl $ concat [directItems base ("k" <> show x <> "-") ct ((x - 1) * m) m | (x, ct) <- zip [1 :: Int ..] cts]
   labelled 7 (scaleCount d1 "alice" "k%-%") (c * m)
-  pairDevice d1 1 j
-  start <- copyStart [d1] j "alice" "k%-%"
+  start <- heldJoin [d1] j "alice" "k%-%" (pairDevice d1 1 j)
   run <- waitCopy 11 (startTime start) [d1, j] (scaleCount j "alice" "k%-%") (c * m) ((== (c, 0)) <$> historyStateOf j "alice")
   copyMeasure ("chats-" <> show c <> " msgs-" <> show m) 2 [d1] j "alice" "k%-%" start run
   forM_ [1 .. c] $ \x -> directChecks d1 j "alice" ("k" <> show x <> "-") m
@@ -146,8 +156,8 @@ testScaleChats c m = withDevicesK 1 2 id [cathProfile] (scaleChatsSetup c) $ \De
 -- unknown to it: as members that it does not have), and gets the messages of the group in the background: all of
 -- them but those of the members that it does not have, in the order of the group, with their senders and their
 -- read marks, and without an error.
-testScaleGroup :: HasCallStack => Int -> Int -> TestParams -> IO ()
-testScaleGroup g n = withDevicesK 1 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev} os -> do
+testScaleGroup :: HasCallStack => Bool -> Int -> Int -> TestParams -> IO ()
+testScaleGroup twice g n = withDevicesK 1 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev} os -> do
   let cath = head os
       dan = os !! 1
       unknownNames = ["mem" <> show i | i <- [1 .. max 1 ((g - 2) `div` 5)]]
@@ -171,9 +181,15 @@ testScaleGroup g n = withDevicesK 1 2 id [cathProfile, danProfile] (\d1 os -> cr
     setDeviceHistorySync (chatController j) Nothing
     [Only aliceId] <- query_' j "SELECT user_id FROM users WHERE local_display_name = 'alice'"
     start <- copyStart [d1] j "alice" "g-%"
-    j `send` ("/_device history sync " <> show aliceId)
-    run <- waitCopy 30 (startTime start) [d1, j] (scaleCount j "alice" "g-%") (length kept) (groupDone j)
-    copyMeasure ("group-" <> show g <> " msgs-" <> show n) 2 [d1] j "alice" "g-%" start run
+    when twice $ setDeviceHistorySyncPage (chatController j) (Just 50)
+    (`finally` setDeviceHistorySyncPage (chatController j) Nothing) $ do
+      j `send` ("/_device history sync " <> show aliceId)
+      -- the pages that the background copy asked for are asked again by the user (the command), before they come
+      when twice $ do
+        asked <- askAgain 3 ((== [Only 1]) <$> historyChatsWaiting j) (groupDone j) (replicateM_ 2 $ j `send` "/device history #team 50")
+        labelled 38 (pure $ asked > 0) True
+      run <- waitCopy 30 (startTime start) [d1, j] (scaleCount j "alice" "g-%") (length kept) (groupDone j)
+      copyMeasure ((if twice then "group-twice-" else "group-") <> show g <> " msgs-" <> show n) 2 [d1] j "alice" "g-%" start run
     labelled 31 (scaleCount j "alice" "g-%") (length kept)
     jRows <- scaleGroupRows j
     srcRows <- filter (\(t, _, _) -> S.member t keptSet) <$> scaleGroupRows d1
@@ -204,14 +220,14 @@ testScaleTwoProfiles n = withDevicesK 1 2 id [danProfile, cathProfile] (\d1 os -
   insertScaleItems dan tmplD (directItems base "d-" ctD 0 n)
   labelled 6 (scaleCount d1 "alice" "a-%") n
   labelled 7 (scaleCount dan "dan" "d-%") n
-  pairDevice d1 1 j
-  startA <- copyStart [d1] j "alice" "a-%"
-  pairSecondProfile dan j
+  startA <- heldJoin [d1] j "alice" "a-%" (pairDevice d1 1 j)
+  -- the copy of dan starts when its join ends, during the join: its measure is from the start of the join
   startD <- copyStart [dan] j "dan" "d-%"
+  pairSecondProfile dan j
   runA <- waitCopy 11 (startTime startA) [d1, dan, j] (scaleCount j "alice" "a-%") n ((== (1, 0)) <$> historyStateOf j "alice")
   runD <- waitCopy 11 (startTime startD) [d1, dan, j] (scaleCount j "dan" "d-%") n ((== (1, 0)) <$> historyStateOf j "dan")
   copyMeasure "profiles-2 alice" 2 [d1] j "alice" "a-%" startA runA
-  copyMeasure "profiles-2 dan" 2 [dan] j "dan" "d-%" startD runD
+  copyMeasure "profiles-2 dan-with-join" 2 [dan] j "dan" "d-%" startD runD
   directChecks d1 j "alice" "a-" n
   directChecks dan j "dan" "d-" n
   -- nothing of one profile is in the other
@@ -219,6 +235,237 @@ testScaleTwoProfiles n = withDevicesK 1 2 id [danProfile, cathProfile] (\d1 os -
   labelled 41 (scaleCount j "alice" "d-%") 0
   labelled 42 (scaleCount d1 "alice" "d-%") 0
   labelled 42 (scaleCount dan "dan" "a-%") 0
+
+-- Interruptions of the copy (checks 50-66, 90-94).
+
+-- | The device that joined restarts twice while the pages come, and then once while its request waits for an answer
+-- that was lost: the main device got the request and gave no answer (as a version before the history does), so no
+-- end of a page comes after the restart to make the device ask again. The copy goes on only because the background
+-- copy starts when the chat starts, ends the request in its time (3 seconds here) and asks again; the device has
+-- every message once, in its order, with its state.
+testScaleRestarts :: HasCallStack => Int -> TestParams -> IO ()
+testScaleRestarts n = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  j0 <- dev 2
+  -- the settings are of the client (its database): they stay when it restarts
+  let jc = chatController j0
+      restart = stopDev 2 >> threadDelay 500000 >> startDev 2
+  tmpl <- scaleTemplate d1 cath "cath" "alice" "1"
+  ctId <- contactIdOf d1 "cath"
+  base <- scaleBase (n + 100)
+  insertScaleItems d1 tmpl (directItems base "r-" ctId 0 n)
+  labelled 6 (scaleCount d1 "alice" "r-%") n
+  [Only d1Uid] <- ownDeviceUid d1
+  setDeviceHistorySyncPage jc (Just 10)
+  (`finally` (setDeviceHistorySyncPage jc Nothing >> setDeviceHistoryWait jc Nothing >> setDeviceHistoryOff (chatController d1) False)) $ do
+    start <- heldJoin [d1] j0 "alice" "r-%" (pairDevice d1 1 j0)
+    labelledFor 120 50 ((>= startCount start + 20) <$> scaleCount j0 "alice" "r-%") True
+    restart
+    j1 <- dev 2
+    labelledFor 120 51 ((>= startCount start + 50) <$> scaleCount j1 "alice" "r-%") True
+    stopDev 2
+    -- the main device answers no request from now: the one that the device makes when it starts, or made before
+    setDeviceHistoryOff (chatController d1) True
+    startDev 2
+    j2 <- dev 2
+    -- the request waits for the main device, which got it, and nothing is on its way between the devices
+    labelledFor 120 52 (lostRequest d1 j2 d1Uid) True
+    lost <- reqIdOf j2
+    threadDelay 1000000
+    labelled 53 (reqIdOf j2) lost
+    labelled 53 ((< n) <$> scaleCount j2 "alice" "r-%") True
+    stopDev 2
+    setDeviceHistoryWait jc (Just 3)
+    setDeviceHistoryOff (chatController d1) False
+    startDev 2
+    j <- dev 2
+    run <- waitCopy 55 (startTime start) [d1, j] (scaleCount j "alice" "r-%") n ((== (1, 0)) <$> historyStateOf j "alice")
+    copyMeasure "restarts-3" 2 [d1] j "alice" "r-%" start run
+    directChecks d1 j "alice" "r-" n
+    errorsOn 56 j
+
+-- | The device that joined is offline during the copy while new messages come in the conversation (the user sends
+-- some on the main device, the contact sends more): more wait for it than the router keeps in its queue, and the
+-- router refuses the next ones (QUOTA) until the device is back. Then the device has the history and the new
+-- messages, each once, the new ones after the history in the order in which they came.
+testScaleNewWhileAway :: HasCallStack => Int -> TestParams -> IO ()
+testScaleNewWhileAway n = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      newSent = ["n-" <> show i | i <- [1 .. 10 :: Int]]
+      newRcvd = ["n-" <> show i | i <- [11 .. 40 :: Int]]
+  d1 <- dev 1
+  j0 <- dev 2
+  let jc = chatController j0
+  tmpl <- scaleTemplate d1 cath "cath" "alice" "1"
+  ctId <- contactIdOf d1 "cath"
+  base <- scaleBase (n + 100)
+  insertScaleItems d1 tmpl (directItems base "q-" ctId 0 n)
+  labelled 6 (scaleCount d1 "alice" "q-%") n
+  setDeviceHistorySyncPage jc (Just 20)
+  (`finally` setDeviceHistorySyncPage jc Nothing) $ do
+    start <- heldJoin [d1] j0 "alice" "q-%" (pairDevice d1 1 j0)
+    labelledFor 120 60 ((>= startCount start + 40) <$> scaleCount j0 "alice" "q-%") True
+    stopDev 2
+    forM_ newSent $ \t -> d1 `send` ("@cath " <> t)
+    labelledFor 60 61 (rcvd cath (last newSent)) [Only 1]
+    forM_ newRcvd $ \t -> cath `send` ("@alice " <> t)
+    labelledFor 60 61 (rcvd d1 (last newRcvd)) [Only 1]
+    -- more than the 16 messages of the queue of the router of the device in the tests
+    labelledFor 60 62 ((> 16) <$> queueDepth d1) True
+    startDev 2
+    j <- dev 2
+    run <- waitCopy 63 (startTime start) [d1, j] (scaleCount j "alice" "q-%") n ((== (1, 0)) <$> historyStateOf j "alice")
+    copyMeasure "new-while-away" 2 [d1] j "alice" "q-%" start run
+    labelledFor 120 64 (scaleCount j "alice" "n-%") (length newSent + length newRcvd)
+    texts <- filter (\t -> "q-" `isPrefixOf` t || "n-" `isPrefixOf` t) <$> scaleTexts j "alice" ""
+    sameList 65 texts (["q-" <> show i | i <- [1 .. n]] <> newSent <> newRcvd)
+    directChecks d1 j "alice" "q-" n
+    errorsOn 66 j
+
+-- | The main device makes the device that joined the main device while the device gets the pages from it: the copy
+-- goes on from the device that is not the main device any more.
+testScaleHandover :: HasCallStack => Int -> TestParams -> IO ()
+testScaleHandover n = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  j <- dev 2
+  tmpl <- scaleTemplate d1 cath "cath" "alice" "1"
+  ctId <- contactIdOf d1 "cath"
+  base <- scaleBase (n + 100)
+  insertScaleItems d1 tmpl (directItems base "h-" ctId 0 n)
+  labelled 6 (scaleCount d1 "alice" "h-%") n
+  setDeviceHistorySyncPage (chatController j) (Just 20)
+  (`finally` setDeviceHistorySyncPage (chatController j) Nothing) $ do
+    start <- heldJoin [d1] j "alice" "h-%" (pairDevice d1 1 j)
+    labelledFor 120 90 ((>= startCount start + 40) <$> scaleCount j "alice" "h-%") True
+    [Only jUid] <- ownDeviceUid j
+    [Only jId] <- deviceIdOf d1 jUid
+    d1 `send` ("/device main " <> show jId)
+    labelledFor 60 91 (mainUidOf d1) [Only (Just jUid)]
+    labelledFor 60 92 (mainUidOf j) [Only (Just jUid)]
+    run <- waitCopy 93 (startTime start) [d1, j] (scaleCount j "alice" "h-%") n ((== (1, 0)) <$> historyStateOf j "alice")
+    copyMeasure "handover" 2 [d1] j "alice" "h-%" start run
+    directChecks d1 j "alice" "h-" n
+    errorsOn 94 j
+
+-- Concurrency (checks 70-85, and 38 in testScaleGroup).
+
+-- | Two devices join, and get the history at the same time from the main device (and each can ask the other).
+testScaleTwoJoins :: HasCallStack => Int -> TestParams -> IO ()
+testScaleTwoJoins n = withDevicesK 1 3 id [cathProfile] withCath $ \Devs {dev} os -> do
+  let cath = head os
+      done j = (== (1, 0)) <$> historyStateOf j "alice"
+  d1 <- dev 1
+  j2 <- dev 2
+  j3 <- dev 3
+  tmpl <- scaleTemplate d1 cath "cath" "alice" "1"
+  ctId <- contactIdOf d1 "cath"
+  base <- scaleBase (n + 100)
+  insertScaleItems d1 tmpl (directItems base "c-" ctId 0 n)
+  labelled 6 (scaleCount d1 "alice" "c-%") n
+  -- as heldJoin, for two devices: both copies start at once
+  forM_ [j2, j3] $ \j -> setDeviceHistorySync (chatController j) (Just 0)
+  (pairDevice d1 1 j2 >> pairDevice d1 2 j3) `finally` forM_ [j2, j3] (\j -> setDeviceHistorySync (chatController j) Nothing)
+  s2 <- copyStart [d1, j3] j2 "alice" "c-%"
+  s3 <- copyStart [d1, j2] j3 "alice" "c-%"
+  uId2 <- userIdOf j2 "alice"
+  uId3 <- userIdOf j3 "alice"
+  j2 `send` ("/_device history sync " <> show uId2)
+  j3 `send` ("/_device history sync " <> show uId3)
+  (run2, run3) <-
+    concurrently
+      (waitCopy 70 (startTime s2) [d1, j2, j3] (scaleCount j2 "alice" "c-%") n (done j2))
+      (waitCopy 71 (startTime s3) [d1, j2, j3] (scaleCount j3 "alice" "c-%") n (done j3))
+  copyMeasure "two-joins first" 3 [d1, j3] j2 "alice" "c-%" s2 run2
+  copyMeasure "two-joins second" 3 [d1, j2] j3 "alice" "c-%" s3 run3
+  directChecks d1 j2 "alice" "c-" n
+  directChecks d1 j3 "alice" "c-" n
+  errorsOn 72 j2
+  errorsOn 72 j3
+
+-- | A device joins when another device has the whole history. The main device stops while the device gets a page
+-- from it (during the page, or with the request waiting): the request ends in its time (3 seconds here), and the
+-- other device gives the same pages. The copy does not end while the main device did not answer; when it is back it
+-- answers the request that it had (the device asked the other one for those pages meanwhile) and is asked again.
+-- The device keeps each message once.
+testScaleTwoSources :: HasCallStack => Int -> TestParams -> IO ()
+testScaleTwoSources n = withDevicesK 1 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  j <- dev 3
+  let jc = chatController j
+  tmpl <- scaleTemplate d1 cath "cath" "alice" "1"
+  ctId <- contactIdOf d1 "cath"
+  base <- scaleBase (n + 100)
+  insertScaleItems d1 tmpl (directItems base "s-" ctId 0 n)
+  labelled 6 (scaleCount d1 "alice" "s-%") n
+  s2 <- heldJoin [d1] d2 "alice" "s-%" (pairDevice d1 1 d2)
+  _ <- waitCopy 80 (startTime s2) [d1, d2] (scaleCount d2 "alice" "s-%") n ((== (1, 0)) <$> historyStateOf d2 "alice")
+  [Only d1Uid] <- ownDeviceUid d1
+  setDeviceHistorySyncPage jc (Just 20)
+  (`finally` (setDeviceHistorySyncPage jc Nothing >> setDeviceHistoryWait jc Nothing)) $ do
+    start <- heldJoin [d1, d2] j "alice" "s-%" (pairDevice d1 2 j)
+    labelledFor 120 81 ((&&) <$> ((>= startCount start + 40) <$> scaleCount j "alice" "s-%") <*> requestOn j d1Uid) True
+    stopDev 1
+    setDeviceHistoryWait jc (Just 3)
+    labelledFor 120 82 (scaleCount j "alice" "s-%") n
+    labelled 83 (fst <$> historyStateOf j "alice") 0
+    startDev 1
+    d1' <- dev 1
+    run <- waitCopy 84 (startTime start) [d1', d2, j] (scaleCount j "alice" "s-%") n ((== (1, 0)) <$> historyStateOf j "alice")
+    copyMeasure "two-sources" 3 [d1', d2] j "alice" "s-%" start run
+    directChecks d1' j "alice" "s-" n
+    errorsOn 85 j
+
+-- | The user asks for the pages of the conversation (the command, twice) while the background copy waits for the
+-- same pages: each page comes more than once, and the device keeps each message once, without an error.
+testScaleAskedTwice :: HasCallStack => Int -> TestParams -> IO ()
+testScaleAskedTwice n = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  j <- dev 2
+  tmpl <- scaleTemplate d1 cath "cath" "alice" "1"
+  ctId <- contactIdOf d1 "cath"
+  base <- scaleBase (n + 100)
+  insertScaleItems d1 tmpl (directItems base "t-" ctId 0 n)
+  labelled 6 (scaleCount d1 "alice" "t-%") n
+  [Only d1Uid] <- ownDeviceUid d1
+  setDeviceHistorySyncPage (chatController j) (Just 20)
+  (`finally` setDeviceHistorySyncPage (chatController j) Nothing) $ do
+    start <- heldJoin [d1] j "alice" "t-%" (pairDevice d1 1 j)
+    let done = (== (1, 0)) <$> historyStateOf j "alice"
+    asked <- askAgain 3 (requestOn j d1Uid) done (replicateM_ 2 $ j `send` "/device history @cath 20")
+    labelled 75 (pure $ asked > 0) True
+    run <- waitCopy 76 (startTime start) [d1, j] (scaleCount j "alice" "t-%") n done
+    copyMeasure "asked-twice" 2 [d1] j "alice" "t-%" start run
+    directChecks d1 j "alice" "t-" n
+    errorsOn 77 j
+
+-- | Up to the number of times: when a request of the device waits (and the copy did not end), the action asks for
+-- the same page; the times that it asked.
+askAgain :: Int -> IO Bool -> IO Bool -> IO () -> IO Int
+askAgain rounds inFlight done ask = go rounds 0
+  where
+    go 0 asked = pure asked
+    go r asked =
+      waitAsk (600 :: Int) >>= \case
+        True -> ask >> threadDelay 1000000 >> go (r - 1) (asked + 1)
+        False -> pure asked
+    waitAsk left =
+      done >>= \case
+        True -> pure False
+        False ->
+          inFlight >>= \case
+            True -> pure True
+            False -> if left <= 0 then pure False else threadDelay 100000 >> waitAsk (left - 1)
+
+-- the lines of the device have no error
+errorsOn :: HasCallStack => Int -> TestCC -> IO ()
+errorsOn k cc = do
+  errs <- filter ("error" `isInfixOf`) <$> allLines cc
+  labelled k (pure errs) []
 
 -- The setups of the tests.
 
@@ -564,6 +811,31 @@ queueDepth cc =
     [Only c] -> pure c
     _ -> pure 0
 
+userIdOf :: HasCallStack => TestCC -> String -> IO Int64
+userIdOf cc userName = do
+  [Only uId] <- withCCTransaction cc $ \db -> DB.query db "SELECT user_id FROM users WHERE local_display_name = ?" (Only userName)
+  pure uId
+
+-- the numbered messages of the device for the other devices that they did not acknowledge, and those that wait
+outboxCount :: TestCC -> IO Int
+outboxCount cc =
+  query_' cc "SELECT COUNT(1) FROM device_outbox" >>= \case
+    [Only c] -> pure c
+    _ -> pure 0
+
+-- the ids of the requests for a page that wait
+reqIdOf :: TestCC -> IO [Maybe String]
+reqIdOf cc = map fromOnly <$> withCCTransaction cc (\db -> DB.query_ db "SELECT req_id FROM device_history WHERE req_id IS NOT NULL ORDER BY req_id")
+
+-- | A request of the device waits for the device with the uid, which got it (the device has nothing that the other
+-- one did not acknowledge) and gave no answer (nothing of the other one is on its way)
+lostRequest :: TestCC -> TestCC -> String -> IO Bool
+lostRequest src j uid = (\r a b -> r && a == 0 && b == 0) <$> requestOn j uid <*> outboxCount j <*> outboxCount src
+
+-- the uid of the main device of the profile of alice, as the device knows it
+mainUidOf :: TestCC -> IO [Only (Maybe String)]
+mainUidOf cc = withCCTransaction cc (\db -> DB.query_ db "SELECT COALESCE((SELECT dv.device_uid FROM devices dv WHERE dv.device_id = p.main_device_id), p.device_uid) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'")
+
 -- The checks and the measurements.
 
 -- | The checks of a conversation with a contact after its history was copied (the numbers are those of all the
@@ -617,37 +889,47 @@ copySeq srcs j userName = do
   fromJ <- sndSeqOf j userName
   pure (toJ + fromJ)
 
--- the time that a copy took, and the most messages that waited in one queue meanwhile (see queueDepth)
-data CopyRun = CopyRun {copySecs :: Double, copyMaxQueue :: Int}
+-- | The times of a copy (from its start, in seconds, read every tenth of a second): until the device had all the
+-- messages, and until the copy ended (the device knows that no device has more); and the most messages that waited
+-- in one queue meanwhile (see queueDepth).
+data CopyRun = CopyRun {copySecs :: Double, endSecs :: Double, copyMaxQueue :: Int}
+
+-- the interval of waitCopy, in microseconds: the resolution of the times of a copy
+copyPoll :: Int
+copyPoll = 100000
 
 -- | Waits until the device has the number of messages and the copy ended, and reads the queues of the devices
--- meanwhile (every half second). The check fails when the number does not change for two minutes.
+-- meanwhile. The check fails when the number does not change for two minutes.
 waitCopy :: HasCallStack => Int -> UTCTime -> [TestCC] -> IO Int -> Int -> IO Bool -> IO CopyRun
-waitCopy k t0 ccs count expected done = go 0 (-1) t0
+waitCopy k t0 ccs count expected done = go 0 (-1) t0 Nothing
   where
-    go maxQ prev changed = do
+    go maxQ prev changed allAt = do
       c <- count
+      now <- getCurrentTime
+      let allAt' = if c >= expected then Just (fromMaybe now allAt) else allAt
       finished <- if c >= expected then done else pure False
       qs <- mapM queueDepth ccs
-      now <- getCurrentTime
       let maxQ' = foldr max maxQ qs
           changed' = if c /= prev then now else changed
+          secs t = realToFrac (diffUTCTime t t0)
       if finished
-        then pure CopyRun {copySecs = realToFrac (diffUTCTime now t0), copyMaxQueue = maxQ'}
+        then pure CopyRun {copySecs = secs (fromMaybe now allAt'), endSecs = secs now, copyMaxQueue = maxQ'}
         else
           if diffUTCTime now changed' > 120
             then do
               expectationFailure $ "check " <> show k <> ": " <> show expected <> " messages expected, " <> show c <> " for two minutes"
-              pure CopyRun {copySecs = 0, copyMaxQueue = maxQ'}
-            else threadDelay 500000 >> go maxQ' c changed'
+              pure CopyRun {copySecs = 0, endSecs = 0, copyMaxQueue = maxQ'}
+            else threadDelay copyPoll >> go maxQ' c changed' allAt'
 
 -- | Checks that no queue had more than the window of a device (18), and prints the line of the measurements of a
--- copy: the devices of the profile, the messages that came after the start of the copy, the seconds, the messages
--- in a second, the numbered messages between the devices (both ways) in all and for each message, the most
--- messages in one queue, and the most memory that the process of the tests had until then (VmHWM, of all the
--- tests that run in it).
+-- copy: the devices of the profile; the messages that came after the start of the copy (msgs_copied: by pages,
+-- as the copy is started after the join, see heldJoin) and all the messages of the pattern on the device
+-- (msgs_total, with those of the copy of the join); the seconds until all were there and until the copy ended,
+-- read every poll_s; the messages in a second; the numbered messages between the devices (both ways) in all and
+-- for each message; the most messages in one queue; and the most memory that the process of the tests had until
+-- then (VmHWM, of all the tests that run in it).
 copyMeasure :: HasCallStack => String -> Int -> [TestCC] -> TestCC -> String -> String -> CopyStart -> CopyRun -> IO ()
-copyMeasure name devices srcs j userName pat CopyStart {startCount, startSeq} CopyRun {copySecs, copyMaxQueue} = do
+copyMeasure name devices srcs j userName pat CopyStart {startCount, startSeq} CopyRun {copySecs, endSecs, copyMaxQueue} = do
   labelled 18 (pure $ copyMaxQueue <= scaleWindow) True
   c1 <- scaleCount j userName pat
   s1 <- copySeq srcs j userName
@@ -656,15 +938,30 @@ copyMeasure name devices srcs j userName pat CopyStart {startCount, startSeq} Co
       devMsgs = s1 - startSeq
       kvs =
         [ ("devices", show devices),
-          ("msgs", show copied),
+          ("msgs_copied", show copied),
+          ("msgs_total", show c1),
           ("copy_s", fixed2 copySecs),
-          ("msgs_per_s", fixed2 (fromIntegral copied / max 0.01 copySecs)),
+          ("end_s", fixed2 endSecs),
+          ("poll_s", fixed2 (fromIntegral copyPoll / 1000000)),
+          ("msgs_per_s", fixed2 (fromIntegral copied / max 0.1 copySecs)),
           ("device_msgs", show devMsgs),
           ("device_msgs_per_copied", fixed2 (fromIntegral devMsgs / fromIntegral (max 1 copied))),
           ("max_queue", show copyMaxQueue),
           ("vmhwm_kb", rss)
         ]
   putStrLn $ "E9h5 measure: " <> name <> concatMap (\(key, v) -> " " <> key <> "=" <> v) kvs
+
+-- | The join of a device without the background copy (the device keeps the last messages of the copy of the
+-- profile), and then the start of the copy by the command: the copy that is measured is all of it, as it does not
+-- start during the join (the copy of a fast join could end before the join returns, and nothing was measured).
+heldJoin :: HasCallStack => [TestCC] -> TestCC -> String -> String -> IO () -> IO CopyStart
+heldJoin srcs j userName pat pairing = do
+  setDeviceHistorySync (chatController j) (Just 0)
+  pairing `finally` setDeviceHistorySync (chatController j) Nothing
+  start <- copyStart srcs j userName pat
+  uId <- userIdOf j userName
+  j `send` ("/_device history sync " <> show uId)
+  pure start
 
 fixed2 :: Double -> String
 fixed2 x = show (fromIntegral (round (x * 100) :: Integer) / 100 :: Double)
