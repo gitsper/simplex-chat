@@ -1352,15 +1352,21 @@ fun BoxScope.ChatInfoToolbar(
     else -> {}
   }
 
-  // Content filter button: always in bar on desktop and for groups; on Android for direct chats it
+  // Media page button: always in bar on desktop and for groups; on Android for direct chats it
   // goes into the three-dots menu UNLESS calls are unavailable, in which case it appears in the bar.
-  // Must be after chat-type buttons so call buttons appear before filter during active call.
+  // Must be after chat-type buttons so call buttons appear before it during active call.
+  // The content filter menu is opened from the search field.
+  val view = LocalMultiplatformView()
+  val showMedia = {
+    hideKeyboard(view)
+    showChatMediaView(chatModel.getChat(chatInfo.id)?.remoteHostId, chatInfo, closeOtherModals = true)
+  }
   if (showContentFilterButton && (appPlatform.isDesktop || chatInfo is ChatInfo.Group ||
       (appPlatform.isAndroid && chatInfo is ChatInfo.Direct && !canStartCall && activeCall == null))) {
     val enabled = chatInfo !is ChatInfo.Local || chatInfo.noteFolder.ready
     barButtons.add {
       IconButton(
-        { showContentFilterMenu.value = true },
+        { showMedia() },
         enabled = enabled
       ) {
         Icon(
@@ -1391,50 +1397,19 @@ fun BoxScope.ChatInfoToolbar(
     }
   }
 
-  // Android only: for direct/local chats where the filter bar button is NOT shown, filter options go in the three-dots menu separated by a divider
+  // Android only: for direct/local chats where the media page bar button is NOT shown, it goes in the three-dots menu separated by a divider
   if (appPlatform.isAndroid && chatInfo !is ChatInfo.Group && showContentFilterButton &&
       !(chatInfo is ChatInfo.Direct && !canStartCall && activeCall == null)) {
     menuItems.add { Divider() }
-    availableContent.value.forEach { filter ->
-      menuItems.add {
-        val isSelected = contentFilter.value == filter
-        ItemAction(
-          stringResource(filter.label),
-          painterResource(if (isSelected) filter.iconFilled else filter.icon),
-          color = if (isSelected) MaterialTheme.colors.primary else Color.Unspecified,
-          onClick = {
-            showMenu.value = false
-            if (contentFilter.value == filter) return@ItemAction
-            contentFilter.value = filter
-            showSearch.value = true
-            scope.launch {
-              val c = chatModel.getChat(chatInfo.id)
-              if (c != null) {
-                apiFindMessages(chatsCtx, c, filter.contentTag, "")
-              }
-            }
-          }
-        )
-      }
-    }
-    if (showSearch.value) {
-      menuItems.add {
-        ItemAction(
-          stringResource(MR.strings.content_filter_all_messages),
-          painterResource(MR.images.ic_forum),
-          onClick = {
-            showMenu.value = false
-            contentFilter.value = null
-            showSearch.value = false
-            scope.launch {
-              val c = chatModel.getChat(chatInfo.id)
-              if (c != null) {
-                apiFindMessages(chatsCtx, c, null, "")
-              }
-            }
-          }
-        )
-      }
+    menuItems.add {
+      ItemAction(
+        stringResource(MR.strings.chat_media_page),
+        painterResource(MR.images.ic_photo_library),
+        onClick = {
+          showMenu.value = false
+          showMedia()
+        }
+      )
     }
   }
 
