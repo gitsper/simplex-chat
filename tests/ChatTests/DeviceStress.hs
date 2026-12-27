@@ -207,6 +207,9 @@ chatDeviceStressTests = do
     longIt 3600 "should lose nothing when a device restarts while the conversation moves: 3 devices, 18 restarts" $ testDeviceRestarts 18
   describe "stop while copying" $ do
     longIt 600 "should give a message of the contact to every device when the copy to one device failed" testDeviceStopWhileCopying
+    longIt 600 "should give a message that the user sent to every device when the copy to one device failed" testDeviceStopWhileCopyingSent
+    longIt 600 "should give the messages of a group to every device when the copy to one device failed" testDeviceStopWhileCopyingGroup
+    longIt 600 "should give the file of a message of the contact to every device when the copy to one device failed" testDeviceStopWhileCopyingFile
   describe "stop after the agent took a message" $ do
     longIt 600 "should not send a waiting message twice when the device stops before it records that the agent took it" $ testDeviceStopAfterTaken False
     longIt 600 "should not send a waiting message twice when its receipt comes before the device starts again" $ testDeviceStopAfterTaken True
@@ -2899,6 +2902,121 @@ testDeviceStopWhileCopying = withDevicesX 3 id [cathProfile] withCath $ \Devs {d
   forM_ [d1', d2, d3] $ \d -> labelled 9 (rcvd d "x") [Only 1]
   -- and it is acknowledged now
   labelledFor 60 10 (contactUnacked d1') u0
+
+-- | E9d4. As testDeviceStopWhileCopying, for a message that the user sends: it does not come again, so the record of
+-- the copies (device_mirror_pending, written before the item) gives it to the device that missed it when the chat
+-- starts again. The triggers stand for the stop (see stopCopiesTo).
+testDeviceStopWhileCopyingSent :: HasCallStack => TestParams -> IO ()
+testDeviceStopWhileCopyingSent = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} _ -> do
+  ds0 <- devs
+  forM_ ds0 $ \d -> do
+    labelled 1 (activeDevices d) [Only 2]
+    labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  cath <- dev 4
+  labelled 3 (held d1) [Only 1]
+  stopCopiesTo d1 ""
+  d1 `send` "@cath y"
+  labelledFor 30 4 (rcvd cath "y") [Only 1]
+  labelledFor 60 5 (sent d2 "y") [Only 1]
+  threadDelay 3000000
+  -- the stop was made where it was meant: the third device has no copy, and the record stays
+  labelled 6 (sent d3 "y") [Only 0]
+  labelled 7 (mirrorsPending d1) [Only 1]
+  stopDev 1
+  startDev 1
+  d1' <- dev 1
+  labelledFor 60 8 (sent d3 "y") [Only 1]
+  -- once on every device, and the message was not sent again
+  threadDelay 3000000
+  forM_ [d1', d2, d3] $ \d -> labelled 9 (sent d "y") [Only 1]
+  labelled 10 (rcvd cath "y") [Only 1]
+  labelledFor 30 11 (mirrorsPending d1') [Only 0]
+
+-- | E9d4. The same for a group: a message of a member (a message of a group that comes again is dropped before its
+-- item, at SEDuplicateGroupMessage) and a message that the user sends.
+testDeviceStopWhileCopyingGroup :: HasCallStack => TestParams -> IO ()
+testDeviceStopWhileCopyingGroup = withDevicesX 3 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev, stopDev, startDev, devs} os -> do
+  let cath = head os
+  ds0 <- devs
+  forM_ ds0 $ \d -> do
+    labelled 1 (activeDevices d) [Only 2]
+    labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+    labelledFor 60 3 (query_' d "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  -- the first device has the connections of the group
+  labelled 4 (query_' d1 "SELECT COUNT(1) FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id WHERE c.group_member_id IS NOT NULL AND l.held = 0") [Only 0]
+  stopCopiesTo d1 ""
+  cath `send` "#team gr"
+  labelledFor 30 5 (rcvd d1 "gr") [Only 1]
+  labelledFor 60 6 (rcvd d2 "gr") [Only 1]
+  d1 `send` "#team gs"
+  labelledFor 30 7 (rcvd cath "gs") [Only 1]
+  labelledFor 60 8 (sent d2 "gs") [Only 1]
+  threadDelay 3000000
+  labelled 9 (rcvd d3 "gr") [Only 0]
+  labelled 10 (sent d3 "gs") [Only 0]
+  labelled 11 (mirrorsPending d1) [Only 2]
+  stopDev 1
+  startDev 1
+  d1' <- dev 1
+  labelledFor 60 12 (rcvd d3 "gr") [Only 1]
+  labelledFor 60 13 (sent d3 "gs") [Only 1]
+  threadDelay 3000000
+  forM_ [d1', d2, d3] $ \d -> do
+    labelled 14 (rcvd d "gr") [Only 1]
+    labelled 15 (sent d "gs") [Only 1]
+  labelled 16 (rcvd cath "gs") [Only 1]
+  labelledFor 30 17 (mirrorsPending d1') [Only 0]
+
+-- | E9d4. The file of a message of the contact: the description comes in its own message after the item, and is given
+-- to the devices when it is whole (mirrorRcvFileDescr). The copy of the item reaches all devices; the copy of the
+-- description fails for the third device.
+testDeviceStopWhileCopyingFile :: HasCallStack => TestParams -> IO ()
+testDeviceStopWhileCopyingFile ps = withXFTPServer ps $ flip (withDevicesX 3 id [cathProfile] withCath) ps $ \Devs {dev, stopDev, startDev, devs} _ -> do
+  ds0 <- devs
+  forM_ ds0 $ \d -> do
+    labelled 1 (activeDevices d) [Only 2]
+    labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  cath <- dev 4
+  labelled 3 (held d1) [Only 1]
+  [Only aliceCtId] <- query_' cath "SELECT contact_id FROM contacts WHERE local_display_name = 'alice'"
+  let itemFiles d = query_' d "SELECT COUNT(1) FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = 'f1' AND i.item_sent = 0"
+  stopCopiesTo d1 " AND instr(CAST(NEW.body AS TEXT), '\"event\":\"file\"') > 0"
+  cath `send` ("/_send @" <> show aliceCtId <> " json [{\"filePath\": \"./tests/fixtures/test.pdf\", \"msgContent\": {\"type\": \"file\", \"text\": \"f1\"}}]")
+  forM_ [d1, d2, d3] $ \d -> labelledFor 60 4 (rcvd d "f1") [Only 1]
+  labelledFor 60 5 (itemFiles d1) [Only 1]
+  labelledFor 90 6 (itemFiles d2) [Only 1]
+  threadDelay 3000000
+  labelled 7 (itemFiles d3) [Only 0]
+  labelled 8 (mirrorsPending d1) [Only 1]
+  stopDev 1
+  startDev 1
+  d1' <- dev 1
+  labelledFor 60 9 (itemFiles d3) [Only 1]
+  threadDelay 3000000
+  forM_ [d1', d2, d3] $ \d -> do
+    labelled 10 (rcvd d "f1") [Only 1]
+    labelled 11 (itemFiles d) [Only 1]
+  labelledFor 30 12 (mirrorsPending d1') [Only 0]
+
+-- | E9d4: on the device, the copies for the device with the largest id (the third device, added last) that match the
+-- condition fail, and so does the deletion of the records of the copies (device_mirror_pending), as when the chat stops
+-- between the copies. The triggers end with the connection: startTestChat opens new ones.
+stopCopiesTo :: TestCC -> Query -> IO ()
+stopCopiesTo d cond = do
+  withCCTransaction d (`DB.execute_` ("CREATE TEMP TRIGGER e9d4_copy BEFORE INSERT ON device_outbox WHEN NEW.device_id = (SELECT MAX(device_id) FROM devices)" <> cond <> " BEGIN SELECT RAISE(ABORT, 'E9d4: the chat stops here'); END"))
+  withCCTransaction d (`DB.execute_` "CREATE TEMP TRIGGER e9d4_unmark BEFORE DELETE ON device_mirror_pending BEGIN SELECT RAISE(ABORT, 'E9d4: the chat stops here'); END")
+
+mirrorsPending :: TestCC -> IO [Only Int]
+mirrorsPending d = query_' d "SELECT COUNT(1) FROM device_mirror_pending"
 
 -- the numbered messages between the devices, for a test that failed
 outboxDiag :: [TestCC] -> IO ()

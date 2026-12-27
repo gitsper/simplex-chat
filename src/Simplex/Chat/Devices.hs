@@ -99,6 +99,9 @@ module Simplex.Chat.Devices
     mirrorGroupRead,
     mirrorRcvFile,
     mirrorRcvFileDescr,
+    markMirrors,
+    markFileMirror,
+    unmarkMirrors,
     mirrorSndFile,
     mirrorGroupSndFile,
     deviceFileDescrCount,
@@ -1873,6 +1876,65 @@ mirrorItems user Contact {activeConn} items = forM_ activeConn $ \Connection {ag
       forM_ items $ \(itemSent, itemMsgId, itemContent, itemTime, itemQuote, timed, sortTs) ->
         sendDeviceChatMsg acId (DCMItem DeviceItem {itemConnId, itemSent, itemMsgId, itemContent, itemTime, itemQuote, itemTtl = timedTtl timed, itemDeleteAt = timedDeleteAt timed, itemSortTs = Just sortTs}) `catchAllErrors` eToView
 
+-- | E9d4. Before the items of these messages are saved: a record that they are to be given to the other devices.
+-- The copies are kept in one transaction for each device (sendDeviceChatMsg): a chat that stops between them leaves
+-- some devices without the item. A message of the contact comes again then (deviceItemExists), but a message that the
+-- user sent does not, and a message of a group that comes again stops at SEDuplicateGroupMessage. The record is
+-- deleted when the copies for all devices were kept (unmarkMirrors); what a chat that was stopped left is given again
+-- when the chat starts (redoMirrors). Nothing is written for a profile without other devices.
+markMirrors :: User -> MirrorKey -> [SharedMsgId] -> CM [Int64]
+markMirrors user key = markMirrors_ user key . map Just
+
+-- | The same for the description of a received file (mirrorRcvFileDescr), before its last part is saved.
+markFileMirror :: User -> Int64 -> CM [Int64]
+markFileMirror user fileId = markMirrors_ user (MKFile fileId) [Nothing]
+
+markMirrors_ :: User -> MirrorKey -> [Maybe SharedMsgId] -> CM [Int64]
+markMirrors_ user key msgIds
+  | not devicesSupported || null msgIds = pure []
+  | otherwise = (`catchAllErrors` \e -> eToView e $> []) $ do
+      devices <- withStore' (`getActiveUserDevices` user)
+      if null devices
+        then pure []
+        else do
+          ts <- liftIO getCurrentTime
+          withStore' $ \db -> mapM (\smId_ -> createMirrorPending db user key smId_ ts) msgIds
+
+unmarkMirrors :: [Int64] -> CM ()
+unmarkMirrors mirrorIds = unless (null mirrorIds) $ withStore' (\db -> mapM_ (deleteMirrorPending db) mirrorIds) `catchAllErrors` eToView
+
+-- | When the chat starts: what a chat that was stopped did not give to all the other devices (see markMirrors) is
+-- given to all of them again; a device that has it does not keep it twice (receiveDeviceItem, receiveDeviceGroupItem,
+-- receiveDeviceFile). A record without its item (the chat stopped before the item was saved) is deleted. The records
+-- that this run writes are not taken: the threads that wrote them delete them.
+redoMirrors :: User -> CM ()
+redoMirrors user = do
+  startTs <- liftIO getCurrentTime
+  cxt <- asks storeCxt
+  mirrors <- withStore' $ \db -> getMirrorsPending db user startTs
+  forM_ mirrors $ \(mirrorId, key, smId_) -> do
+    redoMirror cxt key smId_ `catchAllErrors` eToView
+    withStore' (`deleteMirrorPending` mirrorId)
+  where
+    redoMirror :: StoreCxt -> MirrorKey -> Maybe SharedMsgId -> CM ()
+    redoMirror cxt key smId_ = case (key, smId_) of
+      (MKContact ctId, Just smId) -> do
+        ct <- withStore $ \db -> getContact db cxt user ctId
+        withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user ctId smId) >>= \case
+          Right (CChatItem SMDSnd ci) -> mirrorSndItems user ct [ci]
+          _ -> pure ()
+      (MKGroup gId gmId_, Just smId) -> do
+        gInfo <- withStore $ \db -> getGroupInfo db cxt user gId
+        withStore' (\db -> runExceptT $ getGroupChatItemBySharedMsgId db user gInfo gmId_ smId) >>= \case
+          Right (CChatItem SMDSnd ci) -> mirrorGroupSndItems user gInfo [ci]
+          Right (CChatItem SMDRcv ci@ChatItem {chatDir = CIGroupRcv m}) -> mirrorGroupRcvItem user gInfo m ci
+          _ -> pure ()
+      (MKFile fileId, _) -> do
+        aci <- withStore $ \db -> getChatItemByFileId db cxt user fileId
+        rft@RcvFileTransfer {xftpRcvFile} <- withStore $ \db -> getRcvFileTransfer db user fileId
+        forM_ xftpRcvFile $ \XFTPRcvFile {rcvFileDescription} -> mirrorRcvFileDescr user aci rft rcvFileDescription
+      _ -> pure ()
+
 -- | Gives the new contact of the profile to the other devices of the user.
 syncDeviceContact :: User -> Contact -> CM ()
 syncDeviceContact user ct = deviceContactOf user ct >>= mapM_ (\c -> do
@@ -2767,6 +2829,8 @@ helloDevices user = when devicesSupported $ do
     bundleSecs <- bundleSetting deviceBundleLimit 900
     whenM (withStore' $ \db -> anySndBundles db uId) $
       void . forkIO $ (liftIO (threadDelay $ (bundleSecs + 1) * 1000000) >> endStaleSndBundles user) `catchAllErrors` \_ -> pure ()
+  -- the messages and files that a chat that was stopped did not give to all devices (E9d4)
+  redoMirrors user `catchAllErrors` \_ -> pure ()
   forM_ devices $ \Device {deviceId = dId, agentConnId = AgentConnId acId} -> (`catchAllErrors` \_ -> pure ()) $ do
     ackDevice dId acId False
     -- what this device knows (E9x, the rebuild): the device can cap what waits for this device

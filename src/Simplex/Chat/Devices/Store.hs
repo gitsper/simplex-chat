@@ -254,6 +254,10 @@ module Simplex.Chat.Devices.Store
     getListWait,
     setListWait,
     getListWaitUids,
+    MirrorKey (..),
+    createMirrorPending,
+    getMirrorsPending,
+    deleteMirrorPending,
   )
 where
 
@@ -396,7 +400,12 @@ deviceMigrations_ =
     -- device_tombstones: the contacts (agent_conn_id) and the groups (group_key, see groupDeviceKey) of the profile
     -- that the user deleted, on this device or on another one, with the time; kept for 21 days (the time that the
     -- devices keep what waits for a device), for the copy of a rebuild (DeviceTombstones, Kacper 2026-12-26).
-    Migration {name = "d20270112_device_tombstones", up = d20270112_device_tombstones, down = Just "DROP INDEX idx_device_tombstones_group;\nDROP INDEX idx_device_tombstones_conn;\nDROP TABLE device_tombstones;"}
+    Migration {name = "d20270112_device_tombstones", up = d20270112_device_tombstones, down = Just "DROP INDEX idx_device_tombstones_group;\nDROP INDEX idx_device_tombstones_conn;\nDROP TABLE device_tombstones;"},
+    -- device_mirror_pending: a message (or the description of a file) that is to be given to the other devices of the
+    -- user and was not given to all of them yet (E9d4, see MirrorKey). The row is written before the item, and
+    -- deleted when the copies for all devices are kept; a row that a chat that was stopped left is done again when
+    -- the chat starts (redoMirrors in Simplex.Chat.Devices).
+    Migration {name = "d20270113_device_mirror_pending", up = "CREATE TABLE device_mirror_pending(mirror_pending_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, contact_id INTEGER, group_id INTEGER, group_member_id INTEGER, file_id INTEGER, shared_msg_id BLOB, created_at TEXT NOT NULL);\nCREATE INDEX idx_device_mirror_pending_user ON device_mirror_pending(user_id);", down = Just "DROP INDEX idx_device_mirror_pending_user;\nDROP TABLE device_mirror_pending;"}
   ]
 
 -- The rebuild of a device that was capped (see outboxCap and DeviceReset).
@@ -1266,6 +1275,7 @@ deleteUserDevices db User {userId} = do
   DB.execute db "DELETE FROM device_gave_waiting WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_join_uids WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_list_uids WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_mirror_pending WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM devices WHERE user_id = ?" (Only userId)
 
 -- | The device and the profile that it belongs to.
@@ -2508,3 +2518,34 @@ setListWait db User {userId} wait uids = do
 getListWaitUids :: DB.Connection -> User -> IO [Text]
 getListWaitUids db User {userId} =
   map fromOnly <$> DB.query db "SELECT device_uid FROM device_list_uids WHERE user_id = ? ORDER BY device_uid" (Only userId)
+
+-- | What is to be given to the other devices (E9d4, d20270113_device_mirror_pending): the message that the user sent
+-- to the contact (contact_id), the message that the user sent to the group or that a member sent (group_id, and the
+-- member's group_member_id), by its shared message id; or the description of the file (file_id) that this device has
+-- whole.
+data MirrorKey = MKContact Int64 | MKGroup Int64 (Maybe Int64) | MKFile Int64
+  deriving (Eq, Show)
+
+createMirrorPending :: DB.Connection -> User -> MirrorKey -> Maybe SharedMsgId -> UTCTime -> IO Int64
+createMirrorPending db User {userId} key sharedMsgId_ ts = do
+  let (contactId_, groupId_, groupMemberId_, fileId_) = case key of
+        MKContact ctId -> (Just ctId, Nothing, Nothing, Nothing)
+        MKGroup gId gmId_ -> (Nothing, Just gId, gmId_, Nothing)
+        MKFile fId -> (Nothing, Nothing, Nothing, Just fId)
+  DB.execute db "INSERT INTO device_mirror_pending (user_id, contact_id, group_id, group_member_id, file_id, shared_msg_id, created_at) VALUES (?,?,?,?,?,?,?)" ((userId, contactId_, groupId_, groupMemberId_) :. (fileId_, sharedMsgId_, ts))
+  insertedRowId db
+
+-- | The rows of the profile written before this time, in the order they were written.
+getMirrorsPending :: DB.Connection -> User -> UTCTime -> IO [(Int64, MirrorKey, Maybe SharedMsgId)]
+getMirrorsPending db User {userId} ts =
+  concatMap toMirror <$> DB.query db "SELECT mirror_pending_id, contact_id, group_id, group_member_id, file_id, shared_msg_id FROM device_mirror_pending WHERE user_id = ? AND created_at < ? ORDER BY mirror_pending_id" (userId, ts)
+  where
+    toMirror :: (Int64, Maybe Int64, Maybe Int64, Maybe Int64, Maybe Int64, Maybe SharedMsgId) -> [(Int64, MirrorKey, Maybe SharedMsgId)]
+    toMirror (mId, contactId_, groupId_, groupMemberId_, fileId_, sharedMsgId_) = case (contactId_, groupId_, fileId_) of
+      (Just ctId, _, _) -> [(mId, MKContact ctId, sharedMsgId_)]
+      (_, Just gId, _) -> [(mId, MKGroup gId groupMemberId_, sharedMsgId_)]
+      (_, _, Just fId) -> [(mId, MKFile fId, sharedMsgId_)]
+      _ -> []
+
+deleteMirrorPending :: DB.Connection -> Int64 -> IO ()
+deleteMirrorPending db mId = DB.execute db "DELETE FROM device_mirror_pending WHERE mirror_pending_id = ?" (Only mId)
