@@ -2266,6 +2266,11 @@ testDeviceRebuildNewContactKept = withDevicesX 3 id [cathProfile, danProfile] wi
     -- there and comes when the device is back, also after the mark (candidate c22: dan came that way). With the window
     -- 0 (set by the test, until the second device starts) all of it waits on the third device, and the mark drops it.
     setDeviceWindow (chatController d3) (Just 0)
+    -- and the first device is marked on the third device before dan is made (as the cap marks it, set by the test):
+    -- nothing of dan goes to it, numbered or not (giveRoom gives it no conversation, see testDeviceRebuildGiveRoom)
+    withCCTransaction d3 $ \db -> do
+      DB.execute_ db "DELETE FROM device_outbox WHERE device_id IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)"
+      DB.execute_ db "UPDATE devices SET snd_acked = snd_seq, rebuild_at = datetime('now') WHERE device_id IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)"
     d3 `send` "/c"
     lineWith d3 "pass this invitation link to your contact"
     _ <- getTermLine d3
@@ -2281,36 +2286,50 @@ testDeviceRebuildNewContactKept = withDevicesX 3 id [cathProfile, danProfile] wi
     startDev 2
     d2 <- dev 2
     labelledFor 90 10 (danReady d2) [Only 1]
-    -- the first device is back: the third device holds its reset; it has no dan (the condition of this test)
+    -- dan is not held on the second device (a deletion would not be held back by it)
+    labelled 24 (query_' d2 "SELECT COUNT(1) FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'dan' AND l.held = 0") [Only 1]
+    labelled 11 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL AND snd_epoch = 0") [Only 1]
+    -- the third device stops until the first device made its copy for the second one: dan can come to the first
+    -- device from nowhere (candidate c23: with the third device running, the first device sometimes had dan before
+    -- its copy, and the copy then had dan)
+    stopDev 3
+    threadDelay 1000000
+    -- the first device is back: it has no dan (the condition of this test)
     startDev 1
     d1' <- dev 1
     threadDelay 3000000
-    labelled 11 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL AND snd_epoch = 0") [Only 1]
     labelled 12 (query_' d1' "SELECT COUNT(1) FROM contacts WHERE local_display_name = 'dan' AND deleted = 0") [Only 0]
     -- the reset of the first device for the second one goes (the second device acknowledges when it starts again)
     setDeviceResetHold (chatController d1') False
     stopDev 2
     startDev 2
     d2' <- dev 2
-    (`onException` outboxDiag [d1', d2', d3]) $ do
+    (`onException` outboxDiag [d1', d2']) $ do
       labelledFor 60 13 (query_' d1' "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
       labelledFor 90 14 (query_' d2' "SELECT COUNT(1) FROM devices WHERE rcv_epoch = 1 AND rcv_copy = 0") [Only 1]
       labelledFor 60 15 (query_' d2' "SELECT COUNT(1) FROM device_gaps") [Only 0]
-      -- dan stays
+      -- the copy had no dan
+      labelled 25 (query_' d1' "SELECT COUNT(1) FROM contacts WHERE local_display_name = 'dan' AND deleted = 0") [Only 0]
+      -- dan stays (also some seconds later: a deletion is done by a command of the chat)
+      threadDelay 5000000
       labelled 16 (danReady d2') [Only 1]
       labelled 17 (sent d2' "new-1") [Only 1]
-      -- 5f: the reset of the third device for the first device goes (the first device starts again), and the first
-      -- device gets dan and its messages from the third device
+      -- 5f: the third device starts again and its reset for the first device goes (the first device starts again),
+      -- and the first device gets dan and its messages from the third device
       setDeviceResetHold (chatController d3) False
+      startDev 3
+      d3' <- dev 3
       stopDev 1
       startDev 1
       d1'' <- dev 1
       (`onException` outboxDiag [d1'']) $ do
-       labelledFor 60 18 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
+       labelledFor 60 18 (query_' d3' "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
        labelledFor 60 19 (query_' d1'' "SELECT COUNT(1) FROM contacts WHERE local_display_name = 'dan' AND deleted = 0") [Only 1]
        forM_ [1 .. n] $ \i -> labelledFor 60 20 (sent d1'' ("new-" <> show i)) [Only 1]
        labelled 21 (sent d1'' "hi") [Only 1]
        labelledFor 60 22 (query_' d1'' "SELECT COUNT(1) FROM device_gaps") [Only 0]
+       -- and dan is still on the second device
+       labelled 26 (danReady d2') [Only 1]
 
 -- | A device with a version before the rebuild (set by the test: it does not say that it takes a reset) is never
 -- capped: everything waits for it as before, however much, and it gets everything when it is back.
