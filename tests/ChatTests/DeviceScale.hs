@@ -256,10 +256,11 @@ testScaleRestarts n = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev, s
   base <- scaleBase (n + 100)
   insertScaleItems d1 tmpl (directItems base "r-" ctId 0 n)
   labelled 6 (scaleCount d1 "alice" "r-%") n
-  [Only d1Uid] <- ownDeviceUid d1
   setDeviceHistorySyncPage jc (Just 10)
   (`finally` (setDeviceHistorySyncPage jc Nothing >> setDeviceHistoryWait jc Nothing >> setDeviceHistoryOff (chatController d1) False)) $ do
     start <- heldJoin [d1] j0 "alice" "r-%" (pairDevice d1 1 j0)
+    -- the uid of a device is there once the profile has another device (NULL before the first join)
+    [Only d1Uid] <- ownDeviceUid d1
     labelledFor 120 50 ((>= startCount start + 20) <$> scaleCount j0 "alice" "r-%") True
     restart
     j1 <- dev 2
@@ -431,10 +432,10 @@ testScaleAskedTwice n = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev}
   base <- scaleBase (n + 100)
   insertScaleItems d1 tmpl (directItems base "t-" ctId 0 n)
   labelled 6 (scaleCount d1 "alice" "t-%") n
-  [Only d1Uid] <- ownDeviceUid d1
   setDeviceHistorySyncPage (chatController j) (Just 20)
   (`finally` setDeviceHistorySyncPage (chatController j) Nothing) $ do
     start <- heldJoin [d1] j "alice" "t-%" (pairDevice d1 1 j)
+    [Only d1Uid] <- ownDeviceUid d1
     let done = (== (1, 0)) <$> historyStateOf j "alice"
     asked <- askAgain 3 (requestOn j d1Uid) done (replicateM_ 2 $ j `send` "/device history @cath 20")
     labelled 75 (pure $ asked > 0) True

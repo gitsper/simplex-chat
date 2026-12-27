@@ -1988,8 +1988,14 @@ getHistoryReactions db chat msgId =
 -- the digest), and whether this device has the whole file.
 getHistoryFile :: DB.Connection -> User -> Int64 -> IO (Maybe DeviceHistoryFile)
 getHistoryFile db User {userId} itemId =
-  maybeFirstRow toFile $ DB.query db "SELECT file_name, file_size, file_digest, ci_file_status, file_path FROM files WHERE user_id = ? AND chat_item_id = ? ORDER BY file_id LIMIT 1" (userId, itemId)
+  maybeFirstRow toFile (DB.query db "SELECT file_name, file_size, file_digest, ci_file_status, file_path FROM files WHERE user_id = ? AND chat_item_id = ? ORDER BY file_id LIMIT 1" (userId, itemId)) >>= \case
+    Just f -> pure $ Just f
+    -- a message that this device got as history has what the page said of its file, and not the file: it gives
+    -- that on, so a device that asks it for the same page knows of the file too (E9h5, two sources)
+    Nothing -> maybeFirstRow fromHistory $ DB.query db "SELECT file_name, file_size, file_digest FROM device_history_files WHERE user_id = ? AND chat_item_id = ?" (userId, itemId)
   where
+    fromHistory :: (String, Int64, Maybe ByteString) -> DeviceHistoryFile
+    fromHistory (hfName, size, digest) = DeviceHistoryFile {hfName, hfSize = fromIntegral size, hfDigest = FileDigest <$> digest, hfHere = False}
     toFile :: (String, Int64, Maybe ByteString, Maybe Text, Maybe String) -> DeviceHistoryFile
     toFile (hfName, size, digest, status, path) =
       DeviceHistoryFile {hfName, hfSize = fromIntegral size, hfDigest = FileDigest <$> digest, hfHere = isJust path && status `elem` [Just "rcv_complete", Just "snd_stored", Just "snd_complete"]}
