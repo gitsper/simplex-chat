@@ -22,6 +22,7 @@ import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Base64 as B64
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text.Encoding (decodeLatin1, encodeUtf8)
 import Data.Time.Clock (UTCTime)
@@ -108,7 +109,11 @@ data Device = Device
     -- | when this device got the last message from the device (to the minute)
     lastSeen :: Maybe UTCTime,
     -- | the messages for the device that wait on this device (see DCMAck)
-    waiting :: Int
+    waiting :: Int,
+    -- | Just True: the device is being removed, and its notice (kind 'lm-removed') waits for the router of the
+    -- device, which refused the last message with QUOTA (its queue is full: the device is offline for long).
+    -- Only in the list of the devices (listDevices); Nothing otherwise, and in the JSON of a core before it (E9f3d).
+    routerQueueFull :: Maybe Bool
   }
   deriving (Eq, Show)
 
@@ -165,8 +170,18 @@ data DeviceChatMsg
   | -- | the record of an event of a group (a member left, a role changed, the group was changed)
     DCMGroupEvent DeviceGroupEvent
   | -- | the main device of the profile changed: "you" (the device that gets the message), "me" (the device that
-    -- sends it) or "other" (a third device)
-    DCMMain Text
+    -- sends it), "uid:" and the uid of a third device, or "other" (a third device without a uid).
+    -- Only the main device gives its role to another device (E9m, A5a): "you" and a third device are accepted from
+    -- the device that the receiving device has as the main device only. "me" is accepted from every device of the
+    -- profile: the new main device says it after "you", and a device that the user made the main device because
+    -- the main device is lost says it.
+    -- The number is the version of the choice (E8, F15; "v" beside "params", which a device with a version of the
+    -- app before it does not read): the number of the hand-over, or one more than the device had when the user
+    -- made it the main device because the main device is lost. With the uid of the main device that the message
+    -- names it orders the choices: a device takes a choice only when it is later than the one it has (the greater
+    -- number, then the greater uid), so a message that comes late or twice changes nothing, and of two devices that
+    -- were made the main device at the same time one stays. Nothing: a device with a version of the app before it.
+    DCMMain Text (Maybe Int64)
   | -- | a device of the profile makes two other devices of the profile known to each other (see DeviceIntro)
     DCMIntro DeviceIntro
   | -- | a call of a contact: it rings on all devices of the user (see DeviceCall)
@@ -176,7 +191,10 @@ data DeviceChatMsg
     -- A device gives the other device a limited number of messages that are not acknowledged (the window): the
     -- queue of a device that is offline, for however long, is not filled, the rest waits on the sending device.
     -- A device numbers its messages for a device that sent this message at least once.
-    DCMAck Int64 Bool
+    -- The third number is the epoch of the numbers (see DeviceReset), written beside "params" as "e" (an earlier
+    -- version does not read it, and sends none: 0). The numbers and the epoch are read together, so an
+    -- acknowledgement of the numbers before a reset is not taken for one of the numbers after it.
+    DCMAck Int64 Bool Int64
   | -- | a message that waits on the sending device for its conversation: the receiving device shows it, and sends
     -- it when it removes the sending device (see DevicePending)
     DCMPending DevicePending
@@ -199,6 +217,23 @@ data DeviceChatMsg
   | -- | The sending device leaves the profile (the user deleted it there) and gave these connections to the device
     -- with this uid, before it says that it left (see DeviceGave). Not numbered, as "left" is.
     DCMGave DeviceGave
+  | -- | what the sending device knows (see DeviceCaps). Not numbered: when the chat starts, and when a device
+    -- becomes active.
+    DCMCaps DeviceCaps
+  | -- | the sending device starts its numbers for the receiving device again (see DeviceReset). Not numbered.
+    DCMReset DeviceReset
+  | -- | the receiving device has the reset with this epoch (see DeviceReset). Not numbered.
+    DCMResetOk Int64
+  | -- | the sending device starts its numbers from 1 now, after the answer to its reset (see DeviceResetDone). Not
+    -- numbered.
+    DCMResetDone DeviceResetDone
+  | -- | the sending device was reset by a device that is not its main device (without the copy): it asks its main
+    -- device to rebuild it too (with the copy: what the other device dropped for it that is not in the history, such
+    -- as a conversation that was deleted). Not numbered.
+    DCMRebuildReq
+  | -- | the conversations that the user deleted, in the copy of the profile for a device that is rebuilt (see
+    -- DeviceTombstones)
+    DCMTombstones DeviceTombstones
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -243,6 +278,51 @@ data DeviceList = DeviceList
 data DeviceGave = DeviceGave
   { gaveTo :: Text,
     gaveConns :: [AgentConnId]
+  }
+  deriving (Eq, Show)
+
+-- | What a device knows, for the other devices (E9x, the rebuild). capsReset: it takes a reset (DCMReset), so the
+-- other devices can cap what waits for it (see outboxCap). A device with an earlier version does not send it, is
+-- never capped and never gets a reset.
+data DeviceCaps = DeviceCaps
+  { capsReset :: Maybe Bool
+  }
+  deriving (Eq, Show)
+
+-- | The sending device dropped what waited for the receiving device (it was away and more waited than the cap, see
+-- outboxCap) and starts its numbers for it again, from 1, in a new epoch (resetEpoch: one more than the last one
+-- for this device). It sends the reset again, with the same epoch, on every acknowledgement of the device until the
+-- answer comes. The receiving device takes it once for an epoch: it forgets the numbers that it had from the
+-- sending device and stops its downloads from it, and answers DCMResetOk with the epoch (for an epoch that it took
+-- it only answers again); the sending device numbers from 1 when the answer of the current epoch came, and says so
+-- (DCMResetDone).
+data DeviceReset = DeviceReset
+  { resetEpoch :: Int64
+  }
+  deriving (Eq, Show)
+
+-- | After the answer to the reset of this epoch (see DeviceReset), decided then (the role of the main device can
+-- move between the reset and its answer): doneCopy - the sending device is the main device of the profile and sends
+-- the copy of the profile now (with the conversations that the user deleted, DCMTombstones); doneMainSeq is then the
+-- version of the choice of the main device that it has (see DCMMain). The receiving device takes the copy from its
+-- main device at that version or a later one. Without the copy, the receiving device asks the sending device for
+-- the gaps of its conversations (the history, E9h).
+data DeviceResetDone = DeviceResetDone
+  { doneEpoch :: Int64,
+    doneCopy :: Bool,
+    doneMainSeq :: Maybe Int64
+  }
+  deriving (Eq, Show)
+
+-- | The contacts and the groups of the profile that the user deleted (on any device) in the time that the devices
+-- keep what waits for a device (21 days), as the main device has them: the connections of the contacts and the keys
+-- of the groups (see groupDeviceKey), what all devices of the profile share. In the copy of the profile for a device
+-- that is rebuilt, in parts: the device deletes the contacts and the groups that are named and that it does not
+-- have the connections of. Nothing is deleted because it is not in the copy (E8, F27: a copy is a snapshot, and a
+-- contact made on another device after it would be deleted; Kacper, 2026-12-26).
+data DeviceTombstones = DeviceTombstones
+  { tombConns :: [AgentConnId],
+    tombGroups :: [Text]
   }
   deriving (Eq, Show)
 
@@ -316,7 +396,11 @@ data DeviceItem = DeviceItem
     itemQuote :: Maybe DeviceQuote,
     -- | a disappearing message: the seconds, and when it is deleted (for a received message, when it was read)
     itemTtl :: Maybe Int,
-    itemDeleteAt :: Maybe UTCTime
+    itemDeleteAt :: Maybe UTCTime,
+    -- | the place of the message in the conversation on the sending device (its created_at, by which a direct
+    -- conversation is ordered): the receiving device gives it the same place, as for a message of a page of the
+    -- history (histSortTs). Without it (a device with an earlier version) the message is placed when it comes.
+    itemSortTs :: Maybe UTCTime
   }
   deriving (Eq, Show)
 
@@ -326,12 +410,19 @@ data DeviceItem = DeviceItem
 -- is of a contact (the connection, the same on all devices). Any device of the profile answers with what it has:
 -- with DCMHistory messages and then with DCMHistoryEnd, which has the same histReqId.
 -- A device with an earlier version does not know the message and does not answer (see DCMUnknown).
+-- From H2 the conversation can also be a group (histGroup: its key, see DeviceGroup; the messages of the group
+-- itself, not of a conversation with a member or with the admins) or the private notes (histNotes; they have no
+-- ids: the notes before the time). A device with the version that has only the conversations with contacts reads
+-- such a request as one without a conversation, and answers with an end that does not name the group or the notes:
+-- the asking device takes it as no answer (see DeviceHistoryEnd).
 data DeviceHistoryReq = DeviceHistoryReq
   { histReqId :: Text,
     histConnId :: Maybe AgentConnId,
     histBeforeMsgId :: Maybe SharedMsgId,
     histBeforeTs :: Maybe UTCTime,
-    histCount :: Int
+    histCount :: Int,
+    histGroup :: Maybe Text,
+    histNotes :: Maybe Bool
   }
   deriving (Eq, Show)
 
@@ -344,14 +435,81 @@ data DeviceHistoryItem = DeviceHistoryItem
     -- | the contact received the message that the user sent: the receipt is correct (True) or not
     histRcvd :: Maybe Bool,
     -- | the user did not read the message of the contact (True)
-    histUnread :: Maybe Bool
+    histUnread :: Maybe Bool,
+    -- | what the message has besides its content, when it has any of it (H2)
+    histMore :: Maybe DeviceHistoryMore
   }
   deriving (Eq, Show)
 
--- | Some messages of a page, as many as fit one message between the devices, from the older to the newer.
+-- | What a message of a page has on the sending device besides its content (H2): it was edited (the content is the
+-- last one), it is marked as deleted, its reactions, and the file of the message (not the file itself).
+-- A device with an earlier version does not read it: it keeps the message without these.
+data DeviceHistoryMore = DeviceHistoryMore
+  { moreEdited :: Maybe Bool,
+    moreDeleted :: Maybe DeviceHistoryDeleted,
+    moreReactions :: Maybe [DeviceHistoryReaction],
+    moreFile :: Maybe DeviceHistoryFile
+  }
+  deriving (Eq, Show)
+
+-- | The message is marked as deleted (it is shown as a deleted message): when, and in a group the moderator that
+-- deleted it (without it the member that sent the message did).
+data DeviceHistoryDeleted = DeviceHistoryDeleted
+  { delTime :: Maybe UTCTime,
+    delByMemberId :: Maybe MemberId
+  }
+  deriving (Eq, Show)
+
+-- | A reaction to a message of a page: of the user (hrSent) or of the contact; in a group of the member
+-- hrByMemberId (the user by the own member id), as the group has the message (hrItemMemberId: the member that sent
+-- the message, as the reaction names it).
+data DeviceHistoryReaction = DeviceHistoryReaction
+  { hrReaction :: MsgReaction,
+    hrSent :: Bool,
+    hrTime :: UTCTime,
+    hrByMemberId :: Maybe MemberId,
+    hrItemMemberId :: Maybe MemberId
+  }
+  deriving (Eq, Show)
+
+-- | The file of a message of a page: its name and size (they are not in the message), its digest when the sender
+-- gave one, and whether the sending device has the whole file (hfHere). The file is asked for separately.
+data DeviceHistoryFile = DeviceHistoryFile
+  { hfName :: String,
+    hfSize :: Integer,
+    hfDigest :: Maybe FileDigest,
+    hfHere :: Bool
+  }
+  deriving (Eq, Show)
+
+-- | A message of a group in a page of the history (H2), as DeviceHistoryItem is for a contact. A group is in the
+-- order of the times of its messages on every device, so it has no place of its own.
+data DeviceGroupHistoryItem = DeviceGroupHistoryItem
+  { ghItem :: DeviceGroupItem,
+    -- | members received the message that the user sent: the receipts are correct (True) or not; all members did
+    ghRcvd :: Maybe Bool,
+    ghRcvdAll :: Maybe Bool,
+    -- | the user did not read the message of the member (True)
+    ghUnread :: Maybe Bool,
+    ghMore :: Maybe DeviceHistoryMore
+  }
+  deriving (Eq, Show)
+
+-- | A private note in a page of the history (H2): the note (text, see DeviceNote) and its place in the notes on
+-- the sending device.
+data DeviceHistoryNote = DeviceHistoryNote
+  { hnNote :: DeviceNote,
+    hnSortTs :: Maybe UTCTime
+  }
+  deriving (Eq, Show)
+
+-- | Some messages of a page, as many as fit one message between the devices, from the older to the newer: of a
+-- conversation with a contact (pageItems), of a group or of the private notes. A page has messages of one kind.
 data DeviceHistoryPage = DeviceHistoryPage
   { pageReqId :: Text,
-    pageItems :: [DeviceHistoryItem]
+    pageItems :: [DeviceHistoryItem],
+    pageGroupItems :: Maybe [DeviceGroupHistoryItem],
+    pageNotes :: Maybe [DeviceHistoryNote]
   }
   deriving (Eq, Show)
 
@@ -364,7 +522,11 @@ data DeviceHistoryEnd = DeviceHistoryEnd
     endCount :: Int,
     endOldestMsgId :: Maybe SharedMsgId,
     endOldestTs :: Maybe UTCTime,
-    endMore :: Bool
+    endMore :: Bool,
+    -- | the group or the notes of the request, as the request named them: a device with the version that does not
+    -- know them answers without them, and says nothing about that conversation by it
+    endGroup :: Maybe Text,
+    endNotes :: Maybe Bool
   }
   deriving (Eq, Show)
 
@@ -463,6 +625,11 @@ data DeviceFile = DeviceFile
 -- receiving device answers with "uid"; "aged" (the main device to the new device) - the "ask" for the new device to
 -- the device with this uid aged, the new device does not wait for that device before it takes part in the profile;
 -- "joined" (the new device to the devices) - it takes part in the profile from now.
+-- The main device gives its role to another device (E9m, A5a): "handover" (the main device to every device, with
+-- the number of the hand-over in introId and the uid of the device that becomes the main device) - the receiving
+-- device has read every message of the main device about the devices of the profile that was sent before it, and
+-- answers "handoverOk" with the number when it is connected to that device (or is that device), "handoverNo" when
+-- it is not. The main device changes when every device answered "handoverOk" (see DCMMain).
 -- Only the main device of the profile adds and removes its devices: "ask", "join" and "removed" are accepted from
 -- the main device only, as "aged" is, "link" by the main device only (each device by what it has as the main device).
 -- The devices do not show a code for this connection: each of them is confirmed with the introducer, and the
@@ -589,14 +756,6 @@ $(JQ.deriveJSON defaultJSON ''DeviceItem)
 
 $(JQ.deriveJSON defaultJSON ''DeviceItemChange)
 
-$(JQ.deriveJSON defaultJSON ''DeviceHistoryReq)
-
-$(JQ.deriveJSON defaultJSON ''DeviceHistoryItem)
-
-$(JQ.deriveJSON defaultJSON ''DeviceHistoryPage)
-
-$(JQ.deriveJSON defaultJSON ''DeviceHistoryEnd)
-
 $(JQ.deriveJSON defaultJSON ''DeviceFile)
 
 $(JQ.deriveJSON defaultJSON ''DeviceRead)
@@ -617,6 +776,27 @@ $(JQ.deriveJSON defaultJSON ''DeviceGroup)
 
 $(JQ.deriveJSON defaultJSON ''DeviceGroupItem)
 
+-- the messages of the history: after the records that they have inside
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryReq)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryDeleted)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryReaction)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryFile)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryMore)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryItem)
+
+$(JQ.deriveJSON defaultJSON ''DeviceGroupHistoryItem)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryNote)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryPage)
+
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryEnd)
+
 $(JQ.deriveJSON defaultJSON ''DeviceGroupMember)
 
 $(JQ.deriveJSON defaultJSON ''DevicePending)
@@ -627,9 +807,17 @@ $(JQ.deriveJSON defaultJSON ''DeviceList)
 
 $(JQ.deriveJSON defaultJSON ''DeviceGave)
 
+$(JQ.deriveJSON defaultJSON ''DeviceCaps)
+
+$(JQ.deriveJSON defaultJSON ''DeviceReset)
+
+$(JQ.deriveJSON defaultJSON ''DeviceResetDone)
+
+$(JQ.deriveJSON defaultJSON ''DeviceTombstones)
+
 instance ToJSON DeviceChatMsg where
-  toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m)
-  toEncoding m = J.pairs $ ("event" .= deviceChatMsgTag m) <> maybe mempty ("params" .=) (deviceChatMsgParams m)
+  toJSON m = J.object $ ("event" .= deviceChatMsgTag m) : maybe [] (\v -> ["params" .= v]) (deviceChatMsgParams m) <> maybe [] (\n -> ["v" .= n]) (deviceChatMsgVersion m) <> maybe [] (\e -> ["e" .= e]) (deviceChatMsgEpoch m)
+  toEncoding m = J.pairs $ ("event" .= deviceChatMsgTag m) <> maybe mempty ("params" .=) (deviceChatMsgParams m) <> maybe mempty ("v" .=) (deviceChatMsgVersion m) <> maybe mempty ("e" .=) (deviceChatMsgEpoch m)
 
 instance FromJSON DeviceChatMsg where
   parseJSON = J.withObject "DeviceChatMsg" $ \o ->
@@ -651,12 +839,12 @@ instance FromJSON DeviceChatMsg where
       "groupChange" -> DCMGroupChange <$> o .: "params"
       "action" -> DCMAction <$> o .: "params"
       "groupEvent" -> DCMGroupEvent <$> o .: "params"
-      "main" -> DCMMain <$> o .: "params"
+      "main" -> DCMMain <$> o .: "params" <*> o .:? "v"
       "intro" -> DCMIntro <$> o .: "params"
       "call" -> DCMCall <$> o .: "params"
       "holds" -> DCMHolds <$> o .: "params"
       "abandoned" -> DCMAbandoned <$> o .: "params"
-      "ack" -> uncurry DCMAck <$> o .: "params"
+      "ack" -> (\(n, resend) e -> DCMAck n resend (fromMaybe 0 e)) <$> o .: "params" <*> o .:? "e"
       "pending" -> DCMPending <$> o .: "params"
       "pendingDone" -> DCMPendingDone <$> o .: "params"
       "bundle" -> DCMBundle <$> o .: "params"
@@ -666,6 +854,12 @@ instance FromJSON DeviceChatMsg where
       "history" -> DCMHistory <$> o .: "params"
       "historyEnd" -> DCMHistoryEnd <$> o .: "params"
       "gave" -> DCMGave <$> o .: "params"
+      "caps" -> DCMCaps <$> o .: "params"
+      "reset" -> DCMReset <$> o .: "params"
+      "resetOk" -> DCMResetOk <$> o .: "params"
+      "resetDone" -> DCMResetDone <$> o .: "params"
+      "rebuildReq" -> pure DCMRebuildReq
+      "tombstones" -> DCMTombstones <$> o .: "params"
       tag -> pure $ DCMUnknown tag
 
 deviceChatMsgTag :: DeviceChatMsg -> Text
@@ -674,7 +868,7 @@ deviceChatMsgTag = \case
   DCMRemoved -> "removed"
   DCMHolds _ -> "holds"
   DCMAbandoned _ -> "abandoned"
-  DCMAck _ _ -> "ack"
+  DCMAck {} -> "ack"
   DCMProfile _ -> "profile"
   DCMContact _ -> "contact"
   DCMCopyEnd _ -> "copyEnd"
@@ -690,7 +884,7 @@ deviceChatMsgTag = \case
   DCMGroupChange _ -> "groupChange"
   DCMAction _ -> "action"
   DCMGroupEvent _ -> "groupEvent"
-  DCMMain _ -> "main"
+  DCMMain _ _ -> "main"
   DCMIntro _ -> "intro"
   DCMCall _ -> "call"
   DCMPending _ -> "pending"
@@ -702,7 +896,26 @@ deviceChatMsgTag = \case
   DCMHistory _ -> "history"
   DCMHistoryEnd _ -> "historyEnd"
   DCMGave _ -> "gave"
+  DCMCaps _ -> "caps"
+  DCMReset _ -> "reset"
+  DCMResetOk _ -> "resetOk"
+  DCMResetDone _ -> "resetDone"
+  DCMRebuildReq -> "rebuildReq"
+  DCMTombstones _ -> "tombstones"
   DCMUnknown tag -> tag
+
+-- The version of a message, written beside its "params": only the choice of the main device has one (see DCMMain).
+deviceChatMsgVersion :: DeviceChatMsg -> Maybe Int64
+deviceChatMsgVersion = \case
+  DCMMain _ n -> n
+  _ -> Nothing
+
+-- The epoch of the numbers of an acknowledgement, written beside its "params" (see DCMAck); none for epoch 0, as a
+-- device with an earlier version sends it.
+deviceChatMsgEpoch :: DeviceChatMsg -> Maybe Int64
+deviceChatMsgEpoch = \case
+  DCMAck _ _ e | e /= 0 -> Just e
+  _ -> Nothing
 
 deviceChatMsgParams :: DeviceChatMsg -> Maybe JT.Value
 deviceChatMsgParams = \case
@@ -710,7 +923,7 @@ deviceChatMsgParams = \case
   DCMCall c -> Just $ toJSON c
   DCMHolds cs -> Just $ toJSON cs
   DCMAbandoned cs -> Just $ toJSON cs
-  DCMAck n resend -> Just $ toJSON (n, resend)
+  DCMAck n resend _ -> Just $ toJSON (n, resend)
   DCMProfile p -> Just $ toJSON p
   DCMContact c -> Just $ toJSON c
   DCMCopyEnd n -> Just $ toJSON n
@@ -726,7 +939,7 @@ deviceChatMsgParams = \case
   DCMGroupChange c -> Just $ toJSON c
   DCMAction a -> Just $ toJSON a
   DCMGroupEvent e -> Just $ toJSON e
-  DCMMain m -> Just $ toJSON m
+  DCMMain m _ -> Just $ toJSON m
   DCMPending p -> Just $ toJSON p
   DCMPendingDone u -> Just $ toJSON u
   DCMBundle b -> Just $ toJSON b
@@ -736,6 +949,12 @@ deviceChatMsgParams = \case
   DCMHistory p -> Just $ toJSON p
   DCMHistoryEnd e -> Just $ toJSON e
   DCMGave g -> Just $ toJSON g
+  DCMCaps c -> Just $ toJSON c
+  DCMReset r -> Just $ toJSON r
+  DCMResetOk e -> Just $ toJSON e
+  DCMResetDone d -> Just $ toJSON d
+  DCMRebuildReq -> Nothing
+  DCMTombstones t -> Just $ toJSON t
   _ -> Nothing
 
 $(JQ.deriveJSON defaultJSON ''Device)

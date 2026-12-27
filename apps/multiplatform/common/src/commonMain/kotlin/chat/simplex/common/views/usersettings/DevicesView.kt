@@ -28,6 +28,7 @@ import chat.simplex.common.views.newchat.QRCodeScanner
 import chat.simplex.common.views.newchat.SimpleXLinkQRCode
 import chat.simplex.res.*
 import dev.icerock.moko.resources.compose.painterResource
+import dev.icerock.moko.resources.compose.stringResource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -42,11 +43,14 @@ import kotlinx.serialization.json.*
 // then the devices, then what the user can do, then the one setting. Adding a device and connecting this device
 // are screens of their own, each with its steps, and the pictures to compare are shown where the user is.
 
-private data class DeviceRow(val id: Long, val name: String, val status: String, val localVerified: Boolean, val peerVerified: Boolean, val lastSeen: String? = null) {
+private data class DeviceRow(val id: Long, val name: String, val status: String, val localVerified: Boolean, val peerVerified: Boolean, val lastSeen: String? = null, val routerQueueFull: Boolean = false) {
   val title: String get() = name.ifEmpty { "Device $id" }
   val active: Boolean get() = status == "active"
   // the user removed the device here and it did not leave yet (it is offline)
   val removing: Boolean get() = status == "removing"
+  // E9f3d: the notice of the removal waits for the router of the device, which refuses it: its queue is full
+  // (the field is not there in the JSON of a core before it)
+  val waitsForRouter: Boolean get() = removing && routerQueueFull
   // when this device last heard from the device, in words; null: never
   val lastSeenText: String? get() {
     val ts = lastSeen?.let { runCatching { kotlinx.datetime.Instant.parse(it) }.getOrNull() } ?: return null
@@ -68,6 +72,8 @@ private data class DevicesInfo(
   val chatCount: Int = 0,
   val chatsElsewhere: Int = 0,
   val links: Map<Long, DeviceLink> = emptyMap(),
+  // another device removed this device from the profile (E9y)
+  val profileRemoved: Boolean = false,
   val loaded: Boolean = false
 ) {
   val activeDevices: List<DeviceRow> get() = devices.filter { it.active }
@@ -90,7 +96,7 @@ private fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?
 private fun deviceRow(el: JsonElement?): DeviceRow? {
   val o = el as? JsonObject ?: return null
   val id = o.long("deviceId") ?: return null
-  return DeviceRow(id, o.str("deviceName") ?: "", o.str("deviceStatus") ?: "", o.bool("localVerified"), o.bool("peerVerified"), o.str("lastSeen"))
+  return DeviceRow(id, o.str("deviceName") ?: "", o.str("deviceStatus") ?: "", o.bool("localVerified"), o.bool("peerVerified"), o.str("lastSeen"), o.bool("routerQueueFull"))
 }
 
 private suspend fun loadDevices(userId: Long): DevicesInfo? = devicesInfoOf(DeviceState.cmd("/_devices $userId").first)
@@ -111,6 +117,7 @@ private fun devicesInfoOf(res: JsonObject?): DevicesInfo? {
       val l = deviceLinkOf(o)
       if (id != null && l != null) id to l else null
     }?.toMap() ?: emptyMap(),
+    profileRemoved = res.bool("profileRemoved"),
     loaded = true
   )
 }
@@ -151,6 +158,10 @@ private fun humanError(err: String): String = when {
     "This device still has chats that it could not hand over to your other device.\n\nOpen SimpleX on the other device, keep both devices online and try again. Nothing was deleted."
   "not sent to it yet" in err ->
     "The chats were handed over, but this device is offline and they have not reached your other device yet.\n\nNothing was deleted. Try again when this device is online."
+  "is being made the main device" in err ->
+    "Another device is being made the main device, and your devices have not all confirmed it yet. No device can be added or removed until then.\n\nKeep your devices online and wait. To stop the change, choose \"Make it the main device\" for that device again, then \"Stop the change\"."
+  "the main device was not changed" in err ->
+    "The main device was not changed: one of your devices is not connected to the device that you chose, or the change was stopped."
   "has to be a device of this profile that you confirmed" in err ->
     "Only a device that you confirmed with the pictures can be the main device."
   "devices are not supported" in err ->
@@ -210,6 +221,31 @@ private fun ProgressSection() {
   }
 }
 
+// The answer of the core when the device is not the main device yet: it waits for the devices that did not confirm.
+private fun mainPending(res: JsonObject?): Boolean = res?.get("waitingDevices") is JsonArray
+
+// The change of the main device goes on in the core. The user can stop it: it also stops when a device is lost,
+// until that device is removed.
+private fun showMainPending(userId: Long, d: DeviceRow, res: JsonObject?, onChange: () -> Unit) {
+  val names = (res?.get("waitingDevices") as? JsonArray)?.mapNotNull { deviceRow(it)?.title }.orEmpty()
+  AlertManager.shared.showAlertDialog(
+    title = "Waiting for your devices",
+    text = "${d.title} becomes the main device when all your devices have confirmed the change." +
+      (if (names.isEmpty()) "" else "\n\nStill waiting for: ${names.joinToString(", ")}. Open SimpleX on them.") +
+      "\n\nUntil then no device can be added or removed. If a device is lost, stop the change and remove that device first.",
+    confirmText = "Keep waiting",
+    dismissText = "Stop the change",
+    onDismiss = {
+      withBGApi {
+        val (_, err) = DeviceState.cmd("/_device main $userId 0")
+        if (err != null) showError(err)
+        onChange()
+        DeviceState.refresh()
+      }
+    }
+  )
+}
+
 // After the main device changed: shows how many chats still have to move, until they moved or for 20 seconds.
 private suspend fun followMove(userId: Long, toThisDevice: Boolean, name: String) {
   for (n in 1..20) {
@@ -246,6 +282,13 @@ fun DevicesView() {
     if (userId == null) return@ColumnWithScrollBar
     val i = info.value
     val others = i.activeDevices
+
+    // 0. the profile was removed from this device: what happened and what the user can do, nothing else
+    if (i.profileRemoved) {
+      RemovedProfileSections(userId, profileName)
+      SectionBottomSpacer()
+      return@ColumnWithScrollBar
+    }
 
     // 1. the state
     SectionView {
@@ -288,6 +331,7 @@ fun DevicesView() {
       DeviceItem(painterResource(if (appPlatform.isDesktop) MR.images.ic_desktop else MR.images.ic_smartphone), "This device", if (others.isEmpty()) "" else if (i.thisIsMain) "Main device" else "", null, null)
       i.devices.forEach { d ->
         val status = when {
+          d.waitsForRouter -> stringResource(MR.strings.device_removal_waits_for_router)
           d.removing -> "Being removed: it leaves when it is online"
           d.active && i.mainDeviceId == d.id -> listOfNotNull("Main device", d.lastSeenText).joinToString(" · ")
           d.active -> d.lastSeenText ?: "Connected"
@@ -391,6 +435,33 @@ fun DevicesView() {
   }
 }
 
+// E9y: the main device removed this device from the profile. The profile is still here, to read. The user deletes
+// it from this device, or gets the profile here again (a new copy, as for a new device).
+@Composable
+private fun RemovedProfileSections(userId: Long, profileName: String) {
+  SectionView {
+    SectionItemView {
+      Column(Modifier.padding(vertical = DEFAULT_PADDING_HALF)) {
+        Text(profileName, fontWeight = FontWeight.Medium, fontSize = 18.sp)
+        Text(DeviceState.removedTitle, color = MaterialTheme.colors.error, fontSize = 14.sp)
+      }
+    }
+  }
+  SectionTextFooter(DeviceState.removedText)
+  SectionTextFooter(DeviceState.removedNotExpected)
+  SectionDividerSpaced()
+  SectionView {
+    SettingsActionItem(painterResource(MR.images.ic_qr_code_scanner), "Use the profile from another device here again", click = {
+      ModalManager.start.showModalCloseable { close -> ConnectDeviceView(userId, close) }
+    }, textColor = MaterialTheme.colors.primary, iconColor = MaterialTheme.colors.primary)
+    SectionItemView({
+      val user = chatModel.users.firstOrNull { it.user.userId == userId }?.user
+      if (user != null) deleteRemovedProfile(chatModel, user)
+    }) { Text("Delete this profile from this device", color = MaterialTheme.colors.error) }
+  }
+  SectionTextFooter("Using the profile here again makes a new copy of it on this device. This copy stays until you delete it.")
+}
+
 @Composable
 private fun StateRow(icon: Painter, title: String, value: String) {
   SectionItemView {
@@ -478,27 +549,29 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
     AppBarTitle(d.title)
     ProgressSection()
     SectionView {
-      StateRow(painterResource(MR.images.ic_desktop), "State", if (d.active) "Connected" else if (d.removing) "Being removed" else if (d.needsCode) "Not confirmed" else "Connecting")
+      StateRow(painterResource(MR.images.ic_desktop), "State", if (d.active) "Connected" else if (d.waitsForRouter) stringResource(MR.strings.device_removal_waits_for_router) else if (d.removing) "Being removed" else if (d.needsCode) "Not confirmed" else "Connecting")
       if (d.active || d.removing) StateRow(painterResource(MR.images.ic_schedule), "Last seen", d.lastSeenText?.removePrefix("Seen ") ?: "Not yet")
       if (d.active) StateRow(painterResource(MR.images.ic_star), "Main device", if (isMain) "Yes" else "No")
     }
     if (d.active) {
       SectionDividerSpaced()
       SectionView {
-        if (!isMain) {
+        // Only the main device gives its role to another device, and the other device is the main device when all
+        // devices of the profile confirmed the change (the core waits for them).
+        if (i.thisIsMain) {
           SectionItemView({
             AlertManager.shared.showAlertDialog(
               title = "Make ${d.title} the main device?",
-              text = "It will keep your chats while you do not use the other devices, and the other devices will give their chats back to it. Choose a device that is on most of the time: when the main device is off, the other devices wait for it.",
+              text = "It will keep your chats while you do not use the other devices, and the other devices will give their chats back to it. Devices are added and removed on the main device only. Choose a device that is on most of the time: when the main device is off, the other devices wait for it.\n\nAll your devices have to confirm the change: keep them online. Until they have, no device can be added or removed.",
               confirmText = "Make main",
               onConfirm = {
                 withBGApi {
-                  val (_, err) = withProgress("Making ${d.title} the main device…") {
+                  val (res, err) = withProgress("Making ${d.title} the main device: waiting for your devices…") {
                     val r = DeviceState.cmd("/_device main $userId ${d.id}")
-                    if (r.second == null) followMove(userId, toThisDevice = false, name = d.title)
+                    if (r.second == null && !mainPending(r.first)) followMove(userId, toThisDevice = false, name = d.title)
                     r
                   }
-                  if (err != null) showError(err)
+                  if (err != null) showError(err) else if (mainPending(res)) showMainPending(userId, d, res, onChange)
                   onChange()
                   DeviceState.refresh()
                   close()
@@ -506,16 +579,19 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
               }
             )
           }) { Text("Make it the main device", color = MaterialTheme.colors.primary) }
-        } else {
+        } else if (isMain || i.devices.none { it.id == i.mainDeviceId }) {
+          // The way out when the main device is lost or broken: it cannot give its role. This device takes the role
+          // without it, and the user confirms what that means (the core refuses it without lost=on).
           SectionItemView({
             AlertManager.shared.showAlertDialog(
-              title = "Make this device the main device?",
-              text = "This device will keep your chats while you do not use the other devices. Choose it if this device is on most of the time.",
-              confirmText = "Make main",
+              title = "Is the main device lost?",
+              text = (if (isMain) "${d.title} is the main device. " else "") + "Normally the main device hands over its role itself: open Devices on it and choose the new main device there.\n\nDo this only if the main device is lost or broken. This device then becomes the main device without it. The old main device must not come back: if it is used with this profile again, your devices can disagree about which devices belong to the profile. Remove it here afterwards.",
+              confirmText = "Make this device the main device",
+              destructive = true,
               onConfirm = {
                 withBGApi {
                   val (_, err) = withProgress("Making this device the main device…") {
-                    val r = DeviceState.cmd("/_device main $userId 0")
+                    val r = DeviceState.cmd("/_device main $userId 0 lost=on")
                     if (r.second == null) followMove(userId, toThisDevice = true, name = "")
                     r
                   }
@@ -526,7 +602,7 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
                 }
               }
             )
-          }) { Text("Make this device the main device", color = MaterialTheme.colors.primary) }
+          }) { Text("The main device is lost: make this device the main device", color = MaterialTheme.colors.error) }
         }
       }
       SectionTextFooter(if (isMain) "${d.title} keeps your chats while you do not use the other devices." else "The main device keeps your chats while you do not use the other devices.")

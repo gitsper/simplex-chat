@@ -147,6 +147,9 @@ defaultChatConfig =
       deviceWindow = 48,
       deviceGaveWait = 60,
       deviceLeavePause = 0,
+      deviceSendWait = 15,
+      deviceGiveMax = 16,
+      deviceGiveTime = 15,
       chatHooks = defaultChatHooks
     }
 

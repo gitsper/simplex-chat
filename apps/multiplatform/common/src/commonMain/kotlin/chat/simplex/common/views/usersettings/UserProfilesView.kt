@@ -343,10 +343,27 @@ private fun removeUser(m: ChatModel, user: User, users: List<User>, delSMPQueues
   }
 }
 
+// experimental (simplex-protocol E9y): a profile that another device of the user removed from this device is
+// deleted here. Only the data of this device: nothing is deleted at the routers, the chats of the profile are on
+// the other devices and use the same addresses.
+fun deleteRemovedProfile(m: ChatModel, user: User) {
+  AlertManager.shared.showAlertDialog(
+    title = "Delete this profile from this device?",
+    text = "The profile and its messages are deleted from this device only. Your other devices keep the profile and its chats. This cannot be undone on this device.",
+    confirmText = "Delete from this device",
+    destructive = true,
+    onConfirm = {
+      ModalManager.closeAllModalsEverywhere()
+      removeUser(m, user, m.users.map { it.user }, false, "")
+    }
+  )
+}
+
 private suspend fun doRemoveUser(m: ChatModel, user: User, users: List<User>, delSMPQueues: Boolean, viewPwd: String?) {
   try {
     // experimental (simplex-protocol E9): the chats of a profile that other devices have go to another device first
-    if (user.activeUser && DeviceState.activeDevices.value > 0) showToast("Handing the chats of this profile over to your other device…")
+    // from the main thread: this runs inside withBGApi, and a toast made on a background thread stops the app on Android
+    if (user.activeUser && DeviceState.activeDevices.value > 0) DeviceState.toast("Handing the chats of this profile over to your other device…")
     when {
       user.activeUser -> {
         removeWallpaperFilesFromAllChats(user)

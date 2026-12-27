@@ -178,6 +178,7 @@ undocumentedResponses =
     "CRDevices",
     "CRDeviceChats",
     "CRDeviceMain",
+    "CRDeviceMainPending",
     "CRDeviceChatsGiven",
     "CRDeviceRemoved",
     "CRFileTransferStatus",
