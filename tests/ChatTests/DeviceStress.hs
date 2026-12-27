@@ -2250,7 +2250,7 @@ testDeviceRebuildNewContactKept = withDevicesX 3 id [cathProfile, danProfile] wi
   setDeviceOutboxCap (chatController d3) (Just 5)
   setDeviceResetHold (chatController d1) True
   setDeviceResetHold (chatController d3) True
-  (`finally` (setDeviceOutboxCap (chatController d1) Nothing >> setDeviceOutboxCap (chatController d3) Nothing >> setDeviceResetHold (chatController d1) False >> setDeviceResetHold (chatController d3) False)) $ (`onException` outboxDiag [d3]) $ do
+  (`finally` (setDeviceOutboxCap (chatController d1) Nothing >> setDeviceOutboxCap (chatController d3) Nothing >> setDeviceResetHold (chatController d1) False >> setDeviceResetHold (chatController d3) False >> setDeviceWindow (chatController d3) Nothing)) $ (`onException` outboxDiag [d3]) $ do
     -- the second device away: the first device marks it
     stopDev 2
     threadDelay 1000000
@@ -2262,6 +2262,10 @@ testDeviceRebuildNewContactKept = withDevicesX 3 id [cathProfile, danProfile] wi
     stopDev 1
     threadDelay 1000000
     withCCTransaction d3 (`DB.execute_` "UPDATE devices SET last_seen_at = '2020-01-01 00:00:00' WHERE device_id IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)")
+    -- nothing more goes to the router of the first device: what the third device gives within the window waits
+    -- there and comes when the device is back, also after the mark (candidate c22: dan came that way). With the window
+    -- 0 (set by the test, until the second device starts) all of it waits on the third device, and the mark drops it.
+    setDeviceWindow (chatController d3) (Just 0)
     d3 `send` "/c"
     lineWith d3 "pass this invitation link to your contact"
     _ <- getTermLine d3
@@ -2271,6 +2275,8 @@ testDeviceRebuildNewContactKept = withDevicesX 3 id [cathProfile, danProfile] wi
     forM_ [1 .. n] $ \i -> d3 `send` ("@dan new-" <> show i)
     labelledFor 60 8 (rcvd dan ("new-" <> show n)) [Only 1]
     labelledFor 30 9 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 1]
+    labelled 23 (query_' d3 "SELECT COUNT(1) FROM device_outbox WHERE device_id IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)") [Only 0]
+    setDeviceWindow (chatController d3) Nothing
     -- the second device is back: it has dan from the third device
     startDev 2
     d2 <- dev 2
