@@ -2190,11 +2190,12 @@ askMainRebuild :: User -> CM ()
 askMainRebuild user =
   (`catchAllErrors` eToView) $
     whenM (withStore' (`getRebuildWanted` user)) $
+      -- not while the main device is not known here (-1, see getMainDevice): it is asked when it is known
       withStore' (`getMainDevice` user) >>= mapM_ (\mainId -> do
         Device {deviceStatus, agentConnId = AgentConnId mainAcId} <- withStore $ \db -> getDevice db user mainId
         when (deviceStatus == DSActive) $ do
           logWarn $ "device: this device asks its main device " <> T.pack (show mainId) <> " to rebuild it"
-          sendDeviceChatMsg mainAcId DCMRebuildReq)
+          sendDeviceChatMsg mainAcId DCMRebuildReq) . mfilter (> 0)
 
 -- | A device of the profile asks to be rebuilt by this device (DCMRebuildReq): taken only on the main device. It is
 -- marked as by the cap (the bundles for it ended), and gets the reset.
@@ -3810,7 +3811,11 @@ removeDevice dId = do
 checkMembershipChange :: User -> String -> CM ()
 checkMembershipChange user notMain = do
   whenM (withStore' (`getProfileRemoved` user)) $ throwCmdError "this device was removed from the profile on another device"
-  whenM (isJust <$> withStore' (`getMainDevice` user)) $ throwCmdError notMain
+  withStore' (`getMainDevice` user) >>= \case
+    Nothing -> pure ()
+    Just mainId
+      | mainId < 0 -> throwCmdError $ notMain <> ". " <> mainUnknownError
+      | otherwise -> throwCmdError notMain
   -- E8, F16 (guard 2): each step of the main device with its fence open (see membershipFenceOpen)
   unlessM (membershipFenceOpen user Nothing) $ throwCmdError fenceClosedError
   devices <- withStore' (`getDevices` user)
@@ -3850,6 +3855,10 @@ membershipPending user = do
   forM_ change $ \(kind, dId) ->
     (if kind == "remove" then commitRemovalLater user dId else if kind == "main" then handOverLater user else when (dId /= 0) $ askAgedLater user dId) `catchAllErrors` \_ -> pure ()
   pure change
+
+-- The main device of the profile is not known here (see getMainDevice).
+mainUnknownError :: String
+mainUnknownError = "This device does not know which device is the main device of the profile (it may have left the profile on a device with an earlier version): when the main device is lost, /device main 0 lost=on makes this device the main device"
 
 -- The fence of this device is closed (see membershipFenceOpen).
 fenceClosedError :: String

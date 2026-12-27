@@ -260,7 +260,7 @@ where
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.List (sortOn)
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Int (Int64)
 import Data.Text (Text)
 import Data.ByteString.Char8 (ByteString)
@@ -1720,10 +1720,13 @@ getUserConnsNotHeld :: DB.Connection -> User -> IO [AgentConnId]
 getUserConnsNotHeld db User {userId} =
   map fromOnly <$> DB.query db "SELECT l.agent_conn_id FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id LEFT JOIN group_members m ON m.group_member_id = c.group_member_id WHERE c.user_id = ? AND l.held = 0 AND c.conn_status != 'deleted' AND (m.group_member_id IS NULL OR m.member_status NOT IN ('left', 'removed', 'deleted', 'rejected'))" (Only userId)
 
--- Without its main device the profile has this device as the main device.
+-- Without the record of its main device the main device of the profile is not known here (-1, see getMainDevice):
+-- this device does not make itself the main device, as no device of the profile does, and the user makes a device
+-- the main device when the main device is lost (lost=on, see setProfileMainDevice). The record of the main device is
+-- deleted when it left or was removed without giving its role to another device (an earlier version does that).
 deleteDevice :: DB.Connection -> Device -> IO ()
 deleteDevice db Device {deviceId} = do
-  DB.execute db "UPDATE device_profiles SET main_device_id = NULL WHERE main_device_id = ?" (Only deviceId)
+  DB.execute db "UPDATE device_profiles SET main_device_id = -1 WHERE main_device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM device_outbox WHERE device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM device_notices WHERE device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM device_snd_bundles WHERE device_id = ?" (Only deviceId)
@@ -1731,14 +1734,19 @@ deleteDevice db Device {deviceId} = do
   DB.execute db "DELETE FROM device_gaps WHERE device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM devices WHERE device_id = ?" (Only deviceId)
 
--- | The main device of the profile: Nothing is this device.
+-- | The main device of the profile: Nothing is this device, -1 a device that this device does not know (its record
+-- was deleted, see deleteDevice, or a device with an earlier version named it without its uid).
 getMainDevice :: DB.Connection -> User -> IO (Maybe Int64)
 getMainDevice db User {userId} =
   (>>= fromOnly) <$> maybeFirstRow id (DB.query db "SELECT main_device_id FROM device_profiles WHERE user_id = ?" (Only userId))
 
+-- | A device that stops being the main device keeps no add, removal or hand-over that it began: no device takes
+-- their steps from it any more, and the record would hold back its next change when it is the main device again.
 setMainDevice :: DB.Connection -> User -> Maybe Int64 -> IO ()
-setMainDevice db User {userId} mainId =
+setMainDevice db user@User {userId} mainId = do
+  wasMain <- isNothing <$> getMainDevice db user
   DB.execute db "INSERT INTO device_profiles (user_id, enabled, main_device_id) VALUES (?,0,?) ON CONFLICT (user_id) DO UPDATE SET main_device_id = EXCLUDED.main_device_id" (userId, mainId)
+  when (wasMain && isJust mainId) $ clearPendingChange db user
 
 -- | The history of a conversation on this device (E9h): with a contact, of a group or of the private notes.
 -- hsBeforeMsgId, hsBeforeTs: the message that this device asks the older messages before: the oldest message of the
@@ -2185,12 +2193,14 @@ getPendingChange db User {userId} =
     pending (kind_, dId_, ts_) = (,,) <$> kind_ <*> dId_ <*> ts_
 
 -- | Records the change unless the profile has one that is not completed: False when it has. In one transaction:
--- of two commands at the same time one gets True.
+-- of two commands at the same time one gets True. False also when this device is not the main device (any more:
+-- it stopped being it after the command checked, see setMainDevice).
 reservePendingChange :: DB.Connection -> User -> Text -> Int64 -> IO Bool
 reservePendingChange db user@User {userId} kind dId =
-  getPendingChange db user >>= \case
-    Just _ -> pure False
-    Nothing -> do
+  (,) <$> getMainDevice db user <*> getPendingChange db user >>= \case
+    (Just _, _) -> pure False
+    (_, Just _) -> pure False
+    (Nothing, Nothing) -> do
       ts <- getCurrentTime
       DB.execute db "INSERT INTO device_profiles (user_id, enabled) VALUES (?,0) ON CONFLICT (user_id) DO NOTHING" (Only userId)
       DB.execute db "UPDATE device_profiles SET pending_change = ?, pending_device_id = ?, pending_at = ? WHERE user_id = ?" (kind, dId, ts, userId)

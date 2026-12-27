@@ -151,6 +151,8 @@ chatDeviceStressTests = do
     longIt 300 "should not make itself the main device or add a device while its fence is closed" testDeviceMainLostFenced
     longIt 400 "should learn a device that it missed the ask for from the list of the main device after the encryption is agreed again, and not end a forced takeover before" testDeviceLostAskList
     longIt 600 "should not end a forced takeover on a new device that takes part without a device whose ask aged, also after the chat restarts, until it is connected to it" testDeviceAgedGateWait
+    longIt 300 "should make no device the main device when the record of the main device is deleted, and make one the main device when the user says that it is lost" testDeviceMainRecordDeleted
+    longIt 300 "should keep no add that a main device began when it stops being the main device" testDeviceStepDownPending
     it "should read the choice of the main device without a version, and write it for an earlier version" $ \_ -> do
       decodeDeviceMsg "{\"event\":\"main\",\"params\":\"me\"}" `shouldBe` Right (DCMMain "me" Nothing)
       decodeDeviceMsg "{\"event\":\"main\",\"params\":\"uid:abc\",\"v\":3}" `shouldBe` Right (DCMMain "uid:abc" (Just 3))
@@ -4174,6 +4176,72 @@ testDeviceMainLost = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, st
     labelledFor 90 10 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
     labelled 11 (mainIsHere d2) [Only 1]
     labelled 12 (activeDevices d2) [Only 1]
+
+-- | E9m4: the record of the main device is deleted on the other devices when it left without giving its role to
+-- another device, as a main device with an earlier version does (here the second device, the main device after a
+-- hand-over, is set in its database as a device that has another main device, so that it leaves without a
+-- hand-over). No device that stays makes itself the main device: the main device is not known on both (-1), and the
+-- third device adds no device. The way out still works: the user makes the first device the main device (lost=on),
+-- the third device follows it, and the first device adds a device again.
+-- (Before: each device that stayed made itself the main device when the record was deleted: two main devices.)
+testDeviceMainRecordDeleted :: HasCallStack => TestParams -> IO ()
+testDeviceMainRecordDeleted = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev} _ -> do
+  let mainView d = withCCTransaction d (`DB.query_` "SELECT p.main_device_id FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'") :: IO [Only (Maybe Int)]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  [Only uid1] <- ownDeviceUid d1
+  [Only uid2] <- ownDeviceUid d2
+  d1 `send` "/device main 1"
+  forM_ [d1, d2, d3] $ \d -> labelledFor 30 2 (mainUidOf d) [Only (Just uid2)]
+  labelledFor 30 3 (pendingChanges d1) [Only 0]
+  setMainDeviceView d2 (Just (-1))
+  d2 `send` "/user dev2"
+  threadDelay 500000
+  d2 `send` "/_delete user 2 del_smp=on"
+  forM_ [d1, d3] $ \d -> labelledFor 90 4 (activeDevices d) [Only 1]
+  forM_ [d1, d3] $ \d -> do
+    labelled 5 (mainIsHere d) [Only 0]
+    labelled 6 (mainView d) [Only (Just (-1))]
+  d3 `send` "/device add"
+  lineWith d3 "This device does not know which device is the main device of the profile"
+  labelled 7 (pendingChanges d3) [Only 0]
+  -- the way out
+  d1 `send` "/device main 0 lost=on"
+  lineWith d1 "this device is the main device of the profile"
+  labelled 8 (mainIsHere d1) [Only 1]
+  labelledFor 30 9 (mainUidOf d3) [Only (Just uid1)]
+  labelled 10 (mainIsHere d3) [Only 0]
+  d1 `send` "/device add"
+  _ <- linkOf d1
+  labelled 11 (pendingChanges d1) [Only 1]
+
+-- | E9m4: a main device that stops being the main device keeps no change that it began. The first device makes an
+-- invitation for a device (the add is pending), and the user makes the second device the main device without it
+-- (lost=on while the first device is online, as when the user took it for lost). The first device reads the "me" of
+-- the second device and stops being the main device: the add is not pending there any more. When the second device
+-- gives the role back, the first device adds a device again.
+-- (Before: the add stayed recorded on the first device, which then refused to add or remove a device and to give its
+-- role until the invitation was 10 minutes old.)
+testDeviceStepDownPending :: HasCallStack => TestParams -> IO ()
+testDeviceStepDownPending = withDevicesK 2 2 id [cathProfile] withCath $ \Devs {dev} _ -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  d1 `send` "/device add"
+  _ <- linkOf d1
+  labelled 2 (pendingChanges d1) [Only 1]
+  d2 `send` "/device main 0 lost=on"
+  lineWith d2 "this device is the main device of the profile"
+  labelledFor 30 3 (mainIsHere d1) [Only 0]
+  labelled 4 (pendingChanges d1) [Only 0]
+  d2 `send` "/device main 1"
+  labelledFor 30 5 (mainIsHere d1) [Only 1]
+  labelledFor 30 6 (mainIsHere d2) [Only 0]
+  d1 `send` "/device add"
+  _ <- linkOf d1
+  labelled 7 (pendingChanges d1) [Only 1]
 
 -- | E9m, A5a: the main device leaves only after it gave its role to another device, and two hand-overs follow each
 -- other. The first device makes the third device the main device. The profile is deleted on the third device while

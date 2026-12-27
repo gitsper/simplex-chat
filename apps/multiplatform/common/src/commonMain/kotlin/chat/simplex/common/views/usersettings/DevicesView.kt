@@ -78,10 +78,12 @@ private data class DevicesInfo(
 ) {
   val activeDevices: List<DeviceRow> get() = devices.filter { it.active }
   val thisIsMain: Boolean get() = mainDeviceId == null
+  // the core does not know which device is the main device (-1): it left or was removed without giving its role
+  val mainKnown: Boolean get() = mainDeviceId == null || devices.any { it.id == mainDeviceId }
   val mainName: String
     get() = when (val m = mainDeviceId) {
       null -> "This device"
-      else -> devices.firstOrNull { it.id == m }?.title ?: "Another device"
+      else -> devices.firstOrNull { it.id == m }?.title ?: "Not known"
     }
 }
 
@@ -315,6 +317,7 @@ fun DevicesView() {
     if (others.isNotEmpty()) {
       SectionTextFooter(
         if (i.thisIsMain) "The main device keeps your chats while you do not use the other devices. A chat moves to the device where you write."
+        else if (!i.mainKnown) "This device does not know which device is the main device: it may have left the profile. Until one of your devices is the main device, no device can be added or removed, and the chats stay where they are. If the main device is lost, open one of the devices below and make this device the main device."
         else "A chat moves to this device when you write in it. This device gives its chats back to ${i.mainName} when you leave the app."
       )
     }
@@ -401,7 +404,7 @@ fun DevicesView() {
           )
         }, textColor = MaterialTheme.colors.primary, iconColor = MaterialTheme.colors.primary)
       }
-      if (others.isNotEmpty() && !i.thisIsMain) {
+      if (others.isNotEmpty() && !i.thisIsMain && i.mainKnown) {
         SettingsActionItem(painterResource(MR.images.ic_restart_alt), "Give the chats back to ${i.mainName} now", click = {
           withBGApi {
             val (res, err) = withProgress("Handing the chats over to ${i.mainName}…") { DeviceState.cmd("/_device give $userId") }

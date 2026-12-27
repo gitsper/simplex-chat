@@ -1137,7 +1137,7 @@ viewMainDevice = \case
   Nothing -> "this device is the main device of the profile"
   Just dId
     | dId > 0 -> plain $ "device " <> show dId <> " is the main device of the profile"
-    | otherwise -> "another device is the main device of the profile"
+    | otherwise -> "this device does not know which device is the main device of the profile"
 
 viewDevice :: Device -> StyledString
 viewDevice d@Device {deviceStatus, localVerified, peerVerified, routerQueueFull} = viewDeviceName d <> ": " <> plain (textEncode deviceStatus <> verified <> routerWait)
