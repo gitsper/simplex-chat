@@ -186,6 +186,7 @@ module Simplex.Chat.Devices.Store
     getGroupConnsNotHeld,
     getDevice,
     getDevices,
+    getForgottenDevicesWaiting,
     getAllDevices,
     pendingSentMessage,
     pendingItemSent,
@@ -1230,6 +1231,16 @@ getDevice db User {userId} dId =
 -- that they left (DSForgotten, DSRemoved): for the user and the conversations they are gone.
 getDevices :: DB.Connection -> User -> IO [Device]
 getDevices db User {userId} = map toDevice <$> DB.query db (deviceQuery <> " WHERE user_id = ? AND device_status NOT IN (?,?) ORDER BY device_id") (userId, DSForgotten, DSRemoved)
+
+-- | E9f3e: the devices that the user forgot on this device and whose notice of the removal (kind 'lm-removed') the
+-- router of the device did not accept yet (see getNoticeSent): the list of the devices shows them until then.
+getForgottenDevicesWaiting :: DB.Connection -> User -> IO [Device]
+getForgottenDevicesWaiting db User {userId} =
+  map toDevice
+    <$> DB.query
+      db
+      (deviceQuery <> " WHERE user_id = ? AND device_status = ? AND device_id IN (SELECT device_id FROM device_notices WHERE kind = 'lm-removed' AND COALESCE(ref_id, 0) = 0 GROUP BY device_id HAVING MAX(sent) = 0) ORDER BY device_id")
+      (userId, DSForgotten)
 
 -- | Another device removed this device from the profile (see d20261228_device_removed).
 setProfileRemoved :: DB.Connection -> User -> Bool -> IO ()

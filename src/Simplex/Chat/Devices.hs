@@ -140,7 +140,7 @@ import Data.Either (isLeft, isRight, lefts, rights)
 import qualified Data.List.NonEmpty as L
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
-import Data.List (find, partition)
+import Data.List (find, partition, sortOn)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Maybe (catMaybes, mapMaybe)
 import Text.Read (readMaybe)
@@ -4289,15 +4289,18 @@ listDevices user = do
     whenM (isNothing <$> withStore' (`getDeviceUid` dId)) $ sendOwnUid user acId
   -- the user looks at the devices: they learn what this device has (it is said also whenever a connection moves)
   void . forkIO $ tellAllHolds user `catchAllErrors` \_ -> pure ()
-  (ds, enabled, mainId, n, elsewhere, removed) <- withStore' $ \db -> do
+  (ds, forgotten, enabled, mainId, n, elsewhere, removed) <- withStore' $ \db -> do
     ds <- getDevices db user
+    forgotten <- getForgottenDevicesWaiting db user
     enabled <- getDeviceMode db user
     mainId <- getMainDevice db user
     n <- countUserChats db user
     (cts, gs) <- getChatsElsewhere db user
     removed <- getProfileRemoved db user
-    pure (ds, enabled, mainId, n, length cts + length gs, removed)
-  ds' <- mapM routerWait ds
+    pure (ds, forgotten, enabled, mainId, n, length cts + length gs, removed)
+  -- E9f3e: a device that the user forgot is shown until the router of the device accepted the notice of its removal
+  -- (a lost device whose queue is full is the usual case), with the line of E9f3d
+  ds' <- mapM routerWait $ sortOn (\Device {deviceId = dId} -> dId) (ds <> forgotten)
   -- not for a device whose connection has no routers to show (it was forgotten)
   links <- fmap concat . forM ds $ \Device {deviceId = dId, agentConnId = AgentConnId acId} ->
     ((: []) . DeviceLink dId <$> withAgent (`getConnectionServers` acId)) `catchAllErrors` \_ -> pure []
