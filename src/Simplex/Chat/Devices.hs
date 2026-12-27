@@ -3698,11 +3698,16 @@ historySyncStep user = withClientLock deviceHistoryLocks $ do
           liftIO $ atomically $ modifyTVar' deviceHistorySkip $ M.insert (key, dId) (addUTCTime (fromIntegral $ 6 * secs) now)
           withStore' $ \db -> clearDeviceHistoryReq db user hChat
         _ -> pure ()
-      let inFlight = [hChat | (hChat, Just _, Just t) <- chats, not (late t)]
+      devices <- withStore' (`getActiveUserDevices` user)
+      -- a request to a device that is not active any more (it was removed while the request waited) is not
+      -- answered: it ends now, not after its time, and the devices that are left are asked (E9h5)
+      let isActiveDevice dId = any (\Device {deviceId} -> deviceId == dId) devices
+          goneReqs = [hChat | (hChat, Just dId, _) <- chats, not (isActiveDevice dId)]
+      forM_ goneReqs $ \hChat -> withStore' $ \db -> clearDeviceHistoryReq db user hChat
+      let inFlight = [hChat | (hChat, Just dId, Just t) <- chats, not (late t), isActiveDevice dId]
       asked <-
         if null inFlight
           then do
-            devices <- withStore' (`getActiveUserDevices` user)
             window <- windowSetting
             if any (\Device {waiting} -> waiting >= window) devices then pure False else askFirst [hChat | (hChat, _, _) <- chats]
           else pure True
