@@ -1921,7 +1921,17 @@ fun BoxScope.ChatItemsList(
     if (searchValueIsEmpty.value && reversedChatItems.value.size < ChatPagination.INITIAL_COUNT)
       ignoreLoadingRequests.add(reversedChatItems.value.lastOrNull()?.id ?: return@LaunchedEffect)
   }
-  PreloadItems(chatsCtx, chatInfo.id, if (searchValueIsEmpty.value) ignoreLoadingRequests else mutableSetOf(), loadingMoreItems, resetListState, mergedItems, listState, ChatPagination.UNTIL_PRELOAD_COUNT) { chatId, pagination ->
+  // E9h3: at the oldest message that this device has, the older ones are asked from the other devices of the user
+  val noOlderItems: (ChatId) -> Unit = { chatId ->
+    if (remoteHostId == null && chatId == chatInfo.id && searchValueIsEmpty.value && contentFilter.value == null && chatsCtx.secondaryContextFilter == null) {
+      DeviceState.askHistory(chatInfo)
+    }
+  }
+  // an empty chat has no oldest message to scroll to: it asks when it opens
+  LaunchedEffect(chatInfo.id) {
+    if (reversedChatItems.value.isEmpty()) noOlderItems(chatInfo.id)
+  }
+  PreloadItems(chatsCtx, chatInfo.id, if (searchValueIsEmpty.value) ignoreLoadingRequests else mutableSetOf(), loadingMoreItems, resetListState, mergedItems, listState, ChatPagination.UNTIL_PRELOAD_COUNT, noOlderItems) { chatId, pagination ->
     if (loadingMoreItems.value || chatId != chatModel.chatId.value) return@PreloadItems false
     loadingMoreItems.value = true
     withContext(NonCancellable) {
@@ -1934,6 +1944,32 @@ fun BoxScope.ChatItemsList(
       }
     }
     true
+  }
+  // E9h3: a page of older messages that the user asked for came from another device: they are before the oldest
+  // message that is loaded, which was the oldest one here
+  if (remoteHostId == null && chatsCtx.secondaryContextFilter == null) {
+    LaunchedEffect(chatInfo.id) {
+      snapshotFlow { DeviceState.historyArrived.value }
+        .filterNotNull()
+        .filter { it.first == chatInfo.id }
+        .collect {
+          val oldestItemId = reversedChatItems.value.lastOrNull()?.id
+          if (oldestItemId != null) ignoreLoadingRequests.remove(oldestItemId)
+          if (loadingMoreItems.value || !searchValueIsEmpty.value || contentFilter.value != null || chatInfo.id != chatModel.chatId.value) return@collect
+          // a chat that was empty here (a group that came to this device without its messages) loads its last messages
+          val pagination = if (oldestItemId != null) ChatPagination.Before(oldestItemId, ChatPagination.PRELOAD_COUNT) else ChatPagination.Last(ChatPagination.INITIAL_COUNT)
+          loadingMoreItems.value = true
+          withContext(NonCancellable) {
+            try {
+              loadMessages(chatInfo.id, pagination) {
+                visibleItemIndexesNonReversed(mergedItems, reversedChatItems.value.size, listState.value)
+              }
+            } finally {
+              loadingMoreItems.value = false
+            }
+          }
+        }
+    }
   }
   val remoteHostIdUpdated = rememberUpdatedState(remoteHostId)
   val chatInfoUpdated = rememberUpdatedState(chatInfo)
@@ -2553,6 +2589,9 @@ fun BoxScope.ChatItemsList(
     loadMessages
   )
   FloatingDate(Modifier.padding(top = 10.dp + topPaddingToContent).align(Alignment.TopCenter), topPaddingToContentPx, mergedItems, listState)
+  if (remoteHostId == null && chatsCtx.secondaryContextFilter == null) {
+    DeviceHistoryLine(Modifier.padding(top = 44.dp + topPaddingToContent).align(Alignment.TopCenter), chatInfo.id)
+  }
 
   LaunchedEffect(Unit) {
     snapshotFlow { listState.value.isScrollInProgress }
@@ -2848,12 +2887,14 @@ fun PreloadItems(
   mergedItems: State<MergedItems>,
   listState: State<LazyListState>,
   remaining: Int,
+  noOlderItems: (ChatId) -> Unit = {},
   loadItems: suspend (ChatId, ChatPagination) -> Boolean,
 ) {
   // Prevent situation when initial load and load more happens one after another after selecting a chat with long scroll position from previous selection
   val allowLoad = remember { mutableStateOf(false) }
   val chatId = rememberUpdatedState(chatId)
   val loadItems = rememberUpdatedState(loadItems)
+  val noOlderItems = rememberUpdatedState(noOlderItems)
   val ignoreLoadingRequests = rememberUpdatedState(ignoreLoadingRequests)
   LaunchedEffect(Unit) {
     snapshotFlow { chatId.value }
@@ -2870,7 +2911,7 @@ fun PreloadItems(
       snapshotFlow { listState.value.firstVisibleItemIndex }
         .distinctUntilChanged()
         .collect { firstVisibleIndex ->
-          if (!preloadItemsBefore(chatsCtx, firstVisibleIndex, chatId, ignoreLoadingRequests, mergedItems, listState, remaining, loadItems)) {
+          if (!preloadItemsBefore(chatsCtx, firstVisibleIndex, chatId, ignoreLoadingRequests, mergedItems, listState, remaining, loadItems, noOlderItems)) {
             preloadItemsAfter(chatsCtx, firstVisibleIndex, chatId, mergedItems, remaining, loadItems)
           }
           loadLastItems(chatsCtx, chatId, listState, loadItems)
@@ -2888,6 +2929,7 @@ private suspend fun preloadItemsBefore(
   listState: State<LazyListState>,
   remaining: Int,
   loadItems: State<suspend (ChatId, ChatPagination) -> Boolean>,
+  noOlderItems: State<(ChatId) -> Unit>,
 ): Boolean {
   val splits = mergedItems.value.splits
   val lastVisibleIndex = (listState.value.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0)
@@ -2906,9 +2948,13 @@ private suspend fun preloadItemsBefore(
       val itemsUpdated = reversedChatItemsStatic(chatsCtx)
       if (triedToLoad && sizeWas == itemsUpdated.size && oldestItemIdWas == itemsUpdated.lastOrNull()?.id) {
         ignoreLoadingRequests.value.add(loadFromItemId)
+        noOlderItems.value(chatId.value)
         return false
       }
       return triedToLoad
+    } else if (loadFromItemId == items.lastOrNull()?.id) {
+      // the oldest message here, with nothing older on this device
+      noOlderItems.value(chatId.value)
     }
   }
   return false
@@ -3091,6 +3137,24 @@ private fun FloatingDate(
       )
     }
   }
+}
+
+// E9h3: while older messages that the user asked for come from another device of the user
+@Composable
+private fun DeviceHistoryLine(modifier: Modifier, chatId: String) {
+  val line = DeviceState.historyLine(chatId) ?: return
+  Text(
+    line,
+    modifier
+      .background(
+        color = MaterialTheme.colors.secondaryVariant,
+        RoundedCornerShape(25.dp)
+      )
+      .padding(vertical = 4.dp, horizontal = 8.dp),
+    fontSize = 13.sp,
+    textAlign = TextAlign.Center,
+    color = MaterialTheme.colors.secondary
+  )
 }
 
 @Composable

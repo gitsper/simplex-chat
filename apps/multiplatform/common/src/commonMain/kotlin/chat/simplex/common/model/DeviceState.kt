@@ -3,7 +3,9 @@ package chat.simplex.common.model
 import androidx.compose.runtime.mutableStateOf
 import chat.simplex.common.platform.*
 import chat.simplex.common.views.helpers.AlertManager
+import chat.simplex.common.views.helpers.generalGetString
 import chat.simplex.common.views.helpers.withBGApi
+import chat.simplex.res.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -14,6 +16,12 @@ import kotlinx.serialization.json.*
 // so that the prototype does not need its own response types in the app.
 
 enum class DeviceMark { Waiting, Elsewhere, Here }
+
+// E9h3: a request for the older messages of a chat to the other devices of the user. Asking: the command was sent;
+// Waiting: a device was asked (deviceName, when the core said which one); NoDevice: no device can be asked now;
+// Failed: the core did not ask (the chat shows nothing, it is asked again later).
+enum class HistoryWait { Asking, Waiting, NoDevice, Failed }
+class HistoryAsk(val wait: HistoryWait, val deviceName: String?, val at: Long)
 
 object DeviceState {
   // the active profile has other devices that the user confirmed
@@ -32,6 +40,15 @@ object DeviceState {
   // E9y: the IDs of all profiles of this app (not of a connected remote host) that were removed from this device,
   // for the mark in the user picker
   val removedUserIds = mutableStateOf<Set<Long>>(emptySet())
+
+  // E9h3: the older messages that the user asked for in a chat ("@1", "#2", "*3") by scrolling to the oldest
+  // message that this device has, until a page of them came; the chats that no device has older messages of;
+  // and the last chat that got a page that the user asked for, with the number of the page, for the open chat to
+  // show the new messages.
+  val historyAsks = mutableStateOf<Map<String, HistoryAsk>>(emptyMap())
+  val historyComplete = mutableStateOf<Set<String>>(emptySet())
+  val historyArrived = mutableStateOf<Pair<String, Long>?>(null)
+  private var historyPages = 0L
 
   // the profile was removed from this device: the user picker marks it
   fun isRemoved(u: User): Boolean = u.remoteHostId == null && u.userId in removedUserIds.value
@@ -126,6 +143,9 @@ object DeviceState {
     holders.value = emptyMap()
     profileRemoved.value = false
     removedUserIds.value = emptySet()
+    historyAsks.value = emptyMap()
+    historyComplete.value = emptySet()
+    historyArrived.value = null
   }
 
   // A profile that other devices have was not deleted: what happened and what to do, or null for another error.
@@ -137,7 +157,94 @@ object DeviceState {
     else -> null
   }
 
+  // E9h3: the user is at the oldest message of the chat that this device has: the other devices are asked for the
+  // older ones (the history of other devices). The answer comes as the event deviceHistory (onHistoryEvent).
+  // A request that waits is not sent again for a minute: it waits for the device that was asked, also while that
+  // device is offline, and the core asks the next device when that one has nothing older.
+  fun askHistory(chatInfo: ChatInfo) {
+    if (activeDevices.value == 0 || chatModel.remoteHostId() != null || chatModel.chatRunning.value != true) return
+    val chatRef = when (chatInfo) {
+      is ChatInfo.Direct -> if (chatInfo.contact.activeConn != null) chatInfo.id else null
+      is ChatInfo.Group -> if (chatInfo.groupChatScope == null) chatInfo.id else null
+      is ChatInfo.Local -> chatInfo.id
+      else -> null
+    } ?: return
+    if (chatRef in historyComplete.value) return
+    val asked = historyAsks.value[chatRef]
+    val now = System.currentTimeMillis()
+    if (asked != null && (asked.wait == HistoryWait.Asking || now - asked.at < 60_000)) return
+    historyAsks.value += chatRef to HistoryAsk(HistoryWait.Asking, asked?.deviceName, now)
+    withBGApi {
+      val (res, _) = cmd("/_device history $chatRef")
+      val at = System.currentTimeMillis()
+      if (res == null || (res["type"] as? JsonPrimitive)?.contentOrNull != "deviceHistory") {
+        historyAsks.value += chatRef to HistoryAsk(HistoryWait.Failed, null, at)
+        return@withBGApi
+      }
+      val complete = (res["historyComplete"] as? JsonPrimitive)?.booleanOrNull ?: false
+      // the field of the device that was asked is "device_" in the response of the core
+      val device = (res["device_"] ?: res["device"]) as? JsonObject
+      val deviceName = (device?.get("deviceName") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+      if (complete) {
+        historyComplete.value += chatRef
+        historyAsks.value -= chatRef
+      } else if (historyAsks.value[chatRef]?.wait == HistoryWait.Asking) {
+        // a page that came before this response already took the chat out of the map
+        historyAsks.value += chatRef to HistoryAsk(if (device != null) HistoryWait.Waiting else HistoryWait.NoDevice, deviceName, at)
+      }
+    }
+  }
+
+  // E9h3: a page of older messages came from another device (the event deviceHistory, with chatInfo, the number of
+  // messages, whether that device has older ones, and whether no device has older ones). The background copy of
+  // the history makes these events for every chat: the open chat loads the messages only when the user asked for
+  // them (askHistory), as the copy moves nothing in the chat and the list of chats.
+  private fun onHistoryEvent(j: String) {
+    val o = kotlin.runCatching { Json.parseToJsonElement(j).jsonObject }.getOrNull() ?: return
+    // the response to the command has the same type and no number of messages: it is read in askHistory
+    val items = (o["historyItems"] as? JsonPrimitive)?.intOrNull ?: return
+    val userId = ((o["user"] as? JsonObject)?.get("userId") as? JsonPrimitive)?.longOrNull
+    if (userId == null || userId != chatModel.currentUser.value?.userId) return
+    val chatInfo = o["chatInfo"]?.let { kotlin.runCatching { json.decodeFromJsonElement(ChatInfo.serializer(), it) }.getOrNull() } ?: return
+    val more = (o["historyMore"] as? JsonPrimitive)?.booleanOrNull ?: false
+    val complete = (o["historyComplete"] as? JsonPrimitive)?.booleanOrNull ?: false
+    val chatId = chatInfo.id
+    val asked = historyAsks.value[chatId]
+    when {
+      complete -> {
+        historyComplete.value += chatId
+        historyAsks.value -= chatId
+      }
+      asked == null -> {}
+      // the user asks for the next page when they are at the oldest message again
+      more -> historyAsks.value -= chatId
+      // that device has nothing older: the core asked the next device, the chat still waits
+      else -> historyAsks.value += chatId to HistoryAsk(HistoryWait.Waiting, null, System.currentTimeMillis())
+    }
+    if (items > 0 && asked != null) historyArrived.value = chatId to ++historyPages
+  }
+
+  // E9h3: the line at the top of the open chat while older messages that the user asked for are on the way,
+  // or null
+  fun historyLine(chatId: String): String? {
+    val asked = historyAsks.value[chatId] ?: return null
+    val deviceName = asked.deviceName
+    return when (asked.wait) {
+      // the core answers at once for a chat that is complete: nothing is shown until it said that it asked
+      HistoryWait.Asking -> if (deviceName != null) generalGetString(MR.strings.device_history_getting_from).format(deviceName) else null
+      HistoryWait.Waiting ->
+        if (deviceName != null) generalGetString(MR.strings.device_history_getting_from).format(deviceName)
+        else generalGetString(MR.strings.device_history_getting)
+      HistoryWait.NoDevice -> generalGetString(MR.strings.device_history_no_device)
+      HistoryWait.Failed -> null
+    }
+  }
+
   fun onEvent(r: CR) {
+    if (r is CR.Response && r.type == "deviceHistory") {
+      onHistoryEvent(r.json)
+      return
+    }
     if (r is CR.Response && r.type in eventTypes) withBGApi {
       // the profile of the other device was copied to this device: the name and the chats of the profile changed
       if (r.type == "deviceProfileCopied") {
