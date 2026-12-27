@@ -5355,7 +5355,11 @@ mainReachable dId mainConn = do
   asked <- M.lookup mainConn <$> liftIO (readTVarIO deviceIdleAsked)
   seenTs <- M.lookup mainConn <$> liftIO (readTVarIO deviceSeenTimes)
   (_, ackedN) <- withStore' (`getDeviceSndSeqs` dId)
+  toRebuild <- withStore' (`deviceToRebuild` dId)
   case asked of
+    -- E9xb (task 255): a main device that this device marked to rebuild reads nothing of what this device sends,
+    -- and its numbers look acknowledged (outboxCap): an answer would seem to come (as in giveRoom)
+    _ | toRebuild -> pure False
     Just (n, askedTs)
       | diffUTCTime nowTs askedTs <= idleAnswerTime -> pure $ ackedN >= n
       | maybe False (> askedTs) seenTs || diffUTCTime nowTs askedTs > idleAskAgain -> ask

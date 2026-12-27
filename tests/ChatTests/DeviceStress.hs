@@ -192,6 +192,7 @@ chatDeviceStressTests = do
     longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
     longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
     longIt 300 "should keep the conversations while the main device is offline, and give them when it is back" testDeviceIdleMainOffline
+    longIt 600 "should keep the conversations while the default cap marked the main device, and give them when it is back" testDeviceIdleMainMarked
   describe "hand-back of a device that stops" $ do
     longIt 900 "should give a main device that is offline a few conversations, keep the others, and give them when it is back" testDeviceGiveMainOffline
     longIt 900 "should give all conversations to a new main device, also when it takes longer than a device that stops gives for" testDeviceGiveNewMain
@@ -817,6 +818,49 @@ testDeviceIdleMainOffline = withIdleDevices $ \Devs {dev, stopDev, startDev} os 
     labelledFor 30 11 (rcvd d1' "and back") [Only 1]
     d1' `send` "@cath from the main device"
     labelled 12 (rcvd cath "from the main device") [Only 1]
+
+-- | E9xb (task 255): the idle rule with the cap of the default (no setting). The main device is away, and the second
+-- device marks it because the first message that waits for it is old (made old by the test, as testDeviceOutboxOld
+-- does). Its numbers look acknowledged then: the answer that the idle rule waits for (mainReachable) would seem to
+-- come, and the conversation would go to a main device that is offline. The second device keeps it and uses it.
+-- The main device is back: the second device resets it (it is not the main device: no copy), and gives the
+-- conversation to it by the idle rule after that.
+testDeviceIdleMainMarked :: HasCallStack => TestParams -> IO ()
+testDeviceIdleMainMarked = withIdleDevices $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  idleReady d1 d2
+  rebuildReady d1 d2
+  d2 `send` "@cath before"
+  labelled 3 (rcvd cath "before") [Only 1]
+  labelled 4 (held d2) [Only 1]
+  labelled 4 (sent d1 "before") [Only 1]
+  stopDev 1
+  threadDelay 1000000
+  (`onException` (outboxDiag [d2] >> leaseDiag [d2])) $ do
+    d2 `send` "@cath away-1"
+    labelledFor 60 5 (rcvd cath "away-1") [Only 1]
+    labelledFor 30 5 (map (\(Only w) -> w > 0) <$> query_' d2 "SELECT COUNT(1) FROM device_outbox") [True]
+    labelled 5 (query_' d2 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 0]
+    withCCTransaction d2 (`DB.execute_` "UPDATE device_outbox SET created_at = '2020-01-01 00:00:00'")
+    d2 `send` "@cath away-2"
+    labelledFor 60 6 (rcvd cath "away-2") [Only 1]
+    labelledFor 30 6 (query_' d2 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL") [Only 1]
+    -- more than the idle time (12 seconds at most) and the time to ask the main device
+    threadDelay 20000000
+    labelledFor 0 7 (held d2) [Only 1]
+    d2 `send` "@cath while the main device is marked"
+    labelledFor 15 8 (rcvd cath "while the main device is marked") [Only 1]
+  startDev 1
+  d1' <- dev 1
+  (`onException` (outboxDiag [d1', d2] >> leaseDiag [d1', d2])) $ do
+    -- a reset without the copy, answered
+    labelledFor 60 9 (query_' d2 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
+    labelledFor 120 10 (held d1') [Only 1]
+    labelled 11 (held d2) [Only 0]
+    d1' `send` "@cath from the main device"
+    labelledFor 60 12 (rcvd cath "from the main device") [Only 1]
 
 -- | E9g4 (Vikunja #229): a device that stops gave all its conversations to the main device at once, also when the
 -- main device was offline. A grant is one message or more for each connection, in the queue of the connection to
