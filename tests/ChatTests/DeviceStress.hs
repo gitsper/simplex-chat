@@ -2917,13 +2917,14 @@ testDeviceStopWhileCopyingSent = withDevicesX 3 id [cathProfile] withCath $ \Dev
   d3 <- dev 3
   cath <- dev 4
   labelled 3 (held d1) [Only 1]
+  historiesCopied ds0
   stopCopiesTo d1 ""
   d1 `send` "@cath y"
   labelledFor 30 4 (rcvd cath "y") [Only 1]
   labelledFor 60 5 (sent d2 "y") [Only 1]
   threadDelay 3000000
   -- the stop was made where it was meant: the third device has no copy, and the record stays
-  labelled 6 (sent d3 "y") [Only 0]
+  labelled 6 (sent d3 "y") [Only 0] `onException` copyDiag [d1, d2, d3] "y"
   labelled 7 (mirrorsPending d1) [Only 1]
   stopDev 1
   startDev 1
@@ -2950,6 +2951,7 @@ testDeviceStopWhileCopyingGroup = withDevicesX 3 id [cathProfile, danProfile] (\
   d3 <- dev 3
   -- the first device has the connections of the group
   labelled 4 (query_' d1 "SELECT COUNT(1) FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id WHERE c.group_member_id IS NOT NULL AND l.held = 0") [Only 0]
+  historiesCopied ds0
   stopCopiesTo d1 ""
   cath `send` "#team gr"
   labelledFor 30 5 (rcvd d1 "gr") [Only 1]
@@ -2958,7 +2960,7 @@ testDeviceStopWhileCopyingGroup = withDevicesX 3 id [cathProfile, danProfile] (\
   labelledFor 30 7 (rcvd cath "gs") [Only 1]
   labelledFor 60 8 (sent d2 "gs") [Only 1]
   threadDelay 3000000
-  labelled 9 (rcvd d3 "gr") [Only 0]
+  labelled 9 (rcvd d3 "gr") [Only 0] `onException` copyDiag [d1, d2, d3] "gr"
   labelled 10 (sent d3 "gs") [Only 0]
   labelled 11 (mirrorsPending d1) [Only 2]
   stopDev 1
@@ -2987,6 +2989,7 @@ testDeviceStopWhileCopyingFile ps = withXFTPServer ps $ flip (withDevicesX 3 id 
   d3 <- dev 3
   cath <- dev 4
   labelled 3 (held d1) [Only 1]
+  historiesCopied ds0
   [Only aliceCtId] <- query_' cath "SELECT contact_id FROM contacts WHERE local_display_name = 'alice'"
   let itemFiles d = query_' d "SELECT COUNT(1) FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = 'f1' AND i.item_sent = 0"
   stopCopiesTo d1 " AND instr(CAST(NEW.body AS TEXT), '\"event\":\"file\"') > 0"
@@ -2995,7 +2998,7 @@ testDeviceStopWhileCopyingFile ps = withXFTPServer ps $ flip (withDevicesX 3 id 
   labelledFor 60 5 (itemFiles d1) [Only 1]
   labelledFor 90 6 (itemFiles d2) [Only 1]
   threadDelay 3000000
-  labelled 7 (itemFiles d3) [Only 0]
+  labelled 7 (itemFiles d3) [Only 0] `onException` copyDiag [d1, d2, d3] "f1"
   labelled 8 (mirrorsPending d1) [Only 1]
   stopDev 1
   startDev 1
@@ -3014,6 +3017,27 @@ stopCopiesTo :: TestCC -> Query -> IO ()
 stopCopiesTo d cond = do
   withCCTransaction d (`DB.execute_` ("CREATE TEMP TRIGGER e9d4_copy BEFORE INSERT ON device_outbox WHEN NEW.device_id = (SELECT MAX(device_id) FROM devices)" <> cond <> " BEGIN SELECT RAISE(ABORT, 'E9d4: the chat stops here'); END"))
   withCCTransaction d (`DB.execute_` "CREATE TEMP TRIGGER e9d4_unmark BEFORE DELETE ON device_mirror_pending BEGIN SELECT RAISE(ABORT, 'E9d4: the chat stops here'); END")
+
+-- | E9d4: the background copy of the history (E9h) has ended on every device. Until then the third device asks
+-- another device for the last messages of a conversation that it has none of: an answer of the second device after
+-- the message of the test gives the message to the third device without the copy that the test stops (round 1, c25:
+-- check 6 of testDeviceStopWhileCopyingSent). Check 2: the devices are not ready.
+historiesCopied :: HasCallStack => [TestCC] -> IO ()
+historiesCopied ds = forM_ ds $ \d -> labelledFor 120 2 (query_' d "SELECT (SELECT COUNT(1) FROM device_history WHERE complete = 0 OR req_id IS NOT NULL) + (SELECT COUNT(1) FROM device_history_chats WHERE complete = 0 OR req_id IS NOT NULL)") [Only 0]
+
+-- | E9d4, for a check that the third device has no copy yet: where a copy of the item with the text could have come
+-- from. Each device: the numbered messages it keeps for each device that mention the text (they are deleted when
+-- acknowledged), the numbers it sent to and accepted from each device, the state of its history copy, and its items
+-- with the text.
+copyDiag :: [TestCC] -> String -> IO ()
+copyDiag ds t = forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> handle (\e -> putStrLn ("DIAG device " <> show i <> " not read: " <> show (e :: SomeException))) $ do
+  let textJson = "\"text\":\"" <> t <> "\""
+  outbox <- withCCTransaction d (\db -> DB.query db "SELECT device_id, seq, substr(CAST(body AS TEXT), 1, 24), agent_msg_id IS NOT NULL FROM device_outbox WHERE instr(CAST(body AS TEXT), ?) > 0 ORDER BY device_id, seq" (Only textJson)) :: IO [(Int, Int, String, Int)]
+  seqs <- withCCTransaction d (\db -> DB.query_ db "SELECT device_id, snd_seq, snd_acked, rcv_seq FROM devices ORDER BY device_id") :: IO [(Int, Int, Int, Int)]
+  hist <- withCCTransaction d (\db -> DB.query_ db "SELECT contact_id, complete, req_device_id, req_at, updated_at FROM device_history ORDER BY contact_id") :: IO [(Int, Int, Maybe Int, Maybe String, String)]
+  histChats <- withCCTransaction d (\db -> DB.query_ db "SELECT chat_type, chat_id, complete, req_device_id, req_at FROM device_history_chats ORDER BY chat_type, chat_id") :: IO [(String, Int, Int, Maybe Int, Maybe String)]
+  items <- withCCTransaction d (\db -> DB.query db "SELECT chat_item_id, item_sent, hex(shared_msg_id), created_at, (SELECT COUNT(1) FROM chat_item_messages m WHERE m.chat_item_id = chat_items.chat_item_id) FROM chat_items WHERE item_text = ?" (Only t)) :: IO [(Int, Int, Maybe String, String, Int)]
+  putStrLn $ "DIAG device " <> show i <> " '" <> t <> "': outbox rows (device, seq, start, given) " <> show outbox <> ", devices (id, sent, acked by it, accepted from it) " <> show seqs <> ", history (contact, complete, asked device, asked at, updated) " <> show hist <> ", history of groups/notes " <> show histChats <> ", items (id, sent, shared id, created, messages: 0 = a copy from a device) " <> show items
 
 mirrorsPending :: TestCC -> IO [Only Int]
 mirrorsPending d = query_' d "SELECT COUNT(1) FROM device_mirror_pending"
