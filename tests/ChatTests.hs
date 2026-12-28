@@ -3,6 +3,7 @@ module ChatTests where
 import ChatTests.ChatList
 import ChatTests.ChatRelays
 import ChatTests.DBUtils
+import ChatTests.DeviceScale
 import ChatTests.Devices
 import ChatTests.DeviceStress
 import ChatTests.Direct
@@ -18,6 +19,7 @@ chatTests = do
   describe "direct tests" chatDirectTests
   describe "device tests" chatDeviceTests
   describe "device stress tests" chatDeviceStressTests
+  describe "device scale tests" chatDeviceScaleTests
   describe "forward tests" chatForwardTests
   describe "group tests" chatGroupTests
   describe "chat relay tests" chatRelayTests

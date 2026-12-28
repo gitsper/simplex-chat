@@ -58,7 +58,8 @@ data DeviceStatus
     DSRemoving
   | -- | the user forgot the device on this device (it is lost, or does not answer): this device took its conversations
     -- without it. Its connection stays until it says that it left (it may still run): what it sent before is read, and
-    -- it gets the notices of the takeovers of this device (E8, the check of e9a30). It is not shown.
+    -- it gets the notices of the takeovers of this device (E8, the check of e9a30). It is shown in the list of the
+    -- devices only until the router of the device accepted the notice of its removal (E9f3e).
     DSForgotten
   | -- | another device of the profile removed or forgot the device: as DSForgotten, without taking anything
     DSRemoved
@@ -663,7 +664,10 @@ data DeviceCall = DeviceCall
 data DeviceRead = DeviceRead
   { readConnId :: Maybe AgentConnId,
     readGroup :: Maybe Text,
-    readTime :: UTCTime
+    readTime :: UTCTime,
+    -- | the read messages of the last second (the router's time has whole seconds): the other messages of that
+    -- second are not read. A device of an older version sends none: all messages up to the time are read.
+    readMsgIds :: Maybe [SharedMsgId]
   }
   deriving (Eq, Show)
 
@@ -705,7 +709,9 @@ data DeviceGroupEvent = DeviceGroupEvent
 -- | What the user did on a device with a conversation (of a contact or of a group), or with the profile when
 -- neither is named: the other devices do the same. The kinds: clear, delete (the mode), settings (notifications,
 -- receipts, favorite), themes, ttl (the time to keep the messages), alias, unread, verify (the security code or
--- null), deleteItems (the ids of the messages, deleted on this device only), itemTTL (of the profile).
+-- null), memberVerify (of a group: the member id, the connection of the member or null, and the security code or
+-- null; the time of the action is the time of the verification), deleteItems (the ids of the messages, deleted on
+-- this device only), itemTTL (of the profile).
 -- A kind that the device does not know is ignored.
 data DeviceAction = DeviceAction
   { actConnId :: Maybe AgentConnId,

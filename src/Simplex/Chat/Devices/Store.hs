@@ -94,6 +94,7 @@ module Simplex.Chat.Devices.Store
     getProfileGroupMemberIds,
     getProfileContactIds,
     getProfileGroupsSince,
+    countContactsNamed,
     setItemCreatedAt,
     groupHeldHere,
     clearDeviceGaps,
@@ -144,6 +145,7 @@ module Simplex.Chat.Devices.Store
     getItemIdsBySharedMsgIds,
     getContactIdByConn,
     setContactConnVerified,
+    setMemberVerified,
     setUserMembershipDeleted,
     removeDeviceReaction,
     getPendingSends,
@@ -186,6 +188,7 @@ module Simplex.Chat.Devices.Store
     getGroupConnsNotHeld,
     getDevice,
     getDevices,
+    getForgottenDevicesWaiting,
     getAllDevices,
     pendingSentMessage,
     pendingItemSent,
@@ -254,13 +257,17 @@ module Simplex.Chat.Devices.Store
     getListWait,
     setListWait,
     getListWaitUids,
+    MirrorKey (..),
+    createMirrorPending,
+    getMirrorsPending,
+    deleteMirrorPending,
   )
 where
 
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.List (sortOn)
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Int (Int64)
 import Data.Text (Text)
 import Data.ByteString.Char8 (ByteString)
@@ -396,7 +403,12 @@ deviceMigrations_ =
     -- device_tombstones: the contacts (agent_conn_id) and the groups (group_key, see groupDeviceKey) of the profile
     -- that the user deleted, on this device or on another one, with the time; kept for 21 days (the time that the
     -- devices keep what waits for a device), for the copy of a rebuild (DeviceTombstones, Kacper 2026-12-26).
-    Migration {name = "d20270112_device_tombstones", up = d20270112_device_tombstones, down = Just "DROP INDEX idx_device_tombstones_group;\nDROP INDEX idx_device_tombstones_conn;\nDROP TABLE device_tombstones;"}
+    Migration {name = "d20270112_device_tombstones", up = d20270112_device_tombstones, down = Just "DROP INDEX idx_device_tombstones_group;\nDROP INDEX idx_device_tombstones_conn;\nDROP TABLE device_tombstones;"},
+    -- device_mirror_pending: a message (or the description of a file) that is to be given to the other devices of the
+    -- user and was not given to all of them yet (E9d4, see MirrorKey). The row is written before the item, and
+    -- deleted when the copies for all devices are kept; a row that a chat that was stopped left is done again when
+    -- the chat starts (redoMirrors in Simplex.Chat.Devices).
+    Migration {name = "d20270113_device_mirror_pending", up = "CREATE TABLE device_mirror_pending(mirror_pending_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, contact_id INTEGER, group_id INTEGER, group_member_id INTEGER, file_id INTEGER, shared_msg_id BLOB, created_at TEXT NOT NULL);\nCREATE INDEX idx_device_mirror_pending_user ON device_mirror_pending(user_id);", down = Just "DROP INDEX idx_device_mirror_pending_user;\nDROP TABLE device_mirror_pending;"}
   ]
 
 -- The rebuild of a device that was capped (see outboxCap and DeviceReset).
@@ -1014,6 +1026,11 @@ getProfileGroupsSince :: DB.Connection -> User -> UTCTime -> IO [Int64]
 getProfileGroupsSince db User {userId} since =
   map fromOnly <$> DB.query db "SELECT group_id FROM groups WHERE user_id = ? AND created_at >= ? ORDER BY group_id" (userId, since)
 
+-- | For the tests (E9x5b, see deviceMsgWatch): the contacts of the profile with this name that are not deleted.
+countContactsNamed :: DB.Connection -> User -> Text -> IO Int
+countContactsNamed db User {userId} name =
+  maybe 0 fromOnly <$> maybeFirstRow id (DB.query db "SELECT COUNT(1) FROM contacts WHERE user_id = ? AND local_display_name = ? AND deleted = 0" (userId, name))
+
 -- | This device has a connection of a member of the group (one that no other device has).
 groupHeldHere :: DB.Connection -> Int64 -> IO Bool
 groupHeldHere db groupId =
@@ -1231,6 +1248,16 @@ getDevice db User {userId} dId =
 getDevices :: DB.Connection -> User -> IO [Device]
 getDevices db User {userId} = map toDevice <$> DB.query db (deviceQuery <> " WHERE user_id = ? AND device_status NOT IN (?,?) ORDER BY device_id") (userId, DSForgotten, DSRemoved)
 
+-- | E9f3e: the devices that the user forgot on this device and whose notice of the removal (kind 'lm-removed') the
+-- router of the device did not accept yet (see getNoticeSent): the list of the devices shows them until then.
+getForgottenDevicesWaiting :: DB.Connection -> User -> IO [Device]
+getForgottenDevicesWaiting db User {userId} =
+  map toDevice
+    <$> DB.query
+      db
+      (deviceQuery <> " WHERE user_id = ? AND device_status = ? AND device_id IN (SELECT device_id FROM device_notices WHERE kind = 'lm-removed' AND COALESCE(ref_id, 0) = 0 GROUP BY device_id HAVING MAX(sent) = 0) ORDER BY device_id")
+      (userId, DSForgotten)
+
 -- | Another device removed this device from the profile (see d20261228_device_removed).
 setProfileRemoved :: DB.Connection -> User -> Bool -> IO ()
 setProfileRemoved db User {userId} removed = do
@@ -1266,6 +1293,7 @@ deleteUserDevices db User {userId} = do
   DB.execute db "DELETE FROM device_gave_waiting WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_join_uids WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_list_uids WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_mirror_pending WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM devices WHERE user_id = ?" (Only userId)
 
 -- | The device and the profile that it belongs to.
@@ -1709,6 +1737,24 @@ setContactConnVerified db User {userId} acId code = do
   ts <- getCurrentTime
   DB.execute db "UPDATE connections SET security_code = ?, security_code_verified_at = ?, updated_at = ? WHERE user_id = ? AND agent_conn_id = ?" (code, code $> ts, ts, userId, acId)
 
+-- | The security code of a member of a group that the user verified on another device (with the time it was verified
+-- there), or its removal: of the member with this member id in this group only. With the connection of the member,
+-- the code is of that connection (it is the same on all devices); without it (a channel), of the member's key.
+setMemberVerified :: DB.Connection -> User -> Int64 -> MemberId -> Maybe AgentConnId -> Maybe Text -> UTCTime -> IO ()
+setMemberVerified db User {userId} gId mId conn_ code vAt = do
+  ts <- getCurrentTime
+  case conn_ of
+    Just acId ->
+      DB.execute
+        db
+        "UPDATE connections SET security_code = ?, security_code_verified_at = ?, updated_at = ? WHERE user_id = ? AND agent_conn_id = ? AND conn_type = 'member' AND group_member_id IN (SELECT group_member_id FROM group_members WHERE user_id = ? AND group_id = ? AND member_id = ?)"
+        ((code, vAt <$ code, ts, userId, acId) :. (userId, gId, mId))
+    Nothing ->
+      DB.execute
+        db
+        "UPDATE group_members SET member_security_code = ?, member_security_code_verified_at = ?, updated_at = ? WHERE user_id = ? AND group_id = ? AND member_id = ?"
+        (code, vAt <$ code, ts, userId, gId, mId)
+
 -- | Before the group is deleted on this device because the user deleted it on another device:
 -- this device does not tell the members.
 setUserMembershipDeleted :: DB.Connection -> User -> Int64 -> IO ()
@@ -1720,10 +1766,13 @@ getUserConnsNotHeld :: DB.Connection -> User -> IO [AgentConnId]
 getUserConnsNotHeld db User {userId} =
   map fromOnly <$> DB.query db "SELECT l.agent_conn_id FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id LEFT JOIN group_members m ON m.group_member_id = c.group_member_id WHERE c.user_id = ? AND l.held = 0 AND c.conn_status != 'deleted' AND (m.group_member_id IS NULL OR m.member_status NOT IN ('left', 'removed', 'deleted', 'rejected'))" (Only userId)
 
--- Without its main device the profile has this device as the main device.
+-- Without the record of its main device the main device of the profile is not known here (-1, see getMainDevice):
+-- this device does not make itself the main device, as no device of the profile does, and the user makes a device
+-- the main device when the main device is lost (lost=on, see setProfileMainDevice). The record of the main device is
+-- deleted when it left or was removed without giving its role to another device (an earlier version does that).
 deleteDevice :: DB.Connection -> Device -> IO ()
 deleteDevice db Device {deviceId} = do
-  DB.execute db "UPDATE device_profiles SET main_device_id = NULL WHERE main_device_id = ?" (Only deviceId)
+  DB.execute db "UPDATE device_profiles SET main_device_id = -1 WHERE main_device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM device_outbox WHERE device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM device_notices WHERE device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM device_snd_bundles WHERE device_id = ?" (Only deviceId)
@@ -1731,14 +1780,19 @@ deleteDevice db Device {deviceId} = do
   DB.execute db "DELETE FROM device_gaps WHERE device_id = ?" (Only deviceId)
   DB.execute db "DELETE FROM devices WHERE device_id = ?" (Only deviceId)
 
--- | The main device of the profile: Nothing is this device.
+-- | The main device of the profile: Nothing is this device, -1 a device that this device does not know (its record
+-- was deleted, see deleteDevice, or a device with an earlier version named it without its uid).
 getMainDevice :: DB.Connection -> User -> IO (Maybe Int64)
 getMainDevice db User {userId} =
   (>>= fromOnly) <$> maybeFirstRow id (DB.query db "SELECT main_device_id FROM device_profiles WHERE user_id = ?" (Only userId))
 
+-- | A device that stops being the main device keeps no add, removal or hand-over that it began: no device takes
+-- their steps from it any more, and the record would hold back its next change when it is the main device again.
 setMainDevice :: DB.Connection -> User -> Maybe Int64 -> IO ()
-setMainDevice db User {userId} mainId =
+setMainDevice db user@User {userId} mainId = do
+  wasMain <- isNothing <$> getMainDevice db user
   DB.execute db "INSERT INTO device_profiles (user_id, enabled, main_device_id) VALUES (?,0,?) ON CONFLICT (user_id) DO UPDATE SET main_device_id = EXCLUDED.main_device_id" (userId, mainId)
+  when (wasMain && isJust mainId) $ clearPendingChange db user
 
 -- | The history of a conversation on this device (E9h): with a contact, of a group or of the private notes.
 -- hsBeforeMsgId, hsBeforeTs: the message that this device asks the older messages before: the oldest message of the
@@ -1988,8 +2042,14 @@ getHistoryReactions db chat msgId =
 -- the digest), and whether this device has the whole file.
 getHistoryFile :: DB.Connection -> User -> Int64 -> IO (Maybe DeviceHistoryFile)
 getHistoryFile db User {userId} itemId =
-  maybeFirstRow toFile $ DB.query db "SELECT file_name, file_size, file_digest, ci_file_status, file_path FROM files WHERE user_id = ? AND chat_item_id = ? ORDER BY file_id LIMIT 1" (userId, itemId)
+  maybeFirstRow toFile (DB.query db "SELECT file_name, file_size, file_digest, ci_file_status, file_path FROM files WHERE user_id = ? AND chat_item_id = ? ORDER BY file_id LIMIT 1" (userId, itemId)) >>= \case
+    Just f -> pure $ Just f
+    -- a message that this device got as history has what the page said of its file, and not the file: it gives
+    -- that on, so a device that asks it for the same page knows of the file too (E9h5, two sources)
+    Nothing -> maybeFirstRow fromHistory $ DB.query db "SELECT file_name, file_size, file_digest FROM device_history_files WHERE user_id = ? AND chat_item_id = ?" (userId, itemId)
   where
+    fromHistory :: (String, Int64, Maybe ByteString) -> DeviceHistoryFile
+    fromHistory (hfName, size, digest) = DeviceHistoryFile {hfName, hfSize = fromIntegral size, hfDigest = FileDigest <$> digest, hfHere = False}
     toFile :: (String, Int64, Maybe ByteString, Maybe Text, Maybe String) -> DeviceHistoryFile
     toFile (hfName, size, digest, status, path) =
       DeviceHistoryFile {hfName, hfSize = fromIntegral size, hfDigest = FileDigest <$> digest, hfHere = isJust path && status `elem` [Just "rcv_complete", Just "snd_stored", Just "snd_complete"]}
@@ -2049,19 +2109,38 @@ countUserChats db User {userId} = do
   [Only gs] <- DB.query db "SELECT COUNT(*) FROM groups WHERE user_id = ?" (Only userId)
   pure $ cts + gs
 
--- | The time of the newest received message of the conversation that the user read.
-getReadTime :: DB.Connection -> User -> Either Int64 Int64 -> IO (Maybe UTCTime)
-getReadTime db User {userId} chat = fmap join . maybeFirstRow fromOnly $ case chat of
-  Left contactId -> DB.query db "SELECT MAX(item_ts) FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_sent = 0 AND item_status = 'rcv_read'" (userId, contactId)
-  Right groupId -> DB.query db "SELECT MAX(item_ts) FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_sent = 0 AND item_status = 'rcv_read'" (userId, groupId)
+-- | The time of the newest received message of the conversation that the user read, and the read messages of that
+-- time (more than one message can have the same time: the router's time has whole seconds).
+getReadTime :: DB.Connection -> User -> Either Int64 Int64 -> IO (Maybe (UTCTime, [SharedMsgId]))
+getReadTime db User {userId} chat = do
+  rows <- case chat of
+    Left contactId ->
+      DB.query
+        db
+        "SELECT item_ts, shared_msg_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_sent = 0 AND item_status = 'rcv_read' AND item_ts = (SELECT MAX(item_ts) FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_sent = 0 AND item_status = 'rcv_read')"
+        (userId, contactId, userId, contactId)
+    Right groupId ->
+      DB.query
+        db
+        "SELECT item_ts, shared_msg_id FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_sent = 0 AND item_status = 'rcv_read' AND item_ts = (SELECT MAX(item_ts) FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_sent = 0 AND item_status = 'rcv_read')"
+        (userId, groupId, userId, groupId)
+  pure $ case rows of
+    (ts, _) : _ -> Just (ts, [msgId | (_, Just msgId) <- rows :: [(UTCTime, Maybe SharedMsgId)]])
+    [] -> Nothing
 
 -- | The unread messages of the conversation up to the time, and the number of the unread messages after it.
-getUnreadItemIds :: DB.Connection -> User -> Either Int64 Int64 -> UTCTime -> IO ([Int64], Int)
-getUnreadItemIds db User {userId} chat ts = do
+-- With the read messages of the time, the other messages of that time are not read; a message without an id
+-- (an event) of that time is read, as before.
+getUnreadItemIds :: DB.Connection -> User -> Either Int64 Int64 -> UTCTime -> Maybe [SharedMsgId] -> IO ([Int64], Int)
+getUnreadItemIds db User {userId} chat ts msgIds_ = do
   rows <- case chat of
-    Left contactId -> DB.query db "SELECT chat_item_id, item_ts FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_status = 'rcv_new'" (userId, contactId)
-    Right groupId -> DB.query db "SELECT chat_item_id, item_ts FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_status = 'rcv_new'" (userId, groupId)
-  let itemIds = [itemId | (itemId, itemTs) <- rows, (itemTs :: UTCTime) <= ts]
+    Left contactId -> DB.query db "SELECT chat_item_id, item_ts, shared_msg_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_status = 'rcv_new'" (userId, contactId)
+    Right groupId -> DB.query db "SELECT chat_item_id, item_ts, shared_msg_id FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_status = 'rcv_new'" (userId, groupId)
+  let isRead (itemTs, msgId_) = itemTs < ts || (itemTs == ts && readAtTime msgId_)
+      readAtTime msgId_ = case (msgIds_, msgId_) of
+        (Just msgIds, Just msgId) -> msgId `elem` msgIds
+        _ -> True
+      itemIds = [itemId | (itemId, itemTs, msgId_) <- rows :: [(Int64, UTCTime, Maybe SharedMsgId)], isRead (itemTs, msgId_)]
   pure (itemIds, length rows - length itemIds)
 
 createDeviceFile :: DB.Connection -> User -> Int64 -> Int64 -> IO ()
@@ -2185,12 +2264,14 @@ getPendingChange db User {userId} =
     pending (kind_, dId_, ts_) = (,,) <$> kind_ <*> dId_ <*> ts_
 
 -- | Records the change unless the profile has one that is not completed: False when it has. In one transaction:
--- of two commands at the same time one gets True.
+-- of two commands at the same time one gets True. False also when this device is not the main device (any more:
+-- it stopped being it after the command checked, see setMainDevice).
 reservePendingChange :: DB.Connection -> User -> Text -> Int64 -> IO Bool
 reservePendingChange db user@User {userId} kind dId =
-  getPendingChange db user >>= \case
-    Just _ -> pure False
-    Nothing -> do
+  (,) <$> getMainDevice db user <*> getPendingChange db user >>= \case
+    (Just _, _) -> pure False
+    (_, Just _) -> pure False
+    (Nothing, Nothing) -> do
       ts <- getCurrentTime
       DB.execute db "INSERT INTO device_profiles (user_id, enabled) VALUES (?,0) ON CONFLICT (user_id) DO NOTHING" (Only userId)
       DB.execute db "UPDATE device_profiles SET pending_change = ?, pending_device_id = ?, pending_at = ? WHERE user_id = ?" (kind, dId, ts, userId)
@@ -2508,3 +2589,34 @@ setListWait db User {userId} wait uids = do
 getListWaitUids :: DB.Connection -> User -> IO [Text]
 getListWaitUids db User {userId} =
   map fromOnly <$> DB.query db "SELECT device_uid FROM device_list_uids WHERE user_id = ? ORDER BY device_uid" (Only userId)
+
+-- | What is to be given to the other devices (E9d4, d20270113_device_mirror_pending): the message that the user sent
+-- to the contact (contact_id), the message that the user sent to the group or that a member sent (group_id, and the
+-- member's group_member_id), by its shared message id; or the description of the file (file_id) that this device has
+-- whole.
+data MirrorKey = MKContact Int64 | MKGroup Int64 (Maybe Int64) | MKFile Int64
+  deriving (Eq, Show)
+
+createMirrorPending :: DB.Connection -> User -> MirrorKey -> Maybe SharedMsgId -> UTCTime -> IO Int64
+createMirrorPending db User {userId} key sharedMsgId_ ts = do
+  let (contactId_, groupId_, groupMemberId_, fileId_) = case key of
+        MKContact ctId -> (Just ctId, Nothing, Nothing, Nothing)
+        MKGroup gId gmId_ -> (Nothing, Just gId, gmId_, Nothing)
+        MKFile fId -> (Nothing, Nothing, Nothing, Just fId)
+  DB.execute db "INSERT INTO device_mirror_pending (user_id, contact_id, group_id, group_member_id, file_id, shared_msg_id, created_at) VALUES (?,?,?,?,?,?,?)" ((userId, contactId_, groupId_, groupMemberId_) :. (fileId_, sharedMsgId_, ts))
+  insertedRowId db
+
+-- | The rows of the profile written before this time, in the order they were written.
+getMirrorsPending :: DB.Connection -> User -> UTCTime -> IO [(Int64, MirrorKey, Maybe SharedMsgId)]
+getMirrorsPending db User {userId} ts =
+  concatMap toMirror <$> DB.query db "SELECT mirror_pending_id, contact_id, group_id, group_member_id, file_id, shared_msg_id FROM device_mirror_pending WHERE user_id = ? AND created_at < ? ORDER BY mirror_pending_id" (userId, ts)
+  where
+    toMirror :: (Int64, Maybe Int64, Maybe Int64, Maybe Int64, Maybe Int64, Maybe SharedMsgId) -> [(Int64, MirrorKey, Maybe SharedMsgId)]
+    toMirror (mId, contactId_, groupId_, groupMemberId_, fileId_, sharedMsgId_) = case (contactId_, groupId_, fileId_) of
+      (Just ctId, _, _) -> [(mId, MKContact ctId, sharedMsgId_)]
+      (_, Just gId, _) -> [(mId, MKGroup gId groupMemberId_, sharedMsgId_)]
+      (_, _, Just fId) -> [(mId, MKFile fId, sharedMsgId_)]
+      _ -> []
+
+deleteMirrorPending :: DB.Connection -> Int64 -> IO ()
+deleteMirrorPending db mId = DB.execute db "DELETE FROM device_mirror_pending WHERE mirror_pending_id = ?" (Only mId)

@@ -70,7 +70,7 @@ import Simplex.Chat.Names (SimplexDomainProof (..), SimplexDomainClaim (..), cla
 import Simplex.Chat.Call
 import Simplex.Chat.Controller
 import Simplex.Chat.Devices
-import Simplex.Chat.Devices.Store (getConnHeld)
+import Simplex.Chat.Devices.Store (MirrorKey (..), getConnHeld)
 import Simplex.Chat.Delivery (DeliveryJobScope (..), DeliveryJobSpec (..), DeliveryWorkerScope (..))
 import Simplex.Chat.Files
 import Simplex.Chat.Image (cropToSquare, decodeResizable, resizeImageDataUri)
@@ -5252,11 +5252,13 @@ processChatCommand_ cxt nm = \case
           timed_ <- sndContactCITimed live ct itemTTL
           (msgContainers, quotedItems_) <- L.unzip <$> prepareMsgs (L.zip cmrs' fInvs_) timed_
           msgs_ <- sendDirectContactMessages user ct $ L.map XMsgNew msgContainers
+          mirrorIds <- markMirrors user (MKContact contactId) [mirrorMsgId | Right SndMessage {sharedMsgId = mirrorMsgId} <- msgs_]
           let itemsData = prepareSndItemsData (L.toList cmrs') (L.toList ciFiles_) (L.toList quotedItems_) msgs_
           when (length itemsData /= length cmrs) $ logError "sendContactContentMessages: cmrs and itemsData length mismatch"
           r@(_, cis) <- partitionEithers <$> saveSndChatItems user (CDDirectSnd ct) False itemsData timed_ live
           processSendErrs r
           mirrorSndItems user ct cis
+          unmarkMirrors mirrorIds
           forM_ (timed_ >>= timedDeleteAt') $ \deleteAt ->
             forM_ cis $ \ci ->
               startProximateTimedItemThread user (ChatRef CTDirect contactId Nothing, chatItemId' ci) deleteAt
@@ -5340,13 +5342,16 @@ processChatCommand_ cxt nm = \case
           timed_ <- sndGroupCITimed live gInfo itemTTL
           (chatMsgEvents, quotedItems_) <- L.unzip <$> prepareMsgs (L.zip cmrs' fInvs_) timed_
           (msgs_, gsr) <- sendGroupMessages user g Nothing showGroupAsSender recipients signMsgs chatMsgEvents
+          let mirrored = isNothing chatScopeInfo && not live && not showGroupAsSender
+          mirrorIds <- if mirrored then markMirrors user (MKGroup groupId Nothing) [mirrorMsgId | Right SndMessage {sharedMsgId = mirrorMsgId} <- L.toList msgs_] else pure []
           let itemsData = prepareSndItemsData (L.toList cmrs') (L.toList ciFiles_) (L.toList quotedItems_) (L.toList msgs_)
           cis_ <- saveSndChatItems user (CDGroupSnd gInfo chatScopeInfo) showGroupAsSender itemsData timed_ live
           when (length cis_ /= length cmrs) $ logError "sendGroupContentMessages: cmrs and cis_ length mismatch"
           createMemberSndStatuses cis_ msgs_ gsr
           let r@(_, cis) = partitionEithers cis_
           processSendErrs r
-          when (isNothing chatScopeInfo && not live && not showGroupAsSender) $ mirrorGroupSndItems user gInfo cis
+          when mirrored $ mirrorGroupSndItems user gInfo cis
+          unmarkMirrors mirrorIds
           forM_ (timed_ >>= timedDeleteAt') $ \deleteAt ->
             forM_ cis $ \ci ->
               startProximateTimedItemThread user (ChatRef CTGroup groupId scope, chatItemId' ci) deleteAt

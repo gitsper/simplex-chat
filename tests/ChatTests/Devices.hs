@@ -12,7 +12,7 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently)
 import Control.Monad (replicateM)
 import Control.Monad.Except (runExceptT)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import qualified Data.ByteString.Base64 as B64
 import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy as LB
@@ -46,6 +46,7 @@ chatDeviceTests = do
     it "should keep the devices of two profiles apart" testTwoProfiles
     it "should do what the user does with a conversation on the other device" testDeviceChatActions
     it "should copy the receipts, what was read and the verified contact to the new device" testDeviceCopyState
+    it "should copy and mirror the verified security codes of group members" testDeviceMemberCode
     it "should give incognito conversations to the other device" testDeviceIncognito
     it "should give the conversations to the main device when a device stops" testMainDevice
 
@@ -622,11 +623,14 @@ testDeviceCopyState =
     d1 ##> "/_read chat @2"
     d1 <##~ "ok"
     rcvStatus d1 "read before" `shouldEventuallyReturn` [Only ("rcv_read" :: String)]
-    -- the read time is of the router, in seconds: the next message comes in another second
-    threadDelay 1100000
+    -- the time of the router has whole seconds: the next message has the same time as the read one (E9r2; the time
+    -- is set, so that it does not depend on when the second ends)
     cath #> "@alice unread before"
     d1 <#~ "cath> unread before"
     rcvStatus d1 "unread before" `shouldReturn` [Only ("rcv_new" :: String)]
+    sameTime d1 "read before" "unread before"
+    -- check 1
+    itemTimes d1 "read before" "unread before" `shouldReturn` [Only True]
     cmd d1 "/code cath"
     code <- getTermLine d1
     cmd d1 ("/verify cath " <> code)
@@ -634,17 +638,123 @@ testDeviceCopyState =
     pair d1 d2 "1" "1"
     quiet d1 >> quiet d2
     sentStatus d2 "sent before" `shouldEventuallyReturn` [Only ("snd_rcvd ok complete" :: String)]
+    -- check 2
     rcvStatus d2 "read before" `shouldEventuallyReturn` [Only ("rcv_read" :: String)]
+    -- check 3: the message of the same second that the user did not read is not read on the new device
     rcvStatus d2 "unread before" `shouldReturn` [Only ("rcv_new" :: String)]
     withCCTransaction d2 (\db -> DB.query_ db "SELECT security_code FROM connections WHERE contact_id IS NOT NULL AND security_code IS NOT NULL")
       `shouldReturn` [Only code]
+    -- the same for the reads that the devices give each other: two messages of one second, the user reads the
+    -- first one on the first device
+    cath #> "@alice first live"
+    cath #> "@alice second live"
+    -- the first device has the profile active, the second device (bob's) shows it as another user
+    d1 <#~ "cath> first live"
+    d1 <#~ "cath> second live"
+    asAlice d2 "cath> first live"
+    asAlice d2 "cath> second live"
+    rcvStatus d1 "second live" `shouldEventuallyReturn` [Only ("rcv_new" :: String)]
+    rcvStatus d2 "second live" `shouldEventuallyReturn` [Only ("rcv_new" :: String)]
+    rcvStatus d2 "first live" `shouldReturn` [Only ("rcv_new" :: String)]
+    sameTime d1 "first live" "second live"
+    sameTime d2 "first live" "second live"
+    -- check 4
+    itemTimes d2 "first live" "second live" `shouldReturn` [Only True]
+    [Only firstId] <- withCCTransaction d1 $ \db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ? AND item_sent = 0" (Only ("first live" :: String))
+    let readCmd = "/_read chat items @2 " <> show (firstId :: Int)
+    cmd d1 readCmd
+    d1 <##~ "items read for chat"
+    rcvStatus d1 "second live" `shouldReturn` [Only ("rcv_new" :: String)]
+    -- check 5
+    rcvStatus d2 "first live" `shouldEventuallyReturn` [Only ("rcv_read" :: String)]
+    -- check 6: the message of the same second that the user did not read stays unread on the other device
+    rcvStatus d2 "second live" `shouldReturn` [Only ("rcv_new" :: String)]
   where
+    -- the line of a message of the profile alice on a device where another profile is active
+    asAlice cc line = skipSubscribed cc >>= \l -> (take 14 l, dropTime_ (drop 14 l)) `shouldBe` ("[user: alice] ", Just line)
+    -- gives the second message the time of the first one
+    sameTime cc textA textB =
+      withCCTransaction cc $ \db -> DB.execute db "UPDATE chat_items SET item_ts = (SELECT item_ts FROM chat_items WHERE item_text = ? AND item_sent = 0) WHERE item_text = ? AND item_sent = 0" (textA :: String, textB :: String)
+    itemTimes cc textA textB =
+      withCCTransaction cc $ \db -> DB.query db "SELECT a.item_ts = b.item_ts FROM chat_items a, chat_items b WHERE a.item_text = ? AND b.item_text = ? AND a.item_sent = 0 AND b.item_sent = 0" (textA :: String, textB :: String) :: IO [Only Bool]
     cmd cc s = cc `send` s >> (cc <##~ s)
     until' cc text = getTermLine cc >>= \l -> if text `isInfixOf` l then pure () else until' cc text
     quiet cc = timeout 1500000 (getTermLine cc) >>= mapM_ (\_ -> quiet cc)
     status sent cc text = withCCTransaction cc $ \db -> DB.query db "SELECT item_status FROM chat_items WHERE item_text = ? AND item_sent = ?" (text :: String, sent :: Int)
     sentStatus = status 1
     rcvStatus = status 0
+    codeOf cc = until' cc "compare this code with the code on the other device:" >> getTermLine cc
+    pair from to idFrom idTo = do
+      cmd from "/device mode on"
+      from <##~ "other devices are allowed for this profile"
+      cmd from "/device add"
+      from <##~ "open this invitation link on your other device:"
+      from <##~ ""
+      link <- getTermLine from
+      cmd to ("/device connect " <> link)
+      (code1, code2) <- concurrently (codeOf from) (codeOf to)
+      code1 `shouldBe` code2
+      from `send` ("/device verify " <> idFrom <> " " <> code1)
+      until' from "confirmed on this device"
+      to `send` ("/device verify " <> idTo <> " " <> code2)
+      until' from "contact(s) sent to the device"
+      until' to "contact(s) received from the device"
+
+-- E9v2: the security code of a group member that the user verified: the new device gets it with the group (and
+-- the time of the verification), and a verification or its removal on one device is done on the other device; only
+-- for that member of that group, never for another member or for the contact of the member.
+testDeviceMemberCode :: HasCallStack => TestParams -> IO ()
+testDeviceMemberCode =
+  testChat4 aliceProfile bobProfile cathProfile danProfile $ \d1 d2 cath dan -> do
+    createGroup3 "team" d1 cath dan
+    cmd d1 "/code #team cath"
+    cathCode <- getTermLine d1
+    cmd d1 ("/verify #team cath " <> cathCode)
+    d1 <##~ "connection verified"
+    pair d1 d2 "1" "1"
+    quiet d1 >> quiet d2
+    cath1 <- memberCode d1 "cath"
+    -- check 1: the copy has the code of the member that was verified before, with the time of its verification
+    memberCode d2 "cath" `shouldEventuallyReturn` cath1
+    map fst cath1 `shouldBe` [Just cathCode]
+    -- check 2: the other member is not verified on the new device
+    memberCode d2 "dan" `shouldReturn` [(Nothing, Nothing)]
+    cmd d2 "/user alice"
+    showActiveUser d2 "alice (Alice)"
+    let changed2 = until' d2 "the chats changed on another device"
+    -- a verification on the first device
+    cmd d1 "/code #team dan"
+    danCode <- getTermLine d1
+    cmd d1 ("/verify #team dan " <> danCode)
+    d1 <##~ "connection verified"
+    changed2
+    -- check 3: the second device has the code of the member, with a time of the verification
+    dan2 <- memberCode d2 "dan"
+    map fst dan2 `shouldBe` [Just danCode]
+    map (isJust . snd) dan2 `shouldBe` [True]
+    -- check 4: only of that member: the other member keeps its code, and no contact connection got one
+    memberCode d2 "cath" `shouldReturn` cath1
+    contactCodes d2 `shouldReturn` [Only 0]
+    -- the verification removed on the first device
+    cmd d1 "/verify #team dan"
+    _ <- getTermLine d1
+    changed2
+    -- check 5: it is removed on the second device, for that member only
+    memberCode d2 "dan" `shouldReturn` [(Nothing, Nothing)]
+    memberCode d2 "cath" `shouldReturn` cath1
+  where
+    cmd cc s = cc `send` s >> (cc <##~ s)
+    until' cc text = getTermLine cc >>= \l -> if text `isInfixOf` l then pure () else until' cc text
+    quiet cc = timeout 1500000 (getTermLine cc) >>= mapM_ (\_ -> quiet cc)
+    memberCode :: TestCC -> String -> IO [(Maybe String, Maybe String)]
+    memberCode cc memberName =
+      withCCTransaction cc $ \db ->
+        DB.query
+          db
+          "SELECT c.security_code, c.security_code_verified_at FROM connections c JOIN group_members m ON m.group_member_id = c.group_member_id WHERE c.conn_type = 'member' AND m.member_category != 'user' AND m.local_display_name = ?"
+          (Only memberName)
+    contactCodes :: TestCC -> IO [Only Int]
+    contactCodes cc = withCCTransaction cc (\db -> DB.query_ db "SELECT COUNT(*) FROM connections WHERE contact_id IS NOT NULL AND security_code IS NOT NULL")
     codeOf cc = until' cc "compare this code with the code on the other device:" >> getTermLine cc
     pair from to idFrom idTo = do
       cmd from "/device mode on"
