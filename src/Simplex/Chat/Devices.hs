@@ -184,7 +184,7 @@ import Simplex.Chat.Messages.CIContent
 import Simplex.Chat.Protocol (ChatMsgEvent (..), GrpMemDel (..), ConnectionEntity (..), MsgContent (..), MsgPriority (..), MsgReaction, mcSimple, msgContentText)
 import Simplex.Chat.Store.Connections (getConnectionEntity)
 import Simplex.Chat.Store.Direct (getContact, getUserContacts)
-import Simplex.Chat.Store.Groups (getGroupMemberByMemberId)
+import Simplex.Chat.Store.Groups (getGroupMember, getGroupMemberByMemberId)
 import Simplex.Chat.Store.Shared (StoreError (SEGroupMemberNotFoundByMemberId), getGroupInfo, getProfileById, getUserChatTags)
 import Control.Monad.Except (ExceptT (..), catchError, throwError)
 import qualified UnliftIO.Exception as UE
@@ -1170,6 +1170,13 @@ prepareDeviceAction cmd
       APISetGroupAlias gId alias -> chat (ChatRef CTGroup gId Nothing) "alias" (J.toJSON alias)
       APIChatUnread ref unread -> chat ref "unread" (J.toJSON unread)
       APIVerifyContact ctId code -> chat (ChatRef CTDirect ctId Nothing) "verify" (J.toJSON code)
+      -- E9v2: the member by its member id in the group (and its connection), as the devices share both
+      APIVerifyGroupMember gId gmId code -> do
+        user <- activeUser
+        cxt <- asks storeCxt
+        GroupMember {memberId, activeConn} <- withStore $ \db -> getGroupMember db cxt user gId gmId
+        let conn_ = (\Connection {agentConnId} -> agentConnId) <$> activeConn
+        chatOf user (ChatRef CTGroup gId Nothing) "memberVerify" (J.object ["member" J..= memberId, "conn" J..= conn_, "code" J..= code])
       APIDeleteChatItem ref itemIds mode -> case mode of
         CIDMInternal -> deleteItems ref itemIds False
         CIDMInternalMark -> deleteItems ref itemIds True
@@ -1225,6 +1232,12 @@ sendDeviceAction (user, action@DeviceAction {actKind, actParams}) r = forM_ acti
         | actParams == J.Null -> Just action
         | otherwise -> Nothing
       ("verify", _) -> Nothing
+      ("memberVerify", CRConnectionVerified {verified, expectedCode}) -> case actParams of
+        J.Object o
+          | verified -> Just action {actParams = J.Object $ JM.insert "code" (J.toJSON (Just expectedCode)) o}
+          | JM.lookup "code" o == Just J.Null -> Just action
+        _ -> Nothing
+      ("memberVerify", _) -> Nothing
       _ -> Just action
 
 -- The kinds of actions that set a value or a time for a conversation or the profile: the later action wins.
@@ -1292,6 +1305,14 @@ applyDeviceAction user@User {userId} action@DeviceAction {actConnId, actGroup, a
       let ref = ChatRef CTGroup groupId Nothing
       case actKind of
         "alias" -> param $ \alias -> void $ run $ APISetGroupAlias groupId alias
+        "memberVerify" -> case actParams of
+          J.Object o
+            | Just (J.Success mId) <- J.fromJSON <$> JM.lookup "member" o,
+              Just (J.Success conn_) <- J.fromJSON <$> JM.lookup "conn" o,
+              Just (J.Success code) <- J.fromJSON <$> JM.lookup "code" o -> do
+                vAt <- maybe (liftIO getCurrentTime) pure actTime
+                withStore' $ \db -> setMemberVerified db user groupId mId conn_ code vAt
+          _ -> pure ()
         "deleteItems" -> deleteItems run ref (Right groupId)
         "delete" -> withStore' (\db -> setUserMembershipDeleted db user groupId) >> deleteChat run ref False
         _ -> chatAction run ref (Right groupId))

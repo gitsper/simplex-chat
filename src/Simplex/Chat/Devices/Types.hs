@@ -706,7 +706,9 @@ data DeviceGroupEvent = DeviceGroupEvent
 -- | What the user did on a device with a conversation (of a contact or of a group), or with the profile when
 -- neither is named: the other devices do the same. The kinds: clear, delete (the mode), settings (notifications,
 -- receipts, favorite), themes, ttl (the time to keep the messages), alias, unread, verify (the security code or
--- null), deleteItems (the ids of the messages, deleted on this device only), itemTTL (of the profile).
+-- null), memberVerify (of a group: the member id, the connection of the member or null, and the security code or
+-- null; the time of the action is the time of the verification), deleteItems (the ids of the messages, deleted on
+-- this device only), itemTTL (of the profile).
 -- A kind that the device does not know is ignored.
 data DeviceAction = DeviceAction
   { actConnId :: Maybe AgentConnId,

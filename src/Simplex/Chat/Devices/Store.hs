@@ -145,6 +145,7 @@ module Simplex.Chat.Devices.Store
     getItemIdsBySharedMsgIds,
     getContactIdByConn,
     setContactConnVerified,
+    setMemberVerified,
     setUserMembershipDeleted,
     removeDeviceReaction,
     getPendingSends,
@@ -1735,6 +1736,24 @@ setContactConnVerified :: DB.Connection -> User -> AgentConnId -> Maybe Text -> 
 setContactConnVerified db User {userId} acId code = do
   ts <- getCurrentTime
   DB.execute db "UPDATE connections SET security_code = ?, security_code_verified_at = ?, updated_at = ? WHERE user_id = ? AND agent_conn_id = ?" (code, code $> ts, ts, userId, acId)
+
+-- | The security code of a member of a group that the user verified on another device (with the time it was verified
+-- there), or its removal: of the member with this member id in this group only. With the connection of the member,
+-- the code is of that connection (it is the same on all devices); without it (a channel), of the member's key.
+setMemberVerified :: DB.Connection -> User -> Int64 -> MemberId -> Maybe AgentConnId -> Maybe Text -> UTCTime -> IO ()
+setMemberVerified db User {userId} gId mId conn_ code vAt = do
+  ts <- getCurrentTime
+  case conn_ of
+    Just acId ->
+      DB.execute
+        db
+        "UPDATE connections SET security_code = ?, security_code_verified_at = ?, updated_at = ? WHERE user_id = ? AND agent_conn_id = ? AND conn_type = 'member' AND group_member_id IN (SELECT group_member_id FROM group_members WHERE user_id = ? AND group_id = ? AND member_id = ?)"
+        ((code, vAt <$ code, ts, userId, acId) :. (userId, gId, mId))
+    Nothing ->
+      DB.execute
+        db
+        "UPDATE group_members SET member_security_code = ?, member_security_code_verified_at = ?, updated_at = ? WHERE user_id = ? AND group_id = ? AND member_id = ?"
+        (code, vAt <$ code, ts, userId, gId, mId)
 
 -- | Before the group is deleted on this device because the user deleted it on another device:
 -- this device does not tell the members.
