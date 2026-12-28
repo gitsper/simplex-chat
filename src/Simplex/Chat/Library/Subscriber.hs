@@ -71,8 +71,8 @@ import Simplex.Chat.Store.Profiles
 import Simplex.Chat.Store.RelayRequests
 import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
-import Simplex.Chat.Devices (deviceRcvItemTs, deviceGroupItemExists, mirrorCallInvitation, callChanged, deviceItemExists, syncDeviceGroupEvent, mirrorGroupItemUpdate, mirrorGroupItemDeleted, mirrorGroupReaction, mirrorGroupReceipts, deviceFileReceived, deviceBundleRcvEvent, deviceBundleSndEvent, mirrorGroupSndFile, mirrorRcvFile, mirrorRcvFileDescr, mirrorSndFile, mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact)
-import Simplex.Chat.Devices.Store (getUserDevice)
+import Simplex.Chat.Devices (deviceRcvItemTs, deviceGroupItemExists, mirrorCallInvitation, callChanged, deviceItemExists, syncDeviceGroupEvent, mirrorGroupItemUpdate, mirrorGroupItemDeleted, mirrorGroupReaction, mirrorGroupReceipts, deviceFileReceived, deviceBundleRcvEvent, deviceBundleSndEvent, mirrorGroupSndFile, mirrorRcvFile, mirrorRcvFileDescr, mirrorSndFile, mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact, markMirrors, markFileMirror, unmarkMirrors)
+import Simplex.Chat.Devices.Store (MirrorKey (..), getUserDevice)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
 import Simplex.Chat.Types.Preferences
@@ -2100,6 +2100,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
     processFDMessage binding_ fileId aci fileDescr fileExpires fileBadge = withFileLock "processFDMessage" fileId $ do
       ft <- withStore $ \db -> getRcvFileTransfer db user fileId
       unless (rcvFileCompleteOrCancelled ft) $ do
+        let FileDescr {fileDescrComplete = lastDescrPart} = fileDescr
+        mirrorIds <- if lastDescrPart then markFileMirror user fileId else pure []
         (rfd@RcvFileDescr {fileDescrComplete}, ft'@RcvFileTransfer {fileStatus, xftpRcvFile, cryptoArgs, fileProhibited, fileInvitation = FileInvitation {fileSize}}) <- withStore $ \db -> do
           rfd <- appendRcvFD db userId fileId fileDescr
           forM_ fileExpires $ liftIO . setFileExpiration db user fileId
@@ -2110,6 +2112,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
         when fileDescrComplete $ do
           toView $ CEvtRcvFileDescrReady user aci ft' rfd
           mirrorRcvFileDescr user aci ft' rfd `catchAllErrors` eToView
+        unmarkMirrors mirrorIds
         maxSize <- asks $ noBadge . fileSizeLimits . config
         let descrBadgeRequired = fileDescrComplete && fileSize > maxSize && isNothing fileProhibited
         prohibited_ <- case fileBadge of
@@ -2417,10 +2420,14 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
            in processFileInvitation fInv_ content (rcvGroupFileProhibited gInfo' m' sentAsGroup) $ \db -> createRcvGroupFileTransfer db userId gInfo' fileMember_ FTNormal sharedMsgId_
         newChatItem gInfo' m' scopeInfo ciContent ciFile_ timed live = do
           let mentions' = if maybe False memberBlocked m' then M.empty else mentions
+              mirrorTo = if isNothing scopeInfo && not live && not sentAsGroup then mfilter (not . memberBlocked) m' else Nothing
+          mirrorIds <- case (mirrorTo, sharedMsgId_) of
+            (Just GroupMember {groupMemberId = mirrorMemberId}, Just mirrorMsgId) -> markMirrors user (MKGroup (groupId' gInfo') (Just mirrorMemberId)) [mirrorMsgId]
+            _ -> pure []
           (ci, cInfo) <- saveRcvCI gInfo' m' scopeInfo ciContent ciFile_ timed live mentions'
           ci' <- maybe (pure ci) (\m -> blockedMemberCI gInfo' m ci) m'
-          when (isNothing scopeInfo && not live && not sentAsGroup) $
-            forM_ m' $ \m -> unless (memberBlocked m) $ mirrorGroupRcvItem user gInfo' m ci
+          forM_ mirrorTo $ \m -> mirrorGroupRcvItem user gInfo' m ci
+          unmarkMirrors mirrorIds
           let memberId_ = memberId' <$> m'
           reactions <- maybe (pure []) (\sharedMsgId -> withStore' $ \db -> getGroupCIReactions db gInfo' memberId_ sharedMsgId) sharedMsgId_
           groupMsgToView cInfo ci' {reactions}
