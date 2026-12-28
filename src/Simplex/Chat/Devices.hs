@@ -3169,21 +3169,21 @@ mirrorRead :: User -> Either Int64 Int64 -> Maybe AgentConnId -> Maybe Text -> C
 mirrorRead user chat readConnId readGroup = (`catchAllErrors` eToView) $ do
   devices <- withStore' (`getActiveUserDevices` user)
   unless (null devices) $
-    withStore' (\db -> getReadTime db user chat) >>= mapM_ (\readTime ->
+    withStore' (\db -> getReadTime db user chat) >>= mapM_ (\(readTime, msgIds) ->
       forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
-        sendDeviceChatMsg acId (DCMRead DeviceRead {readConnId, readGroup, readTime}) `catchAllErrors` eToView)
+        sendDeviceChatMsg acId (DCMRead DeviceRead {readConnId, readGroup, readTime, readMsgIds = Just msgIds}) `catchAllErrors` eToView)
 
 -- The user read the messages on another device: the messages that this device has up to that time are read,
 -- and the disappearing messages among them start to disappear.
 receiveDeviceRead :: User -> DeviceRead -> CM ()
-receiveDeviceRead user DeviceRead {readConnId, readGroup, readTime} = do
+receiveDeviceRead user DeviceRead {readConnId, readGroup, readTime, readMsgIds} = do
   cxt <- asks storeCxt
   ts <- liftIO getCurrentTime
   case (readConnId, readGroup) of
     (Just acId, _) ->
       withStore (\db -> getConnectionEntity db cxt user acId) >>= \case
         RcvDirectMsgConnection _ (Just ct@Contact {contactId}) -> do
-          (itemIds, unread) <- withStore' $ \db -> getUnreadItemIds db user (Left contactId) readTime
+          (itemIds, unread) <- withStore' $ \db -> getUnreadItemIds db user (Left contactId) readTime readMsgIds
           forM_ (L.nonEmpty itemIds) $ \itemIds' -> do
             timedItems <- withStore' $ \db -> do
               timedItems <- updateDirectChatItemsReadList db user contactId itemIds'
@@ -3194,7 +3194,7 @@ receiveDeviceRead user DeviceRead {readConnId, readGroup, readTime} = do
     (_, Just key) ->
       withStore' (\db -> localGroupId db user key) >>= mapM_ (\groupId -> do
         gInfo <- withStore $ \db -> getGroupInfo db cxt user groupId
-        (itemIds, unread) <- withStore' $ \db -> getUnreadItemIds db user (Right groupId) readTime
+        (itemIds, unread) <- withStore' $ \db -> getUnreadItemIds db user (Right groupId) readTime readMsgIds
         forM_ (L.nonEmpty itemIds) $ \itemIds' -> do
           (timedItems, gInfo') <- withStore $ \db -> do
             (timedItems, gInfo') <- updateGroupChatItemsReadList db cxt user gInfo Nothing itemIds'
@@ -5980,7 +5980,7 @@ sendContactHistory user acId cxt Contact {contactId} DeviceContact {contactConnI
     CChatItem SMDSnd ChatItem {meta = CIMeta {itemSharedMsgId = Just changeMsgId, itemStatus = CISSndRcvd st _}, content = CISndMsgContent _} ->
       send $ DCMChange DeviceItemChange {changeConnId = itemConnId, changeMsgId, changeSent = True, changeContent = Nothing, changeDelete = Nothing, changeReaction = Nothing, changeReactionAdd = False, changeRcvd = Just (st == MROk), changeTime}
     _ -> pure ()
-  withStore' (\db -> getReadTime db user (Left contactId)) >>= mapM_ (\readTime -> send $ DCMRead DeviceRead {readConnId = Just itemConnId, readGroup = Nothing, readTime})
+  withStore' (\db -> getReadTime db user (Left contactId)) >>= mapM_ (\(readTime, msgIds) -> send $ DCMRead DeviceRead {readConnId = Just itemConnId, readGroup = Nothing, readTime, readMsgIds = Just msgIds})
   where
     send = sendDeviceChatMsg acId
 

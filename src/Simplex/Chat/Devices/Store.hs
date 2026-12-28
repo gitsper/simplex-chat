@@ -2090,19 +2090,38 @@ countUserChats db User {userId} = do
   [Only gs] <- DB.query db "SELECT COUNT(*) FROM groups WHERE user_id = ?" (Only userId)
   pure $ cts + gs
 
--- | The time of the newest received message of the conversation that the user read.
-getReadTime :: DB.Connection -> User -> Either Int64 Int64 -> IO (Maybe UTCTime)
-getReadTime db User {userId} chat = fmap join . maybeFirstRow fromOnly $ case chat of
-  Left contactId -> DB.query db "SELECT MAX(item_ts) FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_sent = 0 AND item_status = 'rcv_read'" (userId, contactId)
-  Right groupId -> DB.query db "SELECT MAX(item_ts) FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_sent = 0 AND item_status = 'rcv_read'" (userId, groupId)
+-- | The time of the newest received message of the conversation that the user read, and the read messages of that
+-- time (more than one message can have the same time: the router's time has whole seconds).
+getReadTime :: DB.Connection -> User -> Either Int64 Int64 -> IO (Maybe (UTCTime, [SharedMsgId]))
+getReadTime db User {userId} chat = do
+  rows <- case chat of
+    Left contactId ->
+      DB.query
+        db
+        "SELECT item_ts, shared_msg_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_sent = 0 AND item_status = 'rcv_read' AND item_ts = (SELECT MAX(item_ts) FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_sent = 0 AND item_status = 'rcv_read')"
+        (userId, contactId, userId, contactId)
+    Right groupId ->
+      DB.query
+        db
+        "SELECT item_ts, shared_msg_id FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_sent = 0 AND item_status = 'rcv_read' AND item_ts = (SELECT MAX(item_ts) FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_sent = 0 AND item_status = 'rcv_read')"
+        (userId, groupId, userId, groupId)
+  pure $ case rows of
+    (ts, _) : _ -> Just (ts, [msgId | (_, Just msgId) <- rows :: [(UTCTime, Maybe SharedMsgId)]])
+    [] -> Nothing
 
 -- | The unread messages of the conversation up to the time, and the number of the unread messages after it.
-getUnreadItemIds :: DB.Connection -> User -> Either Int64 Int64 -> UTCTime -> IO ([Int64], Int)
-getUnreadItemIds db User {userId} chat ts = do
+-- With the read messages of the time, the other messages of that time are not read; a message without an id
+-- (an event) of that time is read, as before.
+getUnreadItemIds :: DB.Connection -> User -> Either Int64 Int64 -> UTCTime -> Maybe [SharedMsgId] -> IO ([Int64], Int)
+getUnreadItemIds db User {userId} chat ts msgIds_ = do
   rows <- case chat of
-    Left contactId -> DB.query db "SELECT chat_item_id, item_ts FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_status = 'rcv_new'" (userId, contactId)
-    Right groupId -> DB.query db "SELECT chat_item_id, item_ts FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_status = 'rcv_new'" (userId, groupId)
-  let itemIds = [itemId | (itemId, itemTs) <- rows, (itemTs :: UTCTime) <= ts]
+    Left contactId -> DB.query db "SELECT chat_item_id, item_ts, shared_msg_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_status = 'rcv_new'" (userId, contactId)
+    Right groupId -> DB.query db "SELECT chat_item_id, item_ts, shared_msg_id FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_status = 'rcv_new'" (userId, groupId)
+  let isRead (itemTs, msgId_) = itemTs < ts || (itemTs == ts && readAtTime msgId_)
+      readAtTime msgId_ = case (msgIds_, msgId_) of
+        (Just msgIds, Just msgId) -> msgId `elem` msgIds
+        _ -> True
+      itemIds = [itemId | (itemId, itemTs, msgId_) <- rows :: [(Int64, UTCTime, Maybe SharedMsgId)], isRead (itemTs, msgId_)]
   pure (itemIds, length rows - length itemIds)
 
 createDeviceFile :: DB.Connection -> User -> Int64 -> Int64 -> IO ()

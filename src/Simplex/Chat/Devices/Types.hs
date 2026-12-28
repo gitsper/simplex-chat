@@ -664,7 +664,10 @@ data DeviceCall = DeviceCall
 data DeviceRead = DeviceRead
   { readConnId :: Maybe AgentConnId,
     readGroup :: Maybe Text,
-    readTime :: UTCTime
+    readTime :: UTCTime,
+    -- | the read messages of the last second (the router's time has whole seconds): the other messages of that
+    -- second are not read. A device of an older version sends none: all messages up to the time are read.
+    readMsgIds :: Maybe [SharedMsgId]
   }
   deriving (Eq, Show)
 

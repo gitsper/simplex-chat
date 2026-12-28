@@ -622,11 +622,14 @@ testDeviceCopyState =
     d1 ##> "/_read chat @2"
     d1 <##~ "ok"
     rcvStatus d1 "read before" `shouldEventuallyReturn` [Only ("rcv_read" :: String)]
-    -- the read time is of the router, in seconds: the next message comes in another second
-    threadDelay 1100000
+    -- the time of the router has whole seconds: the next message has the same time as the read one (E9r2; the time
+    -- is set, so that it does not depend on when the second ends)
     cath #> "@alice unread before"
     d1 <#~ "cath> unread before"
     rcvStatus d1 "unread before" `shouldReturn` [Only ("rcv_new" :: String)]
+    sameTime d1 "read before" "unread before"
+    -- check 1
+    itemTimes d1 "read before" "unread before" `shouldReturn` [Only True]
     cmd d1 "/code cath"
     code <- getTermLine d1
     cmd d1 ("/verify cath " <> code)
@@ -634,11 +637,37 @@ testDeviceCopyState =
     pair d1 d2 "1" "1"
     quiet d1 >> quiet d2
     sentStatus d2 "sent before" `shouldEventuallyReturn` [Only ("snd_rcvd ok complete" :: String)]
+    -- check 2
     rcvStatus d2 "read before" `shouldEventuallyReturn` [Only ("rcv_read" :: String)]
+    -- check 3: the message of the same second that the user did not read is not read on the new device
     rcvStatus d2 "unread before" `shouldReturn` [Only ("rcv_new" :: String)]
     withCCTransaction d2 (\db -> DB.query_ db "SELECT security_code FROM connections WHERE contact_id IS NOT NULL AND security_code IS NOT NULL")
       `shouldReturn` [Only code]
+    -- the same for the reads that the devices give each other: two messages of one second, the user reads the
+    -- first one on the first device
+    cath #> "@alice first live"
+    cath #> "@alice second live"
+    rcvStatus d1 "second live" `shouldEventuallyReturn` [Only ("rcv_new" :: String)]
+    rcvStatus d2 "second live" `shouldEventuallyReturn` [Only ("rcv_new" :: String)]
+    rcvStatus d2 "first live" `shouldReturn` [Only ("rcv_new" :: String)]
+    sameTime d1 "first live" "second live"
+    sameTime d2 "first live" "second live"
+    -- check 4
+    itemTimes d2 "first live" "second live" `shouldReturn` [Only True]
+    [Only firstId] <- withCCTransaction d1 $ \db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ? AND item_sent = 0" (Only ("first live" :: String))
+    d1 `send` ("/_read chat items @2 " <> show (firstId :: Int))
+    until' d1 "items read for chat"
+    rcvStatus d1 "second live" `shouldReturn` [Only ("rcv_new" :: String)]
+    -- check 5
+    rcvStatus d2 "first live" `shouldEventuallyReturn` [Only ("rcv_read" :: String)]
+    -- check 6: the message of the same second that the user did not read stays unread on the other device
+    rcvStatus d2 "second live" `shouldReturn` [Only ("rcv_new" :: String)]
   where
+    -- gives the second message the time of the first one
+    sameTime cc textA textB =
+      withCCTransaction cc $ \db -> DB.execute db "UPDATE chat_items SET item_ts = (SELECT item_ts FROM chat_items WHERE item_text = ? AND item_sent = 0) WHERE item_text = ? AND item_sent = 0" (textA :: String, textB :: String)
+    itemTimes cc textA textB =
+      withCCTransaction cc $ \db -> DB.query db "SELECT a.item_ts = b.item_ts FROM chat_items a, chat_items b WHERE a.item_text = ? AND b.item_text = ? AND a.item_sent = 0 AND b.item_sent = 0" (textA :: String, textB :: String) :: IO [Only Bool]
     cmd cc s = cc `send` s >> (cc <##~ s)
     until' cc text = getTermLine cc >>= \l -> if text `isInfixOf` l then pure () else until' cc text
     quiet cc = timeout 1500000 (getTermLine cc) >>= mapM_ (\_ -> quiet cc)
