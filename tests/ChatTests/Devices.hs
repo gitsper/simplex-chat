@@ -647,6 +647,11 @@ testDeviceCopyState =
     -- first one on the first device
     cath #> "@alice first live"
     cath #> "@alice second live"
+    -- the first device has the profile active, the second device (bob's) shows it as another user
+    d1 <#~ "cath> first live"
+    d1 <#~ "cath> second live"
+    asAlice d2 "cath> first live"
+    asAlice d2 "cath> second live"
     rcvStatus d1 "second live" `shouldEventuallyReturn` [Only ("rcv_new" :: String)]
     rcvStatus d2 "second live" `shouldEventuallyReturn` [Only ("rcv_new" :: String)]
     rcvStatus d2 "first live" `shouldReturn` [Only ("rcv_new" :: String)]
@@ -655,14 +660,17 @@ testDeviceCopyState =
     -- check 4
     itemTimes d2 "first live" "second live" `shouldReturn` [Only True]
     [Only firstId] <- withCCTransaction d1 $ \db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ? AND item_sent = 0" (Only ("first live" :: String))
-    d1 `send` ("/_read chat items @2 " <> show (firstId :: Int))
-    until' d1 "items read for chat"
+    let readCmd = "/_read chat items @2 " <> show (firstId :: Int)
+    cmd d1 readCmd
+    d1 <##~ "items read for chat"
     rcvStatus d1 "second live" `shouldReturn` [Only ("rcv_new" :: String)]
     -- check 5
     rcvStatus d2 "first live" `shouldEventuallyReturn` [Only ("rcv_read" :: String)]
     -- check 6: the message of the same second that the user did not read stays unread on the other device
     rcvStatus d2 "second live" `shouldReturn` [Only ("rcv_new" :: String)]
   where
+    -- the line of a message of the profile alice on a device where another profile is active
+    asAlice cc line = skipSubscribed cc >>= \l -> (take 14 l, dropTime_ (drop 14 l)) `shouldBe` ("[user: alice] ", Just line)
     -- gives the second message the time of the first one
     sameTime cc textA textB =
       withCCTransaction cc $ \db -> DB.execute db "UPDATE chat_items SET item_ts = (SELECT item_ts FROM chat_items WHERE item_text = ? AND item_sent = 0) WHERE item_text = ? AND item_sent = 0" (textA :: String, textB :: String)
