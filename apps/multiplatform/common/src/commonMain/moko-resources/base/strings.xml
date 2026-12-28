@@ -3478,6 +3478,10 @@
   <string name="v7_1_4_security_audit_descr">Please ask your contacts to upgrade.</string>
   <string name="v7_1_4_security_audit_link">The report is published here.</string>
   <string name="device_removal_waits_for_router">Being removed: waiting for the device\'s router (its queue is full)</string>
+  <string name="device_one_message_waiting">1 message waiting</string>
+  <string name="device_messages_waiting">%d messages waiting</string>
+  <string name="device_details_messages_waiting">Messages waiting for it</string>
+  <string name="device_details_messages_waiting_none">None</string>
   <string name="device_history_getting_from">Getting earlier messages from %1$s…</string>
   <string name="device_history_getting">Getting earlier messages from your other devices…</string>
   <string name="device_history_no_device">Your other devices do not answer now. Earlier messages that they have come later.</string>

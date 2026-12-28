@@ -43,7 +43,7 @@ import kotlinx.serialization.json.*
 // then the devices, then what the user can do, then the one setting. Adding a device and connecting this device
 // are screens of their own, each with its steps, and the pictures to compare are shown where the user is.
 
-private data class DeviceRow(val id: Long, val name: String, val status: String, val localVerified: Boolean, val peerVerified: Boolean, val lastSeen: String? = null, val routerQueueFull: Boolean = false) {
+private data class DeviceRow(val id: Long, val name: String, val status: String, val localVerified: Boolean, val peerVerified: Boolean, val lastSeen: String? = null, val routerQueueFull: Boolean = false, val waiting: Int = 0) {
   val title: String get() = name.ifEmpty { "Device $id" }
   val active: Boolean get() = status == "active"
   // the user removed the device here and it did not leave yet (it is offline)
@@ -66,6 +66,11 @@ private data class DeviceRow(val id: Long, val name: String, val status: String,
     }
   }
   val needsCode: Boolean get() = status == "connected"
+  // E9w: the messages for the device that wait on this device until the device acknowledges them (Device.waiting)
+  val waitingText: String
+    get() = if (waiting == 1) generalGetString(MR.strings.device_one_message_waiting) else generalGetString(MR.strings.device_messages_waiting).format(waiting)
+  // in the list only when the device was not seen just now: messages on their way to an online device are not shown
+  val waitingInList: String? get() = waitingText.takeIf { waiting > 0 && lastSeenText != "Seen just now" }
 }
 
 private data class DevicesInfo(
@@ -101,7 +106,7 @@ private fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?
 private fun deviceRow(el: JsonElement?): DeviceRow? {
   val o = el as? JsonObject ?: return null
   val id = o.long("deviceId") ?: return null
-  return DeviceRow(id, o.str("deviceName") ?: "", o.str("deviceStatus") ?: "", o.bool("localVerified"), o.bool("peerVerified"), o.str("lastSeen"), o.bool("routerQueueFull"))
+  return DeviceRow(id, o.str("deviceName") ?: "", o.str("deviceStatus") ?: "", o.bool("localVerified"), o.bool("peerVerified"), o.str("lastSeen"), o.bool("routerQueueFull"), o.int("waiting"))
 }
 
 private suspend fun loadDevices(userId: Long): DevicesInfo? = devicesInfoOf(DeviceState.cmd("/_devices $userId").first)
@@ -340,8 +345,8 @@ fun DevicesView() {
           d.waitsForRouter -> stringResource(MR.strings.device_removal_waits_for_router)
           d.removing -> "Being removed: it leaves when it is online"
           d.forgotten -> "Being removed: its chats are on this device"
-          d.active && i.mainDeviceId == d.id -> listOfNotNull("Main device", d.lastSeenText).joinToString(" · ")
-          d.active -> d.lastSeenText ?: "Connected"
+          d.active && i.mainDeviceId == d.id -> listOfNotNull("Main device", d.lastSeenText, d.waitingInList).joinToString(" · ")
+          d.active -> listOfNotNull(d.lastSeenText ?: "Connected", d.waitingInList).joinToString(" · ")
           d.needsCode && d.localVerified -> "Confirm the pictures on the other device too"
           d.needsCode -> "Compare the pictures to finish"
           d.status == "invited" -> "The link was not used yet"
@@ -559,6 +564,7 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
       StateRow(painterResource(MR.images.ic_desktop), "State", if (d.active) "Connected" else if (d.waitsForRouter) stringResource(MR.strings.device_removal_waits_for_router) else if (d.removing || d.forgotten) "Being removed" else if (d.needsCode) "Not confirmed" else "Connecting")
       if (d.active || d.removing || d.forgotten) StateRow(painterResource(MR.images.ic_schedule), "Last seen", d.lastSeenText?.removePrefix("Seen ") ?: "Not yet")
       if (d.active) StateRow(painterResource(MR.images.ic_star), "Main device", if (isMain) "Yes" else "No")
+      if (d.active) StateRow(painterResource(MR.images.ic_schedule), stringResource(MR.strings.device_details_messages_waiting), if (d.waiting > 0) d.waiting.toString() else stringResource(MR.strings.device_details_messages_waiting_none))
     }
     if (d.active) {
       SectionDividerSpaced()
