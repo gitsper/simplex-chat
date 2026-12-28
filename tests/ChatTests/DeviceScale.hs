@@ -23,6 +23,7 @@ import ChatTests.DeviceStress (withCath, withDevicesK)
 import ChatTests.Utils (cathProfile, connectUsers, createGroup3, danProfile, getInvitation, send, withCCTransaction, (##>), (<##))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently, concurrently_)
+import Control.Concurrent.STM (atomically, readTQueue)
 import Control.Exception (SomeException, finally, handle)
 import Control.Monad
 import Data.Int (Int64)
@@ -35,6 +36,7 @@ import Database.SQLite.Simple (Only (..), Query)
 import Simplex.Chat.Devices (setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import System.Environment (lookupEnv)
+import System.Timeout (timeout)
 #endif
 
 chatDeviceScaleTests :: SpecWith TestParams
@@ -174,7 +176,12 @@ testScaleGroup twice g n = withDevicesK 1 2 id [cathProfile, danProfile] (\d1 os
   labelled 7 (scaleCount d1 "alice" "g-%") n
   setDeviceHistorySync (chatController j) (Just 0)
   (`finally` setDeviceHistorySync (chatController j) Nothing) $ do
-    pairDevice d1 1 j
+    -- the copy of the join has a row for each member: with 200 members on 2 cores it took more than the 20 seconds
+    -- that the test client waits for a line (candidate c30), so the join is given a time by the size, and measured
+    t0 <- getCurrentTime
+    pairDeviceFor (max 60 g) d1 1 j
+    t1 <- getCurrentTime
+    putStrLn $ "E9h5 measure: join group-" <> show g <> " members=" <> show g <> " join_s=" <> fixed2 (realToFrac (diffUTCTime t1 t0))
     labelledFor 120 8 (groupMemberCount j) g
     withCCTransaction j $ \db -> forM_ unknownNames $ \nm -> DB.execute db "UPDATE group_members SET member_id = randomblob(12) WHERE local_display_name = ?" (Only nm)
     _ <- allLines j
@@ -481,6 +488,46 @@ scaleChatsSetup c d1 os = do
     cath ##> ("/c " <> inv)
     cath <## "confirmation sent!"
     concurrently_ (lineWith cath "contact is connected") (lineWith d1 "contact is connected")
+
+-- | As pairDevice, waiting for the end of the copy of the join (the line of the joining device) and for the end of
+-- the add for up to the seconds, for a large copy (check 9 for the line).
+pairDeviceFor :: HasCallStack => Int -> TestCC -> Int -> TestCC -> IO ()
+pairDeviceFor secs d1 i d = do
+  d1 `send` "/device add"
+  link <- linkOf d1
+  d `send` ("/device connect " <> link)
+  (code1, code2) <- concurrently (codeOf d1) (codeOf d)
+  code1 `shouldBe` code2
+  d1 `send` ("/device verify " <> show i <> " " <> code1)
+  d `send` ("/device verify 1 " <> code2)
+  lineWithFor 9 secs d "contact(s) received from the device"
+  d `send` "/user alice"
+  labelledFor secs 0 (pendingChanges d1) [Only 0]
+  labelledFor secs 0 (joinPending d1) [Only 0]
+
+-- | Waits for a line of the client with the text, for up to the seconds in all (not 20 seconds for each line).
+lineWithFor :: HasCallStack => Int -> Int -> TestCC -> String -> IO ()
+lineWithFor k secs cc s = getCurrentTime >>= go
+  where
+    go t0 = do
+      now <- getCurrentTime
+      let left = secs * 1000000 - round (realToFrac (diffUTCTime now t0) * 1000000 :: Double)
+      (if left > 0 then timeout left (atomically $ readTQueue $ termQ cc) else pure Nothing) >>= \case
+        Just l -> unless (s `isInfixOf` l) $ go t0
+        Nothing -> expectationFailure $ "check " <> show k <> ": no line with " <> show s <> " in " <> show secs <> " seconds"
+
+-- | The messages of the pattern that came with the copy of the join stopped coming: the same number for 2 seconds
+-- (the background copy is held, so nothing else brings them), for up to 5 minutes.
+joinCopyDone :: HasCallStack => TestCC -> String -> String -> IO ()
+joinCopyDone j userName pat = scaleCount j userName pat >>= \c -> getCurrentTime >>= \t -> go (3000 :: Int) c t
+  where
+    go left prev since = do
+      threadDelay 200000
+      c <- scaleCount j userName pat
+      now <- getCurrentTime
+      if c /= prev
+        then if left <= 0 then expectationFailure "check 10: the copy of the join did not stop for 5 minutes" else go (left - 1) c now
+        else unless (diffUTCTime now since >= 2) $ go (left - 1) c since
 
 -- | The main device of another profile (dan) adds the device, which has the profile of alice already: as
 -- pairDevice, with the number of the new device on the device that joins (its devices of both profiles are
@@ -958,7 +1005,9 @@ copyMeasure name devices srcs j userName pat CopyStart {startCount, startSeq} Co
 heldJoin :: HasCallStack => [TestCC] -> TestCC -> String -> String -> IO () -> IO CopyStart
 heldJoin srcs j userName pat pairing = do
   setDeviceHistorySync (chatController j) (Just 0)
-  pairing `finally` setDeviceHistorySync (chatController j) Nothing
+  -- the messages of the copy of the join can still come after the join returned (200 conversations: 1 402 of
+  -- them in candidate c30): the start is when they stopped
+  (pairing >> joinCopyDone j userName pat) `finally` setDeviceHistorySync (chatController j) Nothing
   start <- copyStart srcs j userName pat
   uId <- userIdOf j userName
   j `send` ("/_device history sync " <> show uId)
