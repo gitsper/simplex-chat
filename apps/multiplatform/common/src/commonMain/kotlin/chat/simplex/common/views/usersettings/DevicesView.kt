@@ -43,6 +43,8 @@ import kotlinx.serialization.json.*
 // then the devices, then what the user can do, then the one setting. Adding a device and connecting this device
 // are screens of their own, each with its steps, and the pictures to compare are shown where the user is.
 
+private const val SEEN_JUST_NOW_SECS = 120L
+
 private data class DeviceRow(val id: Long, val name: String, val status: String, val localVerified: Boolean, val peerVerified: Boolean, val lastSeen: String? = null, val routerQueueFull: Boolean = false, val waiting: Int = 0) {
   val title: String get() = name.ifEmpty { "Device $id" }
   val active: Boolean get() = status == "active"
@@ -54,12 +56,15 @@ private data class DeviceRow(val id: Long, val name: String, val status: String,
   // E9f3d: the notice of the removal waits for the router of the device, which refuses it: its queue is full
   // (the field is not there in the JSON of a core before it)
   val waitsForRouter: Boolean get() = (removing || forgotten) && routerQueueFull
+  // seconds since this device last heard from the device; null: never
+  private val lastSeenSecs: Long?
+    get() = lastSeen?.let { runCatching { kotlinx.datetime.Instant.parse(it) }.getOrNull() }?.let { (kotlinx.datetime.Clock.System.now() - it).inWholeSeconds }
+  val seenJustNow: Boolean get() = lastSeenSecs?.let { it < SEEN_JUST_NOW_SECS } ?: false
   // when this device last heard from the device, in words; null: never
   val lastSeenText: String? get() {
-    val ts = lastSeen?.let { runCatching { kotlinx.datetime.Instant.parse(it) }.getOrNull() } ?: return null
-    val secs = (kotlinx.datetime.Clock.System.now() - ts).inWholeSeconds
+    val secs = lastSeenSecs ?: return null
     return when {
-      secs < 120 -> "Seen just now"
+      secs < SEEN_JUST_NOW_SECS -> "Seen just now"
       secs < 3600 -> "Seen ${secs / 60} min ago"
       secs < 2 * 86400 -> "Seen ${secs / 3600} h ago"
       else -> "Seen ${secs / 86400} days ago"
@@ -70,7 +75,7 @@ private data class DeviceRow(val id: Long, val name: String, val status: String,
   val waitingText: String
     get() = if (waiting == 1) generalGetString(MR.strings.device_one_message_waiting) else generalGetString(MR.strings.device_messages_waiting).format(waiting)
   // in the list only when the device was not seen just now: messages on their way to an online device are not shown
-  val waitingInList: String? get() = waitingText.takeIf { waiting > 0 && lastSeenText != "Seen just now" }
+  val waitingInList: String? get() = waitingText.takeIf { waiting > 0 && !seenJustNow }
 }
 
 private data class DevicesInfo(
