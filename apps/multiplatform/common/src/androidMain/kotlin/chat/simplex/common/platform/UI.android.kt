@@ -65,6 +65,30 @@ actual fun hideKeyboard(view: Any?, clearFocus: Boolean) {
   }
 }
 
+actual fun showKeyboard(view: Any?) {
+  if (view !is View) return
+  if (view.hasWindowFocus()) {
+    showKeyboardForFocusedView(view)
+  } else {
+    // e.g. returning from a picker activity: the input method serves the window only once it has focus again
+    view.viewTreeObserver.addOnWindowFocusChangeListener(object: ViewTreeObserver.OnWindowFocusChangeListener {
+      override fun onWindowFocusChanged(hasFocus: Boolean) {
+        if (hasFocus) {
+          view.viewTreeObserver.removeOnWindowFocusChangeListener(this)
+          showKeyboardForFocusedView(view)
+        }
+      }
+    })
+  }
+}
+
+private fun showKeyboardForFocusedView(view: View) {
+  val focused = view.findFocus() ?: return
+  if (focused.onCheckIsTextEditor()) {
+    (androidAppContext.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(focused, InputMethodManager.SHOW_IMPLICIT)
+  }
+}
+
 actual fun androidIsFinishingMainActivity(): Boolean = (mainActivity.get()?.isFinishing == true)
 
 actual class GlobalExceptionsHandler: Thread.UncaughtExceptionHandler {

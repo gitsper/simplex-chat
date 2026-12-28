@@ -61,7 +61,11 @@ public func getDocumentsDirectory() -> URL {
 
 // Spec: spec/database.md#getGroupContainerDirectory
 public func getGroupContainerDirectory() -> URL {
-    FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: APP_GROUP_NAME)!
+    if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: APP_GROUP_NAME) { return url }
+    // SimpleX Debug signed by a free Apple account has no app group: keep its files in the app's own container
+    let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appendingPathComponent("AppGroup", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
 }
 
 func getAppDirectory() -> URL {

@@ -9,8 +9,11 @@ import android.graphics.BitmapFactory
 import android.os.*
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.core.app.NotificationCompat
+import androidx.core.app.Person
+import androidx.core.graphics.drawable.IconCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import chat.simplex.app.model.NtfManager
 import chat.simplex.app.model.NtfManager.EndCallAction
 import chat.simplex.app.views.call.CallActivity
 import chat.simplex.common.model.NotificationPreviewMode
@@ -36,7 +39,7 @@ class CallService: Service() {
     } else {
       Log.d(TAG, "null intent. Probably restarted by the system.")
     }
-    ServiceCompat.startForeground(this, CALL_SERVICE_ID, createNotificationIfNeeded(), foregroundServiceType())
+    startForeground(createNotificationIfNeeded())
     return START_STICKY
   }
 
@@ -44,7 +47,9 @@ class CallService: Service() {
     super.onCreate()
     Log.d(TAG, "Call service created")
     notificationManager = createNotificationChannel()
-    ServiceCompat.startForeground(this, CALL_SERVICE_ID, updateNotification(), foregroundServiceType())
+    startForeground(updateNotification())
+    // the notification of a call answered without the call screen is kept until this one is shown (CallManager.kt)
+    NtfManager.cancelCallNotification()
   }
 
   override fun onDestroy() {
@@ -93,8 +98,24 @@ class CallService: Service() {
 
     val ntf = createNotification(title, text, largeIcon, call?.connectedAt)
     serviceNotification = ntf
-    ServiceCompat.startForeground(this, CALL_SERVICE_ID, ntf, foregroundServiceType())
+    startForeground(ntf)
     return ntf
+  }
+
+  // Android refuses microphone and camera to a service started in background without a call notification
+  private fun startForeground(ntf: Notification) {
+    try {
+      ServiceCompat.startForeground(this, CALL_SERVICE_ID, ntf, foregroundServiceType())
+    } catch (e: Exception) {
+      Log.e(TAG, "CallService: foreground service with microphone was not started: ${e.stackTraceToString()}")
+      try {
+        val type = if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0
+        ServiceCompat.startForeground(this, CALL_SERVICE_ID, ntf, type)
+      } catch (e: Exception) {
+        Log.e(TAG, "CallService: foreground service was not started: ${e.stackTraceToString()}")
+        stopSelf()
+      }
+    }
   }
 
   private fun foregroundServiceType(): Int {
@@ -106,7 +127,8 @@ class CallService: Service() {
         0
       }
     } else if (Build.VERSION.SDK_INT >= 30) {
-      if (call.hasVideo && ContextCompat.checkSelfPermission(this, android.Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+      // a call answered in background has no camera until the call screen is opened (CallTelecom.kt)
+      if (call.hasVideo && (isAppOnForeground || call.localMediaSources.camera) && ContextCompat.checkSelfPermission(this, android.Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
         ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
       } else {
         ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
@@ -146,7 +168,13 @@ class CallService: Service() {
       .setContentText(text)
       .setContentIntent(pendingIntent)
       .setSilent(true)
-      .addAction(R.drawable.ntf_icon, generalGetString(MR.strings.call_service_notification_end_call), endCallPendingIntent)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      // Telecom lets the app use the microphone in background in a call only while it has a call-style notification (CallTelecom.kt)
+      val caller = Person.Builder().setName(title).setIcon(IconCompat.createWithBitmap(icon.clipToCircle())).build()
+      builder.setStyle(NotificationCompat.CallStyle.forOngoingCall(caller, endCallPendingIntent))
+    } else {
+      builder.addAction(R.drawable.ntf_icon, generalGetString(MR.strings.call_service_notification_end_call), endCallPendingIntent)
+    }
     if (connectedAt != null) {
       builder.setUsesChronometer(true)
       builder.setWhen(connectedAt.epochSeconds * 1000)
