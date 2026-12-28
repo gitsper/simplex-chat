@@ -99,6 +99,9 @@ module Simplex.Chat.Devices
     mirrorGroupRead,
     mirrorRcvFile,
     mirrorRcvFileDescr,
+    markMirrors,
+    markFileMirror,
+    unmarkMirrors,
     mirrorSndFile,
     mirrorGroupSndFile,
     deviceFileDescrCount,
@@ -114,6 +117,8 @@ module Simplex.Chat.Devices
     setDeviceResetHold,
     setDeviceStaleAck,
     setDeviceDropResetOk,
+    setDeviceMsgWatch,
+    getDeviceMsgWatch,
     setDeviceAging,
     setDeviceAskFails,
     setDeviceFenceShut,
@@ -140,7 +145,7 @@ import Data.Either (isLeft, isRight, lefts, rights)
 import qualified Data.List.NonEmpty as L
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
-import Data.List (find, partition)
+import Data.List (find, partition, sortOn)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Maybe (catMaybes, mapMaybe)
 import Text.Read (readMaybe)
@@ -1873,6 +1878,65 @@ mirrorItems user Contact {activeConn} items = forM_ activeConn $ \Connection {ag
       forM_ items $ \(itemSent, itemMsgId, itemContent, itemTime, itemQuote, timed, sortTs) ->
         sendDeviceChatMsg acId (DCMItem DeviceItem {itemConnId, itemSent, itemMsgId, itemContent, itemTime, itemQuote, itemTtl = timedTtl timed, itemDeleteAt = timedDeleteAt timed, itemSortTs = Just sortTs}) `catchAllErrors` eToView
 
+-- | E9d4. Before the items of these messages are saved: a record that they are to be given to the other devices.
+-- The copies are kept in one transaction for each device (sendDeviceChatMsg): a chat that stops between them leaves
+-- some devices without the item. A message of the contact comes again then (deviceItemExists), but a message that the
+-- user sent does not, and a message of a group that comes again stops at SEDuplicateGroupMessage. The record is
+-- deleted when the copies for all devices were kept (unmarkMirrors); what a chat that was stopped left is given again
+-- when the chat starts (redoMirrors). Nothing is written for a profile without other devices.
+markMirrors :: User -> MirrorKey -> [SharedMsgId] -> CM [Int64]
+markMirrors user key = markMirrors_ user key . map Just
+
+-- | The same for the description of a received file (mirrorRcvFileDescr), before its last part is saved.
+markFileMirror :: User -> Int64 -> CM [Int64]
+markFileMirror user fileId = markMirrors_ user (MKFile fileId) [Nothing]
+
+markMirrors_ :: User -> MirrorKey -> [Maybe SharedMsgId] -> CM [Int64]
+markMirrors_ user key msgIds
+  | not devicesSupported || null msgIds = pure []
+  | otherwise = (`catchAllErrors` \e -> eToView e $> []) $ do
+      devices <- withStore' (`getActiveUserDevices` user)
+      if null devices
+        then pure []
+        else do
+          ts <- liftIO getCurrentTime
+          withStore' $ \db -> mapM (\smId_ -> createMirrorPending db user key smId_ ts) msgIds
+
+unmarkMirrors :: [Int64] -> CM ()
+unmarkMirrors mirrorIds = unless (null mirrorIds) $ withStore' (\db -> mapM_ (deleteMirrorPending db) mirrorIds) `catchAllErrors` eToView
+
+-- | When the chat starts: what a chat that was stopped did not give to all the other devices (see markMirrors) is
+-- given to all of them again; a device that has it does not keep it twice (receiveDeviceItem, receiveDeviceGroupItem,
+-- receiveDeviceFile). A record without its item (the chat stopped before the item was saved) is deleted. The records
+-- that this run writes are not taken: the threads that wrote them delete them.
+redoMirrors :: User -> CM ()
+redoMirrors user = do
+  startTs <- liftIO getCurrentTime
+  cxt <- asks storeCxt
+  mirrors <- withStore' $ \db -> getMirrorsPending db user startTs
+  forM_ mirrors $ \(mirrorId, key, smId_) -> do
+    redoMirror cxt key smId_ `catchAllErrors` eToView
+    withStore' (`deleteMirrorPending` mirrorId)
+  where
+    redoMirror :: StoreCxt -> MirrorKey -> Maybe SharedMsgId -> CM ()
+    redoMirror cxt key smId_ = case (key, smId_) of
+      (MKContact ctId, Just smId) -> do
+        ct <- withStore $ \db -> getContact db cxt user ctId
+        withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user ctId smId) >>= \case
+          Right (CChatItem SMDSnd ci) -> mirrorSndItems user ct [ci]
+          _ -> pure ()
+      (MKGroup gId gmId_, Just smId) -> do
+        gInfo <- withStore $ \db -> getGroupInfo db cxt user gId
+        withStore' (\db -> runExceptT $ getGroupChatItemBySharedMsgId db user gInfo gmId_ smId) >>= \case
+          Right (CChatItem SMDSnd ci) -> mirrorGroupSndItems user gInfo [ci]
+          Right (CChatItem SMDRcv ci@ChatItem {chatDir = CIGroupRcv m}) -> mirrorGroupRcvItem user gInfo m ci
+          _ -> pure ()
+      (MKFile fileId, _) -> do
+        aci <- withStore $ \db -> getChatItemByFileId db cxt user fileId
+        rft@RcvFileTransfer {xftpRcvFile} <- withStore $ \db -> getRcvFileTransfer db user fileId
+        forM_ xftpRcvFile $ \XFTPRcvFile {rcvFileDescription} -> mirrorRcvFileDescr user aci rft rcvFileDescription
+      _ -> pure ()
+
 -- | Gives the new contact of the profile to the other devices of the user.
 syncDeviceContact :: User -> Contact -> CM ()
 syncDeviceContact user ct = deviceContactOf user ct >>= mapM_ (\c -> do
@@ -2035,6 +2099,47 @@ deviceStaleAck :: TVar (S.Set String)
 deviceStaleAck = unsafePerformIO $ newTVarIO S.empty
 {-# NOINLINE deviceStaleAck #-}
 
+-- For the tests (E9x5b): the clients (clientKey) that note the messages of the devices that name a contact with this
+-- name, or after which the profile has more or fewer contacts with it (not deleted): the time, the kind of the
+-- message, the device that sent it, its number, and whether it came as a message or in a bundle. At most 50, in
+-- the order they came. A contact that comes otherwise (not with a message of a device) is not noted.
+deviceMsgWatch :: TVar (M.Map String (Text, [Text]))
+deviceMsgWatch = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceMsgWatch #-}
+
+-- Nothing: no more notes, and the notes are forgotten.
+setDeviceMsgWatch :: ChatController -> Maybe Text -> IO ()
+#if defined(dbPostgres)
+setDeviceMsgWatch _ _ = pure ()
+#else
+setDeviceMsgWatch ChatController {chatStore = DBStore {dbFilePath}} name_ = atomically $ modifyTVar' deviceMsgWatch $ M.alter (const $ (\name -> (name, [])) <$> name_) dbFilePath
+#endif
+
+getDeviceMsgWatch :: ChatController -> IO [Text]
+#if defined(dbPostgres)
+getDeviceMsgWatch _ = pure []
+#else
+getDeviceMsgWatch ChatController {chatStore = DBStore {dbFilePath}} = maybe [] (reverse . snd) . M.lookup dbFilePath <$> readTVarIO deviceMsgWatch
+#endif
+
+watchDeviceMsg :: User -> Int64 -> Bool -> Maybe Int64 -> Either String DeviceChatMsg -> CM () -> CM ()
+watchDeviceMsg user dId fromAgent seq_ msg_ process = do
+  ck <- clientKey
+  liftIO (M.lookup ck <$> readTVarIO deviceMsgWatch) >>= \case
+    Nothing -> process
+    Just (name, _) -> do
+      let named = withStore' $ \db -> countContactsNamed db user name
+          quoted = B.concat ["\"", encodeUtf8 name, "\""]
+          mentions = either (const False) (B.isInfixOf quoted . LB.toStrict . J.encode) msg_
+      had <- named
+      r <- tryAllErrors process
+      has <- named
+      when (mentions || had /= has) $ do
+        ts <- liftIO getCurrentTime
+        let note = T.pack $ show ts <> " " <> either (const "undecoded") (T.unpack . deviceChatMsgTag) msg_ <> " from device " <> show dId <> " number " <> maybe "-" show seq_ <> (if fromAgent then " (message)" else " (bundle)") <> " names it " <> show mentions <> ", contacts " <> show had <> " -> " <> show has
+        liftIO $ atomically $ modifyTVar' deviceMsgWatch $ M.adjust (\(n, notes) -> (n, if length notes < 50 then note : notes else notes)) ck
+      either throwError pure r
+
 setClientFlag :: TVar (S.Set String) -> ChatController -> Bool -> IO ()
 #if defined(dbPostgres)
 setClientFlag _ _ _ = pure ()
@@ -2190,11 +2295,12 @@ askMainRebuild :: User -> CM ()
 askMainRebuild user =
   (`catchAllErrors` eToView) $
     whenM (withStore' (`getRebuildWanted` user)) $
+      -- not while the main device is not known here (-1, see getMainDevice): it is asked when it is known
       withStore' (`getMainDevice` user) >>= mapM_ (\mainId -> do
         Device {deviceStatus, agentConnId = AgentConnId mainAcId} <- withStore $ \db -> getDevice db user mainId
         when (deviceStatus == DSActive) $ do
           logWarn $ "device: this device asks its main device " <> T.pack (show mainId) <> " to rebuild it"
-          sendDeviceChatMsg mainAcId DCMRebuildReq)
+          sendDeviceChatMsg mainAcId DCMRebuildReq) . mfilter (> 0)
 
 -- | A device of the profile asks to be rebuilt by this device (DCMRebuildReq): taken only on the main device. It is
 -- marked as by the cap (the bundles for it ended), and gets the reset.
@@ -2767,6 +2873,8 @@ helloDevices user = when devicesSupported $ do
     bundleSecs <- bundleSetting deviceBundleLimit 900
     whenM (withStore' $ \db -> anySndBundles db uId) $
       void . forkIO $ (liftIO (threadDelay $ (bundleSecs + 1) * 1000000) >> endStaleSndBundles user) `catchAllErrors` \_ -> pure ()
+  -- the messages and files that a chat that was stopped did not give to all devices (E9d4)
+  redoMirrors user `catchAllErrors` \_ -> pure ()
   forM_ devices $ \Device {deviceId = dId, agentConnId = AgentConnId acId} -> (`catchAllErrors` \_ -> pure ()) $ do
     ackDevice dId acId False
     -- what this device knows (E9x, the rebuild): the device can cap what waits for this device
@@ -3698,11 +3806,16 @@ historySyncStep user = withClientLock deviceHistoryLocks $ do
           liftIO $ atomically $ modifyTVar' deviceHistorySkip $ M.insert (key, dId) (addUTCTime (fromIntegral $ 6 * secs) now)
           withStore' $ \db -> clearDeviceHistoryReq db user hChat
         _ -> pure ()
-      let inFlight = [hChat | (hChat, Just _, Just t) <- chats, not (late t)]
+      devices <- withStore' (`getActiveUserDevices` user)
+      -- a request to a device that is not active any more (it was removed while the request waited) is not
+      -- answered: it ends now, not after its time, and the devices that are left are asked (E9h5)
+      let isActiveDevice dId = any (\Device {deviceId} -> deviceId == dId) devices
+          goneReqs = [hChat | (hChat, Just dId, _) <- chats, not (isActiveDevice dId)]
+      forM_ goneReqs $ \hChat -> withStore' $ \db -> clearDeviceHistoryReq db user hChat
+      let inFlight = [hChat | (hChat, Just dId, Just t) <- chats, not (late t), isActiveDevice dId]
       asked <-
         if null inFlight
           then do
-            devices <- withStore' (`getActiveUserDevices` user)
             window <- windowSetting
             if any (\Device {waiting} -> waiting >= window) devices then pure False else askFirst [hChat | (hChat, _, _) <- chats]
           else pure True
@@ -3810,7 +3923,11 @@ removeDevice dId = do
 checkMembershipChange :: User -> String -> CM ()
 checkMembershipChange user notMain = do
   whenM (withStore' (`getProfileRemoved` user)) $ throwCmdError "this device was removed from the profile on another device"
-  whenM (isJust <$> withStore' (`getMainDevice` user)) $ throwCmdError notMain
+  withStore' (`getMainDevice` user) >>= \case
+    Nothing -> pure ()
+    Just mainId
+      | mainId < 0 -> throwCmdError $ notMain <> ". " <> mainUnknownError
+      | otherwise -> throwCmdError notMain
   -- E8, F16 (guard 2): each step of the main device with its fence open (see membershipFenceOpen)
   unlessM (membershipFenceOpen user Nothing) $ throwCmdError fenceClosedError
   devices <- withStore' (`getDevices` user)
@@ -3850,6 +3967,10 @@ membershipPending user = do
   forM_ change $ \(kind, dId) ->
     (if kind == "remove" then commitRemovalLater user dId else if kind == "main" then handOverLater user else when (dId /= 0) $ askAgedLater user dId) `catchAllErrors` \_ -> pure ()
   pure change
+
+-- The main device of the profile is not known here (see getMainDevice).
+mainUnknownError :: String
+mainUnknownError = "This device does not know which device is the main device of the profile (it may have left the profile on a device with an earlier version): when the main device is lost, /device main 0 lost=on makes this device the main device"
 
 -- The fence of this device is closed (see membershipFenceOpen).
 fenceClosedError :: String
@@ -4289,15 +4410,18 @@ listDevices user = do
     whenM (isNothing <$> withStore' (`getDeviceUid` dId)) $ sendOwnUid user acId
   -- the user looks at the devices: they learn what this device has (it is said also whenever a connection moves)
   void . forkIO $ tellAllHolds user `catchAllErrors` \_ -> pure ()
-  (ds, enabled, mainId, n, elsewhere, removed) <- withStore' $ \db -> do
+  (ds, forgotten, enabled, mainId, n, elsewhere, removed) <- withStore' $ \db -> do
     ds <- getDevices db user
+    forgotten <- getForgottenDevicesWaiting db user
     enabled <- getDeviceMode db user
     mainId <- getMainDevice db user
     n <- countUserChats db user
     (cts, gs) <- getChatsElsewhere db user
     removed <- getProfileRemoved db user
-    pure (ds, enabled, mainId, n, length cts + length gs, removed)
-  ds' <- mapM routerWait ds
+    pure (ds, forgotten, enabled, mainId, n, length cts + length gs, removed)
+  -- E9f3e: a device that the user forgot is shown until the router of the device accepted the notice of its removal
+  -- (a lost device whose queue is full is the usual case), with the line of E9f3d
+  ds' <- mapM routerWait $ sortOn (\Device {deviceId = dId} -> dId) (ds <> forgotten)
   -- not for a device whose connection has no routers to show (it was forgotten)
   links <- fmap concat . forM ds $ \Device {deviceId = dId, agentConnId = AgentConnId acId} ->
     ((: []) . DeviceLink dId <$> withAgent (`getConnectionServers` acId)) `catchAllErrors` \_ -> pure []
@@ -5914,7 +6038,7 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
           then pure (Just n, Right body)
           else when fromAgent (ackDeviceLater dId acId (n > rcvd + 1)) $> (Nothing, Left "not the next message")
     -- the message is acknowledged also when it fails: the agent does not send to contacts while a device message waits
-    (`catchAllErrors` eToView) $ case accepted >>= decodeDeviceMsg of
+    (`catchAllErrors` eToView) $ watchDeviceMsg user dId fromAgent seq_ (accepted >>= decodeDeviceMsg) $ case accepted >>= decodeDeviceMsg of
       -- the other device took the conversations before this message: this device keeps the records of the profile
       -- from a device before e9a40 (the agent processes LMRemoved now, see DEV_REMOVED)
       Right DCMRemoved -> whenActive $ do

@@ -48,9 +48,12 @@ private data class DeviceRow(val id: Long, val name: String, val status: String,
   val active: Boolean get() = status == "active"
   // the user removed the device here and it did not leave yet (it is offline)
   val removing: Boolean get() = status == "removing"
+  // E9f3e: the user removed the device without it (it is lost); the core lists it only until the router of the device
+  // accepted the notice of the removal
+  val forgotten: Boolean get() = status == "forgotten"
   // E9f3d: the notice of the removal waits for the router of the device, which refuses it: its queue is full
   // (the field is not there in the JSON of a core before it)
-  val waitsForRouter: Boolean get() = removing && routerQueueFull
+  val waitsForRouter: Boolean get() = (removing || forgotten) && routerQueueFull
   // when this device last heard from the device, in words; null: never
   val lastSeenText: String? get() {
     val ts = lastSeen?.let { runCatching { kotlinx.datetime.Instant.parse(it) }.getOrNull() } ?: return null
@@ -78,10 +81,12 @@ private data class DevicesInfo(
 ) {
   val activeDevices: List<DeviceRow> get() = devices.filter { it.active }
   val thisIsMain: Boolean get() = mainDeviceId == null
+  // the core does not know which device is the main device (-1): it left or was removed without giving its role
+  val mainKnown: Boolean get() = mainDeviceId == null || devices.any { it.id == mainDeviceId }
   val mainName: String
     get() = when (val m = mainDeviceId) {
       null -> "This device"
-      else -> devices.firstOrNull { it.id == m }?.title ?: "Another device"
+      else -> devices.firstOrNull { it.id == m }?.title ?: "Not known"
     }
 }
 
@@ -315,6 +320,7 @@ fun DevicesView() {
     if (others.isNotEmpty()) {
       SectionTextFooter(
         if (i.thisIsMain) "The main device keeps your chats while you do not use the other devices. A chat moves to the device where you write."
+        else if (!i.mainKnown) "This device does not know which device is the main device: it may have left the profile. Until one of your devices is the main device, no device can be added or removed, and the chats stay where they are. If the main device is lost, open one of the devices below and make this device the main device."
         else "A chat moves to this device when you write in it. This device gives its chats back to ${i.mainName} when you leave the app."
       )
     }
@@ -333,6 +339,7 @@ fun DevicesView() {
         val status = when {
           d.waitsForRouter -> stringResource(MR.strings.device_removal_waits_for_router)
           d.removing -> "Being removed: it leaves when it is online"
+          d.forgotten -> "Being removed: its chats are on this device"
           d.active && i.mainDeviceId == d.id -> listOfNotNull("Main device", d.lastSeenText).joinToString(" · ")
           d.active -> d.lastSeenText ?: "Connected"
           d.needsCode && d.localVerified -> "Confirm the pictures on the other device too"
@@ -401,7 +408,7 @@ fun DevicesView() {
           )
         }, textColor = MaterialTheme.colors.primary, iconColor = MaterialTheme.colors.primary)
       }
-      if (others.isNotEmpty() && !i.thisIsMain) {
+      if (others.isNotEmpty() && !i.thisIsMain && i.mainKnown) {
         SettingsActionItem(painterResource(MR.images.ic_restart_alt), "Give the chats back to ${i.mainName} now", click = {
           withBGApi {
             val (res, err) = withProgress("Handing the chats over to ${i.mainName}…") { DeviceState.cmd("/_device give $userId") }
@@ -549,8 +556,8 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
     AppBarTitle(d.title)
     ProgressSection()
     SectionView {
-      StateRow(painterResource(MR.images.ic_desktop), "State", if (d.active) "Connected" else if (d.waitsForRouter) stringResource(MR.strings.device_removal_waits_for_router) else if (d.removing) "Being removed" else if (d.needsCode) "Not confirmed" else "Connecting")
-      if (d.active || d.removing) StateRow(painterResource(MR.images.ic_schedule), "Last seen", d.lastSeenText?.removePrefix("Seen ") ?: "Not yet")
+      StateRow(painterResource(MR.images.ic_desktop), "State", if (d.active) "Connected" else if (d.waitsForRouter) stringResource(MR.strings.device_removal_waits_for_router) else if (d.removing || d.forgotten) "Being removed" else if (d.needsCode) "Not confirmed" else "Connecting")
+      if (d.active || d.removing || d.forgotten) StateRow(painterResource(MR.images.ic_schedule), "Last seen", d.lastSeenText?.removePrefix("Seen ") ?: "Not yet")
       if (d.active) StateRow(painterResource(MR.images.ic_star), "Main device", if (isMain) "Yes" else "No")
     }
     if (d.active) {
@@ -611,50 +618,53 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
       SectionDividerSpaced()
       DeviceLinkSection(userId, d)
     }
-    SectionDividerSpaced()
-    SectionView {
-      SectionItemView({
-        AlertManager.shared.showAlertDialog(
-          title = "Remove ${d.title}?",
-          text = "${d.title} hands the chats that it has to this device and leaves the profile. It keeps its copy of the messages, and cannot send or receive in this profile.\n\nIf it is offline, it is removed when it comes online.",
-          confirmText = "Remove",
-          destructive = true,
-          onConfirm = {
-            withBGApi {
-              val (res, err) = withProgress("Removing ${d.title}: waiting for it to hand over its chats…") { DeviceState.cmd("/_device remove $userId ${d.id}") }
-              val stillThere = ((res?.get("device") as? JsonObject)?.get("deviceStatus") as? JsonPrimitive)?.contentOrNull == "removing"
-              if (err == null && !stillThere) {
-                toast("${d.title} was removed.")
-                onChange()
-                DeviceState.refresh()
-                close()
-              } else if (err == null) {
-                onChange()
-                DeviceState.refresh()
-                // the device is offline: it leaves when it comes back. If it is lost, the user can remove it without it
-                AlertManager.shared.showAlertDialog(
-                  title = "${d.title} is offline",
-                  text = "${d.title} will be removed as soon as it is online: open SimpleX on it. Until then the chats that it has stay with it.\n\n" +
-                    "If that device is lost or no longer has this profile, you can remove it anyway. This device then takes the chats that were on it: those contacts see that the encryption was agreed again, and messages that only that device received are not here. Do not use that device with this profile after that: it would break those chats.",
-                  confirmText = "Remove anyway",
-                  destructive = true,
-                  onConfirm = {
-                    withBGApi {
-                      val (_, err2) = withProgress("Removing ${d.title}…") { DeviceState.cmd("/_device forget $userId ${d.id}") }
-                      if (err2 != null) showError(err2) else toast("${d.title} was removed.")
-                      onChange()
-                      DeviceState.refresh()
-                      close()
+    // a forgotten device was removed already: it is listed only until the router of the device accepted the notice
+    if (!d.forgotten) {
+      SectionDividerSpaced()
+      SectionView {
+        SectionItemView({
+          AlertManager.shared.showAlertDialog(
+            title = "Remove ${d.title}?",
+            text = "${d.title} hands the chats that it has to this device and leaves the profile. It keeps its copy of the messages, and cannot send or receive in this profile.\n\nIf it is offline, it is removed when it comes online.",
+            confirmText = "Remove",
+            destructive = true,
+            onConfirm = {
+              withBGApi {
+                val (res, err) = withProgress("Removing ${d.title}: waiting for it to hand over its chats…") { DeviceState.cmd("/_device remove $userId ${d.id}") }
+                val stillThere = ((res?.get("device") as? JsonObject)?.get("deviceStatus") as? JsonPrimitive)?.contentOrNull == "removing"
+                if (err == null && !stillThere) {
+                  toast("${d.title} was removed.")
+                  onChange()
+                  DeviceState.refresh()
+                  close()
+                } else if (err == null) {
+                  onChange()
+                  DeviceState.refresh()
+                  // the device is offline: it leaves when it comes back. If it is lost, the user can remove it without it
+                  AlertManager.shared.showAlertDialog(
+                    title = "${d.title} is offline",
+                    text = "${d.title} will be removed as soon as it is online: open SimpleX on it. Until then the chats that it has stay with it.\n\n" +
+                      "If that device is lost or no longer has this profile, you can remove it anyway. This device then takes the chats that were on it: those contacts see that the encryption was agreed again, and messages that only that device received are not here. Do not use that device with this profile after that: it would break those chats.",
+                    confirmText = "Remove anyway",
+                    destructive = true,
+                    onConfirm = {
+                      withBGApi {
+                        val (_, err2) = withProgress("Removing ${d.title}…") { DeviceState.cmd("/_device forget $userId ${d.id}") }
+                        if (err2 != null) showError(err2) else toast("${d.title} was removed.")
+                        onChange()
+                        DeviceState.refresh()
+                        close()
+                      }
                     }
-                  }
-                )
-              } else {
-                showError(err)
+                  )
+                } else {
+                  showError(err)
+                }
               }
             }
-          }
-        )
-      }) { Text("Remove the device", color = MaterialTheme.colors.error) }
+          )
+        }) { Text("Remove the device", color = MaterialTheme.colors.error) }
+      }
     }
     SectionBottomSpacer()
   }

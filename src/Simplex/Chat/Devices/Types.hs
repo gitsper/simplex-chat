@@ -58,7 +58,8 @@ data DeviceStatus
     DSRemoving
   | -- | the user forgot the device on this device (it is lost, or does not answer): this device took its conversations
     -- without it. Its connection stays until it says that it left (it may still run): what it sent before is read, and
-    -- it gets the notices of the takeovers of this device (E8, the check of e9a30). It is not shown.
+    -- it gets the notices of the takeovers of this device (E8, the check of e9a30). It is shown in the list of the
+    -- devices only until the router of the device accepted the notice of its removal (E9f3e).
     DSForgotten
   | -- | another device of the profile removed or forgot the device: as DSForgotten, without taking anything
     DSRemoved

@@ -39,13 +39,14 @@ import Control.Exception (bracket_)
 import Simplex.Chat.Devices (setDeviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
 import Simplex.Chat.Devices (setDeviceCopyBundleAfter, setDeviceOutboxCap)
 import Simplex.Chat.Devices (setDeviceCapsOff, setDeviceDropResetOk, setDeviceResetHold, setDeviceStaleAck)
+import Simplex.Chat.Devices (getDeviceMsgWatch, setDeviceMsgWatch)
 import Simplex.Chat.Devices (deviceChats, listDevices)
 import Simplex.Chat.Devices (decodeDeviceMsg, encodeDeviceMsg, setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait)
 import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), DeviceHistoryPage (..), DeviceHistoryReq (..))
 import Simplex.Chat.Devices (setDeviceFenceShut)
 import Simplex.Chat.Devices (setDeviceListResendHeld, setDeviceListResendHeldAfterMe, setDeviceLoseAsk, setDeviceUsersFail)
 import Simplex.Chat.Devices.Types (DeviceIntro (..))
-import Simplex.Chat.Devices.Types (Device (routerQueueFull))
+import Simplex.Chat.Devices.Types (Device (deviceStatus, routerQueueFull), DeviceStatus (..))
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Store.Profiles (getUsers)
@@ -83,6 +84,8 @@ chatDeviceStressTests = do
     longIt 300 "should refuse edits, reactions and deletions for everyone on a removed device, with nothing changed" testDeviceRemovedRefusesChanges
     -- E9f3d: the line of a removal that waits for the full queue of the device
     longIt 300 "should show that the removal waits for the router of a device whose queue is full, until it accepts the notice" testDeviceRemovalQueueFull
+    -- E9f3e: a forgotten device is in the list of the devices while its removal waits for its router
+    longIt 300 "should list a forgotten device whose queue is full until its router accepts the notice of the removal" testDeviceForgetQueueFull
   describe "calls" $ do
     longIt 600 "should make a call from a device that does not have the conversation: 3 devices" $ testDeviceCalls 3
     longIt 600 "should ring on all devices and answer on any of them: 3 devices" $ testDeviceIncomingCalls 3
@@ -116,6 +119,7 @@ chatDeviceStressTests = do
     longIt 600 "should ask a main device that took the role for lost to rebuild the device" testDeviceRebuildLostMain
     longIt 600 "should ask for the rebuild again at the start and when the main device changes" testDeviceRebuildWanted
     longIt 600 "should not delete on a rebuild a contact that the copy does not have and no tombstone names" testDeviceRebuildNewContactKept
+    longIt 600 "should give a marked device with the window 0 nothing of a contact made while it was away (E9x5b)" testDeviceRebuildNewContactPath
     longIt 600 "should send and sync when the network of the device with the conversation changes, with the other device online and offline" testDeviceNetworkSwitch
   -- E9m: only the main device of a profile adds and removes its devices, one change at a time
   describe "membership" $ do
@@ -151,6 +155,8 @@ chatDeviceStressTests = do
     longIt 300 "should not make itself the main device or add a device while its fence is closed" testDeviceMainLostFenced
     longIt 400 "should learn a device that it missed the ask for from the list of the main device after the encryption is agreed again, and not end a forced takeover before" testDeviceLostAskList
     longIt 600 "should not end a forced takeover on a new device that takes part without a device whose ask aged, also after the chat restarts, until it is connected to it" testDeviceAgedGateWait
+    longIt 300 "should make no device the main device when the record of the main device is deleted, and make one the main device when the user says that it is lost" testDeviceMainRecordDeleted
+    longIt 300 "should keep no add that a main device began when it stops being the main device" testDeviceStepDownPending
     it "should read the choice of the main device without a version, and write it for an earlier version" $ \_ -> do
       decodeDeviceMsg "{\"event\":\"main\",\"params\":\"me\"}" `shouldBe` Right (DCMMain "me" Nothing)
       decodeDeviceMsg "{\"event\":\"main\",\"params\":\"uid:abc\",\"v\":3}" `shouldBe` Right (DCMMain "uid:abc" (Just 3))
@@ -207,6 +213,9 @@ chatDeviceStressTests = do
     longIt 3600 "should lose nothing when a device restarts while the conversation moves: 3 devices, 18 restarts" $ testDeviceRestarts 18
   describe "stop while copying" $ do
     longIt 600 "should give a message of the contact to every device when the copy to one device failed" testDeviceStopWhileCopying
+    longIt 600 "should give a message that the user sent to every device when the copy to one device failed" testDeviceStopWhileCopyingSent
+    longIt 600 "should give the messages of a group to every device when the copy to one device failed" testDeviceStopWhileCopyingGroup
+    longIt 600 "should give the file of a message of the contact to every device when the copy to one device failed" testDeviceStopWhileCopyingFile
   describe "stop after the agent took a message" $ do
     longIt 600 "should not send a waiting message twice when the device stops before it records that the agent took it" $ testDeviceStopAfterTaken False
     longIt 600 "should not send a waiting message twice when its receipt comes before the device starts again" $ testDeviceStopAfterTaken True
@@ -2424,6 +2433,123 @@ testDeviceRebuildNewContactKept = withDevicesX 3 id [cathProfile, danProfile] wi
        -- and dan is still on the second device
        labelled 26 (danReady d2') [Only 1]
 
+-- | E9x5b: how the first device got dan in candidates c22 and c23 (testDeviceRebuildNewContactKept before 4761c395).
+-- The situation of c23 (fa43d49a): the first device, the main device, marked the second device (away) and holds its
+-- reset; the first device is away too, the window of the third device is 0 (set by the test) and the third device
+-- connects to dan and marks the first device by the cap after that; the third device runs all the time and holds its
+-- reset for the first device. Nothing of dan should reach the first device until that reset goes: it fails when dan
+-- is there, and the failure has what the first device noted (setDeviceMsgWatch: the device messages that name dan or
+-- after which the profile has dan; the records of the contact by a trigger of the test, which also sees a contact
+-- that came otherwise). The second device notes how dan came to it (check 19: by "contact" from the third device),
+-- which shows that the notes work. Check 17 reads whether dan is on the second device at once after the copy (as
+-- c23 read it) and fails only if dan is not there 5 seconds later (deletion by absence, must-fail e9x5b-2), with the
+-- value it had at once in the message.
+testDeviceRebuildNewContactPath :: HasCallStack => TestParams -> IO ()
+testDeviceRebuildNewContactPath = withDevicesX 3 id [cathProfile, danProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      dan = os !! 1
+      n = 10 :: Int
+      danReady cc = query_' cc "SELECT COUNT(1) FROM contacts ct JOIN connections c ON c.contact_id = ct.contact_id WHERE ct.local_display_name = 'dan' AND ct.deleted = 0 AND c.conn_status = 'ready'"
+      danHere :: TestCC -> IO [Only Int]
+      danHere cc = query_' cc "SELECT COUNT(1) FROM contacts WHERE local_display_name = 'dan' AND deleted = 0"
+      -- dan is not on the first device: otherwise the check fails with what it noted
+      noDanOn :: Int -> TestCC -> IO ()
+      noDanOn k cc = do
+        r <- danHere cc
+        unless (r == [Only 0]) $ do
+          diag <- danPathDiag cc
+          expectationFailure $ "check " <> show k <> ": the first device has dan " <> show r <> "; " <> diag
+  d1 <- dev 1
+  d3 <- dev 3
+  d2 <- dev 2
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  forM_ [d1, d2, d3] $ \d -> labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1 AND can_reset = 1") [Only 2]
+  d1 `send` "@cath hi"
+  labelledFor 60 3 (rcvd cath "hi") [Only 1]
+  forM_ [d2, d3] $ \d -> labelledFor 60 4 (sent d "hi") [Only 1]
+  -- the notes of the first two devices (by the database of the client: they stay when it starts again)
+  setDeviceMsgWatch (chatController d1) (Just "dan")
+  setDeviceMsgWatch (chatController d2) (Just "dan")
+  withCCTransaction d1 $ \db -> do
+    DB.execute_ db "CREATE TABLE test_e9x5b_dan (ts TEXT, op TEXT, contact_id INTEGER)"
+    DB.execute_ db "CREATE TRIGGER test_e9x5b_dan_ins AFTER INSERT ON contacts WHEN NEW.local_display_name = 'dan' BEGIN INSERT INTO test_e9x5b_dan VALUES (strftime('%Y-%m-%d %H:%M:%f', 'now'), 'insert', NEW.contact_id); END"
+    DB.execute_ db "CREATE TRIGGER test_e9x5b_dan_upd AFTER UPDATE OF deleted, local_display_name ON contacts WHEN NEW.local_display_name = 'dan' BEGIN INSERT INTO test_e9x5b_dan VALUES (strftime('%Y-%m-%d %H:%M:%f', 'now'), 'deleted ' || OLD.deleted || ' -> ' || NEW.deleted, NEW.contact_id); END"
+  setDeviceOutboxCap (chatController d1) (Just 5)
+  setDeviceOutboxCap (chatController d3) (Just 5)
+  setDeviceResetHold (chatController d1) True
+  setDeviceResetHold (chatController d3) True
+  let clearAll = do
+        setDeviceOutboxCap (chatController d1) Nothing
+        setDeviceOutboxCap (chatController d3) Nothing
+        setDeviceResetHold (chatController d1) False
+        setDeviceResetHold (chatController d3) False
+        setDeviceWindow (chatController d3) Nothing
+        setDeviceMsgWatch (chatController d1) Nothing
+        setDeviceMsgWatch (chatController d2) Nothing
+  (`finally` clearAll) $ (`onException` outboxDiag [d3]) $ do
+    -- the second device away: the first device marks it
+    stopDev 2
+    threadDelay 1000000
+    withCCTransaction d1 (`DB.execute_` "UPDATE devices SET last_seen_at = '2020-01-01 00:00:00' WHERE device_id = 1")
+    forM_ [1 .. n] $ \i -> d1 `send` ("@cath gap-" <> show i)
+    labelledFor 60 5 (rcvd cath ("gap-" <> show n)) [Only 1]
+    labelledFor 30 6 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NOT NULL") [Only 1]
+    -- the first device away; the window of the third device is 0, and dan is made there; the cap marks the first device
+    stopDev 1
+    threadDelay 1000000
+    withCCTransaction d3 (`DB.execute_` "UPDATE devices SET last_seen_at = '2020-01-01 00:00:00' WHERE device_id IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)")
+    setDeviceWindow (chatController d3) (Just 0)
+    d3 `send` "/c"
+    lineWith d3 "pass this invitation link to your contact"
+    _ <- getTermLine d3
+    inv <- getTermLine d3
+    dan `send` ("/c " <> inv)
+    labelledFor 90 7 (danReady d3) [Only 1]
+    forM_ [1 .. n] $ \i -> d3 `send` ("@dan new-" <> show i)
+    labelledFor 60 8 (rcvd dan ("new-" <> show n)) [Only 1]
+    labelledFor 30 9 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL AND device_id IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)") [Only 1]
+    labelled 10 (query_' d3 "SELECT COUNT(1) FROM device_outbox WHERE device_id IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)") [Only 0]
+    setDeviceWindow (chatController d3) Nothing
+    -- the second device is back: it has dan from the third device
+    startDev 2
+    d2' <- dev 2
+    labelledFor 90 11 (danReady d2') [Only 1]
+    labelled 19 (any (\note -> "contact from device" `T.isInfixOf` note && "0 -> 1" `T.isInfixOf` note) <$> getDeviceMsgWatch (chatController d2')) True
+    -- the first device is back, with the third device running: the third device holds its reset
+    startDev 1
+    d1' <- dev 1
+    threadDelay 3000000
+    labelled 12 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL AND snd_epoch = 0") [Only 1]
+    noDanOn 13 d1'
+    -- the reset of the first device for the second one goes (the second device acknowledges when it starts again)
+    setDeviceResetHold (chatController d1') False
+    stopDev 2
+    startDev 2
+    d2'' <- dev 2
+    (`onException` outboxDiag [d1', d2'', d3]) $ do
+      labelledFor 60 14 (query_' d1' "SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
+      labelledFor 90 15 (query_' d2'' "SELECT COUNT(1) FROM devices WHERE rcv_epoch = 1 AND rcv_copy = 0") [Only 1]
+      -- c23 inferred from the pass of e9x-20 that the first device had dan when it made the copy
+      noDanOn 16 d1'
+      atOnce <- danReady d2''
+      threadDelay 5000000
+      later <- danReady d2''
+      unless (later == [Only 1]) $ do
+        notes <- getDeviceMsgWatch (chatController d2'')
+        expectationFailure $ "check 17: dan is not on the second device 5 seconds after the copy: at once " <> show atOnce <> ", then " <> show later <> "; the notes of the second device: " <> show notes
+      -- and nothing of dan later either, while the third device runs and holds its reset
+      threadDelay 10000000
+      noDanOn 18 d1'
+      labelled 20 (query_' d3 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL AND snd_epoch = 0") [Only 1]
+
+-- What the device noted of dan (see testDeviceRebuildNewContactPath).
+danPathDiag :: TestCC -> IO String
+danPathDiag d = handle (\e -> pure ("not read: " <> show (e :: SomeException))) $ do
+  notes <- getDeviceMsgWatch (chatController d)
+  rows <- withCCTransaction d (\db -> DB.query_ db "SELECT ts, op, contact_id FROM test_e9x5b_dan ORDER BY rowid") :: IO [(String, String, Int)]
+  devRows <- withCCTransaction d (\db -> DB.query_ db "SELECT device_id, device_name FROM devices ORDER BY device_id") :: IO [(Int, String)]
+  pure $ "device messages: " <> show notes <> "; the records of dan: " <> show rows <> "; devices (id, name): " <> show devRows
+
 -- | A device with a version before the rebuild (set by the test: it does not say that it takes a reset) is never
 -- capped: everything waits for it as before, however much, and it gets everything when it is back.
 testDeviceOldNeverCapped :: HasCallStack => TestParams -> IO ()
@@ -2899,6 +3025,145 @@ testDeviceStopWhileCopying = withDevicesX 3 id [cathProfile] withCath $ \Devs {d
   forM_ [d1', d2, d3] $ \d -> labelled 9 (rcvd d "x") [Only 1]
   -- and it is acknowledged now
   labelledFor 60 10 (contactUnacked d1') u0
+
+-- | E9d4. As testDeviceStopWhileCopying, for a message that the user sends: it does not come again, so the record of
+-- the copies (device_mirror_pending, written before the item) gives it to the device that missed it when the chat
+-- starts again. The triggers stand for the stop (see stopCopiesTo).
+testDeviceStopWhileCopyingSent :: HasCallStack => TestParams -> IO ()
+testDeviceStopWhileCopyingSent = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} _ -> do
+  ds0 <- devs
+  forM_ ds0 $ \d -> do
+    labelled 1 (activeDevices d) [Only 2]
+    labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  cath <- dev 4
+  labelled 3 (held d1) [Only 1]
+  historiesCopied ds0
+  stopCopiesTo d1 ""
+  d1 `send` "@cath y"
+  labelledFor 30 4 (rcvd cath "y") [Only 1]
+  labelledFor 60 5 (sent d2 "y") [Only 1]
+  threadDelay 3000000
+  -- the stop was made where it was meant: the third device has no copy, and the record stays
+  labelled 6 (sent d3 "y") [Only 0] `onException` copyDiag [d1, d2, d3] "y"
+  labelled 7 (mirrorsPending d1) [Only 1]
+  stopDev 1
+  startDev 1
+  d1' <- dev 1
+  labelledFor 60 8 (sent d3 "y") [Only 1]
+  -- once on every device, and the message was not sent again
+  threadDelay 3000000
+  forM_ [d1', d2, d3] $ \d -> labelled 9 (sent d "y") [Only 1]
+  labelled 10 (rcvd cath "y") [Only 1]
+  labelledFor 30 11 (mirrorsPending d1') [Only 0]
+
+-- | E9d4. The same for a group: a message of a member (a message of a group that comes again is dropped before its
+-- item, at SEDuplicateGroupMessage) and a message that the user sends.
+testDeviceStopWhileCopyingGroup :: HasCallStack => TestParams -> IO ()
+testDeviceStopWhileCopyingGroup = withDevicesX 3 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1)) $ \Devs {dev, stopDev, startDev, devs} os -> do
+  let cath = head os
+  ds0 <- devs
+  forM_ ds0 $ \d -> do
+    labelled 1 (activeDevices d) [Only 2]
+    labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+    labelledFor 60 3 (query_' d "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  -- the first device has the connections of the group
+  labelled 4 (query_' d1 "SELECT COUNT(1) FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id WHERE c.group_member_id IS NOT NULL AND l.held = 0") [Only 0]
+  historiesCopied ds0
+  stopCopiesTo d1 ""
+  cath `send` "#team gr"
+  labelledFor 30 5 (rcvd d1 "gr") [Only 1]
+  labelledFor 60 6 (rcvd d2 "gr") [Only 1]
+  d1 `send` "#team gs"
+  labelledFor 30 7 (rcvd cath "gs") [Only 1]
+  labelledFor 60 8 (sent d2 "gs") [Only 1]
+  threadDelay 3000000
+  labelled 9 (rcvd d3 "gr") [Only 0] `onException` copyDiag [d1, d2, d3] "gr"
+  labelled 10 (sent d3 "gs") [Only 0]
+  labelled 11 (mirrorsPending d1) [Only 2]
+  stopDev 1
+  startDev 1
+  d1' <- dev 1
+  labelledFor 60 12 (rcvd d3 "gr") [Only 1]
+  labelledFor 60 13 (sent d3 "gs") [Only 1]
+  threadDelay 3000000
+  forM_ [d1', d2, d3] $ \d -> do
+    labelled 14 (rcvd d "gr") [Only 1]
+    labelled 15 (sent d "gs") [Only 1]
+  labelled 16 (rcvd cath "gs") [Only 1]
+  labelledFor 30 17 (mirrorsPending d1') [Only 0]
+
+-- | E9d4. The file of a message of the contact: the description comes in its own message after the item, and is given
+-- to the devices when it is whole (mirrorRcvFileDescr). The copy of the item reaches all devices; the copy of the
+-- description fails for the third device.
+testDeviceStopWhileCopyingFile :: HasCallStack => TestParams -> IO ()
+testDeviceStopWhileCopyingFile ps = withXFTPServer ps $ flip (withDevicesX 3 id [cathProfile] withCath) ps $ \Devs {dev, stopDev, startDev, devs} _ -> do
+  ds0 <- devs
+  forM_ ds0 $ \d -> do
+    labelled 1 (activeDevices d) [Only 2]
+    labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  cath <- dev 4
+  labelled 3 (held d1) [Only 1]
+  historiesCopied ds0
+  [Only aliceCtId] <- query_' cath "SELECT contact_id FROM contacts WHERE local_display_name = 'alice'"
+  let itemFiles d = query_' d "SELECT COUNT(1) FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = 'f1' AND i.item_sent = 0"
+  stopCopiesTo d1 " AND instr(CAST(NEW.body AS TEXT), '\"event\":\"file\"') > 0"
+  cath `send` ("/_send @" <> show aliceCtId <> " json [{\"filePath\": \"./tests/fixtures/test.pdf\", \"msgContent\": {\"type\": \"file\", \"text\": \"f1\"}}]")
+  forM_ [d1, d2, d3] $ \d -> labelledFor 60 4 (rcvd d "f1") [Only 1]
+  labelledFor 60 5 (itemFiles d1) [Only 1]
+  labelledFor 90 6 (itemFiles d2) [Only 1]
+  threadDelay 3000000
+  labelled 7 (itemFiles d3) [Only 0] `onException` copyDiag [d1, d2, d3] "f1"
+  labelled 8 (mirrorsPending d1) [Only 1]
+  stopDev 1
+  startDev 1
+  d1' <- dev 1
+  labelledFor 60 9 (itemFiles d3) [Only 1]
+  threadDelay 3000000
+  forM_ [d1', d2, d3] $ \d -> do
+    labelled 10 (rcvd d "f1") [Only 1]
+    labelled 11 (itemFiles d) [Only 1]
+  labelledFor 30 12 (mirrorsPending d1') [Only 0]
+
+-- | E9d4: on the device, the copies for the device with the largest id (the third device, added last) that match the
+-- condition fail, and so does the deletion of the records of the copies (device_mirror_pending), as when the chat stops
+-- between the copies. The triggers end with the connection: startTestChat opens new ones.
+stopCopiesTo :: TestCC -> Query -> IO ()
+stopCopiesTo d cond = do
+  withCCTransaction d (`DB.execute_` ("CREATE TEMP TRIGGER e9d4_copy BEFORE INSERT ON device_outbox WHEN NEW.device_id = (SELECT MAX(device_id) FROM devices)" <> cond <> " BEGIN SELECT RAISE(ABORT, 'E9d4: the chat stops here'); END"))
+  withCCTransaction d (`DB.execute_` "CREATE TEMP TRIGGER e9d4_unmark BEFORE DELETE ON device_mirror_pending BEGIN SELECT RAISE(ABORT, 'E9d4: the chat stops here'); END")
+
+-- | E9d4: the background copy of the history (E9h) has ended on every device. Until then the third device asks
+-- another device for the last messages of a conversation that it has none of: an answer of the second device after
+-- the message of the test gives the message to the third device without the copy that the test stops (round 1, c25:
+-- check 6 of testDeviceStopWhileCopyingSent). Check 2: the devices are not ready.
+historiesCopied :: HasCallStack => [TestCC] -> IO ()
+historiesCopied ds = forM_ ds $ \d -> labelledFor 120 2 (query_' d "SELECT (SELECT COUNT(1) FROM device_history WHERE complete = 0 OR req_id IS NOT NULL) + (SELECT COUNT(1) FROM device_history_chats WHERE complete = 0 OR req_id IS NOT NULL)") [Only 0]
+
+-- | E9d4, for a check that the third device has no copy yet: where a copy of the item with the text could have come
+-- from. Each device: the numbered messages it keeps for each device that mention the text (they are deleted when
+-- acknowledged), the numbers it sent to and accepted from each device, the state of its history copy, and its items
+-- with the text.
+copyDiag :: [TestCC] -> String -> IO ()
+copyDiag ds t = forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> handle (\e -> putStrLn ("DIAG device " <> show i <> " not read: " <> show (e :: SomeException))) $ do
+  let textJson = "\"text\":\"" <> t <> "\""
+  outbox <- withCCTransaction d (\db -> DB.query db "SELECT device_id, seq, substr(CAST(body AS TEXT), 1, 24), agent_msg_id IS NOT NULL FROM device_outbox WHERE instr(CAST(body AS TEXT), ?) > 0 ORDER BY device_id, seq" (Only textJson)) :: IO [(Int, Int, String, Int)]
+  seqs <- withCCTransaction d (\db -> DB.query_ db "SELECT device_id, snd_seq, snd_acked, rcv_seq FROM devices ORDER BY device_id") :: IO [(Int, Int, Int, Int)]
+  hist <- withCCTransaction d (\db -> DB.query_ db "SELECT contact_id, complete, req_device_id, req_at, updated_at FROM device_history ORDER BY contact_id") :: IO [(Int, Int, Maybe Int, Maybe String, String)]
+  histChats <- withCCTransaction d (\db -> DB.query_ db "SELECT chat_type, chat_id, complete, req_device_id, req_at FROM device_history_chats ORDER BY chat_type, chat_id") :: IO [(String, Int, Int, Maybe Int, Maybe String)]
+  items <- withCCTransaction d (\db -> DB.query db "SELECT chat_item_id, item_sent, hex(shared_msg_id), created_at, (SELECT COUNT(1) FROM chat_item_messages m WHERE m.chat_item_id = chat_items.chat_item_id) FROM chat_items WHERE item_text = ?" (Only t)) :: IO [(Int, Int, Maybe String, String, Int)]
+  putStrLn $ "DIAG device " <> show i <> " '" <> t <> "': outbox rows (device, seq, start, given) " <> show outbox <> ", devices (id, sent, acked by it, accepted from it) " <> show seqs <> ", history (contact, complete, asked device, asked at, updated) " <> show hist <> ", history of groups/notes " <> show histChats <> ", items (id, sent, shared id, created, messages: 0 = a copy from a device) " <> show items
+
+mirrorsPending :: TestCC -> IO [Only Int]
+mirrorsPending d = query_' d "SELECT COUNT(1) FROM device_mirror_pending"
 
 -- the numbered messages between the devices, for a test that failed
 outboxDiag :: [TestCC] -> IO ()
@@ -3598,6 +3863,57 @@ routerWaitInList cc = withCCUser cc $ \u ->
     Right _ -> fail "not the list of the devices"
     Left e -> fail $ "the list of the devices failed: " <> show e
 
+-- | E9f3e. The main device forgets a device that is offline and whose queue is full (as in
+-- testDeviceRemovalQueueFull). A forgotten device is not in the list of the devices, except while the notice of its
+-- removal waits for its router: then it is there, with the line of E9f3d. It leaves the list when the router
+-- accepted the notice (when the device is back), before it left.
+testDeviceForgetQueueFull :: HasCallStack => TestParams -> IO ()
+testDeviceForgetQueueFull = withDevicesX 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      count = 24 :: Int
+  d1 <- dev 1
+  dev 2 >>= \d2 -> labelled 1 (activeDevices d2) [Only 1]
+  labelled 2 (activeDevices d1) [Only 1]
+  labelledFor 30 3 (query_' d1 "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 1]
+  stopDev 2
+  forM_ [1 .. count] $ \i -> d1 `send` ("@cath forget-full-" <> show i)
+  labelledFor 60 4 (rcvd cath ("forget-full-" <> show count)) [Only 1]
+  -- the router refuses messages for the device (QUOTA), but nothing is being removed: no line
+  threadDelay 3000000
+  labelled 5 (devicesInList d1) [(DSActive, False)]
+  d1 `send` "/device forget 1"
+  lineWith d1 "forgotten, its conversations come to this device"
+  labelledFor 60 6 (query_' d1 "SELECT COUNT(1) FROM devices WHERE device_status = 'forgotten'") [Only 1]
+  labelledFor 60 7 (devicesInList d1) [(DSForgotten, True)]
+  d1 `send` "/devices"
+  lineWith d1 "forgotten, waiting for the device's router (its queue is full)"
+  -- it stays while the device is offline
+  threadDelay 2000000
+  labelled 8 (devicesInList d1) [(DSForgotten, True)]
+  startDev 2
+  -- The router accepts the notice when the device is back: from then the device is not in the list. The state of
+  -- the notice is read before the list.
+  let untilGone :: Int -> IO ()
+      untilGone left = do
+        accepted <- query_' d1 "SELECT COALESCE(MAX(sent), 0) FROM device_notices WHERE kind = 'lm-removed'"
+        listed <- devicesInList d1
+        when (accepted == [Only 1] && not (null listed)) $ expectationFailure $ "check 9: the device is listed after the router accepted the notice: " <> show listed
+        unless (null listed) $
+          if left == 0
+            then expectationFailure $ "check 10: the device is still listed: " <> show listed
+            else threadDelay 50000 >> untilGone (left - 1)
+  untilGone 1800
+  labelledFor 90 11 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
+
+-- E9f3e: the devices in the list of the devices (listDevices), with their state and whether the removal waits for
+-- the router of the device
+devicesInList :: HasCallStack => TestCC -> IO [(DeviceStatus, Bool)]
+devicesInList cc = withCCUser cc $ \u ->
+  runExceptT (listDevices u) `runReaderT` chatController cc >>= \case
+    Right (CRDevices _ ds _ _ _ _ _ _) -> pure $ map (\d -> (deviceStatus d, routerQueueFull d == Just True)) ds
+    Right _ -> fail "not the list of the devices"
+    Left e -> fail $ "the list of the devices failed: " <> show e
+
 -- The checks of a device that was removed from the profile of alice (E9y), numbered from k: it says its state to
 -- the apps, it refuses to send to the contact and to make a new connection, and the contact gets nothing.
 removedDeviceRefuses :: HasCallStack => Int -> TestCC -> TestCC -> String -> IO ()
@@ -4174,6 +4490,72 @@ testDeviceMainLost = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev, st
     labelledFor 90 10 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
     labelled 11 (mainIsHere d2) [Only 1]
     labelled 12 (activeDevices d2) [Only 1]
+
+-- | E9m4: the record of the main device is deleted on the other devices when it left without giving its role to
+-- another device, as a main device with an earlier version does (here the second device, the main device after a
+-- hand-over, is set in its database as a device that has another main device, so that it leaves without a
+-- hand-over). No device that stays makes itself the main device: the main device is not known on both (-1), and the
+-- third device adds no device. The way out still works: the user makes the first device the main device (lost=on),
+-- the third device follows it, and the first device adds a device again.
+-- (Before: each device that stayed made itself the main device when the record was deleted: two main devices.)
+testDeviceMainRecordDeleted :: HasCallStack => TestParams -> IO ()
+testDeviceMainRecordDeleted = withDevicesK 3 3 id [cathProfile] withCath $ \Devs {dev} _ -> do
+  let mainView d = withCCTransaction d (`DB.query_` "SELECT p.main_device_id FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'") :: IO [Only (Maybe Int)]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  [Only uid1] <- ownDeviceUid d1
+  [Only uid2] <- ownDeviceUid d2
+  d1 `send` "/device main 1"
+  forM_ [d1, d2, d3] $ \d -> labelledFor 30 2 (mainUidOf d) [Only (Just uid2)]
+  labelledFor 30 3 (pendingChanges d1) [Only 0]
+  setMainDeviceView d2 (Just (-1))
+  d2 `send` "/user dev2"
+  threadDelay 500000
+  d2 `send` "/_delete user 2 del_smp=on"
+  forM_ [d1, d3] $ \d -> labelledFor 90 4 (activeDevices d) [Only 1]
+  forM_ [d1, d3] $ \d -> do
+    labelled 5 (mainIsHere d) [Only 0]
+    labelled 6 (mainView d) [Only (Just (-1))]
+  d3 `send` "/device add"
+  lineWith d3 "This device does not know which device is the main device of the profile"
+  labelled 7 (pendingChanges d3) [Only 0]
+  -- the way out
+  d1 `send` "/device main 0 lost=on"
+  lineWith d1 "this device is the main device of the profile"
+  labelled 8 (mainIsHere d1) [Only 1]
+  labelledFor 30 9 (mainUidOf d3) [Only (Just uid1)]
+  labelled 10 (mainIsHere d3) [Only 0]
+  d1 `send` "/device add"
+  _ <- linkOf d1
+  labelled 11 (pendingChanges d1) [Only 1]
+
+-- | E9m4: a main device that stops being the main device keeps no change that it began. The first device makes an
+-- invitation for a device (the add is pending), and the user makes the second device the main device without it
+-- (lost=on while the first device is online, as when the user took it for lost). The first device reads the "me" of
+-- the second device and stops being the main device: the add is not pending there any more. When the second device
+-- gives the role back, the first device adds a device again.
+-- (Before: the add stayed recorded on the first device, which then refused to add or remove a device and to give its
+-- role until the invitation was 10 minutes old.)
+testDeviceStepDownPending :: HasCallStack => TestParams -> IO ()
+testDeviceStepDownPending = withDevicesK 2 2 id [cathProfile] withCath $ \Devs {dev} _ -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ [d1, d2] $ \d -> labelled 1 (activeDevices d) [Only 1]
+  d1 `send` "/device add"
+  _ <- linkOf d1
+  labelled 2 (pendingChanges d1) [Only 1]
+  d2 `send` "/device main 0 lost=on"
+  lineWith d2 "this device is the main device of the profile"
+  labelledFor 30 3 (mainIsHere d1) [Only 0]
+  labelled 4 (pendingChanges d1) [Only 0]
+  d2 `send` "/device main 1"
+  labelledFor 30 5 (mainIsHere d1) [Only 1]
+  labelledFor 30 6 (mainIsHere d2) [Only 0]
+  d1 `send` "/device add"
+  _ <- linkOf d1
+  labelled 7 (pendingChanges d1) [Only 1]
 
 -- | E9m, A5a: the main device leaves only after it gave its role to another device, and two hand-overs follow each
 -- other. The first device makes the third device the main device. The profile is deleted on the third device while
