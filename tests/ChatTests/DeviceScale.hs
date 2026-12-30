@@ -552,8 +552,8 @@ testScaleMedia full ps = do
     ca <- contactIdOf cath "alice"
     t0 <- getCurrentTime
     forM_ files $ sendMedia [(1, d1, c1), (2, d2, c2), (0, cath, ca)] cath [d1, d2]
-    waitFiles 101 secs cath "m-" (length files)
-    forM_ [d1, d2] $ \d -> waitFiles 102 secs d "m-" (length files)
+    waitFiles 101 secs "cath" cath files
+    forM_ [("device 1", d1), ("device 2", d2)] $ \(name, d) -> waitFiles 102 secs name d files
     t1 <- getCurrentTime
     rowsC <- mediaRows (mediaFolder ps 4) cath "m-"
     sameList 101 rowsC (sortOn fst3 $ expectedFiles "rcv_complete" userFiles <> expectedFiles "snd_complete" cathFiles)
@@ -633,7 +633,7 @@ testScaleXftpInterrupted full n ps = do
       stopDev 3
       withXFTPServer ps $ do
         forM_ files $ sendMedia [(1, d1, ctId), (0, cath, ca)] cath [d1, d2]
-        forM_ [cath, d1, d2] $ \cc -> waitFiles 112 secs cc "x-" (length files)
+        forM_ [("cath", cath), ("device 1", d1), ("device 2", d2)] $ \(name, cc) -> waitFiles 112 secs name cc files
       -- the file server is not there: the device starts, and gets the messages and the descriptions of the files
       tDown <- getCurrentTime
       startDev 3
@@ -649,7 +649,7 @@ testScaleXftpInterrupted full n ps = do
       labelled 114 (map (\(Only c) -> c >= length downloading) <$> agentQuery_' j "SELECT COUNT(1) FROM rcv_files WHERE deleted = 0") [True]
       tUp <- getCurrentTime
       withXFTPServer ps $ do
-        waitFiles 115 secs j "x-" (length files)
+        waitFiles 115 secs "device 3" j files
         rowsJ <- mediaRows (mediaFolder ps 3) j "x-"
         sameList 115 rowsJ final
         labelledFor 60 115 (query_' j "SELECT COUNT(1) FROM device_files") [Only 0]
@@ -802,12 +802,22 @@ mediaStates :: TestCC -> String -> IO [(String, String)]
 mediaStates cc prefix = map (\(t, s) -> (t, fileState s)) <$> withCCTransaction cc (\db -> DB.query db (fileRowsQ "i.item_text, f.ci_file_status") (Only (prefix <> "%")))
 
 -- | Waits for a file for each of the messages, none of them on its way (check k): the files that are complete, or
--- offered, or failed.
-waitFiles :: HasCallStack => Int -> Int -> TestCC -> String -> Int -> IO ()
-waitFiles k secs cc prefix count = labelledFor secs k (settled <$> mediaStates cc prefix) (count, [])
+-- offered, or failed. A failure names the messages without a file and the files on their way, each with its sender.
+waitFiles :: HasCallStack => Int -> Int -> String -> TestCC -> [MediaFile] -> IO ()
+waitFiles k secs name cc files = labelledFor secs k (settled <$> mediaStates cc prefix) (name, length files, [], [])
   where
-    settled sts = (length sts, [st | st@(_, s) <- sts, s `elem` onTheWay])
+    prefix = concatMap ((<> "-") . mfTag) (take 1 files)
+    settled sts =
+      ( name,
+        length sts,
+        [withSender t | t <- map mediaText files, t `notElem` map fst sts],
+        [(withSender t, st) | (t, st) <- sts, st `elem` onTheWay]
+      )
     onTheWay = ["rcv_accepted", "rcv_transfer", "rcv_warning", "snd_stored", "snd_transfer", "snd_warning"]
+    withSender t = t <> maybe "" (\f -> " from " <> senderName (mfFrom f)) (find ((== t) . mediaText) files)
+    senderName = \case
+      0 -> "cath"
+      i -> "device " <> show i
 
 -- | The files of the messages with their status, and the digest of the content of a complete file in the folder of
 -- the client (Nothing when it is not complete, or cannot be read).
