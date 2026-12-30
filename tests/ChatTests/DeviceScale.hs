@@ -397,8 +397,11 @@ data AwayKind = AwayCap | AwayOld
 -- more than the cap (5000 without a setting, AwayCap), or the first message that waits for it is older than the
 -- routers keep it (AwayOld, made old in the database). The main device drops what waits for the device and marks
 -- it; nothing is kept for it from then. When the device is back it is rebuilt: the reset, the copy of the profile
--- (the last messages), and the gap of the conversation by the pages of the history. It has every message once, the
--- history before and the messages of the time away, in the order of the main device.
+-- (the last messages), and the gap of the conversation by the pages of the history. The last message of the contact
+-- has an older time than the messages before it (check 126): the first page of the gap has messages of the copy.
+-- The device has every message once, the history before and the messages of the time away, in the order of the main
+-- device; the history before has the reads of the main device by the time of its last read message (directChecksWith
+-- readStates).
 testScaleAway :: HasCallStack => AwayKind -> Maybe Int -> (Int, Int) -> Int -> TestParams -> IO ()
 testScaleAway kind cap_ (nSent, nRcvd) n = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
   let cath = head os
@@ -449,11 +452,17 @@ testScaleAway kind cap_ (nSent, nRcvd) n = withDevicesK 1 2 id [cathProfile] wit
     d1 `send` ("@cath " <> lastText)
     labelledFor 60 124 (rcvd cath lastText) [Only 1]
     labelled 124 outboxOfJ [Only 0]
+    -- The last message of the contact has an older time than the messages around it, as a message that waited at its
+    -- router has (the time of the router): the oldest message of the copy by its time is not the oldest by its place,
+    -- and the first page of a gap has messages of the copy, which do not end the gap (check 126; gapPageReached)
+    forM_ (take 1 $ reverse rcvdTexts) $ \x -> do
+      withCCTransaction d1 $ \db -> DB.execute db "UPDATE chat_items SET item_ts = ? WHERE item_text = ? AND item_sent = 0" (t0, x)
+      labelled 126 (withCCTransaction d1 $ \db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text = ? AND item_ts = ?" (x, t0)) [Only (1 :: Int)]
     -- the device is back: it is reset, gets the copy of the profile, and fills the gap by the pages of the history
     startDev 2
     j <- dev 2
     t2 <- getCurrentTime
-    (`onException` outboxDiag [d1, j]) $ do
+    (`onException` (outboxDiag [d1, j] >> gapDiag j)) $ do
       labelledFor 120 132 (query_' d1 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
       labelledFor 60 133 (query_' j "SELECT COUNT(1) FROM devices WHERE rcv_epoch = 1") [Only 1]
       run <- waitCopy 134 t2 [d1, j] (awayCount j) awayN ((== [Only 0]) <$> query_' j "SELECT COUNT(1) FROM device_gaps")
@@ -464,7 +473,10 @@ testScaleAway kind cap_ (nSent, nRcvd) n = withDevicesK 1 2 id [cathProfile] wit
       labelled 136 (pure $ length jTexts) (n + awayN)
       srcTexts <- awayTexts d1
       sameList 136 jTexts srcTexts
-      directChecks d1 j "alice" "y-" n
+      -- the history before: as the copy of the join gave it, but the copy of the rebuild gave the reads again, when the
+      -- device had all of these messages: what is unread on the main device before the last read message is read
+      -- here (directChecks counts on the pages that come after the reads of the copy of a join)
+      directChecksWith readStates d1 j "alice" "y-" n
       labelledFor 60 138 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
       errorsOn 139 j
       rss <- peakRssKb
@@ -490,6 +502,13 @@ awayTraffic d1 cath ws xs = forM_ (take rounds $ zip (wss <> repeat []) (xss <> 
     r0 = max 1 (length wss)
     xss = chunksOf (max 1 ((length xs + r0 - 1) `div` r0)) xs
     rounds = max (length wss) (length xss)
+
+-- the gaps of a device that is rebuilt and the messages of the time away that it has, in order, for a test that failed
+gapDiag :: TestCC -> IO ()
+gapDiag j = handle (\e -> putStrLn ("DIAG gaps not read: " <> show (e :: SomeException))) $ do
+  gaps <- withCCTransaction j (\db -> DB.query_ db "SELECT chat_kind, chat_id, before_ts, CAST(req_id IS NOT NULL AS INTEGER), reached, item_floor FROM device_gaps") :: IO [(String, Int, Maybe String, Int, Int, Maybe Int)]
+  away <- filter ((/= "y-") . take 2) <$> awayTexts j
+  putStrLn $ "DIAG gaps (kind, chat, before, asked, reached, floor): " <> show gaps <> "; " <> show (length away) <> " messages of the time away, in order: " <> unwords away
 
 -- the messages of the tests of the time away (y-: the history before, w-, x-: the user and the contact meanwhile),
 -- in the order of the conversation
@@ -1257,6 +1276,18 @@ scaleTexts cc userName prefix = map fromOnly <$> withCCTransaction cc (\db -> DB
 scaleStates :: TestCC -> String -> String -> IO [(String, String)]
 scaleStates cc userName prefix = withCCTransaction cc $ \db -> DB.query db "SELECT i.item_text, i.item_status FROM chat_items i JOIN users u ON u.user_id = i.user_id WHERE u.local_display_name = ? AND i.contact_id IS NOT NULL AND i.item_text LIKE ? ORDER BY i.created_at, i.chat_item_id" (userName, prefix <> "%")
 
+-- | The states of scaleStates as a device has them that got the reads of this device after it had the messages: the
+-- reads go between the devices by the time of the last read message of the conversation (E9r2, getReadTime and
+-- getUnreadItemIds), so a message that is unread here and older than that message is read there; one of the same
+-- second keeps its state (the read message ids of that second come with the time).
+readStates :: TestCC -> String -> String -> IO [(String, String)]
+readStates cc userName prefix =
+  withCCTransaction cc $ \db ->
+    DB.query
+      db
+      "SELECT i.item_text, CASE WHEN i.item_status = 'rcv_new' AND i.item_ts < (SELECT MAX(r.item_ts) FROM chat_items r WHERE r.user_id = i.user_id AND r.contact_id = i.contact_id AND r.item_sent = 0 AND r.item_status = 'rcv_read') THEN 'rcv_read' ELSE i.item_status END FROM chat_items i JOIN users u ON u.user_id = i.user_id WHERE u.local_display_name = ? AND i.contact_id IS NOT NULL AND i.item_text LIKE ? ORDER BY i.created_at, i.chat_item_id"
+      (userName, prefix <> "%")
+
 scaleReactions :: TestCC -> String -> String -> IO [(String, Int, String)]
 scaleReactions cc userName prefix = withCCTransaction cc $ \db -> DB.query db "SELECT i.item_text, r.reaction_sent, r.reaction FROM chat_item_reactions r JOIN chat_items i ON i.shared_msg_id = r.shared_msg_id AND i.contact_id = r.contact_id JOIN users u ON u.user_id = i.user_id WHERE u.local_display_name = ? AND i.item_text LIKE ? ORDER BY i.item_text, r.reaction_sent" (userName, prefix <> "%")
 
@@ -1355,13 +1386,18 @@ mainUidOf cc = withCCTransaction cc (\db -> DB.query_ db "SELECT COALESCE((SELEC
 -- order there (13), with its state (sent, received by the contact, read or not) in the part that came by pages
 -- (14), its reactions (15) and what is known of its file, which is not downloaded (16).
 directChecks :: HasCallStack => TestCC -> TestCC -> String -> String -> Int -> IO ()
-directChecks src j userName prefix n = do
+directChecks = directChecksWith scaleStates
+
+-- | As directChecks, with the states that the device that joined is to have (check 14) from the source by the
+-- function: scaleStates, or readStates when the device got the reads of the source after it had these messages.
+directChecksWith :: HasCallStack => (TestCC -> String -> String -> IO [(String, String)]) -> TestCC -> TestCC -> String -> String -> Int -> IO ()
+directChecksWith statesOf src j userName prefix n = do
   let oldN = max 0 (n - 40)
   labelled 11 (scaleCount j userName (prefix <> "%")) n
   labelled 12 (scaleIds j userName (prefix <> "%")) [(n, 1)]
   texts <- scaleTexts j userName prefix
   sameList 13 texts [prefix <> show i | i <- [1 .. n]]
-  srcStates <- take oldN <$> scaleStates src userName prefix
+  srcStates <- take oldN <$> statesOf src userName prefix
   jStates <- take oldN <$> scaleStates j userName prefix
   sameList 14 jStates srcStates
   srcR <- scaleReactions src userName prefix
