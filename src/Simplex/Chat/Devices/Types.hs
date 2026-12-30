@@ -401,7 +401,12 @@ data DeviceItem = DeviceItem
     -- | the place of the message in the conversation on the sending device (its created_at, by which a direct
     -- conversation is ordered): the receiving device gives it the same place, as for a message of a page of the
     -- history (histSortTs). Without it (a device with an earlier version) the message is placed when it comes.
-    itemSortTs :: Maybe UTCTime
+    itemSortTs :: Maybe UTCTime,
+    -- | what is known of the file of the message, in the copy of the profile (its last messages): the receiving
+    -- device keeps it as it keeps the file of a message of a page (histMore, createHistoryFile), so that a file of
+    -- the last messages is known there too, not only those of the older messages. Nothing for a new message (its
+    -- file comes in DCMFile) and in a page. A device with an earlier version does not read it.
+    itemFile :: Maybe DeviceHistoryFile
   }
   deriving (Eq, Show)
 
@@ -758,6 +763,9 @@ $(JQ.deriveJSON defaultJSON ''DeviceQuote)
 
 $(JQ.deriveJSON defaultJSON ''DeviceNote)
 
+-- before DeviceItem, which has it (itemFile)
+$(JQ.deriveJSON defaultJSON ''DeviceHistoryFile)
+
 $(JQ.deriveJSON defaultJSON ''DeviceItem)
 
 $(JQ.deriveJSON defaultJSON ''DeviceItemChange)
@@ -788,8 +796,6 @@ $(JQ.deriveJSON defaultJSON ''DeviceHistoryReq)
 $(JQ.deriveJSON defaultJSON ''DeviceHistoryDeleted)
 
 $(JQ.deriveJSON defaultJSON ''DeviceHistoryReaction)
-
-$(JQ.deriveJSON defaultJSON ''DeviceHistoryFile)
 
 $(JQ.deriveJSON defaultJSON ''DeviceHistoryMore)
 
