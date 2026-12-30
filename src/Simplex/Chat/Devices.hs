@@ -30,6 +30,7 @@ module Simplex.Chat.Devices
     PendingSend (..),
     pendingSendMode,
     sendPendingWhenHeld,
+    fileDescrNotHeld,
     setDeviceCommand,
     setDeviceTakeWait,
     setDeviceWindow,
@@ -178,7 +179,7 @@ import Simplex.Chat.Devices.Groups
 import Simplex.Chat.Devices.Store
 import Simplex.Chat.Devices.Types
 import Simplex.Chat.Files (uniqueCombine)
-import Simplex.Chat.Library.Internal (agentXFTPDeleteRcvFile, roundedFDCount, createInternalChatItem_, NewSndChatItemData (..), deleteGroupCIs, markGroupCIsDeleted, deleteAgentConnectionAsync, deleteAgentConnectionAsync', dummyFileDescr, getRcvFilePath, receiveFileEvt', parseFileDescription, setFileToEncrypt, splitFileDescr, createChatItem, updateDirectChatItemView, startProximateTimedItemThread, deleteDirectCIs, markDirectCIsDeleted, msgContentTexts, saveSndChatItems, sendDirectContactMessages, withContactLock)
+import Simplex.Chat.Library.Internal (agentXFTPDeleteRcvFile, roundedFDCount, createInternalChatItem_, NewSndChatItemData (..), deleteGroupCIs, markGroupCIsDeleted, deleteAgentConnectionAsync, deleteAgentConnectionAsync', dummyFileDescr, getRcvFilePath, receiveFileEvt', parseFileDescription, setFileToEncrypt, splitFileDescr, createChatItem, updateDirectChatItemView, startProximateTimedItemThread, deleteDirectCIs, markDirectCIsDeleted, msgContentTexts, saveSndChatItems, sendDirectContactMessage, sendDirectContactMessages, badgeDescrPartSize, withContactLock)
 import Simplex.Chat.Messages
 import Simplex.Chat.Messages.CIContent
 import Simplex.Chat.Protocol (ChatMsgEvent (..), GrpMemDel (..), ConnectionEntity (..), MsgContent (..), MsgPriority (..), MsgReaction, mcSimple, msgContentText)
@@ -193,7 +194,7 @@ import Simplex.Chat.Store.Messages (setDirectChatItemsDeleteAt, setGroupChatItem
 import Simplex.Chat.Store.Messages (createSndMsgDelivery)
 import Simplex.Chat.Store.NoteFolders (createNoteFolder, getNoteFolder, getUserNoteFolderId)
 import Simplex.Chat.Store.Messages (getGroupCIReactions, getGroupMemberCIBySharedMsgId, updateGroupChatItem, getLocalChat, getGroupChatItem, getGroupChatItemBySharedMsgId, updateGroupChatItemStatus)
-import Simplex.Chat.Store.Files (createRcvStandaloneFileTransfer, createSndFileTransferXFTP, getFileTransferMeta, setSndFTPrivateSndDescr, createRcvGroupFileTransfer, updateCIFileStatus, updateRcvFileAgentId, updateRcvFileStatus, appendRcvFD, createRcvFileTransfer, getRcvFileDescrByRcvFileId, getRcvFileTransfer)
+import Simplex.Chat.Store.Files (createRcvStandaloneFileTransfer, createSndFileTransferXFTP, getFileTransferMeta, setSndFTPrivateSndDescr, createRcvGroupFileTransfer, updateCIFileStatus, updateRcvFileAgentId, updateRcvFileStatus, appendRcvFD, createRcvFileTransfer, getRcvFileDescrByRcvFileId, getRcvFileTransfer, getFileBadgeProofs)
 import Simplex.Chat.Store.Profiles (createCall, deleteCalls, getUser, getUsers, updateUserProfile)
 import Simplex.Chat.Types
 import Simplex.FileTransfer.Description (FileDigest)
@@ -638,10 +639,40 @@ sendPendingWhenHeld cxt user contactId = void . forkIO $ (`catchAllErrors` \_ ->
   held <- maybe (pure False) (\Connection {agentConnId} -> withStore' (`getConnHeld` agentConnId)) activeConn
   when held $ sendPendingMessages user ct
 
+-- | The agent refused the description of a file that this device sent to the contact: the upload ended after another
+-- device of the user took the conversation (E9h5: in the test of the media, files that a device sent stayed
+-- "accepted" on the contact for good, because their descriptions never came). The description waits: it is kept
+-- with no delivery recorded (getWaitingFileDescrs), and this device asks for the conversation as for a message that
+-- waits (requestWaiting: now, when a device shows that it is online, and after the chat starts); it is sent when
+-- this device has the conversation (sendPendingMessages).
+fileDescrNotHeld :: StoreCxt -> User -> Contact -> CM ()
+fileDescrNotHeld cxt user Contact {contactId} = do
+  contactNotHeld cxt user contactId
+  logWarn "device: the description of a file waits for the conversation, which another device of the user has"
+  requestWaiting user
+
+-- | Sends the descriptions of the files that waited for the conversation (fileDescrNotHeld), as the end of the upload
+-- sends them, and records the delivery of the last message of each (the file is complete when the contact got it).
+-- Before the messages that waited: their files are of earlier messages. When the agent refuses again (another
+-- device took the conversation again), the rest waits for the next time.
+sendWaitingFileDescrs :: User -> Contact -> CM ()
+sendWaitingFileDescrs user ct@Contact {contactId} = withContactLock "deviceFileDescrs" contactId $ do
+  waiting <- withStore' $ \db -> getWaitingFileDescrs db user contactId
+  unless (null waiting) $ do
+    partSize <- asks $ xftpDescrPartSize . config
+    forM_ waiting $ \(fId, connId, sharedMsgId, descrText, expires) -> do
+      (_, descrBadge) <- withStore' (`getFileBadgeProofs` fId)
+      let parts = splitFileDescr partSize (maybe partSize (const badgeDescrPartSize) descrBadge) descrText
+      deliveryIds <- forM (L.toList parts) $ \fd@FileDescr {fileDescrComplete = complete} ->
+        snd <$> sendDirectContactMessage user ct (XMsgFileDescr sharedMsgId fd expires (if complete then descrBadge else Nothing))
+      forM_ (take 1 $ reverse deliveryIds) $ \deliveryId -> withStore' $ \db -> setWaitingFileDescrSent db fId connId deliveryId
+
 -- | Sends the messages that waited for the conversation, in their order, and replaces the items that showed them.
 -- A message whose item the user deleted is not sent.
 sendPendingMessages :: User -> Contact -> CM ()
 sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = whenM activeProfile $ withPendingLock $ do
+  -- the descriptions of the files that waited first (see fileDescrNotHeld)
+  sendWaitingFileDescrs user ct `catchAllErrors` eToView
   pending <- withStore' $ \db -> getPendingSends db user contactId
   tId <- liftIO myThreadId
   -- the mark is removed also when the thread is killed

@@ -133,6 +133,8 @@ module Simplex.Chat.Devices.Store
     getChatsWaiting,
     countUserChats,
     getPendingSendContactIds,
+    getWaitingFileDescrs,
+    setWaitingFileDescrSent,
     getDeviceActions,
     deleteDeviceAction,
     getItemSharedMsgIds,
@@ -1669,9 +1671,40 @@ getPendingSendGroupIds :: DB.Connection -> User -> IO [Int64]
 getPendingSendGroupIds db User {userId} = map fromOnly <$> DB.query db "SELECT DISTINCT group_id FROM device_pending_group_sends WHERE user_id = ?" (Only userId)
 
 -- | The connections of the profile that another device of the user has.
--- | The contacts of the profile with messages that wait for their conversations.
+-- | The contacts for which something waits for the conversation: a message (device_pending_sends), or the
+-- description of a file that this device sent (getWaitingFileDescrs).
 getPendingSendContactIds :: DB.Connection -> User -> IO [Int64]
-getPendingSendContactIds db User {userId} = map fromOnly <$> DB.query db "SELECT DISTINCT contact_id FROM device_pending_sends WHERE user_id = ?" (Only userId)
+getPendingSendContactIds db User {userId} =
+  map fromOnly
+    <$> DB.query
+      db
+      ("SELECT contact_id FROM device_pending_sends WHERE user_id = ? UNION SELECT f.contact_id " <> waitingFileDescrsFrom)
+      (userId, userId)
+
+-- | The descriptions of the files that this device sent to the contact and that the agent refused because another
+-- device of the user had the conversation (see fileDescrNotHeld in Simplex.Chat.Devices): the file was uploaded and
+-- its description for the contact is complete, the message has its id and is not deleted, the file is not
+-- cancelled, and no message of the description was recorded as delivered (updateSndFTDeliveryXFTP records the last
+-- one when the end of the upload sends it). The file, the connection, the message, the description, the expiry.
+getWaitingFileDescrs :: DB.Connection -> User -> Int64 -> IO [(Int64, Int64, SharedMsgId, Text, Maybe UTCTime)]
+getWaitingFileDescrs db User {userId} contactId =
+  DB.query
+    db
+    ("SELECT f.file_id, s.connection_id, i.shared_msg_id, d.file_descr_text, f.file_expires_at " <> waitingFileDescrsFrom <> " AND f.contact_id = ? ORDER BY f.file_id")
+    (userId, contactId)
+
+waitingFileDescrsFrom :: Query
+waitingFileDescrsFrom =
+  "FROM files f JOIN snd_files s ON s.file_id = f.file_id JOIN xftp_file_descriptions d ON d.file_descr_id = s.file_descr_id JOIN chat_items i ON i.chat_item_id = f.chat_item_id"
+    <> " WHERE f.user_id = ? AND f.contact_id IS NOT NULL AND f.protocol = 'xftp' AND f.private_snd_file_descr IS NOT NULL AND COALESCE(f.cancelled, 0) = 0"
+    <> " AND s.file_inline IS NULL AND s.last_inline_msg_delivery_id IS NULL AND d.file_descr_complete = 1"
+    <> " AND i.item_sent = 1 AND i.shared_msg_id IS NOT NULL AND i.item_deleted = 0"
+
+-- | The description of the file was sent (sendWaitingFileDescrs): the delivery of its last message, as
+-- updateSndFTDeliveryXFTP records it, so that the file is complete when the contact got it.
+setWaitingFileDescrSent :: DB.Connection -> Int64 -> Int64 -> Int64 -> IO ()
+setWaitingFileDescrSent db fileId connId msgDeliveryId =
+  DB.execute db "UPDATE snd_files SET last_inline_msg_delivery_id = ? WHERE file_id = ? AND connection_id = ?" (msgDeliveryId, fileId, connId)
 
 createDeviceAction :: DB.Connection -> User -> Text -> IO ()
 createDeviceAction db User {userId} action = DB.execute db "INSERT INTO device_actions (user_id, action) VALUES (?,?)" (userId, action)
