@@ -2459,7 +2459,13 @@ askNextGap user = unlessM deviceHistoryIsOff $ withStore' (`nextDeviceGap` user)
 deviceGapPage :: Int
 deviceGapPage = 50
 
--- | A page of a gap of a rebuild: a message of it was here before the page (by its id): the gap is filled.
+-- | A page of a gap of a rebuild: a message of it was here before the copy of the rebuild (by its id, at or below the
+-- floor of the gap, see gapItemFloor): the gap is filled. A message of the copy is here too, and a page can have
+-- some: the gap is asked for before the oldest message of the copy by its time, the device that answers takes the
+-- messages before it in its own order, and a message whose time is older than the messages around it (a message of
+-- the contact that waited at its router has the time of the router; messages of one second) puts the page among the
+-- messages of the copy (E9h5: the gap ended after its first page, and the device that was away had 52 of the 601
+-- messages of that time).
 gapPageReached :: User -> DeviceHistoryPage -> CM ()
 gapPageReached user DeviceHistoryPage {pageReqId, pageItems, pageGroupItems} =
   withStore' (\db -> getDeviceGapByReq db user pageReqId) >>= mapM_ (\(gapKind, gapChatId, _) -> do
@@ -2467,8 +2473,9 @@ gapPageReached user DeviceHistoryPage {pageReqId, pageItems, pageGroupItems} =
           | gapKind == "group" = mapMaybe (\DeviceGroupHistoryItem {ghItem = DeviceGroupItem {groupItemMsgId}} -> groupItemMsgId) (fromMaybe [] pageGroupItems)
           | otherwise = mapMaybe (\DeviceHistoryItem {histItem = DeviceItem {itemMsgId}} -> itemMsgId) pageItems
         gapChat = if gapKind == "group" then Right gapChatId else Left gapChatId
-    hadIds <- withStore' $ \db -> getItemIdsBySharedMsgIds db user gapChat msgIds
-    unless (null hadIds) $ withStore' $ \db -> setDeviceGapReached db user pageReqId)
+    (hadIds, floor_) <- withStore' $ \db -> (,) <$> getItemIdsBySharedMsgIds db user gapChat msgIds <*> getDeviceGapFloor db user pageReqId
+    let hadBefore = maybe hadIds (\floorId -> filter (<= floorId) hadIds) floor_
+    unless (null hadBefore) $ withStore' $ \db -> setDeviceGapReached db user pageReqId)
 
 -- | The end of a page of a gap of a rebuild (True; False: not a gap). The gap is filled when a message of the page
 -- was here before, or the device has nothing older; otherwise the next page is asked for before the oldest message

@@ -103,6 +103,7 @@ module Simplex.Chat.Devices.Store
     nextDeviceGap,
     setDeviceGapReq,
     getDeviceGapByReq,
+    getDeviceGapFloor,
     setDeviceGapReached,
     moveDeviceGap,
     deleteDeviceGap,
@@ -410,7 +411,12 @@ deviceMigrations_ =
     -- user and was not given to all of them yet (E9d4, see MirrorKey). The row is written before the item, and
     -- deleted when the copies for all devices are kept; a row that a chat that was stopped left is done again when
     -- the chat starts (redoMirrors in Simplex.Chat.Devices).
-    Migration {name = "d20270113_device_mirror_pending", up = "CREATE TABLE device_mirror_pending(mirror_pending_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, contact_id INTEGER, group_id INTEGER, group_member_id INTEGER, file_id INTEGER, shared_msg_id BLOB, created_at TEXT NOT NULL);\nCREATE INDEX idx_device_mirror_pending_user ON device_mirror_pending(user_id);", down = Just "DROP INDEX idx_device_mirror_pending_user;\nDROP TABLE device_mirror_pending;"}
+    Migration {name = "d20270113_device_mirror_pending", up = "CREATE TABLE device_mirror_pending(mirror_pending_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, contact_id INTEGER, group_id INTEGER, group_member_id INTEGER, file_id INTEGER, shared_msg_id BLOB, created_at TEXT NOT NULL);\nCREATE INDEX idx_device_mirror_pending_user ON device_mirror_pending(user_id);", down = Just "DROP INDEX idx_device_mirror_pending_user;\nDROP TABLE device_mirror_pending;"},
+    -- device_gaps.item_floor: the last item of the conversation on this device when its gap of a rebuild was made,
+    -- before the copy kept any of its messages (see gapItemFloor). A page of the gap that has a message of the copy
+    -- did not reach what this device had before (E9h5: the gap ended after its first page, which had messages of
+    -- the copy; NULL in a gap made before: as before, any message that is here ends it).
+    Migration {name = "d20270114_device_gap_floor", up = "ALTER TABLE device_gaps ADD COLUMN item_floor INTEGER;", down = Just "ALTER TABLE device_gaps DROP COLUMN item_floor;"}
   ]
 
 -- The rebuild of a device that was capped (see outboxCap and DeviceReset).
@@ -1050,17 +1056,39 @@ clearDeviceGaps :: DB.Connection -> User -> IO ()
 clearDeviceGaps db User {userId} = DB.execute db "DELETE FROM device_gaps WHERE user_id = ?" (Only userId)
 
 -- | A message of the conversation came in the copy of a rebuild: the gap is asked for before the oldest of them.
+-- The first one, before it is kept, gives the floor of the gap (gapItemFloor): the last message that the device had.
 recordCopiedItem :: DB.Connection -> User -> Text -> Int64 -> Int64 -> SharedMsgId -> UTCTime -> IO ()
-recordCopiedItem db User {userId} kind chatId dId msgId ts =
+recordCopiedItem db user@User {userId} kind chatId dId msgId ts = do
+  floorId <- gapItemFloor db user kind chatId
   DB.execute
     db
-    "INSERT INTO device_gaps (user_id, chat_kind, chat_id, device_id, before_msg_id, before_ts) VALUES (?,?,?,?,?,?) ON CONFLICT (user_id, chat_kind, chat_id) DO UPDATE SET before_msg_id = excluded.before_msg_id, before_ts = excluded.before_ts, device_id = excluded.device_id WHERE device_gaps.before_ts IS NULL OR excluded.before_ts < device_gaps.before_ts"
-    (userId, kind, chatId, dId, msgId, ts)
+    "INSERT INTO device_gaps (user_id, chat_kind, chat_id, device_id, before_msg_id, before_ts, item_floor) VALUES (?,?,?,?,?,?,?) ON CONFLICT (user_id, chat_kind, chat_id) DO UPDATE SET before_msg_id = excluded.before_msg_id, before_ts = excluded.before_ts, device_id = excluded.device_id WHERE device_gaps.before_ts IS NULL OR excluded.before_ts < device_gaps.before_ts"
+    (userId, kind, chatId, dId, msgId, ts, floorId)
 
 -- | The copy of a rebuild ended: a conversation that had no message in it is asked for from its last messages.
 addDeviceGap :: DB.Connection -> User -> Text -> Int64 -> Int64 -> IO ()
-addDeviceGap db User {userId} kind chatId dId =
-  DB.execute db "INSERT INTO device_gaps (user_id, chat_kind, chat_id, device_id) VALUES (?,?,?,?) ON CONFLICT (user_id, chat_kind, chat_id) DO NOTHING" (userId, kind, chatId, dId)
+addDeviceGap db user@User {userId} kind chatId dId = do
+  floorId <- gapItemFloor db user kind chatId
+  DB.execute db "INSERT INTO device_gaps (user_id, chat_kind, chat_id, device_id, item_floor) VALUES (?,?,?,?,?) ON CONFLICT (user_id, chat_kind, chat_id) DO NOTHING" (userId, kind, chatId, dId, floorId)
+
+-- | The floor of a gap (d20270114_device_gap_floor): the last item of the conversation when the gap was made, before
+-- any message of the copy of the rebuild was kept (0: none). A page of the gap reaches what the device had before
+-- only with a message at or below it: a message of the copy is not one (gapPageReached).
+gapItemFloor :: DB.Connection -> User -> Text -> Int64 -> IO Int64
+gapItemFloor db User {userId} kind chatId =
+  fromMaybe 0 . join
+    <$> maybeFirstRow
+      fromOnly
+      ( DB.query
+          db
+          (if kind == "group" then "SELECT MAX(chat_item_id) FROM chat_items WHERE user_id = ? AND group_id = ?" else "SELECT MAX(chat_item_id) FROM chat_items WHERE user_id = ? AND contact_id = ?")
+          (userId, chatId)
+      )
+
+-- | The floor of the gap of the request (see gapItemFloor); Nothing for a gap made before it was kept.
+getDeviceGapFloor :: DB.Connection -> User -> Text -> IO (Maybe Int64)
+getDeviceGapFloor db User {userId} reqId =
+  join <$> maybeFirstRow fromOnly (DB.query db "SELECT item_floor FROM device_gaps WHERE user_id = ? AND req_id = ?" (userId, reqId))
 
 -- | The next gap to ask for: none while a request of a gap waits for its answer, or while the copy of a rebuild
 -- comes (its oldest messages are not known yet).
