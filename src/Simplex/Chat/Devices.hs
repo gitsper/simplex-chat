@@ -648,22 +648,30 @@ sendPendingWhenHeld cxt user contactId = void . forkIO $ (`catchAllErrors` \_ ->
 -- files stayed "accepted" on one holding device and had no row on the other). The part is given to the other
 -- devices, and the device that has the file adds it (receiveRelayedFileDescr); when the description is whole there,
 -- that device gives it to the others as for any file that it received (mirrorRcvFileDescr), and this device gets
--- the file of the message then. False when this device does not have the message, or has a file for it.
+-- the file of the message then. Also when the message is not here yet (it comes from the other device later). False
+-- when this device has a file for the message, or the message is one that the user sent.
 relayFileDescr :: User -> Contact -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM Bool
 relayFileDescr user Contact {contactId, activeConn} msgId fdDescr fdExpires fdBadge = case activeConn of
   Just Connection {agentConnId = fdConnId} | devicesSupported ->
     withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId msgId) >>= \case
       Right (CChatItem SMDRcv ChatItem {meta = CIMeta {itemId}}) -> do
         (hasFile, deviceFile) <- withStore' $ \db -> (,) <$> itemHasFile db user itemId <*> getDeviceFile db user itemId
-        devices <- withStore' (`getActiveUserDevices` user)
-        if hasFile || isJust deviceFile || null devices
-          then pure False
-          else do
-            forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
-              sendDeviceChatMsg acId (DCMFileDescr DeviceFileDescr {fdConnId, fdMsgId = msgId, fdDescr, fdExpires, fdBadge}) `catchAllErrors` eToView
-            pure True
-      _ -> pure False
+        relayTo fdConnId (not hasFile && isNothing deviceFile)
+      Right _ -> pure False
+      -- The message is not here yet: the conversation came here (the lease, between the agents) before the device
+      -- messages of the device that had it, which give the message (E9h5, c34: m-27 stayed "accepted" on the
+      -- device that had the file). The device that has the file takes the part; the others ignore it.
+      Left _ -> relayTo fdConnId True
   _ -> pure False
+  where
+    relayTo fdConnId withoutFile = do
+      devices <- withStore' (`getActiveUserDevices` user)
+      if not withoutFile || null devices
+        then pure False
+        else do
+          forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
+            sendDeviceChatMsg acId (DCMFileDescr DeviceFileDescr {fdConnId, fdMsgId = msgId, fdDescr, fdExpires, fdBadge}) `catchAllErrors` eToView
+          pure True
 
 -- | A part of the description of a file of the contact that another device of the user relayed (relayFileDescr): added
 -- to the file of the message here as when the contact sends it (deviceFileDescr), when this device has that file.
