@@ -9,7 +9,10 @@
 -- The messages of the device that has the profile are made in its database (copies of two real messages of the
 -- conversation, see insertScaleItems): sending thousands of messages through the routers would take most of the
 -- time of a test, and the test is of the copy between the devices, which goes through the routers as it does for
--- the user. Each copy prints one line "E9h5 measure: ..." with its times and sizes.
+-- the user. Each copy prints one line "E9h5 measure: ..." with its times and sizes, and each test a line
+-- "E9h5 measure: end <size> vmhwm_kb=..." at its end (its peak of memory when it runs alone).
+-- The tests of the media (testScaleMedia, testScaleXftpInterrupted) send real files through the file server of the
+-- test; the test of a device away for hours (testScaleAway) has the cap of E9xb on what waits for it.
 -- The sizes are small unless E9H5_SCALE=full (the sizes of the card): see scaleSizes.
 -- Not in "device tests" or "device stress tests": the group is run on its own, with its own limits of memory.
 module ChatTests.DeviceScale where
@@ -17,25 +20,36 @@ module ChatTests.DeviceScale where
 import ChatTests.DBUtils
 import Test.Hspec hiding (it)
 #if !defined(dbPostgres)
-import ChatClient (TestCC (..))
+import ChatClient (TestCC (..), createTestChat, startTestChat, stopTestChat, testCfg, testOpts, tmpFile, withXFTPServer)
 import ChatTests.DeviceStress (Devs (..), activeDevices, allLines, codeOf, deviceIdOf, historyChatsDone, historyChatsWaiting, joinPending, labelled, labelledFor, lineWith, linkOf, longIt, ownDeviceUid, pairDevice, pendingChanges, query_', rcvd)
-import ChatTests.DeviceStress (withCath, withDevicesK)
+import ChatTests.DeviceStress (agentQuery_', deviceProfiles, drain, outboxDiag, pairDevices, rebuildAway, withCath, withDevicesK)
 import ChatTests.Utils (cathProfile, connectUsers, createGroup3, danProfile, getInvitation, send, withCCTransaction, (##>), (<##))
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (concurrently, concurrently_)
+import Control.Concurrent.Async (concurrently, concurrently_, mapConcurrently_)
 import Control.Concurrent.STM (atomically, readTQueue)
-import Control.Exception (SomeException, finally, handle)
+import Control.Exception (SomeException, bracket, finally, handle, onException)
 import Control.Monad
+import Control.Monad.Except (runExceptT)
+import qualified Data.ByteString.Base64 as B64
+import qualified Data.ByteString.Char8 as B
+import qualified Data.ByteString.Lazy.Char8 as LB
+import Data.IORef (modifyIORef, newIORef, readIORef)
 import Data.Int (Int64)
-import Data.List (isInfixOf, isPrefixOf)
+import Data.List (find, isInfixOf, isPrefixOf, sort, sortOn)
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
 import qualified Data.Set as S
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime (..), addUTCTime, diffUTCTime, getCurrentTime)
 import Database.SQLite.Simple (Only (..), Query)
-import Simplex.Chat.Devices (setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait)
+import Simplex.Chat.Devices (setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait, setDeviceOutboxCap)
+import Simplex.Chat.Options (ChatOpts (autoAcceptFileSize, markRead, optFilesFolder))
 import qualified Simplex.Messaging.Agent.Store.DB as DB
+import qualified Simplex.Messaging.Crypto as C
+import Simplex.Messaging.Crypto.File (CryptoFile (..), CryptoFileArgs (..))
+import qualified Simplex.Messaging.Crypto.File as CF
+import System.Directory (createDirectoryIfMissing)
 import System.Environment (lookupEnv)
+import System.FilePath ((</>))
 import System.Timeout (timeout)
 #endif
 
@@ -45,25 +59,33 @@ chatDeviceScaleTests = pure ()
 #else
 chatDeviceScaleTests = do
   full <- runIO $ (== Just "full") <$> lookupEnv "E9H5_SCALE"
-  let ScaleSizes {szOneMsgs, szDevMsgs, szChats, szChatMsgs, szGroupMsgs, szGroups, szProfileMsgs, szIntMsgs, szLimit} = scaleSizes full
+  let ScaleSizes {szOneMsgs, szDevMsgs, szChats, szChatMsgs, szGroupMsgs, szGroups, szProfileMsgs, szIntMsgs, szAwayCap, szAwayMsgs, szAwayOldMsgs, szLimit} = scaleSizes full
+      -- each test prints its size and the peak memory of the process at its end (one test alone in a unit: its peak)
+      measured label name test = longIt szLimit name $ \ps -> test ps >> endMeasure label
+      sizeName = if full then "full" else "small"
   describe "history" $ do
-    longIt szLimit ("should copy the history of one conversation to each device that joins: 2 devices, " <> show szOneMsgs <> " messages") $ testScaleDevices 2 szOneMsgs
-    longIt szLimit ("should copy the history of one conversation to each device that joins: 4 devices, " <> show szDevMsgs <> " messages, a device removed during the copy") $ testScaleDevices 4 szDevMsgs
-    longIt szLimit ("should copy the history of one conversation to each device that joins: 6 devices, " <> show szDevMsgs <> " messages, a device removed during the copy") $ testScaleDevices 6 szDevMsgs
-    longIt szLimit ("should copy the history of many conversations to a device that joins: " <> show szChats <> " conversations of " <> show szChatMsgs <> " messages") $ testScaleChats szChats szChatMsgs
+    measured ("devices-2 msgs-" <> show szOneMsgs) ("should copy the history of one conversation to each device that joins: 2 devices, " <> show szOneMsgs <> " messages") $ testScaleDevices 2 szOneMsgs
+    measured ("devices-4 msgs-" <> show szDevMsgs) ("should copy the history of one conversation to each device that joins: 4 devices, " <> show szDevMsgs <> " messages, a device removed during the copy") $ testScaleDevices 4 szDevMsgs
+    measured ("devices-6 msgs-" <> show szDevMsgs) ("should copy the history of one conversation to each device that joins: 6 devices, " <> show szDevMsgs <> " messages, a device removed during the copy") $ testScaleDevices 6 szDevMsgs
+    measured ("chats-" <> show szChats <> " msgs-" <> show szChatMsgs) ("should copy the history of many conversations to a device that joins: " <> show szChats <> " conversations of " <> show szChatMsgs <> " messages") $ testScaleChats szChats szChatMsgs
     forM_ szGroups $ \g ->
-      longIt szLimit ("should copy the history of a large group to a device that joins, without the messages of members that it does not have: " <> show g <> " members, " <> show szGroupMsgs <> " messages") $ testScaleGroup False g szGroupMsgs
-    longIt szLimit ("should copy the histories of two profiles to one device at the same time: " <> show szProfileMsgs <> " messages each") $ testScaleTwoProfiles szProfileMsgs
+      measured ("group-" <> show g <> " msgs-" <> show szGroupMsgs) ("should copy the history of a large group to a device that joins, without the messages of members that it does not have: " <> show g <> " members, " <> show szGroupMsgs <> " messages") $ testScaleGroup False g szGroupMsgs
+    measured ("profiles-2 msgs-" <> show szProfileMsgs) ("should copy the histories of two profiles to one device at the same time: " <> show szProfileMsgs <> " messages each") $ testScaleTwoProfiles szProfileMsgs
+  describe "media" $
+    measured ("media-50 " <> sizeName <> " bytes-" <> show (sum $ map mfSize $ mediaFiles full)) ("should keep each of 50 files of mixed size received or clearly pending on the holding devices and known on a device that joins: " <> sizeName <> " sizes") $ testScaleMedia full
   describe "interruptions" $ do
-    longIt szLimit ("should go on with the copy when the device that joined restarts during it, also when the answer to its request was lost: " <> show szIntMsgs <> " messages") $ testScaleRestarts szIntMsgs
-    longIt szLimit ("should go on with the copy when new messages come while the device that joined is offline and its queue is full: " <> show szIntMsgs <> " messages") $ testScaleNewWhileAway szIntMsgs
-    longIt szLimit ("should go on with the copy when the main device hands over to the device that joined during it: " <> show szIntMsgs <> " messages") $ testScaleHandover szIntMsgs
+    measured ("restarts-3 msgs-" <> show szIntMsgs) ("should go on with the copy when the device that joined restarts during it, also when the answer to its request was lost: " <> show szIntMsgs <> " messages") $ testScaleRestarts szIntMsgs
+    measured ("new-while-away msgs-" <> show szIntMsgs) ("should go on with the copy when new messages come while the device that joined is offline and its queue is full: " <> show szIntMsgs <> " messages") $ testScaleNewWhileAway szIntMsgs
+    measured ("handover msgs-" <> show szIntMsgs) ("should go on with the copy when the main device hands over to the device that joined during it: " <> show szIntMsgs <> " messages") $ testScaleHandover szIntMsgs
+    measured ("away-cap msgs-" <> show szIntMsgs <> " away-" <> show (uncurry (+) szAwayMsgs)) ("should catch up through the history when a device was away for hours and more than the cap waited for it: cap " <> maybe "5000" show szAwayCap <> ", " <> show (uncurry (+) szAwayMsgs) <> " messages away") $ testScaleAway AwayCap szAwayCap szAwayMsgs szIntMsgs
+    measured ("away-old msgs-" <> show szIntMsgs <> " away-" <> show (uncurry (+) szAwayOldMsgs)) ("should catch up through the history when the first message that waits for a device is older than the routers keep it: " <> show (uncurry (+) szAwayOldMsgs) <> " messages away") $ testScaleAway AwayOld (Just 100000) szAwayOldMsgs szIntMsgs
+    measured ("xftp-interrupted " <> sizeName <> " msgs-" <> show szIntMsgs) ("should end each file received or clearly pending when the file server goes away and the device restarts during the downloads and the copy: " <> sizeName <> " sizes") $ testScaleXftpInterrupted full szIntMsgs
   describe "concurrency" $ do
-    longIt szLimit ("should copy the history to two devices that join at once: " <> show szIntMsgs <> " messages") $ testScaleTwoJoins szIntMsgs
-    longIt szLimit ("should keep each message once when the source stops during a page and another device gives the same pages: " <> show szIntMsgs <> " messages") $ testScaleTwoSources szIntMsgs
-    longIt szLimit ("should keep each message once when the pages of a conversation are asked twice: " <> show szIntMsgs <> " messages") $ testScaleAskedTwice szIntMsgs
+    measured ("two-joins msgs-" <> show szIntMsgs) ("should copy the history to two devices that join at once: " <> show szIntMsgs <> " messages") $ testScaleTwoJoins szIntMsgs
+    measured ("two-sources msgs-" <> show szIntMsgs) ("should keep each message once when the source stops during a page and another device gives the same pages: " <> show szIntMsgs <> " messages") $ testScaleTwoSources szIntMsgs
+    measured ("asked-twice msgs-" <> show szIntMsgs) ("should keep each message once when the pages of a conversation are asked twice: " <> show szIntMsgs <> " messages") $ testScaleAskedTwice szIntMsgs
     forM_ (take 1 szGroups) $ \g ->
-      longIt szLimit ("should keep each message of a large group once when its pages are asked twice: " <> show g <> " members, " <> show szGroupMsgs <> " messages") $ testScaleGroup True g szGroupMsgs
+      measured ("group-twice-" <> show g <> " msgs-" <> show szGroupMsgs) ("should keep each message of a large group once when its pages are asked twice: " <> show g <> " members, " <> show szGroupMsgs <> " messages") $ testScaleGroup True g szGroupMsgs
 
 -- | The sizes of the scale tests: small ones that run in a few minutes, and the sizes of the card (E9H5_SCALE=full).
 data ScaleSizes = ScaleSizes
@@ -81,14 +103,20 @@ data ScaleSizes = ScaleSizes
     szProfileMsgs :: Int,
     -- | the messages of the conversation of the tests of interruptions and of concurrency
     szIntMsgs :: Int,
+    -- | the cap on what waits for a device that is away (Nothing: the cap without a setting, 5000), and the
+    -- messages that the user and the contact send while the device is away (more than the cap)
+    szAwayCap :: Maybe Int,
+    szAwayMsgs :: (Int, Int),
+    -- | the same, when the device is over the cap by the age of what waits (21 days)
+    szAwayOldMsgs :: (Int, Int),
     -- | the time limit of a test, in seconds
     szLimit :: Int
   }
 
 scaleSizes :: Bool -> ScaleSizes
 scaleSizes full
-  | full = ScaleSizes {szOneMsgs = 10000, szDevMsgs = 2000, szChats = 200, szChatMsgs = 50, szGroupMsgs = 2000, szGroups = [50, 200], szProfileMsgs = 1000, szIntMsgs = 2000, szLimit = 7200}
-  | otherwise = ScaleSizes {szOneMsgs = 600, szDevMsgs = 300, szChats = 6, szChatMsgs = 50, szGroupMsgs = 300, szGroups = [12], szProfileMsgs = 200, szIntMsgs = 200, szLimit = 900}
+  | full = ScaleSizes {szOneMsgs = 10000, szDevMsgs = 2000, szChats = 200, szChatMsgs = 50, szGroupMsgs = 2000, szGroups = [50, 200], szProfileMsgs = 1000, szIntMsgs = 2000, szAwayCap = Nothing, szAwayMsgs = (4000, 1500), szAwayOldMsgs = (400, 200), szLimit = 7200}
+  | otherwise = ScaleSizes {szOneMsgs = 600, szDevMsgs = 300, szChats = 6, szChatMsgs = 50, szGroupMsgs = 300, szGroups = [12], szProfileMsgs = 200, szIntMsgs = 200, szAwayCap = Just 60, szAwayMsgs = (100, 50), szAwayOldMsgs = (20, 10), szLimit = 900}
 
 -- the window of numbered messages of a device (deviceWindow of the configuration of the tests)
 scaleWindow :: Int
@@ -356,6 +384,442 @@ testScaleHandover n = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev} o
     copyMeasure "handover" 2 [d1] j "alice" "h-%" start run
     directChecks d1 j "alice" "h-" n
     errorsOn 94 j
+
+-- The cap on what waits for a device that is away (E9xb, checks 120-140).
+
+-- | How a device that is away gets over the cap: by the number of what waits for it while it was not here for more
+-- than an hour (deviceOutboxAway), or by the age of the first message that waits (21 days, deviceOutboxMaxAge).
+data AwayKind = AwayCap | AwayOld
+  deriving (Eq, Show)
+
+-- | The device that joined has the whole history, and goes away. It was not here for more than an hour (the test
+-- sets the time when the main device last saw it, as the tests of the cap do), and the user and the contact write
+-- more than the cap (5000 without a setting, AwayCap), or the first message that waits for it is older than the
+-- routers keep it (AwayOld, made old in the database). The main device drops what waits for the device and marks
+-- it; nothing is kept for it from then. When the device is back it is rebuilt: the reset, the copy of the profile
+-- (the last messages), and the gap of the conversation by the pages of the history. It has every message once, the
+-- history before and the messages of the time away, in the order of the main device.
+testScaleAway :: HasCallStack => AwayKind -> Maybe Int -> (Int, Int) -> Int -> TestParams -> IO ()
+testScaleAway kind cap_ (nSent, nRcvd) n = withDevicesK 1 2 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev} os -> do
+  let cath = head os
+      sentTexts = ["w-" <> show i | i <- [1 .. nSent]]
+      rcvdTexts = ["x-" <> show i | i <- [1 .. nRcvd]]
+      lastText = "w-last"
+      awayN = nSent + 1 + nRcvd
+      marked d = query_' d "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL"
+      awayCount j = (+) <$> scaleCount j "alice" "w-%" <*> scaleCount j "alice" "x-%"
+      name = if kind == AwayCap then "away-cap" else "away-old"
+  d1 <- dev 1
+  j0 <- dev 2
+  tmpl <- scaleTemplate d1 cath "cath" "alice" "1"
+  ctId <- contactIdOf d1 "cath"
+  base <- scaleBase (n + 100)
+  insertScaleItems d1 tmpl (directItems base "y-" ctId 0 n)
+  labelled 6 (scaleCount d1 "alice" "y-%") n
+  -- the device has the whole history before it goes away
+  s0 <- heldJoin [d1] j0 "alice" "y-%" (pairDevice d1 1 j0)
+  _ <- waitCopy 120 (startTime s0) [d1, j0] (scaleCount j0 "alice" "y-%") n ((== (1, 0)) <$> historyStateOf j0 "alice")
+  [Only jUid] <- ownDeviceUid j0
+  [Only jId] <- deviceIdOf d1 jUid
+  let outboxOfJ = withCCTransaction d1 (\db -> DB.query db "SELECT COUNT(1) FROM device_outbox WHERE device_id = ?" (Only jId)) :: IO [Only Int]
+  -- the device takes a reset (it is capped and rebuilt), and is not marked
+  labelledFor 30 121 (query_' d1 "SELECT COUNT(1) FROM devices WHERE flow = 1 AND can_reset = 1") [Only 1]
+  labelled 121 (marked d1) [Only 0]
+  setDeviceOutboxCap (chatController d1) cap_
+  (`finally` setDeviceOutboxCap (chatController d1) Nothing) $ (`onException` outboxDiag [d1]) $ do
+    stopDev 2
+    threadDelay 1000000
+    -- the device was not here for more than an hour, by the record of the main device
+    rebuildAway d1
+    t0 <- getCurrentTime
+    case kind of
+      AwayCap -> awayTraffic d1 cath sentTexts rcvdTexts
+      AwayOld -> do
+        awayTraffic d1 cath (take 1 sentTexts) []
+        -- some messages wait for the device: far fewer than the cap
+        labelledFor 30 125 (any ((> 0) . fromOnly) <$> outboxOfJ) True
+        labelled 125 (marked d1) [Only 0]
+        -- the first of them is older than the routers keep a message
+        withCCTransaction d1 (`DB.execute_` "UPDATE device_outbox SET created_at = '2020-01-01 00:00:00'")
+        awayTraffic d1 cath (drop 1 sentTexts) rcvdTexts
+    t1 <- getCurrentTime
+    -- what waited for the device is dropped, and the device is marked; nothing is kept for it from then
+    labelledFor 60 123 (marked d1) [Only 1]
+    labelled 124 outboxOfJ [Only 0]
+    d1 `send` ("@cath " <> lastText)
+    labelledFor 60 124 (rcvd cath lastText) [Only 1]
+    labelled 124 outboxOfJ [Only 0]
+    -- the device is back: it is reset, gets the copy of the profile, and fills the gap by the pages of the history
+    startDev 2
+    j <- dev 2
+    t2 <- getCurrentTime
+    (`onException` outboxDiag [d1, j]) $ do
+      labelledFor 120 132 (query_' d1 "SELECT COUNT(1) FROM devices WHERE rebuild_at IS NULL AND snd_epoch = 1") [Only 1]
+      labelledFor 60 133 (query_' j "SELECT COUNT(1) FROM devices WHERE rcv_epoch = 1") [Only 1]
+      run <- waitCopy 134 t2 [d1, j] (awayCount j) awayN ((== [Only 0]) <$> query_' j "SELECT COUNT(1) FROM device_gaps")
+      -- every message of the time away once, the history before once, all in the order of the main device
+      labelled 135 (scaleIds j "alice" "w-%") [(nSent + 1, 1)]
+      labelled 135 (scaleIds j "alice" "x-%") [(nRcvd, 1)]
+      jTexts <- awayTexts j
+      labelled 136 (pure $ length jTexts) (n + awayN)
+      srcTexts <- awayTexts d1
+      sameList 136 jTexts srcTexts
+      directChecks d1 j "alice" "y-" n
+      labelledFor 60 138 (query_' d1 "SELECT COUNT(1) FROM device_outbox") [Only 0]
+      errorsOn 139 j
+      rss <- peakRssKb
+      putStrLn $
+        "E9h5 measure: " <> name <> " devices=2 cap=" <> maybe "5000" show cap_ <> " msgs_history=" <> show n <> " msgs_away=" <> show awayN
+          <> " traffic_s=" <> fixed2 (realToFrac (diffUTCTime t1 t0)) <> " catch_up_s=" <> fixed2 (copySecs run) <> " end_s=" <> fixed2 (endSecs run)
+          <> " poll_s=" <> fixed2 (fromIntegral copyPoll / 1000000) <> " max_queue=" <> show (copyMaxQueue run) <> " vmhwm_kb=" <> rss
+      -- and the device goes on
+      j `send` "@cath back"
+      labelledFor 60 140 (rcvd cath "back") [Only 1]
+
+-- | The user sends the first messages on the main device and the contact the second ones, in rounds of up to 100
+-- of the user and a part of those of the contact; each round waits until its messages arrived (check 122).
+awayTraffic :: HasCallStack => TestCC -> TestCC -> [String] -> [String] -> IO ()
+awayTraffic d1 cath ws xs = forM_ (take rounds $ zip (wss <> repeat []) (xss <> repeat [])) $ \(a, b) -> do
+  forM_ a $ \t -> d1 `send` ("@cath " <> t)
+  forM_ (take 1 $ reverse a) $ \t -> labelledFor 120 122 (rcvd cath t) [Only 1]
+  forM_ b $ \t -> cath `send` ("@alice " <> t)
+  forM_ (take 1 $ reverse b) $ \t -> labelledFor 120 122 (rcvd d1 t) [Only 1]
+  where
+    chunksOf k l = if null l then [] else take k l : chunksOf k (drop k l)
+    wss = chunksOf 100 ws
+    r0 = max 1 (length wss)
+    xss = chunksOf (max 1 ((length xs + r0 - 1) `div` r0)) xs
+    rounds = max (length wss) (length xss)
+
+-- the messages of the tests of the time away (y-: the history before, w-, x-: the user and the contact meanwhile),
+-- in the order of the conversation
+awayTexts :: TestCC -> IO [String]
+awayTexts cc = map fromOnly <$> withCCTransaction cc (\db -> DB.query_ db "SELECT i.item_text FROM chat_items i JOIN users u ON u.user_id = i.user_id WHERE u.local_display_name = 'alice' AND i.contact_id IS NOT NULL AND (i.item_text LIKE 'y-%' OR i.item_text LIKE 'w-%' OR i.item_text LIKE 'x-%') ORDER BY i.created_at, i.chat_item_id")
+
+-- Media (checks 100-108) and an interrupted file server (checks 110-118).
+
+-- | 50 files of mixed size in one conversation, through the file server of the test: from the first device, from
+-- the second one (the conversation moves between them), and from the contact; the largest is over the size of
+-- the largest chunk of a file server (4 MB; at the small sizes over 256 KB, so it has more than one chunk too),
+-- and one of 20 MB (600 KB). The contact has every file of the user (101). Each holding device has every file that
+-- the user sent, from it or from the other device, with the content that was sent (102); and each file of the
+-- contact once, complete or offered (an image is downloaded when another device gives it, another file is offered
+-- to the user), complete on one of them at least (103), and no download that waits (104). Then a device joins: it
+-- has every message of the files once, and what is known of each file, of the last messages (the copy of the
+-- profile) and of the older ones (the pages): its name and its size, and no file record, as the files are not
+-- downloaded from the devices yet (H3) (105); the files that the user sent are on the device that gave them (106);
+-- in the order of the main device (107), without an error (108).
+testScaleMedia :: HasCallStack => Bool -> TestParams -> IO ()
+testScaleMedia full ps = do
+  forM_ [1 .. 4 :: Int] $ createDirectoryIfMissing True . mediaFolder ps
+  withXFTPServer ps $ withMediaDevices 2 3 ps $ \Devs {dev} os -> do
+    let cath = head os
+        files = mediaFiles full
+        userFiles = filter ((/= 0) . mfFrom) files
+        cathFiles = filter ((== 0) . mfFrom) files
+        userTexts = map mediaText userFiles
+        cathTexts = map mediaText cathFiles
+        secs = mediaWait files
+        cathFileOk (t, st, c) = case find ((== t) . mediaText) cathFiles of
+          Just f -> (st == "rcv_complete" && c == Just (mediaDigest f)) || (st == "rcv_invitation" && not (mfImage f) && isNothing c)
+          Nothing -> False
+    d1 <- dev 1
+    d2 <- dev 2
+    d3 <- dev 3
+    labelled 100 (activeDevices d1) [Only 1]
+    writeMediaFiles ps files
+    c1 <- contactIdOf d1 "cath"
+    c2 <- contactIdOf d2 "cath"
+    ca <- contactIdOf cath "alice"
+    t0 <- getCurrentTime
+    forM_ files $ sendMedia [(1, d1, c1), (2, d2, c2), (0, cath, ca)] cath [d1, d2]
+    waitFiles 101 secs cath "m-" (length files)
+    forM_ [d1, d2] $ \d -> waitFiles 102 secs d "m-" (length files)
+    t1 <- getCurrentTime
+    rowsC <- mediaRows (mediaFolder ps 4) cath "m-"
+    sameList 101 rowsC (sortOn fst3 $ expectedFiles "rcv_complete" userFiles <> expectedFiles "snd_complete" cathFiles)
+    holderRows <- forM [(1, d1), (2, d2)] $ \(i, d) -> do
+      rows <- mediaRows (mediaFolder ps i) d "m-"
+      sameList 102 [r | r@(t, _, _) <- rows, t `elem` userTexts] (expectedFiles "snd_complete" userFiles)
+      let cr = [r | r@(t, _, _) <- rows, t `elem` cathTexts]
+      sameList 103 (map fst3 cr) (sort cathTexts)
+      labelled 103 (pure [t | r@(t, _, _) <- cr, not (cathFileOk r)]) []
+      labelledFor 60 104 (query_' d "SELECT COUNT(1) FROM device_files") [Only 0]
+      pure cr
+    labelled 103 (pure [t | t <- cathTexts, not (any (\(t', st, _) -> t' == t && st == "rcv_complete") (concat holderRows))]) []
+    rss <- peakRssKb
+    putStrLn $ "E9h5 measure: media-50 files=" <> show (length files) <> " bytes=" <> show (sum $ map mfSize files) <> " largest=" <> show (maximum $ map mfSize files) <> " send_s=" <> fixed2 (realToFrac (diffUTCTime t1 t0)) <> " vmhwm_kb=" <> rss
+    -- a device joins: the history of the files
+    let jc = chatController d3
+    setDeviceHistorySyncPage jc (Just 10)
+    (`finally` setDeviceHistorySyncPage jc Nothing) $ do
+      start <- heldJoin [d1, d2] d3 "alice" "m-%" (pairDevice d1 2 d3)
+      run <- waitCopy 105 (startTime start) [d1, d2, d3] (scaleCount d3 "alice" "m-%") (length files) ((== (1, 0)) <$> historyStateOf d3 "alice")
+      copyMeasure "media-50 join-3" 3 [d1, d2] d3 "alice" "m-%" start run
+    labelled 105 (scaleIds d3 "alice" "m-%") [(length files, 1)]
+    srcF <- scaleFiles d1 "files" "alice" "m-"
+    labelled 105 (pure $ length srcF) (length files)
+    jF <- scaleFiles d3 "device_history_files" "alice" "m-"
+    sameList 105 jF srcF
+    labelled 105 (length <$> scaleFiles d3 "files" "alice" "m-") 0
+    labelled 106 (historyFileTexts d3 "m-" True True) (sort userTexts)
+    labelled 106 (historyFileTexts d3 "m-" False False) (sort cathTexts)
+    jTexts <- scaleTexts d3 "alice" "m-"
+    srcTexts <- scaleTexts d1 "alice" "m-"
+    sameList 107 jTexts srcTexts
+    sameList 107 srcTexts (map mediaText files)
+    errorsOn 108 d3
+
+-- | The device that joins stops during the copy of the history; meanwhile the first device sends files to the
+-- contact (one of 20 MB, 600 KB at the small sizes, and one over the largest chunk) and the contact sends two images
+-- and a file. They are complete on the contact, on the first device and on the second device (112). The file server
+-- goes away, and the device starts: it has the messages, and each file is clearly pending: downloading (the files
+-- that the user sent and the images of the contact), or offered to the user (the other file of the contact) (113).
+-- It stops and starts again during the downloads and the copy: nothing is lost (114). The file server is back: the
+-- device has every file with its content (115), as the second device has (116); the copy of the history ends with
+-- every message once (117), and the messages of the files are there once, as new messages (118).
+testScaleXftpInterrupted :: HasCallStack => Bool -> Int -> TestParams -> IO ()
+testScaleXftpInterrupted full n ps = do
+  forM_ [1 .. 4 :: Int] $ createDirectoryIfMissing True . mediaFolder ps
+  withMediaDevices 2 3 ps $ \Devs {dev, stopDev, startDev} os -> do
+    let cath = head os
+        files = xftpFiles full
+        userFiles = filter ((/= 0) . mfFrom) files
+        cathFiles = filter ((== 0) . mfFrom) files
+        secs = mediaWait files
+        downloading = [f | f <- files, mfFrom f /= 0 || mfImage f]
+        -- the device that was away has in the end, as the second device: the files of the user, the images of the
+        -- contact, and the offer of its other file
+        final = sortOn fst3 $ expectedFiles "snd_complete" userFiles <> expectedFiles "rcv_complete" (filter mfImage cathFiles) <> [(mediaText f, "rcv_invitation", Nothing) | f <- cathFiles, not (mfImage f)]
+        whileDown = sortOn fst [(mediaText f, if mfFrom f /= 0 || mfImage f then "downloading" else "offered") | f <- files]
+        classes cc = map (\(t, s) -> (t, fileClass s)) <$> mediaStates cc "x-"
+    d1 <- dev 1
+    d2 <- dev 2
+    j0 <- dev 3
+    labelled 110 (activeDevices d1) [Only 1]
+    writeMediaFiles ps files
+    tmpl <- scaleTemplate d1 cath "cath" "alice" "1"
+    ctId <- contactIdOf d1 "cath"
+    ca <- contactIdOf cath "alice"
+    base <- scaleBase (n + 100)
+    insertScaleItems d1 tmpl (directItems base "i-" ctId 0 n)
+    labelled 6 (scaleCount d1 "alice" "i-%") n
+    -- the setting is of the client (its database): it stays when the client restarts
+    let jc = chatController j0
+    setDeviceHistorySyncPage jc (Just 10)
+    (`finally` setDeviceHistorySyncPage jc Nothing) $ do
+      start <- heldJoin [d1, d2] j0 "alice" "i-%" (pairDevice d1 2 j0)
+      -- the device stops during the copy of the history
+      labelledFor 120 111 ((>= startCount start + 40) <$> scaleCount j0 "alice" "i-%") True
+      stopDev 3
+      withXFTPServer ps $ do
+        forM_ files $ sendMedia [(1, d1, ctId), (0, cath, ca)] cath [d1, d2]
+        forM_ [cath, d1, d2] $ \cc -> waitFiles 112 secs cc "x-" (length files)
+      -- the file server is not there: the device starts, and gets the messages and the descriptions of the files
+      tDown <- getCurrentTime
+      startDev 3
+      j1 <- dev 3
+      labelledFor 120 113 (classes j1) whileDown
+      labelled 113 (scaleIds j1 "alice" "x-%") [(length files, 1)]
+      -- it stops and starts again while the downloads wait for the file server (and the copy goes on)
+      threadDelay 2000000
+      stopDev 3
+      startDev 3
+      j <- dev 3
+      labelledFor 60 114 (classes j) whileDown
+      labelled 114 (map (\(Only c) -> c >= length downloading) <$> agentQuery_' j "SELECT COUNT(1) FROM rcv_files WHERE deleted = 0") [True]
+      tUp <- getCurrentTime
+      withXFTPServer ps $ do
+        waitFiles 115 secs j "x-" (length files)
+        rowsJ <- mediaRows (mediaFolder ps 3) j "x-"
+        sameList 115 rowsJ final
+        labelledFor 60 115 (query_' j "SELECT COUNT(1) FROM device_files") [Only 0]
+        rows2 <- mediaRows (mediaFolder ps 2) d2 "x-"
+        sameList 116 rows2 final
+        rows1 <- mediaRows (mediaFolder ps 1) d1 "x-"
+        sameList 116 rows1 (sortOn fst3 $ expectedFiles "snd_complete" userFiles <> expectedFiles "rcv_complete" cathFiles)
+      tDone <- getCurrentTime
+      run <- waitCopy 117 (startTime start) [d1, d2, j] (scaleCount j "alice" "i-%") n ((== (1, 0)) <$> historyStateOf j "alice")
+      copyMeasure "xftp-interrupted copy" 3 [d1, d2] j "alice" "i-%" start run
+      directChecks d1 j "alice" "i-" n
+      labelled 118 (scaleIds j "alice" "x-%") [(length files, 1)]
+      labelled 118 (length <$> scaleFiles j "device_history_files" "alice" "x-") 0
+      rss <- peakRssKb
+      putStrLn $ "E9h5 measure: xftp-interrupted files=" <> show (length files) <> " bytes=" <> show (sum $ map mfSize files) <> " largest=" <> show (maximum $ map mfSize files) <> " down_s=" <> fixed2 (realToFrac (diffUTCTime tUp tDown)) <> " resume_s=" <> fixed2 (realToFrac (diffUTCTime tDone tUp)) <> " vmhwm_kb=" <> rss
+
+-- | A file of the tests of the media: the message <tag>-<no>, who sends it (1, 2: the first or the second device,
+-- 0: the contact), its size, and whether it is an image (an image of the contact is downloaded by a device when
+-- another device gives it, up to 510 KB; another file is offered to the user).
+data MediaFile = MediaFile {mfTag :: String, mfNo :: Int, mfFrom :: Int, mfSize :: Int, mfImage :: Bool}
+
+-- | The 50 files of testScaleMedia: from the first device, the second one and the contact in turn; one of 20 MB
+-- (no. 7, in the older messages that come by pages), one over the largest chunk, 4 MB (no. 44, in the last
+-- messages that come with the copy of the profile), ten of 1 MB and small ones; four small images of the contact.
+-- At the small sizes: 600 KB, 300 KB (more than one chunk of 256 KB), 100 KB.
+mediaFiles :: Bool -> [MediaFile]
+mediaFiles full = map file [1 .. 50]
+  where
+    file i = MediaFile {mfTag = "m", mfNo = i, mfFrom = i `mod` 3, mfSize = size i, mfImage = i `elem` [3, 9, 12, 18]}
+    size i
+      | i == 7 = if full then mbytes 20 else kbytes 600
+      | i == 44 = if full then mbytes 5 else kbytes 300
+      | i `mod` 5 == 0 = if full then mbytes 1 else kbytes 100
+      | otherwise = 1000 + 37 * i
+
+-- | The files of testScaleXftpInterrupted: five from the first device (20 MB, 5 MB and small; 600 KB, 300 KB at the
+-- small sizes), two small images and a file of 1 MB (100 KB) from the contact.
+xftpFiles :: Bool -> [MediaFile]
+xftpFiles full =
+  [ mf 1 1 (if full then mbytes 20 else kbytes 600) False,
+    mf 2 1 (if full then mbytes 5 else kbytes 300) False,
+    mf 3 1 5000 False,
+    mf 4 1 7000 False,
+    mf 5 1 9000 False,
+    mf 6 0 20000 True,
+    mf 7 0 30000 True,
+    mf 8 0 (if full then mbytes 1 else kbytes 100) False
+  ]
+  where
+    mf no from size img = MediaFile {mfTag = "x", mfNo = no, mfFrom = from, mfSize = size, mfImage = img}
+
+kbytes, mbytes :: Int -> Int
+kbytes = (* 1024)
+mbytes = (* 1048576)
+
+mediaText :: MediaFile -> String
+mediaText MediaFile {mfTag, mfNo} = mfTag <> "-" <> show mfNo
+
+mediaName :: MediaFile -> String
+mediaName f = "src-" <> mediaText f <> (if mfImage f then ".jpg" else ".bin")
+
+mediaContent :: MediaFile -> B.ByteString
+mediaContent f@MediaFile {mfSize} = LB.toStrict $ LB.take (fromIntegral mfSize) $ LB.cycle $ LB.pack ("e9h5 " <> mediaText f <> " ")
+
+digestOf :: B.ByteString -> String
+digestOf = B.unpack . B64.encode . C.sha256Hash
+
+mediaDigest :: MediaFile -> String
+mediaDigest = digestOf . mediaContent
+
+-- the seconds that the tests wait for the files: 2 minutes, and 4 seconds for each MB
+mediaWait :: [MediaFile] -> Int
+mediaWait files = 120 + sum (map mfSize files) `div` 262144
+
+-- the folder of the files of a client of the tests of the media (the devices by their number, the contact after them)
+mediaFolder :: TestParams -> Int -> FilePath
+mediaFolder ps i = tmpFile ps ("e9h5_files_" <> show i)
+
+-- the files in the folders of their senders (the contact is the fourth client)
+writeMediaFiles :: TestParams -> [MediaFile] -> IO ()
+writeMediaFiles ps = mapM_ $ \f -> B.writeFile (mediaFolder ps (if mfFrom f == 0 then 4 else mfFrom f) </> mediaName f) (mediaContent f)
+
+-- the files up to this size are received without asking (the contact, and the device that has the conversation)
+mediaAutoAccept :: Integer
+mediaAutoAccept = 67108864
+
+-- | As withDevicesK (ChatTests.DeviceStress) with cath, with a folder for the files of each client in its options
+-- (the devices from 1, then cath): a client that starts again has its folder from its start, before it gets a
+-- message (a folder set by a command after the start can come after the first file).
+withMediaDevices :: HasCallStack => Int -> Int -> TestParams -> (HasCallStack => Devs -> [TestCC] -> IO ()) -> IO ()
+withMediaDevices k n ps test =
+  bracket
+    (mapM (\(p, i) -> createTestChat ps testCfg (optsOf i) (show i) False p) (zip (deviceProfiles n <> [cathProfile]) [1 :: Int ..]) >>= newIORef . map Just)
+    (\ref -> readIORef ref >>= mapConcurrently_ (mapM_ (stopTestChat ps)))
+    $ \ref -> do
+      ccs <- catMaybes <$> readIORef ref
+      let ds = take n ccs
+          os = drop n ccs
+          dev i = readIORef ref >>= maybe (error $ "device " <> show i <> " is stopped") pure . (!! (i - 1))
+          setAt i v = modifyIORef ref $ \l -> take (i - 1) l <> [v] <> drop i l
+          stopDev i = dev i >>= stopTestChat ps >> setAt i Nothing
+          startDev i = readIORef ref >>= \l -> when (isNothing (l !! (i - 1))) $ startTestChat ps testCfg (optsOf i) (show i) >>= setAt i . Just
+          devs = catMaybes . take n <$> readIORef ref
+      withCath (head ds) os
+      pairDevices (take k ds)
+      test Devs {dev, stopDev, startDev, devs} os
+      threadDelay 1000000
+      readIORef ref >>= mapConcurrently_ drain . catMaybes
+  where
+    optsOf i = testOpts {markRead = False, autoAcceptFileSize = mediaAutoAccept, optFilesFolder = Just (mediaFolder ps i)}
+
+-- | Sends the file from its sender (by mfFrom: the devices by their number, 0 the contact, each with the id of the
+-- contact of the conversation), and waits until the message is with the other side: the contact, or the holding
+-- devices (check 100).
+sendMedia :: HasCallStack => [(Int, TestCC, Int64)] -> TestCC -> [TestCC] -> MediaFile -> IO ()
+sendMedia senders cath holders f@MediaFile {mfFrom, mfImage} =
+  case [(cc, ctId) | (i, cc, ctId) <- senders, i == mfFrom] of
+    (cc, ctId) : _ -> do
+      cc `send` ("/_send @" <> show ctId <> " json [{\"filePath\": \"" <> mediaName f <> "\", \"msgContent\": " <> mc <> "}]")
+      forM_ (if mfFrom == 0 then holders else [cath]) $ \o -> labelledFor 60 100 (rcvd o (mediaText f)) [Only 1]
+    [] -> expectationFailure $ "check 100: no sender " <> show mfFrom
+  where
+    mc
+      | mfImage = "{\"type\": \"image\", \"text\": \"" <> mediaText f <> "\", \"image\": \"data:image/jpg;base64," <> B.unpack (B64.encode "e9h5 preview") <> "\"}"
+      | otherwise = "{\"type\": \"file\", \"text\": \"" <> mediaText f <> "\"}"
+
+-- the files of the messages: of the message (sent or received), or that the device downloads for the message
+-- (device_files: a file that the user sent from another device, until it is downloaded)
+fileRowsQ :: Query -> Query
+fileRowsQ cols = "SELECT " <> cols <> " FROM files f JOIN chat_items i ON i.chat_item_id = COALESCE(f.chat_item_id, (SELECT df.chat_item_id FROM device_files df WHERE df.file_id = f.file_id)) WHERE i.item_text LIKE ? ORDER BY i.item_text, f.file_id"
+
+-- the status of a file without its progress or its error
+fileState :: String -> String
+fileState = takeWhile (/= ' ')
+
+-- | What the user sees of a file: complete; downloading (accepted, in transfer, or after a warning: it goes on);
+-- offered (the user can accept it); otherwise its status (an error, cancelled).
+fileClass :: String -> String
+fileClass s = case fileState s of
+  "rcv_complete" -> "complete"
+  "snd_complete" -> "complete"
+  "rcv_accepted" -> "downloading"
+  "rcv_transfer" -> "downloading"
+  "rcv_warning" -> "downloading"
+  "rcv_invitation" -> "offered"
+  st -> st
+
+-- the files of the messages whose text starts with the prefix, with their status
+mediaStates :: TestCC -> String -> IO [(String, String)]
+mediaStates cc prefix = map (\(t, s) -> (t, fileState s)) <$> withCCTransaction cc (\db -> DB.query db (fileRowsQ "i.item_text, f.ci_file_status") (Only (prefix <> "%")))
+
+-- | Waits for a file for each of the messages, none of them on its way (check k): the files that are complete, or
+-- offered, or failed.
+waitFiles :: HasCallStack => Int -> Int -> TestCC -> String -> Int -> IO ()
+waitFiles k secs cc prefix count = labelledFor secs k (settled <$> mediaStates cc prefix) (count, [])
+  where
+    settled sts = (length sts, [st | st@(_, s) <- sts, s `elem` onTheWay])
+    onTheWay = ["rcv_accepted", "rcv_transfer", "rcv_warning", "snd_stored", "snd_transfer", "snd_warning"]
+
+-- | The files of the messages with their status, and the digest of the content of a complete file in the folder of
+-- the client (Nothing when it is not complete, or cannot be read).
+mediaRows :: FilePath -> TestCC -> String -> IO [(String, String, Maybe String)]
+mediaRows folder cc prefix = do
+  rows <- withCCTransaction cc (\db -> DB.query db (fileRowsQ "i.item_text, f.ci_file_status, f.file_path, f.file_crypto_key, f.file_crypto_nonce") (Only (prefix <> "%"))) :: IO [(String, String, Maybe FilePath, Maybe C.SbKey, Maybe C.CbNonce)]
+  forM rows $ \(t, st, path_, key, nonce) -> do
+    let s = fileState st
+    c <- case path_ of
+      Just path
+        | s `elem` ["rcv_complete", "snd_complete"] ->
+            either (const Nothing) (Just . digestOf . LB.toStrict) <$> runExceptT (CF.readFile $ CryptoFile (folder </> path) (CFArgs <$> key <*> nonce))
+      _ -> pure Nothing
+    pure (t, s, c)
+
+-- the files with the status and their content, in the order of mediaRows
+expectedFiles :: String -> [MediaFile] -> [(String, String, Maybe String)]
+expectedFiles st fs = sortOn fst3 [(mediaText f, st, Just (mediaDigest f)) | f <- fs]
+
+fst3 :: (a, b, c) -> a
+fst3 (a, _, _) = a
+
+-- the messages whose files a page or the copy of the profile told the device of (device_history_files): sent by the
+-- user or received, and only those that the device that gave them has
+historyFileTexts :: TestCC -> String -> Bool -> Bool -> IO [String]
+historyFileTexts cc prefix fileSent onlyHere =
+  map fromOnly <$> withCCTransaction cc (\db -> DB.query db "SELECT i.item_text FROM device_history_files h JOIN chat_items i ON i.chat_item_id = h.chat_item_id WHERE i.item_text LIKE ? AND h.file_sent = ? AND (h.source_has = 1 OR ? = 0) ORDER BY i.item_text" (prefix <> "%", fromEnum fileSent, fromEnum onlyHere))
+
+-- the size of a test and the most memory of the process at its end (one test alone in a unit: the peak of the test)
+endMeasure :: String -> IO ()
+endMeasure label = peakRssKb >>= \rss -> putStrLn ("E9h5 measure: end " <> label <> " vmhwm_kb=" <> rss)
 
 -- Concurrency (checks 70-85, and 38 in testScaleGroup).
 
