@@ -71,7 +71,7 @@ import Simplex.Chat.Store.Profiles
 import Simplex.Chat.Store.RelayRequests
 import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
-import Simplex.Chat.Devices (deviceRcvItemTs, fileDescrNotHeld, deviceGroupItemExists, mirrorCallInvitation, callChanged, deviceItemExists, syncDeviceGroupEvent, mirrorGroupItemUpdate, mirrorGroupItemDeleted, mirrorGroupReaction, mirrorGroupReceipts, deviceFileReceived, deviceBundleRcvEvent, deviceBundleSndEvent, mirrorGroupSndFile, mirrorRcvFile, mirrorRcvFileDescr, mirrorSndFile, mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact, markMirrors, markFileMirror, unmarkMirrors)
+import Simplex.Chat.Devices (deviceRcvItemTs, fileDescrNotHeld, relayFileDescr, deviceGroupItemExists, mirrorCallInvitation, callChanged, deviceItemExists, syncDeviceGroupEvent, mirrorGroupItemUpdate, mirrorGroupItemDeleted, mirrorGroupReaction, mirrorGroupReceipts, deviceFileReceived, deviceBundleRcvEvent, deviceBundleSndEvent, mirrorGroupSndFile, mirrorRcvFile, mirrorRcvFileDescr, mirrorSndFile, mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact, markMirrors, markFileMirror, unmarkMirrors)
 import Simplex.Chat.Devices.Store (MirrorKey (..), getUserDevice)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
@@ -396,6 +396,67 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
             liftIO $ updateFileCancelled db user fileId (CIFSSndError ferr)
             lookupChatItemByFileId db cxt user fileId
           toView $ CEvtSndFileError user ci ft err
+
+-- | A part of the description of a file that the contact sent: added to the file of the message. When this device
+-- has the message without its file (the message came to another device of the user, and the conversation moved here
+-- before the description), the part is given to the other devices when relay is set (relayFileDescr, E9h5); a part
+-- that another device relayed is not relayed again (see deviceFileDescr).
+contactFileDescription :: Bool -> StoreCxt -> User -> Contact -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()
+contactFileDescription relay cxt user@User {userId} ct@Contact {contactId} sharedMsgId fileDescr fileExpires fileBadge =
+  withStore' (\db -> runExceptT $ getFileIdBySharedMsgId db userId contactId sharedMsgId) >>= \case
+    Right fileId -> do
+      aci <- withStore $ \db -> getChatItemByFileId db cxt user fileId
+      binding_ <- if isJust fileBadge then directChatBinding ct else pure Nothing
+      processRcvFileDescr cxt user binding_ fileId aci fileDescr fileExpires fileBadge
+    Left e -> do
+      relayed <- if relay then relayFileDescr user ct sharedMsgId fileDescr fileExpires fileBadge else pure False
+      unless relayed $ throwError $ ChatErrorStore e
+
+processRcvFileDescr :: StoreCxt -> User -> Maybe ByteString -> FileTransferId -> AChatItem -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()
+processRcvFileDescr cxt user@User {userId} binding_ fileId aci fileDescr fileExpires fileBadge = withFileLock "processFDMessage" fileId $ do
+  ft <- withStore $ \db -> getRcvFileTransfer db user fileId
+  unless (rcvFileCompleteOrCancelled ft) $ do
+    let FileDescr {fileDescrComplete = lastDescrPart} = fileDescr
+    mirrorIds <- if lastDescrPart then markFileMirror user fileId else pure []
+    (rfd@RcvFileDescr {fileDescrComplete}, ft'@RcvFileTransfer {fileStatus, xftpRcvFile, cryptoArgs, fileProhibited, fileInvitation = FileInvitation {fileSize}}) <- withStore $ \db -> do
+      rfd <- appendRcvFD db userId fileId fileDescr
+      forM_ fileExpires $ liftIO . setFileExpiration db user fileId
+      -- reading second time in the same transaction as appending description
+      -- to prevent race condition with accept
+      ft' <- getRcvFileTransfer db user fileId
+      pure (rfd, ft')
+    when fileDescrComplete $ do
+      toView $ CEvtRcvFileDescrReady user aci ft' rfd
+      mirrorRcvFileDescr user aci ft' rfd `catchAllErrors` eToView
+    unmarkMirrors mirrorIds
+    maxSize <- asks $ noBadge . fileSizeLimits . config
+    let descrBadgeRequired = fileDescrComplete && fileSize > maxSize && isNothing fileProhibited
+    prohibited_ <- case fileBadge of
+      _ | not descrBadgeRequired -> pure Nothing
+      Nothing -> pure $ Just FileProhibited {maxSize, badgeStatus = Nothing}
+      Just badge -> do
+        st <- descrBadgeStatus binding_ fileSize rfd fileExpires badge
+        if st == BSActive
+          then do
+            withStore' $ \db -> createFileBadgeProof db fileId BPKDescription badge
+            pure Nothing
+          else pure $ Just FileProhibited {maxSize, badgeStatus = Just st}
+    case prohibited_ of
+      Nothing -> case (fileStatus, xftpRcvFile) of
+        (RFSAccepted _, Just XFTPRcvFile {userApprovedRelays}) -> receiveViaCompleteFD user fileId rfd fileSize userApprovedRelays cryptoArgs
+        _ -> pure ()
+      -- the file may already be accepted, so it is reset to an invitation the apps refuse by its prohibition
+      Just prohibited -> do
+        upd_ <- withStore $ \db -> updateFileChatItem db cxt user fileId $ do
+          setFileProhibited db user fileId prohibited
+          resetRcvFile db user fileId CIFSRcvInvitation
+        forM_ upd_ $ toView . CEvtChatItemUpdated user
+
+descrBadgeStatus :: Maybe ByteString -> Integer -> RcvFileDescr -> Maybe UTCTime -> BadgeProof -> CM BadgeStatus
+descrBadgeStatus binding_ fileSize RcvFileDescr {fileDescrText} fileExpires badge = do
+  FD.ValidFileDescription fd <- parseFileDescription @'FRecipient fileDescrText
+  let descrHash = FD.sharedDescriptionHash fd
+  badgeProofStatus ((\chatBinding -> PHFileDescr {chatBinding, fileSize = fromInteger fileSize, descrHash, fileExpires}) <$> binding_) badge
 
 agentFileError :: AgentErrorType -> FileError
 agentFileError = \case
@@ -2074,13 +2135,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
       when (sz > fileSize) $ receiveFileEvt' user ft False Nothing Nothing >>= toView
 
     messageFileDescription :: Contact -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()
-    messageFileDescription ct@Contact {contactId} sharedMsgId fileDescr fileExpires fileBadge = do
-      (fileId, aci) <- withStore $ \db -> do
-        fileId <- getFileIdBySharedMsgId db userId contactId sharedMsgId
-        aci <- getChatItemByFileId db cxt user fileId
-        pure (fileId, aci)
-      binding_ <- if isJust fileBadge then directChatBinding ct else pure Nothing
-      processFDMessage binding_ fileId aci fileDescr fileExpires fileBadge
+    messageFileDescription = contactFileDescription True cxt user
 
     groupMessageFileDescription :: GroupInfo -> Maybe GroupMember -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> RcvMessage -> CM (Maybe DeliveryTaskContext)
     groupMessageFileDescription g@GroupInfo {groupId} m_ sharedMsgId fileDescr fileExpires fileBadge msg
@@ -2107,50 +2162,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
             _ -> messageError "x.msg.file.descr: invalid file description part" $> Nothing
 
     processFDMessage :: Maybe ByteString -> FileTransferId -> AChatItem -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()
-    processFDMessage binding_ fileId aci fileDescr fileExpires fileBadge = withFileLock "processFDMessage" fileId $ do
-      ft <- withStore $ \db -> getRcvFileTransfer db user fileId
-      unless (rcvFileCompleteOrCancelled ft) $ do
-        let FileDescr {fileDescrComplete = lastDescrPart} = fileDescr
-        mirrorIds <- if lastDescrPart then markFileMirror user fileId else pure []
-        (rfd@RcvFileDescr {fileDescrComplete}, ft'@RcvFileTransfer {fileStatus, xftpRcvFile, cryptoArgs, fileProhibited, fileInvitation = FileInvitation {fileSize}}) <- withStore $ \db -> do
-          rfd <- appendRcvFD db userId fileId fileDescr
-          forM_ fileExpires $ liftIO . setFileExpiration db user fileId
-          -- reading second time in the same transaction as appending description
-          -- to prevent race condition with accept
-          ft' <- getRcvFileTransfer db user fileId
-          pure (rfd, ft')
-        when fileDescrComplete $ do
-          toView $ CEvtRcvFileDescrReady user aci ft' rfd
-          mirrorRcvFileDescr user aci ft' rfd `catchAllErrors` eToView
-        unmarkMirrors mirrorIds
-        maxSize <- asks $ noBadge . fileSizeLimits . config
-        let descrBadgeRequired = fileDescrComplete && fileSize > maxSize && isNothing fileProhibited
-        prohibited_ <- case fileBadge of
-          _ | not descrBadgeRequired -> pure Nothing
-          Nothing -> pure $ Just FileProhibited {maxSize, badgeStatus = Nothing}
-          Just badge -> do
-            st <- descrBadgeStatus binding_ fileSize rfd fileExpires badge
-            if st == BSActive
-              then do
-                withStore' $ \db -> createFileBadgeProof db fileId BPKDescription badge
-                pure Nothing
-              else pure $ Just FileProhibited {maxSize, badgeStatus = Just st}
-        case prohibited_ of
-          Nothing -> case (fileStatus, xftpRcvFile) of
-            (RFSAccepted _, Just XFTPRcvFile {userApprovedRelays}) -> receiveViaCompleteFD user fileId rfd fileSize userApprovedRelays cryptoArgs
-            _ -> pure ()
-          -- the file may already be accepted, so it is reset to an invitation the apps refuse by its prohibition
-          Just prohibited -> do
-            upd_ <- withStore $ \db -> updateFileChatItem db cxt user fileId $ do
-              setFileProhibited db user fileId prohibited
-              resetRcvFile db user fileId CIFSRcvInvitation
-            forM_ upd_ $ toView . CEvtChatItemUpdated user
-
-    descrBadgeStatus :: Maybe ByteString -> Integer -> RcvFileDescr -> Maybe UTCTime -> BadgeProof -> CM BadgeStatus
-    descrBadgeStatus binding_ fileSize RcvFileDescr {fileDescrText} fileExpires badge = do
-      FD.ValidFileDescription fd <- parseFileDescription @'FRecipient fileDescrText
-      let descrHash = FD.sharedDescriptionHash fd
-      badgeProofStatus ((\chatBinding -> PHFileDescr {chatBinding, fileSize = fromInteger fileSize, descrHash, fileExpires}) <$> binding_) badge
+    processFDMessage = processRcvFileDescr cxt user
 
     processFileInvitation :: Maybe FileInvitation -> MsgContent -> (FileInvitation -> CM (Maybe FileProhibited)) -> (DB.Connection -> FileInvitation -> Maybe FileProhibited -> Maybe InlineFileMode -> Integer -> ExceptT StoreError IO RcvFileTransfer) -> CM (Maybe (RcvFileTransfer, CIFile 'MDRcv))
     processFileInvitation fInv_ mc fileProhibited_ createRcvFT = forM fInv_ $ \fInv -> do

@@ -253,6 +253,8 @@ startChatController :: Bool -> Bool -> Bool -> CM' (Async ())
 startChatController mainApp enableSndFiles serviceRequests = do
   -- the messages that waited for a conversation from another device of the user are sent with the command of the user
   liftIO $ setDeviceCommand $ \cmd -> chatStoreCxt >>= \cxt -> processChatCommand_ cxt NRMBackground cmd
+  -- a part of the description of a file of a contact that another device of the user relayed (E9h5)
+  liftIO $ setDeviceFileDescr $ \u c mId d e b -> chatStoreCxt >>= \cx -> contactFileDescription False cx u c mId d e b
   atomically $ writeTVar deviceItemHook $ Just mirrorGroupEventItem
   asks smpAgent >>= liftIO . resumeAgentClient
   chatWriteVar' processServiceRequests serviceRequests

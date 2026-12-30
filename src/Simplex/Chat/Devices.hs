@@ -31,6 +31,8 @@ module Simplex.Chat.Devices
     pendingSendMode,
     sendPendingWhenHeld,
     fileDescrNotHeld,
+    relayFileDescr,
+    setDeviceFileDescr,
     setDeviceCommand,
     setDeviceTakeWait,
     setDeviceWindow,
@@ -155,6 +157,7 @@ import Simplex.Chat.Library.Internal (ciContentHasLink)
 import Simplex.Chat.Store.Messages (createNewChatItemNoMsg, getLocalChatItem)
 import qualified Data.UUID as UUID
 import qualified Data.UUID.V4 as V4
+import Simplex.Chat.Badges (BadgeProof)
 import Simplex.Chat.Call
 import qualified Simplex.Messaging.TMap as TM
 import Simplex.Messaging.Version (pattern Compatible, compatibleVersion)
@@ -194,7 +197,7 @@ import Simplex.Chat.Store.Messages (setDirectChatItemsDeleteAt, setGroupChatItem
 import Simplex.Chat.Store.Messages (createSndMsgDelivery)
 import Simplex.Chat.Store.NoteFolders (createNoteFolder, getNoteFolder, getUserNoteFolderId)
 import Simplex.Chat.Store.Messages (getGroupCIReactions, getGroupMemberCIBySharedMsgId, updateGroupChatItem, getLocalChat, getGroupChatItem, getGroupChatItemBySharedMsgId, updateGroupChatItemStatus)
-import Simplex.Chat.Store.Files (createRcvStandaloneFileTransfer, createSndFileTransferXFTP, getFileTransferMeta, setSndFTPrivateSndDescr, createRcvGroupFileTransfer, updateCIFileStatus, updateRcvFileAgentId, updateRcvFileStatus, appendRcvFD, createRcvFileTransfer, getRcvFileDescrByRcvFileId, getRcvFileTransfer, getFileBadgeProofs)
+import Simplex.Chat.Store.Files (createRcvStandaloneFileTransfer, createSndFileTransferXFTP, getFileTransferMeta, setSndFTPrivateSndDescr, createRcvGroupFileTransfer, updateCIFileStatus, updateRcvFileAgentId, updateRcvFileStatus, appendRcvFD, createRcvFileTransfer, getRcvFileDescrByRcvFileId, getRcvFileTransfer, getFileBadgeProofs, getFileIdBySharedMsgId)
 import Simplex.Chat.Store.Profiles (createCall, deleteCalls, getUser, getUsers, updateUserProfile)
 import Simplex.Chat.Types
 import Simplex.FileTransfer.Description (FileDigest)
@@ -638,6 +641,42 @@ sendPendingWhenHeld cxt user contactId = void . forkIO $ (`catchAllErrors` \_ ->
   ct@Contact {activeConn} <- withStore $ \db -> getContact db cxt user contactId
   held <- maybe (pure False) (\Connection {agentConnId} -> withStore' (`getConnHeld` agentConnId)) activeConn
   when held $ sendPendingMessages user ct
+
+-- | A part of the description of a file that the contact sent came to this device, and this device has the message
+-- without its file: the message came to another device of the user, which has the file (it got the invitation), and
+-- the conversation moved to this device before the description came (E9h5: in the test of the media the contact's
+-- files stayed "accepted" on one holding device and had no row on the other). The part is given to the other
+-- devices, and the device that has the file adds it (receiveRelayedFileDescr); when the description is whole there,
+-- that device gives it to the others as for any file that it received (mirrorRcvFileDescr), and this device gets
+-- the file of the message then. False when this device does not have the message, or has a file for it.
+relayFileDescr :: User -> Contact -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM Bool
+relayFileDescr user Contact {contactId, activeConn} msgId fdDescr fdExpires fdBadge = case activeConn of
+  Just Connection {agentConnId = fdConnId} | devicesSupported ->
+    withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId msgId) >>= \case
+      Right (CChatItem SMDRcv ChatItem {meta = CIMeta {itemId}}) -> do
+        (hasFile, deviceFile) <- withStore' $ \db -> (,) <$> itemHasFile db user itemId <*> getDeviceFile db user itemId
+        devices <- withStore' (`getActiveUserDevices` user)
+        if hasFile || isJust deviceFile || null devices
+          then pure False
+          else do
+            forM_ devices $ \Device {agentConnId = AgentConnId acId} ->
+              sendDeviceChatMsg acId (DCMFileDescr DeviceFileDescr {fdConnId, fdMsgId = msgId, fdDescr, fdExpires, fdBadge}) `catchAllErrors` eToView
+            pure True
+      _ -> pure False
+  _ -> pure False
+
+-- | A part of the description of a file of the contact that another device of the user relayed (relayFileDescr): added
+-- to the file of the message here as when the contact sends it (deviceFileDescr), when this device has that file.
+-- A device without the file of the message ignores it (it does not relay it again).
+receiveRelayedFileDescr :: User -> DeviceFileDescr -> CM ()
+receiveRelayedFileDescr user@User {userId} DeviceFileDescr {fdConnId, fdMsgId, fdDescr, fdExpires, fdBadge} = do
+  cxt <- asks storeCxt
+  withStore (\db -> getConnectionEntity db cxt user fdConnId) >>= \case
+    RcvDirectMsgConnection _ (Just ct@Contact {contactId}) -> do
+      hasFile <- withStore' $ \db -> either (const False) (const True) <$> runExceptT (getFileIdBySharedMsgId db userId contactId fdMsgId)
+      when hasFile $
+        liftIO (readTVarIO deviceFileDescr) >>= mapM_ (\process -> process user ct fdMsgId fdDescr fdExpires fdBadge)
+    _ -> pure ()
 
 -- | The agent refused the description of a file that this device sent to the contact: the upload ended after another
 -- device of the user took the conversation (E9h5: in the test of the media, files that a device sent stayed
@@ -1408,6 +1447,15 @@ deviceCommand = unsafePerformIO $ newTVarIO Nothing
 
 setDeviceCommand :: (ChatCommand -> CM ChatResponse) -> IO ()
 setDeviceCommand = atomically . writeTVar deviceCommand . Just
+
+-- | The processing of a part of the description of a file that the contact sent (set when the chat starts, as
+-- deviceCommand): for a part that another device of the user relayed (receiveRelayedFileDescr).
+deviceFileDescr :: TVar (Maybe (User -> Contact -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()))
+deviceFileDescr = unsafePerformIO $ newTVarIO Nothing
+{-# NOINLINE deviceFileDescr #-}
+
+setDeviceFileDescr :: (User -> Contact -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()) -> IO ()
+setDeviceFileDescr = atomically . writeTVar deviceFileDescr . Just
 
 -- | For a command that sends to the contact at once (an edit, a deletion, a reaction):
 -- this device takes the conversation, or the command fails.
@@ -6302,6 +6350,7 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
         -- E9m, A4: no list came in the copy (the main device has an earlier version)
         joinCopyEnded user dId
       -- a message of a newer version: it is acknowledged and ignored
+      Right (DCMFileDescr d) -> whenActive $ receiveRelayedFileDescr user d
       Right (DCMUnknown _) -> pure ()
       Left _ -> pure ()
     requestWaiting user

@@ -26,6 +26,7 @@ import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text.Encoding (decodeLatin1, encodeUtf8)
 import Data.Time.Clock (UTCTime)
+import Simplex.Chat.Badges (BadgeProof)
 import Simplex.Chat.Call (CallId, CallInvitation)
 import Simplex.Chat.Protocol (MsgContent, MsgReaction)
 import Simplex.FileTransfer.Description (FileDigest)
@@ -235,6 +236,10 @@ data DeviceChatMsg
   | -- | the conversations that the user deleted, in the copy of the profile for a device that is rebuilt (see
     -- DeviceTombstones)
     DCMTombstones DeviceTombstones
+  | -- | a part of the description of a file that the contact sent, which came to this device: the message of the
+    -- file came to another device of the user, which has the file, and this device got the conversation before the
+    -- description (E9h5, see DeviceFileDescr). A device with an earlier version does not know it.
+    DCMFileDescr DeviceFileDescr
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -606,6 +611,18 @@ data DeviceGroupItem = DeviceGroupItem
 -- that the devices share, and the member that sent the message, if the user did not). The devices of the user download it from the
 -- file servers with a description: the one that the contact sent (a received file), or one more description
 -- of the upload (a file that the user sent). A long description comes in parts.
+-- | A part of the description of a file that the contact sent (as XMsgFileDescr has it), for the message of the
+-- conversation (fdConnId, fdMsgId): the device that has the file of the message adds it to the file, as when the
+-- contact sends it to that device (the badge of the description with the last part).
+data DeviceFileDescr = DeviceFileDescr
+  { fdConnId :: AgentConnId,
+    fdMsgId :: SharedMsgId,
+    fdDescr :: FileDescr,
+    fdExpires :: Maybe UTCTime,
+    fdBadge :: Maybe BadgeProof
+  }
+  deriving (Eq, Show)
+
 data DeviceFile = DeviceFile
   { fileConnId :: Maybe AgentConnId,
     fileGroup :: Maybe Text,
@@ -772,6 +789,8 @@ $(JQ.deriveJSON defaultJSON ''DeviceItemChange)
 
 $(JQ.deriveJSON defaultJSON ''DeviceFile)
 
+$(JQ.deriveJSON defaultJSON ''DeviceFileDescr)
+
 $(JQ.deriveJSON defaultJSON ''DeviceRead)
 
 $(JQ.deriveJSON defaultJSON ''DeviceIntro)
@@ -858,6 +877,7 @@ instance FromJSON DeviceChatMsg where
       "abandoned" -> DCMAbandoned <$> o .: "params"
       "ack" -> (\(n, resend) e -> DCMAck n resend (fromMaybe 0 e)) <$> o .: "params" <*> o .:? "e"
       "pending" -> DCMPending <$> o .: "params"
+      "fileDescr" -> DCMFileDescr <$> o .: "params"
       "pendingDone" -> DCMPendingDone <$> o .: "params"
       "bundle" -> DCMBundle <$> o .: "params"
       "bundleRcv" -> uncurry DCMBundleRcv <$> o .: "params"
@@ -900,6 +920,7 @@ deviceChatMsgTag = \case
   DCMIntro _ -> "intro"
   DCMCall _ -> "call"
   DCMPending _ -> "pending"
+  DCMFileDescr _ -> "fileDescr"
   DCMPendingDone _ -> "pendingDone"
   DCMBundle _ -> "bundle"
   DCMBundleRcv _ _ -> "bundleRcv"
@@ -953,6 +974,7 @@ deviceChatMsgParams = \case
   DCMGroupEvent e -> Just $ toJSON e
   DCMMain m _ -> Just $ toJSON m
   DCMPending p -> Just $ toJSON p
+  DCMFileDescr d -> Just $ toJSON d
   DCMPendingDone u -> Just $ toJSON u
   DCMBundle b -> Just $ toJSON b
   DCMBundleRcv n ok -> Just $ toJSON (n, ok)
