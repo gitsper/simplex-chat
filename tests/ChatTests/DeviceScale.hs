@@ -526,7 +526,8 @@ awayTexts cc = map fromOnly <$> withCCTransaction cc (\db -> DB.query_ db "SELEC
 -- and one of 20 MB (600 KB). The contact has every file of the user (101). Each holding device has every file that
 -- the user sent, from it or from the other device, with the content that was sent (102); and each file of the
 -- contact once, complete or offered (an image is downloaded when another device gives it, another file is offered
--- to the user), complete on one of them at least (103), and no download that waits (104). Then a device joins: it
+-- to the user), complete on one of them at least (103), and no download that waits (104); the main device has every
+-- file of the contact (119, E9h7: H4). Then a device joins: it
 -- has every message of the files once, and what is known of each file, of the last messages (the copy of the
 -- profile) and of the older ones (the pages): its name and its size, and no file record, as the files are not
 -- downloaded from the devices yet (H3) (105); the files that the user sent are on the device that gave them (106);
@@ -570,6 +571,9 @@ testScaleMedia full ps = do
       labelledFor 60 104 (query_' d "SELECT COUNT(1) FROM device_files") [Only 0]
       pure cr
     labelled 103 (pure [t | t <- cathTexts, not (any (\(t', st, _) -> t' == t && st == "rcv_complete") (concat holderRows))]) []
+    -- E9h7 (H4): the main device has every file of the contact, complete with its content, also those that came to
+    -- the second device (it downloads every file that it gets a description for, up to 100 MB) (119)
+    labelledFor secs 119 ((\rows -> [r | r@(t, _, _) <- rows, t `elem` cathTexts]) <$> mediaRows (mediaFolder ps 1) d1 "m-") (expectedFiles "rcv_complete" cathFiles)
     rss <- peakRssKb
     putStrLn $ "E9h5 measure: media-50 files=" <> show (length files) <> " bytes=" <> show (sum $ map mfSize files) <> " largest=" <> show (maximum $ map mfSize files) <> " send_s=" <> fixed2 (realToFrac (diffUTCTime t1 t0)) <> " vmhwm_kb=" <> rss
     -- a device joins: the history of the files
@@ -879,7 +883,8 @@ endMeasure label = peakRssKb >>= \rss -> putStrLn ("E9h5 measure: end " <> label
 -- its content; 153 each device has every file that the user sent, from it or from the other device, complete with
 -- its content; 154 each file of a member is once on each device, complete or offered (never an image), and complete
 -- on one of them at least; 155 no download waits on a device (device_files); 156 no description waits for a
--- connection (device_group_file_descrs); 157 no error on the devices. In the failure lines of waitFiles "device 3"
+-- connection (device_group_file_descrs); 157 no error on the devices; 158 the main device has every file of the
+-- members (E9h7: H4). In the failure lines of waitFiles "device 3"
 -- is dan.
 testScaleGroupMedia :: HasCallStack => Bool -> TestParams -> IO ()
 testScaleGroupMedia full ps = do
@@ -918,6 +923,8 @@ testScaleGroupMedia full ps = do
       labelledFor 60 156 (query_' d "SELECT COUNT(1) FROM device_group_file_descrs") [Only 0]
       pure mr
     labelled 154 (pure [t | t <- memberTexts, not (any (\(t', st, _) -> t' == t && st == "rcv_complete") (concat deviceRows))]) []
+    -- E9h7 (H4): the main device has every file of the members, complete with its content (158)
+    labelledFor secs 158 ((\rows -> [r | r@(t, _, _) <- rows, t `elem` memberTexts]) <$> mediaRows (mediaFolder ps 1) d1 "g-") (expectedFiles "rcv_complete" memberFiles)
     rss <- peakRssKb
     putStrLn $ "E9h5 measure: group-media-48 files=" <> show (length files) <> " bytes=" <> show (sum $ map mfSize files) <> " largest=" <> show (maximum $ map mfSize files) <> " send_s=" <> fixed2 (realToFrac (diffUTCTime t1 t0)) <> " vmhwm_kb=" <> rss
     errorsOn 157 d1

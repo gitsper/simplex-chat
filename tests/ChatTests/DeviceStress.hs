@@ -228,6 +228,14 @@ chatDeviceStressTests = do
     longIt 300 "should get the file of a message from the main device when the router of the contact does not have it any more" testDeviceFileFromMain
     longIt 300 "should get the file from another device when the main device does not have it, and go on after a device that does not answer as an earlier version" testDeviceFileFromOther
     longIt 300 "should show that a file that no device has is not available, and not ask for it again" testDeviceFileUnavailable
+    -- E9h7: E9h6's open questions 3 and 5
+    longIt 300 "should ask the other devices for a file only when the router does not have it" testDeviceFileAskOnlyGone
+    longIt 300 "should get the file of a group message from the main device when the router of the member does not have it any more" testDeviceFileGroupFromMain
+  -- E9h7 (H4): the main device as the archive of the files of the profile
+  describe "archive" $ do
+    longIt 300 "should download on the main device every file that it gets a description for, without asking, and only there" testDeviceArchiveFiles
+    longIt 300 "should not download on the main device a file over its limit until the user asks, and count it" testDeviceArchiveLimit
+    longIt 300 "should get on the main device a file that another device fetched while it was offline past the expiry, and record a file that no device fetched" testDeviceArchiveBackfill
   describe "idle" $ do
     longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
     longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
@@ -368,6 +376,8 @@ testDeviceFileFromMain ps = withH3Devices 1000000 (\d1 d2 d3 cath -> do
 testDeviceFileFromOther :: HasCallStack => TestParams -> IO ()
 testDeviceFileFromOther ps = withH3Devices 1000000 (\d1 d2 d3 cath -> do
   src <- B.readFile "./tests/fixtures/test.pdf"
+  -- E9h7: the main device keeps no file without asking here (it would download the file of the second device, H4)
+  h4NoArchive d1
   d2 `send` "@cath take"
   labelledFor 60 10 (rcvd cath "take") [Only 1]
   labelledFor 60 10 (held d2) [Only 1]
@@ -404,6 +414,8 @@ testDeviceFileFromOther ps = withH3Devices 1000000 (\d1 d2 d3 cath -> do
 -- was uploaded, and the file stays as it was (23).
 testDeviceFileUnavailable :: HasCallStack => TestParams -> IO ()
 testDeviceFileUnavailable ps = withH3Devices 0 (\d1 d2 d3 cath -> do
+  -- E9h7: the main device keeps no file without asking here (H4)
+  h4NoArchive d1
   h3SendFile cath "f3"
   forM_ [d1, d2, d3] $ \d -> labelledFor 60 20 (h3FileState d "f3") ["rcv_invitation"]
   h3RemoveChunks ps
@@ -421,6 +433,240 @@ testDeviceFileUnavailable ps = withH3Devices 0 (\d1 d2 d3 cath -> do
   forM_ [d1, d3] $ \d -> labelled 23 (query_' d "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
   labelled 23 (h3FileState d2 "f3") ["rcv_error"]
   forM_ [d1, d3] $ \d -> labelled 23 (h3FileState d "f3") ["rcv_invitation"]) ps
+
+-- | E9h7 (E9h6's open question 3): the other devices are asked for a file only when the router does not have it. The
+-- main device has the file of the contact (80), the second device has it offered. A download that failed in another
+-- way (the test writes an error of the network into the status) is not asked for: the device says so (80) and asks
+-- no device (81). When the router does not have the file (AUTH), the main device is asked and gives it: the second
+-- device has it with its content (82), and nothing of the request or the upload is left (83).
+testDeviceFileAskOnlyGone :: HasCallStack => TestParams -> IO ()
+testDeviceFileAskOnlyGone ps = withH3Devices 1000000 (\d1 d2 _d3 cath -> do
+  src <- B.readFile "./tests/fixtures/test.pdf"
+  h3SendFile cath "f5"
+  labelledFor 60 80 (h3FileState d1 "f5") ["rcv_complete"]
+  labelledFor 60 80 (h3FileState d2 "f5") ["rcv_invitation"]
+  [Only iId] <- withCCTransaction d2 (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only ("f5" :: String))) :: IO [Only Int]
+  h4SetFileStatus d2 "f5" "rcv_error other network"
+  void $ allLines d2
+  h3AskFile d2 "f5"
+  labelledFor 30 80 (filter ("file of item " `isPrefixOf`) <$> allLines d2) ["file of item " <> show iId <> ": error"]
+  labelled 81 (h3Req d2) []
+  labelled 81 (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+  labelled 81 (h3FileState d2 "f5") ["rcv_error"]
+  h3RemoveChunks ps
+  h4SetFileStatus d2 "f5" "rcv_error auth"
+  h3AskFile d2 "f5"
+  labelledFor 90 82 (h3FileState d2 "f5") ["rcv_complete"]
+  labelled 82 (h3Content ps 2 d2 "f5") (Just src)
+  labelledFor 60 83 (h3Req d2) []
+  labelledFor 60 83 (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]) ps
+
+-- the status of the file of the message with the text, as the test writes it
+h4SetFileStatus :: TestCC -> String -> String -> IO ()
+h4SetFileStatus cc t st = withCCTransaction cc $ \db -> DB.execute db "UPDATE files SET ci_file_status = ? WHERE chat_item_id IN (SELECT chat_item_id FROM chat_items WHERE item_text = ?)" (st, t)
+
+-- | E9h7 (E9h6's open question 5): media on demand in a group. cath sends a file to the group: the main device, which
+-- has the connections of the group, downloads it (70); the second device has it offered (71). The router does not
+-- have the file any more. The second device asks for it (/_device file #<group>): it tries the router of the member,
+-- gets AUTH, and asks the main device, which finds the message by the group and the member and uploads the file again:
+-- the second device has it with its content (72); nothing of the request or the upload is left (73); the members got
+-- nothing new (74).
+testDeviceFileGroupFromMain :: HasCallStack => TestParams -> IO ()
+testDeviceFileGroupFromMain ps = withXFTPServer ps $ flip (withDevicesX 2 (\o -> o {autoAcceptFileSize = 1000000}) [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1))) ps $ \Devs {dev} os -> do
+  let cath = head os
+      dan = os !! 1
+      src = groupTestContent "g-doc" 40000
+  d1 <- dev 1
+  d2 <- dev 2
+  labelledFor 60 70 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+  folders <- groupFileFolders ps [d1, d2, cath, dan]
+  B.writeFile (folders !! 2 </> "g-doc.bin") src
+  gc <- groupIdOf cath
+  cath `send` ("/_send #" <> gc <> " json [{\"filePath\": \"g-doc.bin\", \"msgContent\": {\"type\": \"file\", \"text\": \"g-doc\"}}]")
+  forM_ [d1, d2, dan] $ \c -> labelledFor 60 70 (rcvd c "g-doc") [Only 1]
+  labelledFor 90 70 (groupFileState (head folders) d1 "g-doc") [("rcv_complete", Just (digestB src))]
+  labelledFor 60 71 (map fst <$> groupFileState (folders !! 1) d2 "g-doc") ["rcv_invitation"]
+  h3RemoveChunks ps
+  counts <- forM [cath, dan] $ \c -> query_' c "SELECT COUNT(1) FROM chat_items"
+  g2 <- groupIdOf d2
+  [Only iId] <- withCCTransaction d2 (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only ("g-doc" :: String))) :: IO [Only Int]
+  d2 `send` ("/_device file #" <> g2 <> " " <> show iId)
+  labelledFor 90 72 (groupFileState (folders !! 1) d2 "g-doc") [("rcv_complete", Just (digestB src))] `onException` leaseDiag [d1, d2]
+  labelledFor 60 73 (h3Req d2) []
+  labelledFor 60 73 (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+  labelledFor 60 73 (listDirectory (xftpServerFiles ps)) []
+  forM_ (zip [cath, dan] counts) $ \(c, n) -> labelled 74 (query_' c "SELECT COUNT(1) FROM chat_items") n
+
+-- E9h7 (H4): the main device as the archive. Two devices of alice and cath, the file server of the test, a folder for
+-- the files of each client in its options (the devices from 1, cath the third: a device that starts again has its
+-- folder before it gets a message). No client downloads without asking by the setting of the tests
+-- (autoAcceptFileSize 0): what the main device downloads, it downloads by its own rule.
+withH4Devices :: HasCallStack => (HasCallStack => Devs -> TestCC -> IO ()) -> TestParams -> IO ()
+withH4Devices test ps = do
+  forM_ [1 .. 3 :: Int] $ createDirectoryIfMissing True . h4Folder ps
+  withXFTPServer ps $
+    bracket
+      (mapM (\(p, i) -> createTestChat ps testCfg (optsOf i) (show i) False p) (zip (deviceProfiles 2 <> [cathProfile]) [1 :: Int ..]) >>= newIORef . map Just)
+      (\ref -> readIORef ref >>= mapConcurrently_ (mapM_ (stopTestChat ps)))
+      $ \ref -> do
+        ccs <- catMaybes <$> readIORef ref
+        let ds = take 2 ccs
+            cath = ccs !! 2
+            dev i = readIORef ref >>= maybe (error $ "device " <> show i <> " is stopped") pure . (!! (i - 1))
+            setAt i v = modifyIORef ref $ \l -> take (i - 1) l <> [v] <> drop i l
+            stopDev i = dev i >>= stopTestChat ps >> setAt i Nothing
+            startDev i = readIORef ref >>= \l -> when (isNothing (l !! (i - 1))) $ startTestChat ps testCfg (optsOf i) (show i) >>= setAt i . Just
+            devs = catMaybes . take 2 <$> readIORef ref
+        withCath (head ds) [cath]
+        pairDevices ds
+        forM_ ds $ \d -> labelledFor 60 0 (activeDevices d) [Only 1]
+        historiesCopied ds
+        test Devs {dev, stopDev, startDev, devs} cath
+        threadDelay 1000000
+        readIORef ref >>= mapConcurrently_ drain . catMaybes
+  where
+    optsOf i = testOpts {markRead = False, autoAcceptFileSize = 0, optFilesFolder = Just (h4Folder ps i)}
+
+h4Folder :: TestParams -> Int -> FilePath
+h4Folder ps i = tmpFile ps ("e9h7_files_" <> show i)
+
+-- the contact sends the file of its folder with the text
+h4SendFile :: HasCallStack => TestCC -> String -> String -> IO ()
+h4SendFile cath name t = do
+  [Only aliceId] <- query_' cath "SELECT contact_id FROM contacts WHERE local_display_name = 'alice'"
+  cath `send` ("/_send @" <> show aliceId <> " json [{\"filePath\": \"" <> name <> "\", \"msgContent\": {\"type\": \"file\", \"text\": \"" <> t <> "\"}}]")
+
+-- | The status of the file of the message with the text (its first word), and the digest of its content when it is
+-- complete (read from the folder of the client k).
+h4FileState :: TestParams -> Int -> TestCC -> String -> IO [(String, Maybe B.ByteString)]
+h4FileState ps k cc t = do
+  rows <- withCCTransaction cc (\db -> DB.query db "SELECT f.ci_file_status, f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = ?" (Only t)) :: IO [(String, Maybe FilePath, Maybe C.SbKey, Maybe C.CbNonce)]
+  forM rows $ \(st, path_, key, nonce) -> do
+    let s' = takeWhile (/= ' ') st
+    c <- case path_ of
+      Just path
+        | s' == "rcv_complete" -> either (const Nothing) (Just . digestB . LB.toStrict) <$> runExceptT (CF.readFile $ CryptoFile (h4Folder ps k </> path) (CFArgs <$> key <*> nonce))
+      _ -> pure Nothing
+    pure (s', c)
+
+-- the id of the file of the message with the text
+h4FileId :: HasCallStack => TestCC -> String -> IO Int
+h4FileId cc t =
+  withCCTransaction cc (\db -> DB.query db "SELECT f.file_id FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = ?" (Only t)) >>= \case
+    [Only fId] -> pure fId
+    r -> error $ "the file of " <> t <> ": " <> show (r :: [Only Int])
+
+-- what the device says of itself as the archive (/device archive)
+h4Archive :: TestCC -> IO [String]
+h4Archive cc = do
+  cc `send` "/device archive"
+  filter ("archive: " `isPrefixOf`) <$> allLines cc
+
+h4ArchiveLine :: Bool -> Int -> Int -> Int -> String
+h4ArchiveLine isMain limit notFetched expired =
+  "archive: "
+    <> (if isMain then "main device, files up to " <> show limit <> " bytes without asking" else "not the main device (limit " <> show limit <> " bytes on the main device)")
+    <> ", not fetched: " <> show notFetched <> ", expired before any device fetched them: " <> show expired
+
+-- the main device downloads no file without asking (a limit of 0 bytes), for the tests of media on demand (H3)
+h4NoArchive :: HasCallStack => TestCC -> IO ()
+h4NoArchive d1 = do
+  d1 `send` "/device archive limit=0"
+  labelledFor 30 0 (query_' d1 "SELECT archive_limit FROM device_archive") [Only 0]
+
+-- | The main device downloads every file that it gets a description for, without asking: a file of 5 MB that the
+-- contact sent to it (40), which the second device has offered as before (41); a file of 5 MB that the contact sent
+-- while the second device had the conversation, which the second device offers (42) and the main device downloads
+-- with the description that the second device gave it (43). The main device says that it is the archive and that it
+-- fetched everything (44); the second device says that it is not the main device, and that it did not fetch the two
+-- files (45).
+testDeviceArchiveFiles :: HasCallStack => TestParams -> IO ()
+testDeviceArchiveFiles ps = withH4Devices (\Devs {dev} cath -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  let a1 = groupTestContent "a1" 5242880
+      a2 = groupTestContent "a2" 5242880
+  B.writeFile (h4Folder ps 3 </> "a1.bin") a1
+  B.writeFile (h4Folder ps 3 </> "a2.bin") a2
+  h4SendFile cath "a1.bin" "a1"
+  labelledFor 120 40 (h4FileState ps 1 d1 "a1") [("rcv_complete", Just (digestB a1))]
+  labelledFor 60 41 (h3FileState d2 "a1") ["rcv_invitation"]
+  d2 `send` "@cath take"
+  labelledFor 60 42 (rcvd cath "take") [Only 1]
+  labelledFor 60 42 (held d2) [Only 1]
+  h4SendFile cath "a2.bin" "a2"
+  labelledFor 60 42 (h3FileState d2 "a2") ["rcv_invitation"]
+  labelledFor 120 43 (h4FileState ps 1 d1 "a2") [("rcv_complete", Just (digestB a2))]
+  -- after the main device downloaded both: the second device still offers them
+  labelled 42 (h3FileState d2 "a2") ["rcv_invitation"]
+  labelled 41 (h3FileState d2 "a1") ["rcv_invitation"]
+  labelled 44 (h4Archive d1) [h4ArchiveLine True 104857600 0 0]
+  labelled 45 (h4Archive d2) [h4ArchiveLine False 104857600 2 0]) ps
+
+-- | The limit of the main device, set by the command (1 MB here instead of the 100 MB of the apps, so that the test
+-- moves no 100 MB), is kept (50). A file of 1.5 MB (the case of a file of 150 MB) is not downloaded: it is offered
+-- (51); a file of 500 KB is downloaded (52); the main device counts the file that it did not fetch (53). The user asks
+-- for the large file: it is downloaded (54), and no file is left that the main device did not fetch (55).
+testDeviceArchiveLimit :: HasCallStack => TestParams -> IO ()
+testDeviceArchiveLimit ps = withH4Devices (\Devs {dev} cath -> do
+  d1 <- dev 1
+  let big = groupTestContent "b1" 1572864
+      small = groupTestContent "b2" 512000
+  B.writeFile (h4Folder ps 3 </> "b1.bin") big
+  B.writeFile (h4Folder ps 3 </> "b2.bin") small
+  d1 `send` "/device archive limit=1048576"
+  labelledFor 30 50 (query_' d1 "SELECT archive_limit FROM device_archive") [Only 1048576]
+  labelled 50 (h4Archive d1) [h4ArchiveLine True 1048576 0 0]
+  h4SendFile cath "b1.bin" "b1"
+  h4SendFile cath "b2.bin" "b2"
+  labelledFor 120 52 (h4FileState ps 1 d1 "b2") [("rcv_complete", Just (digestB small))]
+  labelled 51 (h4FileState ps 1 d1 "b1") [("rcv_invitation", Nothing)]
+  labelled 53 (h4Archive d1) [h4ArchiveLine True 1048576 1 0]
+  fId <- h4FileId d1 "b1"
+  d1 `send` ("/freceive " <> show fId)
+  labelledFor 120 54 (h4FileState ps 1 d1 "b1") [("rcv_complete", Just (digestB big))]
+  labelled 55 (h4Archive d1) [h4ArchiveLine True 1048576 0 0]) ps
+
+-- | The main device is offline past the time the router keeps a file, while the second device has the conversation:
+-- the contact sends two files; the user fetches the first one on the second device, nobody fetches the second one
+-- (60). The router does not have them any more (61: the test removes its chunk files). The main device is back: it
+-- gets the messages and the descriptions from the second device, its downloads fail with AUTH, and it asks the second
+-- device. The first file comes from it with its content (62); the second one is on no device, and it is recorded as
+-- expired before any device fetched it (63). The main device counts it (64); nothing of the request or the upload is
+-- left (65); the contact got nothing (66).
+testDeviceArchiveBackfill :: HasCallStack => TestParams -> IO ()
+testDeviceArchiveBackfill ps = withH4Devices (\Devs {dev, stopDev, startDev} cath -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  let c1 = groupTestContent "c1" 300000
+      c2 = groupTestContent "c2" 200000
+  B.writeFile (h4Folder ps 3 </> "c1.bin") c1
+  B.writeFile (h4Folder ps 3 </> "c2.bin") c2
+  d2 `send` "@cath take"
+  labelledFor 60 60 (rcvd cath "take") [Only 1]
+  labelledFor 60 60 (held d2) [Only 1]
+  d2Id <- h3DeviceId d1 d2
+  stopDev 1
+  h4SendFile cath "c1.bin" "c1"
+  h4SendFile cath "c2.bin" "c2"
+  labelledFor 60 60 (h3FileState d2 "c1") ["rcv_invitation"]
+  labelledFor 60 60 (h3FileState d2 "c2") ["rcv_invitation"]
+  fId <- h4FileId d2 "c1"
+  d2 `send` ("/freceive " <> show fId)
+  labelledFor 120 60 (h4FileState ps 2 d2 "c1") [("rcv_complete", Just (digestB c1))]
+  labelled 60 (h3FileState d2 "c2") ["rcv_invitation"]
+  h3RemoveChunks ps
+  labelled 61 (listDirectory (xftpServerFiles ps)) []
+  cathItems <- query_' cath "SELECT COUNT(1) FROM chat_items"
+  startDev 1
+  d1' <- dev 1
+  labelledFor 120 62 (h4FileState ps 1 d1' "c1") [("rcv_complete", Just (digestB c1))]
+  labelledFor 120 63 (h3Req d1') [("unavailable", 0, show d2Id <> ":notHere")]
+  labelled 63 (h3FileState d1' "c2") ["rcv_error"]
+  labelled 64 (h4Archive d1') [h4ArchiveLine True 104857600 1 1]
+  labelledFor 60 65 (query_' d2 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+  labelledFor 60 65 (listDirectory (xftpServerFiles ps)) []
+  labelled 66 (query_' cath "SELECT COUNT(1) FROM chat_items") cathItems) ps
 
 -- a test with its own time limit, in seconds
 longIt :: HasCallStack => Int -> String -> (TestParams -> Expectation) -> SpecWith TestParams
