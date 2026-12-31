@@ -73,7 +73,7 @@ import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
 import Simplex.Chat.Devices (deviceRcvItemTs, fileDescrNotHeld, relayFileDescr, deviceGroupItemExists, mirrorCallInvitation, callChanged, deviceItemExists, syncDeviceGroupEvent, mirrorGroupItemUpdate, mirrorGroupItemDeleted, mirrorGroupReaction, mirrorGroupReceipts, deviceBundleRcvEvent, deviceBundleSndEvent, mirrorGroupSndFile, mirrorRcvFile, mirrorRcvFileDescr, mirrorSndFile, mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact, markMirrors, markFileMirror, unmarkMirrors)
 import Simplex.Chat.Devices.Store (MirrorKey (..), getUserDevice)
-import Simplex.Chat.Devices.Store (attachDeviceSndFile)
+import Simplex.Chat.Devices.Store (attachDeviceSndFile, isDeviceSndFile)
 import Simplex.Chat.Devices (itemUpdate)
 import Simplex.Chat.Devices (groupFileDescrsNotHeld, relayGroupFileDescr)
 import Simplex.Chat.Devices (endLostCall)
@@ -526,13 +526,18 @@ processAgentMsgRcvFile _corrId aFileId msg = do
       ft <- withStore $ \db -> getRcvFileTransfer db user fileId
       cxt <- chatStoreCxt
       isBundle <- if rcvFileCompleteOrCancelled ft then pure False else deviceBundleRcvEvent user ft aFileId msg
+      -- E9h5h: no event of a received file without an item for a file that the user sent from another device
+      -- (device_files): it becomes the file of its message when its download ends
+      let rcvFileView ci_ evt = case ci_ of
+            Just _ -> toView evt
+            Nothing -> unlessM (withStore' $ \db -> isDeviceSndFile db user fileId) $ toView evt
       unless (rcvFileCompleteOrCancelled ft || isBundle) $ case msg of
         RFPROG rcvProgress rcvTotal -> do
           let status = CIFSRcvTransfer {rcvProgress, rcvTotal}
           ci <- withStore $ \db -> do
             liftIO $ updateCIFileStatus db user fileId status
             lookupChatItemByFileId db cxt user fileId
-          toView $ CEvtRcvFileProgressXFTP user ci rcvProgress rcvTotal ft
+          rcvFileView ci $ CEvtRcvFileProgressXFTP user ci rcvProgress rcvTotal ft
         RFDONE xftpPath ->
           case liveRcvFileTransferPath ft of
             Nothing -> throwChatError $ CEInternalError "no target path for received XFTP file"
@@ -570,7 +575,7 @@ processAgentMsgRcvFile _corrId aFileId msg = do
           ci <- withStore $ \db -> do
             liftIO $ updateCIFileStatus db user fileId (CIFSRcvWarning $ agentFileError e)
             lookupChatItemByFileId db cxt user fileId
-          toView $ CEvtRcvFileWarning user ci e ft
+          rcvFileView ci $ CEvtRcvFileWarning user ci e ft
         RFERR e
           | e == FILE NOT_APPROVED -> do
               upd_ <- resetRcvCIFileStatus user fileId CIFSRcvAborted
@@ -583,7 +588,7 @@ processAgentMsgRcvFile _corrId aFileId msg = do
                 lookupChatItemByFileId db cxt user fileId
               forM_ aci_ cleanupACIFile
               agentXFTPDeleteRcvFile aFileId fileId
-              toView $ CEvtRcvFileError user aci_ e ft
+              rcvFileView aci_ $ CEvtRcvFileError user aci_ e ft
       -- the answer of another device to a request for a file ended, or the router of the contact does not have the file
       -- any more: the other devices are asked (H3)
       unless (rcvFileCompleteOrCancelled ft || isBundle) $ deviceFileRcvEvent user fileId msg

@@ -242,6 +242,7 @@ chatDeviceStressTests = do
     longIt 300 "should get the file of a group message from the main device when the router of the member does not have it any more" testDeviceFileGroupFromMain
     -- E9h5h: the download of a file that the user sent from another device ends as the file of its message
     longIt 300 "should make a file that the user sent from another device the file of its message when its download ends, never a received file" testDeviceSentFileAttached
+    longIt 300 "should show no received file when the download of a file that the user sent from another device fails, and get it from that device" testDeviceSentFileFails
   -- E9h7 (H4): the main device as the archive of the files of the profile
   describe "archive" $ do
     longIt 300 "should download on the main device every file that it gets a description for, without asking, and only there" testDeviceArchiveFiles
@@ -548,29 +549,65 @@ testDeviceSentFileAttached ps = withXFTPServer ps $ flip (withDevicesX 2 id [cat
   folders <- groupFileFolders ps [d1, d2, cath]
   B.writeFile (head folders </> "s-doc.bin") src
   historiesCopied [d1, d2]
-  withCCTransaction d2 $ \db -> do
-    DB.execute_ db "CREATE TABLE e9h5h_seen (file_id INTEGER, status TEXT, attached INTEGER, device_row INTEGER)"
-    DB.execute_ db "CREATE TRIGGER e9h5h_seen_insert AFTER INSERT ON files BEGIN INSERT INTO e9h5h_seen VALUES (NEW.file_id, NEW.ci_file_status, NEW.chat_item_id IS NOT NULL, EXISTS (SELECT 1 FROM device_files df WHERE df.file_id = NEW.file_id)); END"
-    DB.execute_ db "CREATE TRIGGER e9h5h_seen_update AFTER UPDATE OF ci_file_status, chat_item_id ON files BEGIN INSERT INTO e9h5h_seen VALUES (NEW.file_id, NEW.ci_file_status, NEW.chat_item_id IS NOT NULL, EXISTS (SELECT 1 FROM device_files df WHERE df.file_id = NEW.file_id)); END"
+  watchFileStates d2
   [Only ctId] <- query_' d1 "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
   d1 `send` ("/_send @" <> show ctId <> " json [{\"filePath\": \"s-doc.bin\", \"msgContent\": {\"type\": \"file\", \"text\": \"s-doc\"}}]")
-  labelledFor 120 330 (sentFileState (folders !! 1) d2) [("snd_complete", Just (digestB src))]
+  labelledFor 120 330 (sentFileState (folders !! 1) d2 "s-doc") [("snd_complete", Just (digestB src))]
   labelledFor 30 331 (query_' d2 "SELECT COUNT(1) FROM device_files") [Only 0]
   labelled 332 (query_' d2 "SELECT COUNT(1) > 0 FROM e9h5h_seen WHERE status LIKE 'rcv_transfer%' AND attached = 0 AND device_row = 1") [Only 1]
   labelled 333 (withCCTransaction d2 (`DB.query_` "SELECT file_id, status, attached, device_row FROM e9h5h_seen WHERE status LIKE 'rcv_complete%'")) ([] :: [(Int, String, Int, Int)])
   labelled 334 (query_' d2 "SELECT COUNT(1) > 0 FROM e9h5h_seen WHERE status = 'snd_complete' AND attached = 1") [Only 1]
   rcvLines <- filter ("receiving" `isInfixOf`) <$> allLines d2
   unless (null rcvLines) $ expectationFailure ("check 335: the second device showed a received file: " <> show rcvLines)
-  where
-    sentFileState folder cc = do
-      rows <- withCCTransaction cc (\db -> DB.query_ db "SELECT f.ci_file_status, f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.contact_id IS NOT NULL AND i.item_sent = 1 AND i.item_text = 's-doc'") :: IO [(String, Maybe FilePath, Maybe C.SbKey, Maybe C.CbNonce)]
-      forM rows $ \(st, path_, key, nonce) -> do
-        let s' = takeWhile (/= ' ') st
-        c <- case path_ of
-          Just path
-            | s' == "snd_complete" -> either (const Nothing) (Just . digestB . LB.toStrict) <$> runExceptT (CF.readFile $ CryptoFile (folder </> path) (CFArgs <$> key <*> nonce))
-          _ -> pure Nothing
-        pure (s', c)
+
+-- | E9h5h: the download of a file that the user sent from another device fails: no event of a received file without
+-- an item, and the other device is still asked for the file (E9h6, H3). The second device is stopped while the first
+-- one sends a file to cath; the file server loses the file (its chunks are removed) before the second device starts
+-- again and gets the description, so its download fails with AUTH (RFERR). On the second device: the file of the
+-- download failed while it had no message (340: the test sees what it checks); the first device was asked and the
+-- message has the file as sent, complete with its content (341); no state of the file was a complete received file
+-- (342); no line of a received file was shown, also not the error of a "standalone" file (343).
+testDeviceSentFileFails :: HasCallStack => TestParams -> IO ()
+testDeviceSentFileFails ps = withH4Devices (\Devs {dev, stopDev, startDev} cath -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  let src = groupTestContent "e-doc" 300000
+  B.writeFile (h4Folder ps 1 </> "e-doc.bin") src
+  watchFileStates d2
+  stopDev 2
+  [Only ctId] <- query_' d1 "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
+  d1 `send` ("/_send @" <> show ctId <> " json [{\"filePath\": \"e-doc.bin\", \"msgContent\": {\"type\": \"file\", \"text\": \"e-doc\"}}]")
+  labelledFor 120 340 (sentFileState (h4Folder ps 1) d1 "e-doc") [("snd_complete", Just (digestB src))]
+  labelledFor 60 340 (rcvd cath "e-doc") [Only 1]
+  h3RemoveChunks ps
+  labelled 340 (listDirectory (xftpServerFiles ps)) []
+  startDev 2
+  d2' <- dev 2
+  labelledFor 120 340 (query_' d2' "SELECT COUNT(1) > 0 FROM e9h5h_seen WHERE status LIKE 'rcv_error%' AND attached = 0 AND device_row = 1") [Only 1]
+  labelledFor 180 341 (sentFileState (h4Folder ps 2) d2' "e-doc") [("snd_complete", Just (digestB src))] `onException` h3FileDiag [d1, d2']
+  labelled 342 (withCCTransaction d2' (`DB.query_` "SELECT file_id, status, attached, device_row FROM e9h5h_seen WHERE status LIKE 'rcv_complete%'")) ([] :: [(Int, String, Int, Int)])
+  rcvLines <- filter ("receiving" `isInfixOf`) <$> allLines d2'
+  unless (null rcvLines) $ expectationFailure ("check 343: the second device showed a received file: " <> show rcvLines)) ps
+
+-- E9h5h: a table of the client that a trigger fills with every state of its file rows (also the states inside a
+-- transaction): the status, whether the row has its item, and whether it has a device_files row
+watchFileStates :: TestCC -> IO ()
+watchFileStates cc = withCCTransaction cc $ \db -> do
+  DB.execute_ db "CREATE TABLE e9h5h_seen (file_id INTEGER, status TEXT, attached INTEGER, device_row INTEGER)"
+  DB.execute_ db "CREATE TRIGGER e9h5h_seen_insert AFTER INSERT ON files BEGIN INSERT INTO e9h5h_seen VALUES (NEW.file_id, NEW.ci_file_status, NEW.chat_item_id IS NOT NULL, EXISTS (SELECT 1 FROM device_files df WHERE df.file_id = NEW.file_id)); END"
+  DB.execute_ db "CREATE TRIGGER e9h5h_seen_update AFTER UPDATE OF ci_file_status, chat_item_id ON files BEGIN INSERT INTO e9h5h_seen VALUES (NEW.file_id, NEW.ci_file_status, NEW.chat_item_id IS NOT NULL, EXISTS (SELECT 1 FROM device_files df WHERE df.file_id = NEW.file_id)); END"
+
+-- the status of the file of the sent message with the text (to a contact), and the digest of its content when complete
+sentFileState :: FilePath -> TestCC -> String -> IO [(String, Maybe B.ByteString)]
+sentFileState folder cc text = do
+  rows <- withCCTransaction cc (\db -> DB.query db "SELECT f.ci_file_status, f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.contact_id IS NOT NULL AND i.item_sent = 1 AND i.item_text = ?" (Only text)) :: IO [(String, Maybe FilePath, Maybe C.SbKey, Maybe C.CbNonce)]
+  forM rows $ \(st, path_, key, nonce) -> do
+    let s' = takeWhile (/= ' ') st
+    c <- case path_ of
+      Just path
+        | s' == "snd_complete" -> either (const Nothing) (Just . digestB . LB.toStrict) <$> runExceptT (CF.readFile $ CryptoFile (folder </> path) (CFArgs <$> key <*> nonce))
+      _ -> pure Nothing
+    pure (s', c)
 
 -- E9h7 (H4): the main device as the archive. Two devices of alice and cath, the file server of the test, a folder for
 -- the files of each client in its options (the devices from 1, cath the third: a device that starts again has its

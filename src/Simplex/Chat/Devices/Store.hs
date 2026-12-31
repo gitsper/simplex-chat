@@ -191,6 +191,7 @@ module Simplex.Chat.Devices.Store
     acceptDeviceFile,
     setDeviceSndFile,
     attachDeviceSndFile,
+    isDeviceSndFile,
     setConnHeld,
     groupHeldElsewhere,
     setItemQuote,
@@ -2405,15 +2406,24 @@ setDeviceSndFile db User {userId} fileId itemId = do
 -- is never a received file that is complete (rcv_complete without a message). False for any other file: it is
 -- received as before.
 attachDeviceSndFile :: DB.Connection -> User -> Int64 -> IO Bool
-attachDeviceSndFile db user@User {userId} fileId
-  | not devicesSupported = pure False
-  | otherwise =
-      maybeFirstRow fromOnly (DB.query db "SELECT df.chat_item_id FROM device_files df JOIN files f ON f.file_id = df.file_id WHERE df.user_id = ? AND df.file_id = ? AND f.chat_item_id IS NULL" (userId, fileId)) >>= \case
-        Nothing -> pure False
-        Just itemId -> do
-          setDeviceSndFile db user fileId itemId
-          deleteDeviceFile db user fileId
-          pure True
+attachDeviceSndFile db user fileId =
+  getDeviceSndFileItem db user fileId >>= \case
+    Nothing -> pure False
+    Just itemId -> do
+      setDeviceSndFile db user fileId itemId
+      deleteDeviceFile db user fileId
+      pure True
+
+-- | E9h5h: the file is a download of a file that the user sent from another device that is not the file of its message
+-- yet (device_files, no item): the events of a received file are not sent for it.
+isDeviceSndFile :: DB.Connection -> User -> Int64 -> IO Bool
+isDeviceSndFile db user fileId = isJust <$> getDeviceSndFileItem db user fileId
+
+-- the message of a file that the user sent from another device while the file has no item (device_files)
+getDeviceSndFileItem :: DB.Connection -> User -> Int64 -> IO (Maybe Int64)
+getDeviceSndFileItem db User {userId} fileId
+  | not devicesSupported = pure Nothing
+  | otherwise = maybeFirstRow fromOnly $ DB.query db "SELECT df.chat_item_id FROM device_files df JOIN files f ON f.file_id = df.file_id WHERE df.user_id = ? AND df.file_id = ? AND f.chat_item_id IS NULL" (userId, fileId)
 
 -- Media on demand between the devices (E9h, H3).
 
