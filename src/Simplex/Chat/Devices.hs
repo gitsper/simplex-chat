@@ -225,6 +225,7 @@ import Simplex.Chat.Store.Files (getGroupFileIdBySharedMsgId)
 import Simplex.Chat.Store.Files (createRcvStandaloneFileTransfer, createSndFileTransferXFTP, getFileTransferMeta, setSndFTPrivateSndDescr, createRcvGroupFileTransfer, updateCIFileStatus, updateRcvFileAgentId, updateRcvFileStatus, appendRcvFD, createRcvFileTransfer, getRcvFileDescrByRcvFileId, getRcvFileTransfer, getFileBadgeProofs, getFileIdBySharedMsgId)
 import Simplex.Chat.Store.Profiles (createCall, deleteCalls, getUser, getUsers, updateUserProfile)
 import Simplex.Chat.Types
+import Simplex.Chat.Types.Shared (GroupMemberRole (..))
 import Simplex.FileTransfer.Description (FileDigest)
 import qualified Simplex.FileTransfer.Description as FD
 import Simplex.FileTransfer.Types (RcvFileId)
