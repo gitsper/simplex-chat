@@ -252,6 +252,13 @@ chatDeviceStressTests = do
     longIt 600 "should give a message that the user sent to every device when the copy to one device failed" testDeviceStopWhileCopyingSent
     longIt 600 "should give the messages of a group to every device when the copy to one device failed" testDeviceStopWhileCopyingGroup
     longIt 600 "should give the file of a message of the contact to every device when the copy to one device failed" testDeviceStopWhileCopyingFile
+    -- E9d5: a file that the user sends, to the contact and to a group
+    longIt 600 "should give a file that the user sent to the contact to every device when the device stopped before the copies of the item" $ testDeviceStopWhileCopyingSentFile False StopBeforeItem
+    longIt 600 "should give a file that the user sent to the contact to every device when the device stopped during the upload" $ testDeviceStopWhileCopyingSentFile False StopInUpload
+    longIt 600 "should give a file that the user sent to the contact to every device when the device stopped before the copies of the description" $ testDeviceStopWhileCopyingSentFile False StopBeforeDescr
+    longIt 600 "should give a file that the user sent to a group to every device when the device stopped before the copies of the item" $ testDeviceStopWhileCopyingSentFile True StopBeforeItem
+    longIt 600 "should give a file that the user sent to a group to every device when the device stopped during the upload" $ testDeviceStopWhileCopyingSentFile True StopInUpload
+    longIt 600 "should give a file that the user sent to a group to every device when the device stopped before the copies of the description" $ testDeviceStopWhileCopyingSentFile True StopBeforeDescr
   describe "stop after the agent took a message" $ do
     longIt 600 "should not send a waiting message twice when the device stops before it records that the agent took it" $ testDeviceStopAfterTaken False
     longIt 600 "should not send a waiting message twice when its receipt comes before the device starts again" $ testDeviceStopAfterTaken True
@@ -3384,6 +3391,116 @@ testDeviceStopWhileCopyingFile ps = withXFTPServer ps $ flip (withDevicesX 3 id 
     labelled 10 (rcvd d "f1") [Only 1]
     labelled 11 (itemFiles d) [Only 1]
   labelledFor 30 12 (mirrorsPending d1') [Only 0]
+
+-- | E9d5: where the first device stops while it gives a file that the user sent to the other devices.
+data SentFileStop
+  = -- | after the item was kept and before its copies (so the copies of the description fail too): the triggers
+    StopBeforeItem
+  | -- | during the upload: a real stop, while the file server is away and the upload waits
+    StopInUpload
+  | -- | after the upload and before the copy of the description for the third device: the triggers
+    StopBeforeDescr
+  deriving (Eq, Show)
+
+-- | E9d5. The first device sends a file (s-file.bin, 20000 bytes) to cath (or to the group "team" of cath and dan),
+-- and stops while it gives it to the other devices: the item of the message (E9d4's record, device_mirror_pending),
+-- and after the upload one description of the file for each device (the agent gives them once: they are kept in
+-- device_snd_file_mirrors until the copy for the device is kept). The triggers stand for a stop between the copies
+-- (stopCopiesTo); the stop during the upload is a real one. After the start every device has the item once and the
+-- file (the devices download a sent file up to 32 MB), and no record is left.
+testDeviceStopWhileCopyingSentFile :: HasCallStack => Bool -> SentFileStop -> TestParams -> IO ()
+testDeviceStopWhileCopyingSentFile inGroup stop ps = withServer $ flip (withDevicesX 3 id profiles setup) ps $ \Devs {dev, stopDev, startDev, devs} os -> do
+  let t = "s-file"
+      src = groupTestContent t 20000
+      contacts = take (length profiles) os
+  ds0 <- devs
+  forM_ ds0 $ \d -> do
+    labelled 1 (activeDevices d) [Only 2]
+    labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+    when inGroup $ labelledFor 60 3 (query_' d "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  -- the first device has the conversation
+  labelled 4 (if inGroup then groupConnsNotHeld d1 else map (\(Only h) -> Only (1 - h)) <$> held d1) [Only 0]
+  historiesCopied ds0
+  folders <- groupFileFolders ps (ds0 <> contacts)
+  B.writeFile (head folders </> "s-file.bin") src
+  chatRef <-
+    if inGroup
+      then ("#" <>) <$> groupIdOf d1
+      else do
+        [Only ctId] <- query_' d1 "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
+        pure ("@" <> show ctId)
+  case stop of
+    StopBeforeItem -> stopCopiesTo d1 ""
+    StopBeforeDescr -> stopCopiesTo d1 " AND instr(CAST(NEW.body AS TEXT), '\"event\":\"file\"') > 0"
+    StopInUpload -> pure ()
+  d1 `send` ("/_send " <> chatRef <> " json [{\"filePath\": \"s-file.bin\", \"msgContent\": {\"type\": \"file\", \"text\": \"" <> t <> "\"}}]")
+  forM_ contacts $ \c -> labelledFor 60 5 (rcvd c t) [Only 1]
+  labelledFor 60 6 (sent d2 t) [Only 1]
+  let complete k i d = labelledFor 120 k (sentFileState (folders !! (i - 1)) d t) [("snd_complete", Just (digestB src))]
+      restart = do
+        stopDev 1
+        startDev 1
+        d1' <- dev 1
+        d1' `send` ("/_files_folder " <> head folders)
+        pure d1'
+  d1' <- case stop of
+    StopInUpload -> do
+      labelledFor 60 8 (sent d3 t) [Only 1]
+      threadDelay 3000000
+      -- the upload waits for the file server: no description yet, on any device
+      labelled 9 ((\st -> length st == 1 && notElem "snd_complete" (map fst st)) <$> sentFileState (head folders) d1 t) True
+      forM_ [(2, d2), (3, d3)] $ \(i, d) -> labelled 10 (sentFileState (folders !! (i - 1)) d t) []
+      labelledFor 30 11 ((,) <$> mirrorsPending d1 <*> sndFileMirrors d1) ([Only 0], [Only 0])
+      restart
+    _ -> do
+      complete 7 1 d1
+      complete 7 2 d2
+      threadDelay 3000000
+      -- the stop was made where it was meant: the third device has no copy of the description (and of the item when
+      -- the stop was before it), and the records stay
+      labelled 8 (sent d3 t) [Only (if stop == StopBeforeItem then 0 else 1)] `onException` copyDiag [d1, d2, d3] t
+      labelled 9 (sentFileState (folders !! 2) d3 t) []
+      labelled 10 (mirrorsPending d1) [Only 1]
+      labelled 11 (sndFileMirrors d1) [Only 1]
+      restart
+  (if stop == StopInUpload then withXFTPServer ps else id) $ do
+    labelledFor 60 12 (sent d3 t) [Only 1]
+    complete 13 1 d1'
+    complete 13 2 d2
+    complete 13 3 d3 `onException` copyDiag [d1', d2, d3] t
+    -- once on every device, with one file; the message was not sent again
+    threadDelay 3000000
+    forM_ (zip [1 ..] [d1', d2, d3]) $ \(i, d) -> do
+      labelled 14 (sent d t) [Only 1]
+      labelled 15 (sentFileState (folders !! (i - 1)) d t) [("snd_complete", Just (digestB src))]
+    forM_ contacts $ \c -> labelled 16 (rcvd c t) [Only 1]
+    labelledFor 30 17 ((,) <$> mirrorsPending d1' <*> sndFileMirrors d1') ([Only 0], [Only 0])
+  where
+    withServer = if stop == StopInUpload then id else withXFTPServer ps
+    profiles = if inGroup then [cathProfile, danProfile] else [cathProfile]
+    setup :: HasCallStack => TestCC -> [TestCC] -> IO ()
+    setup d1 os = if inGroup then createGroup3 "team" d1 (head os) (os !! 1) else withCath d1 os
+
+-- | E9d5: the status of the file of the message that the user sent with the text, and the digest of its content when
+-- it is complete (read from the folder of the client): one for each file of the message. A device has the file of a
+-- message that the user sent from another device when it downloaded it.
+sentFileState :: FilePath -> TestCC -> String -> IO [(String, Maybe B.ByteString)]
+sentFileState folder cc text = do
+  rows <- withCCTransaction cc (\db -> DB.query db "SELECT f.ci_file_status, f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = 1 AND i.item_text = ?" (Only text)) :: IO [(String, Maybe FilePath, Maybe C.SbKey, Maybe C.CbNonce)]
+  forM rows $ \(st, path_, key, nonce) -> do
+    let s = takeWhile (/= ' ') st
+    c <- case path_ of
+      Just path
+        | s == "snd_complete" ->
+            either (const Nothing) (Just . digestB . LB.toStrict) <$> runExceptT (CF.readFile $ CryptoFile (folder </> path) (CFArgs <$> key <*> nonce))
+      _ -> pure Nothing
+    pure (s, c)
+
+sndFileMirrors :: TestCC -> IO [Only Int]
+sndFileMirrors d = query_' d "SELECT COUNT(1) FROM device_snd_file_mirrors"
 
 -- | E9d4: on the device, the copies for the device with the largest id (the third device, added last) that match the
 -- condition fail, and so does the deletion of the records of the copies (device_mirror_pending), as when the chat stops

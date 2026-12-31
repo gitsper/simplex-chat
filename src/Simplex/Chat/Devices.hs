@@ -3128,6 +3128,8 @@ helloDevices user = when devicesSupported $ do
       void . forkIO $ (liftIO (threadDelay $ (bundleSecs + 1) * 1000000) >> endStaleSndBundles user) `catchAllErrors` \_ -> pure ()
   -- the messages and files that a chat that was stopped did not give to all devices (E9d4)
   redoMirrors user `catchAllErrors` \_ -> pure ()
+  -- the descriptions of the files that the user sent, after their items (E9d5)
+  redoSndFileMirrors user `catchAllErrors` \_ -> pure ()
   forM_ devices $ \Device {deviceId = dId, agentConnId = AgentConnId acId} -> (`catchAllErrors` \_ -> pure ()) $ do
     ackDevice dId acId False
     -- what this device knows (E9x, the rebuild): the device can cap what waits for this device
@@ -3207,14 +3209,81 @@ mirrorRcvFile user ct msgId_ RcvFileTransfer {xftpRcvFile, fileInvitation = File
 
 -- | Gives the other devices of the user one description each of the file that this device sent to the contact
 -- (the upload has more descriptions than recipients). The result is the descriptions that were not given.
+--
+-- E9d5: the agent gives the descriptions of an upload once (SFDONE), and the copies are kept in one transaction for
+-- each device: a chat that stops between them leaves some devices without the description. So the description of
+-- each device is kept (device_snd_file_mirrors) before the copies, and deleted when the copy for the device is kept;
+-- what a chat that was stopped left is given when the chat starts (redoSndFileMirrors).
 mirrorSndFile :: User -> Contact -> SharedMsgId -> FileTransferMeta -> [Text] -> CM [Text]
-mirrorSndFile user ct msgId FileTransferMeta {fileName, fileSize} descrs =
-  mirrorFile user (Left ct) True msgId fileName fileSize Nothing descrs `catchAllErrors` \e -> eToView e $> descrs
+mirrorSndFile user ct@Contact {contactId} msgId ft descrs = case ct of
+  Contact {activeConn = Just Connection {agentConnId}} ->
+    mirrorSentFile user (Left contactId) (Just agentConnId, Nothing) msgId ft descrs `catchAllErrors` \e -> eToView e $> descrs
+  _ -> pure descrs
 
 -- | The same for a file that this device sent to a group.
 mirrorGroupSndFile :: User -> GroupInfo -> SharedMsgId -> FileTransferMeta -> [Text] -> CM [Text]
-mirrorGroupSndFile user g msgId FileTransferMeta {fileName, fileSize} descrs =
-  mirrorFile user (Right (g, Nothing)) True msgId fileName fileSize Nothing descrs `catchAllErrors` \e -> eToView e $> descrs
+mirrorGroupSndFile user g@GroupInfo {groupId} msgId ft descrs =
+  mirrorSentFile user (Right groupId) (Nothing, Just $ groupDeviceKey g) msgId ft descrs `catchAllErrors` \e -> eToView e $> descrs
+
+mirrorSentFile :: User -> Either Int64 Int64 -> (Maybe AgentConnId, Maybe Text) -> SharedMsgId -> FileTransferMeta -> [Text] -> CM [Text]
+mirrorSentFile user chat fileChat msgId FileTransferMeta {fileId, fileName, fileSize} descrs = do
+  devices <- withStore' (`getActiveUserDevices` user)
+  let given = zip devices descrs
+  ts <- liftIO getCurrentTime
+  rows <-
+    if devicesSupported && not (null given)
+      then withStore' $ \db -> mapM (\(Device {deviceId = dId}, descr) -> Just <$> createSndFileMirror db user fileId dId descr ts) given
+      else pure $ map (const Nothing) given
+  -- the item first, when its copies were not all kept (E9d4: a chat that was stopped left them, and redoMirrors can
+  -- give them after the upload ended; or a thread gives them now): a device drops the description of a file whose
+  -- item it does not have
+  (`catchAllErrors` eToView) $
+    whenM (withStore' $ \db -> sentMirrorPending db user chat msgId) $ do
+      cxt <- asks storeCxt
+      withStore (\db -> getChatItemByFileId db cxt user fileId) >>= mirrorSentItem user
+  forM_ (zip rows given) $ \(row_, (device, descr)) ->
+    whenM (giveSentFileDescr fileChat msgId fileName fileSize device descr) $
+      forM_ row_ $ \mId -> withStore' (`deleteSndFileMirror` mId) `catchAllErrors` eToView
+  pure $ drop (length devices) descrs
+
+-- | The copies of the item of a message that the user sent (as redoMirrors gives them).
+mirrorSentItem :: User -> AChatItem -> CM ()
+mirrorSentItem user = \case
+  AChatItem SCTDirect SMDSnd (DirectChat ct) ci -> mirrorSndItems user ct [ci]
+  AChatItem SCTGroup SMDSnd (GroupChat g Nothing) ci -> mirrorGroupSndItems user g [ci]
+  _ -> pure ()
+
+-- | The description of a file that the user sent, for one device: True when all its parts were kept for the device.
+giveSentFileDescr :: (Maybe AgentConnId, Maybe Text) -> SharedMsgId -> String -> Integer -> Device -> Text -> CM Bool
+giveSentFileDescr (fileConnId, fileGroup) fileMsgId fileName fileSize Device {agentConnId = AgentConnId acId} descr =
+  and <$> forM (L.toList $ splitFileDescr deviceDescrPartSize deviceDescrPartSize descr) (\fileDescr ->
+    (sendDeviceChatMsg acId (DCMFile DeviceFile {fileConnId, fileGroup, fileMemberId = Nothing, fileMsgId, fileSent = True, fileName, fileSize, fileDigest = Nothing, fileDescr, fileReqId = Nothing}) $> True)
+      `catchAllErrors` \e -> eToView e $> False)
+
+-- | E9d5. When the chat starts, after redoMirrors (the items first): the descriptions of files that the user sent that
+-- a chat that was stopped did not give to a device (see mirrorSndFile) are given to it; a device that has the file
+-- does not take it again (receiveDeviceFile). A row of a file or a device that is gone is deleted. The rows that this
+-- run writes are not taken: the threads that wrote them delete them.
+redoSndFileMirrors :: User -> CM ()
+redoSndFileMirrors user = do
+  startTs <- liftIO getCurrentTime
+  cxt <- asks storeCxt
+  rows <- withStore' $ \db -> getSndFileMirrors db user startTs
+  forM_ rows $ \(mId, fId, dId, descr) -> do
+    (`catchAllErrors` eToView) $ do
+      aci <- withStore $ \db -> getChatItemByFileId db cxt user fId
+      FileTransferMeta {fileName, fileSize} <- withStore $ \db -> getFileTransferMeta db user fId
+      device@Device {deviceStatus} <- withStore $ \db -> getDevice db user dId
+      case (sentFileChat aci, deviceStatus) of
+        (Just (fileChat, msgId), DSActive) -> void $ giveSentFileDescr fileChat msgId fileName fileSize device descr
+        _ -> pure ()
+    withStore' (`deleteSndFileMirror` mId)
+  where
+    sentFileChat :: AChatItem -> Maybe ((Maybe AgentConnId, Maybe Text), SharedMsgId)
+    sentFileChat = \case
+      AChatItem SCTDirect SMDSnd (DirectChat Contact {activeConn = Just Connection {agentConnId}}) ChatItem {meta = CIMeta {itemSharedMsgId = Just msgId}} -> Just ((Just agentConnId, Nothing), msgId)
+      AChatItem SCTGroup SMDSnd (GroupChat g Nothing) ChatItem {meta = CIMeta {itemSharedMsgId = Just msgId}} -> Just ((Nothing, Just $ groupDeviceKey g), msgId)
+      _ -> Nothing
 
 -- | The number of the devices that get a description of a file that the user sends.
 deviceFileDescrCount :: User -> CM Int

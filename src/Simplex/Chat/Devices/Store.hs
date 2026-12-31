@@ -269,6 +269,10 @@ module Simplex.Chat.Devices.Store
     createMirrorPending,
     getMirrorsPending,
     deleteMirrorPending,
+    sentMirrorPending,
+    createSndFileMirror,
+    getSndFileMirrors,
+    deleteSndFileMirror,
     DeviceFileReqRow (..),
     ItemFileRow (..),
     getItemFileRow,
@@ -449,7 +453,12 @@ deviceMigrations_ =
     -- member (snd_files.connection_id), that the agent refused at the end of the upload because another device of
     -- the user had that connection (E9h5g, see groupFileDescrsNotHeld in Simplex.Chat.Devices). The row is deleted
     -- when the description was sent on the connection.
-    Migration {name = "d20270115_device_group_file_descrs", up = "CREATE TABLE device_group_file_descrs(user_id INTEGER NOT NULL, group_id INTEGER NOT NULL, file_id INTEGER NOT NULL, connection_id INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now')), PRIMARY KEY (file_id, connection_id));\nCREATE INDEX idx_device_group_file_descrs_group ON device_group_file_descrs(user_id, group_id);", down = Just "DROP INDEX idx_device_group_file_descrs_group;\nDROP TABLE device_group_file_descrs;"}
+    Migration {name = "d20270115_device_group_file_descrs", up = "CREATE TABLE device_group_file_descrs(user_id INTEGER NOT NULL, group_id INTEGER NOT NULL, file_id INTEGER NOT NULL, connection_id INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now')), PRIMARY KEY (file_id, connection_id));\nCREATE INDEX idx_device_group_file_descrs_group ON device_group_file_descrs(user_id, group_id);", down = Just "DROP INDEX idx_device_group_file_descrs_group;\nDROP TABLE device_group_file_descrs;"},
+    -- device_snd_file_mirrors: the description of a file that the user sent from this device, for another device
+    -- (device_id), from the end of the upload until its copy for that device is kept (E9d5). A row that a chat that was
+    -- stopped left is given when the chat starts (redoSndFileMirrors in Simplex.Chat.Devices): the agent gives the
+    -- descriptions of an upload once, so they are kept here until then.
+    Migration {name = "d20270116_e9d5_device_snd_file_mirrors", up = "CREATE TABLE device_snd_file_mirrors(snd_file_mirror_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, file_id INTEGER NOT NULL, device_id INTEGER NOT NULL, file_descr_text TEXT NOT NULL, created_at TEXT NOT NULL);\nCREATE INDEX idx_device_snd_file_mirrors_user ON device_snd_file_mirrors(user_id);", down = Just "DROP INDEX idx_device_snd_file_mirrors_user;\nDROP TABLE device_snd_file_mirrors;"}
   ]
 
 -- device_file_reqs: the request of this device for the file of a message (chat_item_id) that it does not have (H3):
@@ -1400,6 +1409,7 @@ deleteUserDevices db User {userId} = do
   DB.execute db "DELETE FROM device_join_uids WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_list_uids WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_mirror_pending WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_snd_file_mirrors WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM devices WHERE user_id = ?" (Only userId)
 
 -- | The device and the profile that it belongs to.
@@ -2940,3 +2950,28 @@ getMirrorsPending db User {userId} ts =
 
 deleteMirrorPending :: DB.Connection -> Int64 -> IO ()
 deleteMirrorPending db mId = DB.execute db "DELETE FROM device_mirror_pending WHERE mirror_pending_id = ?" (Only mId)
+
+-- | E9d5: the record of the copies of a message that the user sent (to the contact: Left contact_id, to the group:
+-- Right group_id) is there: a chat that was stopped did not give the item to all devices, or a thread gives it now.
+sentMirrorPending :: DB.Connection -> User -> Either Int64 Int64 -> SharedMsgId -> IO Bool
+sentMirrorPending db User {userId} chat smId = not . null <$> case chat of
+  Left ctId -> pendingRows "contact_id = ?" ctId
+  Right gId -> pendingRows "group_id = ? AND group_member_id IS NULL" gId
+  where
+    pendingRows :: Query -> Int64 -> IO [Only Int]
+    pendingRows cond cId = DB.query db ("SELECT 1 FROM device_mirror_pending WHERE user_id = ? AND " <> cond <> " AND shared_msg_id = ? LIMIT 1") (userId, cId, smId)
+
+-- | E9d5 (d20270116_e9d5_device_snd_file_mirrors): the description of the file (file_id) that the user sent, for the
+-- device, until its copy for the device is kept.
+createSndFileMirror :: DB.Connection -> User -> Int64 -> Int64 -> Text -> UTCTime -> IO Int64
+createSndFileMirror db User {userId} fId dId dText ts = do
+  DB.execute db "INSERT INTO device_snd_file_mirrors (user_id, file_id, device_id, file_descr_text, created_at) VALUES (?,?,?,?,?)" (userId, fId, dId, dText, ts)
+  insertedRowId db
+
+-- | The rows of the profile written before this time, in the order they were written: (row, file, device, description).
+getSndFileMirrors :: DB.Connection -> User -> UTCTime -> IO [(Int64, Int64, Int64, Text)]
+getSndFileMirrors db User {userId} ts =
+  DB.query db "SELECT snd_file_mirror_id, file_id, device_id, file_descr_text FROM device_snd_file_mirrors WHERE user_id = ? AND created_at < ? ORDER BY snd_file_mirror_id" (userId, ts)
+
+deleteSndFileMirror :: DB.Connection -> Int64 -> IO ()
+deleteSndFileMirror db mId = DB.execute db "DELETE FROM device_snd_file_mirrors WHERE snd_file_mirror_id = ?" (Only mId)
