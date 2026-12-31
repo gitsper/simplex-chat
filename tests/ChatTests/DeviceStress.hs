@@ -25,6 +25,8 @@ import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy as LB
 import Data.IORef
 import Data.Maybe (catMaybes, isJust, isNothing)
+import Data.Maybe (fromMaybe)
+import Simplex.Chat.Types.MemberRelations (MemberRelation (..), getRelation, setRelation)
 import qualified Simplex.Messaging.Crypto as C
 import Simplex.Messaging.Crypto.File (CryptoFile (..), CryptoFileArgs (..))
 import qualified Simplex.Messaging.Crypto.File as CF
@@ -267,6 +269,10 @@ chatDeviceStressTests = do
   describe "group file descriptions" $ do
     longIt 600 "should send the description of a file sent to a group when the upload ends after the other device took the group" testDeviceGroupFileDescrWaits
     longIt 600 "should give the description of a file of a member that comes to the device without the file to the device that has it" testDeviceGroupFileDescrRelayed
+    -- E9h5g2: the device that got the description forwards it to the members that depend on the host
+    longIt 600 "should forward a relayed description of a file of a member to a member that depends on the host, when the message is on the device" $ testDeviceGroupFileDescrForwarded False
+    longIt 600 "should forward a relayed description of a file of a member to a member that depends on the host, when the message is not on the device" $ testDeviceGroupFileDescrForwarded True
+    longIt 600 "should give and forward a relayed description of a file of a message that an owner sent as the group" testDeviceGroupChannelFileDescrForwarded
   -- E9h7b: the upload of the file of a message that was not sent (the agent refused it: another device had the
   -- conversation) is not a standalone upload
   describe "unsent files" $
@@ -4215,6 +4221,118 @@ testDeviceGroupFileDescrRelayed ps = flip (withDevicesX 2 (\o -> o {autoAcceptFi
     labelledFor 120 10 (groupFileState (folders !! 3) dan "g-img") [("rcv_complete", Just (digestB src))]
     forM_ [d1, d2] $ \d -> labelledFor 60 11 (query_' d "SELECT COUNT(1) FROM device_files") [Only 0]
   noErrors [d1, d2, dan]
+
+-- | E9h5g2. Dan has no connection with cath: the user (the host, an owner) forwards the messages of cath to dan, on
+-- the device that gets them (1-3; the forwarding of the first device, as upstream). Cath sends an image while the file
+-- server is away: the first device has its message, forwards it to dan and keeps the file (4, 5); the second device
+-- has the message without the file (6), or, with noItem, not at all (6: it is deleted there, as when the message
+-- comes to it later). The second device takes the connections of the group (7), and the server is back: the
+-- description of cath comes to the second device, which gives it to the first one (9) and forwards it to dan, who
+-- downloads the image (8): with the message on the device in its scope at once, without it after the first device
+-- said the scope (DCMGroupFileDescrFwd). Nothing waits for an answer after that (10), no download waits (11). Before,
+-- the second device did not forward the part, and dan had the image accepted for good (a single-device host forwards
+-- it).
+testDeviceGroupFileDescrForwarded :: HasCallStack => Bool -> TestParams -> IO ()
+testDeviceGroupFileDescrForwarded noItem ps = flip (withDevicesX 2 (\o -> o {autoAcceptFileSize = 1000000}) [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1))) ps $ \Devs {dev} os -> do
+  let cath = head os
+      dan = os !! 1
+      src = groupTestContent "f-img" 30000
+  d1 <- dev 1
+  d2 <- dev 2
+  labelled 1 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+  folders <- groupFileFolders ps [d1, d2, cath, dan]
+  B.writeFile (folders !! 2 </> "f-img.jpg") src
+  gc <- groupIdOf cath
+  d1 `send` "#team before"
+  forM_ [cath, dan] $ \c -> labelledFor 60 2 (rcvd c "before") [Only 1]
+  hostForwards [d1, d2] cath dan
+  cath `send` "#team f-text"
+  labelledFor 60 3 (forwardedRcvd dan "f-text") [Only 1]
+  cath `send` ("/_send #" <> gc <> " json [{\"filePath\": \"f-img.jpg\", \"msgContent\": {\"type\": \"image\", \"text\": \"f-img\", \"image\": \"data:image/jpg;base64," <> B.unpack (B64.encode "e9h5g2 preview") <> "\"}}]")
+  forM_ [d1, d2] $ \c -> labelledFor 60 4 (rcvd c "f-img") [Only 1]
+  labelledFor 60 4 (forwardedRcvd dan "f-img") [Only 1]
+  labelled 5 (map fst <$> groupFileState (head folders) d1 "f-img") ["rcv_accepted"]
+  labelled 6 (groupFileState (folders !! 1) d2 "f-img") []
+  when noItem $ do
+    withCCTransaction d2 (`DB.execute_` "DELETE FROM chat_items WHERE item_text = 'f-img'")
+    labelled 6 (rcvd d2 "f-img") [Only 0]
+  -- the second device takes the connections of the group
+  d2 `send` "#team taken"
+  forM_ [cath, dan] $ \c -> labelledFor 60 7 (rcvd c "taken") [Only 1]
+  labelledFor 60 7 (groupConnsNotHeld d1) [Only 2]
+  labelled 7 (cathToDan d2) MRIntroduced
+  withXFTPServer ps $ do
+    labelledFor 120 8 (groupFileState (folders !! 3) dan "f-img") [("rcv_complete", Just (digestB src))] `onException` leaseDiag [d1, d2]
+    labelledFor 120 9 (groupFileState (head folders) d1 "f-img") [("rcv_complete", Just (digestB src))]
+    labelledFor 60 10 (query_' d2 "SELECT COUNT(1) FROM device_group_fwd_descrs") [Only 0]
+    -- (without the message the second device may keep the description that the first one gave)
+    forM_ (if noItem then [d1] else [d1, d2]) $ \d -> labelledFor 60 11 (query_' d "SELECT COUNT(1) FROM device_files") [Only 0]
+  noErrors [d1, d2, dan]
+
+-- | E9h5g2. As testDeviceGroupFileDescrForwarded, for a message that cath, an owner now (1-3), sends as the group: it is
+-- a message of the channel on the first device and on dan (4), and it is not given to the second device (5,
+-- mirrorGroupRcvItem). The second device takes the group (6), and the description comes to it: the first device adds
+-- it to its file (7; before, it dropped a relayed part of a message of the channel) and says the scope, sent as the
+-- group; the second device forwards it to dan as the group (8, as the host forwards the message itself). Nothing
+-- waits (9).
+testDeviceGroupChannelFileDescrForwarded :: HasCallStack => TestParams -> IO ()
+testDeviceGroupChannelFileDescrForwarded ps = flip (withDevicesX 2 (\o -> o {autoAcceptFileSize = 1000000}) [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1))) ps $ \Devs {dev} os -> do
+  let cath = head os
+      dan = os !! 1
+      src = groupTestContent "f-ch" 30000
+      cathRole cc = withCCTransaction cc (\db -> DB.query_ db "SELECT member_role FROM group_members WHERE local_display_name = 'cath'") :: IO [Only String]
+  d1 <- dev 1
+  d2 <- dev 2
+  folders <- groupFileFolders ps [d1, d2, cath, dan]
+  B.writeFile (folders !! 2 </> "f-ch.jpg") src
+  gc <- groupIdOf cath
+  d1 `send` "#team before"
+  forM_ [cath, dan] $ \c -> labelledFor 60 1 (rcvd c "before") [Only 1]
+  hostForwards [d1, d2] cath dan
+  d1 `send` "/mr #team cath owner"
+  forM_ [d1, d2, dan] $ \c -> labelledFor 60 2 (cathRole c) [Only "owner"]
+  labelledFor 60 2 (withCCTransaction cath (\db -> DB.query_ db "SELECT member_role FROM group_members WHERE member_category = 'user'") :: IO [Only String]) [Only "owner"]
+  cath `send` "#team f-text"
+  labelledFor 60 3 (forwardedRcvd dan "f-text") [Only 1]
+  cath `send` ("/_send #" <> gc <> "(as_group=on) json [{\"filePath\": \"f-ch.jpg\", \"msgContent\": {\"type\": \"image\", \"text\": \"f-ch\", \"image\": \"data:image/jpg;base64," <> B.unpack (B64.encode "e9h5g2 preview") <> "\"}}]")
+  forM_ [d1, dan] $ \c -> labelledFor 60 4 (query_' c "SELECT COUNT(1) FROM chat_items WHERE item_text = 'f-ch' AND item_sent = 0 AND show_group_as_sender = 1") [Only 1]
+  labelled 4 (map fst <$> groupFileState (head folders) d1 "f-ch") ["rcv_accepted"]
+  labelled 5 (rcvd d2 "f-ch") [Only 0]
+  d2 `send` "#team taken"
+  forM_ [cath, dan] $ \c -> labelledFor 60 6 (rcvd c "taken") [Only 1]
+  labelledFor 60 6 (groupConnsNotHeld d1) [Only 2]
+  labelled 6 (cathToDan d2) MRIntroduced
+  withXFTPServer ps $ do
+    labelledFor 120 7 (groupFileState (head folders) d1 "f-ch") [("rcv_complete", Just (digestB src))] `onException` leaseDiag [d1, d2]
+    labelledFor 120 8 (groupFileState (folders !! 3) dan "f-ch") [("rcv_complete", Just (digestB src))]
+    labelledFor 60 9 (query_' d2 "SELECT COUNT(1) FROM device_group_fwd_descrs") [Only 0]
+  noErrors [d1, d2, dan]
+
+-- | E9h5g2. Cath and dan are not connected (as setupGroupForwarding in the group tests): each device of the user, the
+-- host, forwards the messages of one to the other (the relations of the members on that device).
+hostForwards :: [TestCC] -> TestCC -> TestCC -> IO ()
+hostForwards ds cath dan = do
+  -- as setupGroupForwarding: so that the relations of the members are not set to connected after this
+  threadDelay 1000000
+  let noConnWith cc name = void $ withCCTransaction cc $ \db -> DB.execute db "UPDATE connections SET conn_status = 'deleted' WHERE group_member_id IN (SELECT group_member_id FROM group_members WHERE local_display_name = ?)" (Only (name :: String))
+  noConnWith cath "dan"
+  noConnWith dan "cath"
+  forM_ ds $ \d -> withCCTransaction d $ \db -> do
+    [(ci, cv)] <- DB.query_ db "SELECT index_in_group, member_relations_vector FROM group_members WHERE local_display_name = 'cath'" :: IO [(Int64, Maybe B.ByteString)]
+    [(di, dv)] <- DB.query_ db "SELECT index_in_group, member_relations_vector FROM group_members WHERE local_display_name = 'dan'" :: IO [(Int64, Maybe B.ByteString)]
+    DB.execute db "UPDATE group_members SET member_relations_vector = ? WHERE local_display_name = 'cath'" (Only (DB.Binary $ setRelation di MRIntroduced (fromMaybe B.empty cv)))
+    DB.execute db "UPDATE group_members SET member_relations_vector = ? WHERE local_display_name = 'dan'" (Only (DB.Binary $ setRelation ci MRIntroduced (fromMaybe B.empty dv)))
+
+-- | The relation of cath to dan on the device: introduced while the device forwards the messages of cath to dan.
+cathToDan :: TestCC -> IO MemberRelation
+cathToDan d = withCCTransaction d $ \db -> do
+  [(_, cv)] <- DB.query_ db "SELECT index_in_group, member_relations_vector FROM group_members WHERE local_display_name = 'cath'" :: IO [(Int64, Maybe B.ByteString)]
+  [Only di] <- DB.query_ db "SELECT index_in_group FROM group_members WHERE local_display_name = 'dan'" :: IO [Only Int64]
+  pure $ getRelation di (fromMaybe B.empty cv)
+
+-- | A received message with the text that came forwarded by a member (the host).
+forwardedRcvd :: TestCC -> String -> IO [Only Int]
+forwardedRcvd cc text = withCCTransaction cc $ \db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text = ? AND item_sent = 0 AND forwarded_by_group_member_id IS NOT NULL" (Only text)
 
 -- | E9h7b. The first device sends a file of several chunks to the contact while the file server is away: the message
 -- goes, the upload waits (1, 2). The file is then taken from its item (3), which is what the first upload of a message

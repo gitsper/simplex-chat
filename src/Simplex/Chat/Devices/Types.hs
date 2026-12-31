@@ -251,6 +251,10 @@ data DeviceChatMsg
     -- that had the connection of the member then, which has the file (E9h5g, see DeviceGroupFileDescr). A device
     -- with an earlier version does not know it.
     DCMGroupFileDescr DeviceGroupFileDescr
+  | -- | the device that has the file of a part that another device relayed with gfdFwd (E9h5g2): the scope of the
+    -- message, so that the device that got the part from the member forwards it to the members as the host does.
+    -- A device with an earlier version does not know it.
+    DCMGroupFileDescrFwd DeviceGroupFileDescrFwd
   | -- | the sending device asks for the file of a message that it does not have (H3, see DeviceFileReq). A device
     -- with an earlier version does not know it and does not answer (see DCMUnknown).
     DCMFileReq DeviceFileReq
@@ -650,7 +654,28 @@ data DeviceGroupFileDescr = DeviceGroupFileDescr
     gfdMsgId :: SharedMsgId,
     gfdDescr :: FileDescr,
     gfdExpires :: Maybe UTCTime,
-    gfdBadge :: Maybe BadgeProof
+    gfdBadge :: Maybe BadgeProof,
+    -- | E9h5g2: Just True when the relaying device forwards the messages of the member to other members of the group
+    -- and does not have the message: the device that has it answers with its scope (DCMGroupFileDescrFwd).
+    -- Nothing from a device of an earlier version.
+    gfdFwd :: Maybe Bool,
+    -- | E9h5g2: Just True for a message of the channel that a relay forwarded (the author is not known, as for
+    -- FwdChannel): gfdMemberId is then the member of the user, which a device of an earlier version does not match.
+    gfdChannel :: Maybe Bool
+  }
+  deriving (Eq, Show)
+
+-- | E9h5g2. The answer to a relayed part with gfdFwd: the message of the file (gffMemberId, gffMsgId) is here, of
+-- that member, and this is how the host forwards its parts (as groupMessageFileDescription does from the item):
+-- sent as the group (a message of the channel, from an owner), and in the support chat of a member (gffSupport;
+-- gffSupportMemberId Nothing: the support chat of the user).
+data DeviceGroupFileDescrFwd = DeviceGroupFileDescrFwd
+  { gffGroup :: Text,
+    gffMemberId :: MemberId,
+    gffMsgId :: SharedMsgId,
+    gffAsGroup :: Bool,
+    gffSupport :: Bool,
+    gffSupportMemberId :: Maybe MemberId
   }
   deriving (Eq, Show)
 
@@ -858,6 +883,8 @@ $(JQ.deriveJSON defaultJSON ''DeviceFileDescr)
 
 $(JQ.deriveJSON defaultJSON ''DeviceGroupFileDescr)
 
+$(JQ.deriveJSON defaultJSON ''DeviceGroupFileDescrFwd)
+
 $(JQ.deriveJSON defaultJSON ''DeviceFileReq)
 
 $(JQ.deriveJSON defaultJSON ''DeviceFileNone)
@@ -950,6 +977,7 @@ instance FromJSON DeviceChatMsg where
       "pending" -> DCMPending <$> o .: "params"
       "fileDescr" -> DCMFileDescr <$> o .: "params"
       "groupFileDescr" -> DCMGroupFileDescr <$> o .: "params"
+      "groupFileDescrFwd" -> DCMGroupFileDescrFwd <$> o .: "params"
       "fileReq" -> DCMFileReq <$> o .: "params"
       "fileNone" -> DCMFileNone <$> o .: "params"
       "fileGot" -> DCMFileGot <$> o .: "params"
@@ -997,6 +1025,7 @@ deviceChatMsgTag = \case
   DCMPending _ -> "pending"
   DCMFileDescr _ -> "fileDescr"
   DCMGroupFileDescr _ -> "groupFileDescr"
+  DCMGroupFileDescrFwd _ -> "groupFileDescrFwd"
   DCMFileReq _ -> "fileReq"
   DCMFileNone _ -> "fileNone"
   DCMFileGot _ -> "fileGot"
@@ -1055,6 +1084,7 @@ deviceChatMsgParams = \case
   DCMPending p -> Just $ toJSON p
   DCMFileDescr d -> Just $ toJSON d
   DCMGroupFileDescr d -> Just $ toJSON d
+  DCMGroupFileDescrFwd d -> Just $ toJSON d
   DCMFileReq r -> Just $ toJSON r
   DCMFileNone n -> Just $ toJSON n
   DCMFileGot r -> Just $ toJSON r

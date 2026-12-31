@@ -139,6 +139,9 @@ module Simplex.Chat.Devices.Store
     setWaitingFileDescrSent,
     createWaitingGroupFileDescr,
     deleteWaitingGroupFileDescr,
+    createGroupFwdDescr,
+    deleteGroupFwdDescr,
+    takeGroupFwdDescrs,
     getWaitingGroupFileDescrs,
     getWaitingGroupFileDescrGroupIds,
     getItemRcvFileNoDescr,
@@ -468,7 +471,13 @@ deviceMigrations_ =
     Migration {name = "d20270116_e9d5_device_snd_file_mirrors", up = "CREATE TABLE device_snd_file_mirrors(snd_file_mirror_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, file_id INTEGER NOT NULL, device_id INTEGER NOT NULL, file_descr_text TEXT NOT NULL, created_at TEXT NOT NULL);\nCREATE INDEX idx_device_snd_file_mirrors_user ON device_snd_file_mirrors(user_id);", down = Just "DROP INDEX idx_device_snd_file_mirrors_user;\nDROP TABLE device_snd_file_mirrors;"},
     -- device_archive: the size up to which the main device of the profile downloads the files of the messages
     -- without asking (E9h7, H4; see deviceArchiveLimit in Simplex.Chat.Devices). No row: the default, 100 MB.
-    Migration {name = "d20270116_e9h7_device_archive", up = "CREATE TABLE device_archive(user_id INTEGER NOT NULL PRIMARY KEY, archive_limit INTEGER NOT NULL);", down = Just "DROP TABLE device_archive;"}
+    Migration {name = "d20270116_e9h7_device_archive", up = "CREATE TABLE device_archive(user_id INTEGER NOT NULL PRIMARY KEY, archive_limit INTEGER NOT NULL);", down = Just "DROP TABLE device_archive;"},
+    -- device_group_fwd_descrs: a part of the description of a file of a member (group_member_id, shared_msg_id: the
+    -- message of the file) that came to this device, which forwards the messages of that member to other members
+    -- and does not have the message: the part (message_id: its record in messages) waits until the device that has
+    -- the message says in which scope the host forwards it (E9h5g2, see forwardRelayedGroupFileDescr in
+    -- Simplex.Chat.Library.Subscriber). Deleted then; a row that no device answered is deleted after 7 days.
+    Migration {name = "d20270118_e9h5g2_device_group_fwd_descrs", up = "CREATE TABLE device_group_fwd_descrs(message_id INTEGER NOT NULL PRIMARY KEY, user_id INTEGER NOT NULL, group_id INTEGER NOT NULL, group_member_id INTEGER NOT NULL, shared_msg_id BLOB NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now')));\nCREATE INDEX idx_device_group_fwd_descrs_msg ON device_group_fwd_descrs(user_id, group_id, group_member_id, shared_msg_id);", down = Just "DROP INDEX idx_device_group_fwd_descrs_msg;\nDROP TABLE device_group_fwd_descrs;"}
   ]
 
 -- device_file_reqs: the request of this device for the file of a message (chat_item_id) that it does not have (H3):
@@ -1846,6 +1855,34 @@ createWaitingGroupFileDescr db User {userId} groupId fileId connId =
     db
     "INSERT OR IGNORE INTO device_group_file_descrs (user_id, group_id, file_id, connection_id) VALUES (?,?,?,?)"
     (userId, groupId, fileId, connId)
+
+-- | E9h5g2. A part of the description of a file of a member (gmId, sharedMsgId: the message of the file) that this
+-- device got (messageId) and is to forward when the device that has the message answers (device_group_fwd_descrs).
+-- What waited for 7 days is deleted here (no device had the message).
+createGroupFwdDescr :: DB.Connection -> User -> Int64 -> Int64 -> SharedMsgId -> Int64 -> IO ()
+createGroupFwdDescr db User {userId} groupId gmId sharedMsgId messageId = do
+  DB.execute_ db "DELETE FROM device_group_fwd_descrs WHERE created_at < datetime('now', '-7 days')"
+  DB.execute
+    db
+    "INSERT OR IGNORE INTO device_group_fwd_descrs (message_id, user_id, group_id, group_member_id, shared_msg_id) VALUES (?,?,?,?,?)"
+    (messageId, userId, groupId, gmId, sharedMsgId)
+
+-- | The part was not relayed: it is not waited for.
+deleteGroupFwdDescr :: DB.Connection -> Int64 -> IO ()
+deleteGroupFwdDescr db messageId = DB.execute db "DELETE FROM device_group_fwd_descrs WHERE message_id = ?" (Only messageId)
+
+-- | The parts that wait for the answer about this message of the member (createGroupFwdDescr), oldest first; they
+-- are deleted (a second answer, from another device, finds none).
+takeGroupFwdDescrs :: DB.Connection -> User -> Int64 -> Int64 -> SharedMsgId -> IO [Int64]
+takeGroupFwdDescrs db User {userId} groupId gmId sharedMsgId = do
+  msgIds <-
+    map fromOnly
+      <$> DB.query
+        db
+        "SELECT message_id FROM device_group_fwd_descrs WHERE user_id = ? AND group_id = ? AND group_member_id = ? AND shared_msg_id = ? ORDER BY message_id"
+        (userId, groupId, gmId, sharedMsgId)
+  forM_ msgIds $ deleteGroupFwdDescr db
+  pure msgIds
 
 -- | The description was sent on the connection (or it is not to be sent any more).
 deleteWaitingGroupFileDescr :: DB.Connection -> Int64 -> Int64 -> IO ()

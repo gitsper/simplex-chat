@@ -257,6 +257,8 @@ startChatController mainApp enableSndFiles serviceRequests = do
   liftIO $ setDeviceFileDescr $ \u c mId d e b -> chatStoreCxt >>= \cx -> contactFileDescription False cx u c mId d e b
   -- the same for a file of a member of a group (E9h5g)
   liftIO $ setDeviceGroupFileDescr $ \u g aId mId d e b -> chatStoreCxt >>= \cx -> relayedGroupFileDescription cx u g aId mId d e b
+  -- the scope in which the parts that this device relayed are forwarded to the members (E9h5g2)
+  liftIO $ setDeviceGroupFileDescrFwd $ \u g d -> chatStoreCxt >>= \cx -> forwardRelayedGroupFileDescr cx u g d
   atomically $ writeTVar deviceItemHook $ Just mirrorGroupEventItem
   asks smpAgent >>= liftIO . resumeAgentClient
   chatWriteVar' processServiceRequests serviceRequests

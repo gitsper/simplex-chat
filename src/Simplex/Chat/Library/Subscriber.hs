@@ -75,7 +75,10 @@ import Simplex.Chat.Devices (deviceRcvItemTs, fileDescrNotHeld, relayFileDescr, 
 import Simplex.Chat.Devices.Store (MirrorKey (..), getUserDevice)
 import Simplex.Chat.Devices.Store (attachDeviceSndFile, isDeviceSndFile)
 import Simplex.Chat.Devices (itemUpdate)
-import Simplex.Chat.Devices (groupFileDescrsNotHeld, relayGroupFileDescr)
+import Simplex.Chat.Devices (groupFileDescrsNotHeld)
+import Simplex.Chat.Devices (relayGroupChannelFileDescr, relayGroupFileDescrFwd)
+import Simplex.Chat.Devices.Store (devicesSupported, createGroupFwdDescr, deleteGroupFwdDescr, takeGroupFwdDescrs)
+import Simplex.Chat.Devices.Types (DeviceGroupFileDescrFwd (..))
 import Simplex.Chat.Devices (endLostCall)
 import Simplex.Chat.Devices (deviceFileRcvEvent, deviceFileUploadSndEvent)
 import Simplex.Chat.Devices (archiveRcvFile)
@@ -439,16 +442,64 @@ contactFileDescription relay cxt user@User {userId} ct@Contact {contactId} share
 -- | A part of the description of a file that a member of a group sent, which another device of the user relayed
 -- (relayGroupFileDescr, E9h5g): added to the file of the message when this device has it and the message is of that
 -- member (as validSender checks it for a description from the member); otherwise ignored, and not relayed again.
-relayedGroupFileDescription :: StoreCxt -> User -> GroupInfo -> MemberId -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()
-relayedGroupFileDescription cxt user@User {userId} g@GroupInfo {groupId} authorId sharedMsgId fileDescr fileExpires fileBadge =
+relayedGroupFileDescription :: StoreCxt -> User -> GroupInfo -> Maybe MemberId -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()
+relayedGroupFileDescription cxt user@User {userId} g@GroupInfo {groupId} authorId_ sharedMsgId fileDescr fileExpires fileBadge =
   withStore' (\db -> runExceptT $ getGroupFileIdBySharedMsgId db userId groupId sharedMsgId) >>= \case
     Left _ -> pure ()
     Right fileId ->
       withStore (\db -> getChatItemByFileId db cxt user fileId) >>= \case
         aci@(AChatItem SCTGroup SMDRcv (GroupChat _ _) ChatItem {chatDir = CIGroupRcv m, meta = CIMeta {showGroupAsSender}})
-          | sameMemberId authorId m ->
+          | Just authorId <- authorId_, sameMemberId authorId m ->
               processRcvFileDescr cxt user (rcvGroupChatBinding g (Just m) showGroupAsSender fileBadge) fileId aci fileDescr fileExpires fileBadge
+        -- E9h5g2: a message of the channel, from an owner, or forwarded by a relay with no author (as validSender
+        -- checks it)
+        aci@(AChatItem SCTGroup SMDRcv (GroupChat _ _) ChatItem {chatDir = CIChannelRcv, meta = CIMeta {showGroupAsSender}}) -> case authorId_ of
+          Nothing -> processRcvFileDescr cxt user (rcvGroupChatBinding g Nothing showGroupAsSender fileBadge) fileId aci fileDescr fileExpires fileBadge
+          Just authorId ->
+            withStore' (\db -> runExceptT $ getGroupMemberByMemberId db cxt user g authorId) >>= \case
+              Right author
+                | memberRole' author == GROwner ->
+                    processRcvFileDescr cxt user (rcvGroupChatBinding g (Just author) showGroupAsSender fileBadge) fileId aci fileDescr fileExpires fileBadge
+              _ -> pure ()
         _ -> pure ()
+
+-- | E9h5g2. The device that has the message of a file answered how the host forwards its parts (DeviceGroupFileDescrFwd):
+-- the parts that this device got from the member and relayed (groupMessageFileDescription) are forwarded to the
+-- members as when this device has the message: delivery tasks of their messages, in the scope of the message, as
+-- the group for a message of the channel; with the rules of processEvent and of the MSG of a group (a member that
+-- waits for approval, a member blocked by an admin, a relay that does not serve the group).
+forwardRelayedGroupFileDescr :: StoreCxt -> User -> GroupInfo -> DeviceGroupFileDescrFwd -> CM ()
+forwardRelayedGroupFileDescr cxt user g@GroupInfo {groupId, membership} DeviceGroupFileDescrFwd {gffMemberId, gffMsgId, gffAsGroup, gffSupport, gffSupportMemberId}
+  | not (userForwardsGroup g) = pure ()
+  | otherwise =
+      withStore' (\db -> runExceptT $ getGroupMemberByMemberId db cxt user g gffMemberId) >>= \case
+        Left _ -> pure ()
+        Right m -> do
+          partIds <- withStore' $ \db -> takeGroupFwdDescrs db user groupId (groupMemberId' m) gffMsgId
+          js_ <- if null partIds || memberStatus m == GSMemPendingApproval then pure Nothing else fwdScope m
+          forM_ js_ $ \js -> do
+            let ctx = DeliveryTaskContext {jobScope = js, sentAsGroup = gffAsGroup, updateNotification = False}
+            withStore' $ \db -> forM_ partIds $ \partId -> createMsgDeliveryTask db g m NewMessageDeliveryTask {messageId = partId, taskContext = ctx}
+            lift $ void $ getDeliveryTaskWorker True (groupId, toWorkerScope js)
+  where
+    fwdScope m
+      | useRelays' g && not (relayServesGroup g) = pure Nothing
+      | gffSupport =
+          if blockedByAdmin m
+            then pure Nothing
+            else case gffSupportMemberId of
+              Nothing -> pure $ Just DJSMemberSupport {supportGMId = groupMemberId' membership}
+              Just smId ->
+                either (const Nothing) (\sm -> Just DJSMemberSupport {supportGMId = groupMemberId' sm})
+                  <$> withStore' (\db -> runExceptT $ getGroupMemberByMemberId db cxt user g smId)
+      | blockedByAdmin m = pure $ Just DJSGroup {jobSpec = DJModerators}
+      | otherwise = pure $ Just DJSGroup {jobSpec = DJDeliveryJob {includePending = False}}
+
+-- | E9h5g2. As isUserGrpFwdRelay (processAgentMessageConn): the user forwards the messages of members to other members.
+userForwardsGroup :: GroupInfo -> Bool
+userForwardsGroup gInfo@GroupInfo {membership}
+  | useRelays' gInfo = isRelay membership
+  | otherwise = memberRole' membership >= GRAdmin
 
 processRcvFileDescr :: StoreCxt -> User -> Maybe ByteString -> FileTransferId -> AChatItem -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()
 processRcvFileDescr cxt user@User {userId} binding_ fileId aci fileDescr fileExpires fileBadge = withFileLock "processFDMessage" fileId $ do
@@ -2199,11 +2250,36 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
           fileDescription `catchAllErrors` \case
             ChatErrorStore (SEFileIdNotFoundBySharedMsgId _) | maybe False blockedByAdmin m_ -> pure Nothing
             -- this device does not have the file of the message: another device of the user that has it adds the
-            -- part (relayGroupFileDescr, E9h5g); this device does not forward it
-            e@(ChatErrorStore (SEFileIdNotFoundBySharedMsgId _)) | Just m <- m_ ->
-              ifM (relayGroupFileDescr user g m sharedMsgId fileDescr fileExpires fileBadge) (pure Nothing) (throwError e)
+            -- part (relayGroupFileDescr, E9h5g); this device forwards it as the host does (E9h5g2, relayedFwd)
+            e@(ChatErrorStore (SEFileIdNotFoundBySharedMsgId _)) | Just m <- m_ -> relayedFwd m e
+            -- a message of the channel that a relay forwarded (no author): given to the device that has it (E9h5g2);
+            -- not forwarded, as a forwarded message is not
+            e@(ChatErrorStore (SEFileIdNotFoundBySharedMsgId _)) ->
+              ifM (relayGroupChannelFileDescr user g sharedMsgId fileDescr fileExpires fileBadge) (pure Nothing) (throwError e)
             e -> throwError e
       where
+        -- E9h5g2. A device that forwards the messages of the member forwards the part as a host with one device does
+        -- (members see the same forwarded messages): in the scope of the message when it is here without its file
+        -- (a message that another device gave, see mirrorGroupRcvItem); otherwise the part waits for the answer of
+        -- the device that has the message (device_group_fwd_descrs, forwardRelayedGroupFileDescr).
+        relayedFwd :: GroupMember -> ChatError -> CM (Maybe DeliveryTaskContext)
+        relayedFwd m e = do
+          let fwds = devicesSupported && isUserGrpFwdRelay g
+              RcvMessage {msgId = partMsgId} = msg
+          ctx_ <- if fwds then relayedFwdContext m else pure Nothing
+          let askFwd = fwds && isNothing ctx_
+          when askFwd $ withStore' $ \db -> createGroupFwdDescr db user groupId (groupMemberId' m) sharedMsgId partMsgId
+          relayed <- relayGroupFileDescrFwd askFwd user g m sharedMsgId fileDescr fileExpires fileBadge
+          unless relayed $ when askFwd $ withStore' (`deleteGroupFwdDescr` partMsgId)
+          if relayed then pure ctx_ else throwError e
+        relayedFwdContext :: GroupMember -> CM (Maybe DeliveryTaskContext)
+        relayedFwdContext m =
+          withStore' (\db -> runExceptT $ getGroupMemberCIBySharedMsgId db user g (memberId' m) sharedMsgId) >>= \case
+            Right (CChatItem SMDRcv ChatItem {chatDir = CIGroupRcv mem, meta = CIMeta {itemId}})
+              | sameMemberId (memberId' m) mem -> do
+                  scopeInfo <- withStore $ \db -> getGroupChatScopeInfoForItem db cxt user g itemId
+                  pure $ Just $ infoToDeliveryContext g scopeInfo False
+            _ -> pure Nothing
         fileDescription = do
           (fileId, aci) <- withStore $ \db -> do
             fileId <- getGroupFileIdBySharedMsgId db userId groupId sharedMsgId

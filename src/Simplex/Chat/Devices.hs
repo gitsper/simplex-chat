@@ -72,7 +72,10 @@ module Simplex.Chat.Devices
     sendPendingGroupWhenHeld,
     groupFileDescrsNotHeld,
     relayGroupFileDescr,
+    relayGroupFileDescrFwd,
+    relayGroupChannelFileDescr,
     setDeviceGroupFileDescr,
+    setDeviceGroupFileDescrFwd,
     memberLeaseChanged,
     syncDeviceGroupMember,
     syncDeviceGroupEvent,
@@ -160,6 +163,7 @@ import Control.Monad.Except (runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Reader (asks, runReaderT)
 import Data.Functor (($>))
+import Data.Functor ((<&>))
 import Data.Either (isLeft, isRight, lefts, rights)
 import qualified Data.List.NonEmpty as L
 import qualified Data.Map.Strict as M
@@ -217,6 +221,7 @@ import Simplex.Chat.Store.Messages (setDirectChatItemsDeleteAt, setGroupChatItem
 import Simplex.Chat.Store.Messages (createSndMsgDelivery)
 import Simplex.Chat.Store.NoteFolders (createNoteFolder, getNoteFolder, getUserNoteFolderId)
 import Simplex.Chat.Store.Messages (getGroupCIReactions, getGroupMemberCIBySharedMsgId, updateGroupChatItem, getLocalChat, getGroupChatItem, getGroupChatItemBySharedMsgId, updateGroupChatItemStatus)
+import Simplex.Chat.Store.Files (getGroupFileIdBySharedMsgId)
 import Simplex.Chat.Store.Files (createRcvStandaloneFileTransfer, createSndFileTransferXFTP, getFileTransferMeta, setSndFTPrivateSndDescr, createRcvGroupFileTransfer, updateCIFileStatus, updateRcvFileAgentId, updateRcvFileStatus, appendRcvFD, createRcvFileTransfer, getRcvFileDescrByRcvFileId, getRcvFileTransfer, getFileBadgeProofs, getFileIdBySharedMsgId)
 import Simplex.Chat.Store.Profiles (createCall, deleteCalls, getUser, getUsers, updateUserProfile)
 import Simplex.Chat.Types
@@ -1277,7 +1282,13 @@ requestWaitingGroupFileDescrs user self = do
 -- others (mirrorRcvFileDescr). False when this device has a file for the message, or the message is not of this
 -- member.
 relayGroupFileDescr :: User -> GroupInfo -> GroupMember -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM Bool
-relayGroupFileDescr user g m msgId gfdDescr gfdExpires gfdBadge
+relayGroupFileDescr = relayGroupFileDescrFwd False
+
+-- | E9h5g2. relayGroupFileDescr, and with fwd the device that has the message answers with the scope in which the
+-- host forwards the part to the members (DCMGroupFileDescrFwd): set by a device that forwards the messages of the
+-- member and does not have the message (see groupMessageFileDescription in Subscriber).
+relayGroupFileDescrFwd :: Bool -> User -> GroupInfo -> GroupMember -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM Bool
+relayGroupFileDescrFwd fwd user g m msgId gfdDescr gfdExpires gfdBadge
   | not devicesSupported = pure False
   | otherwise =
       withStore' (\db -> runExceptT $ getGroupMemberCIBySharedMsgId db user g (memberId' m) msgId) >>= \case
@@ -1292,7 +1303,22 @@ relayGroupFileDescr user g m msgId gfdDescr gfdExpires gfdBadge
       if not withoutFile || null devices
         then pure False
         else do
-          let d = DeviceGroupFileDescr {gfdGroup = groupDeviceKey g, gfdMemberId = memberId' m, gfdMsgId = msgId, gfdDescr, gfdExpires, gfdBadge}
+          let d = DeviceGroupFileDescr {gfdGroup = groupDeviceKey g, gfdMemberId = memberId' m, gfdMsgId = msgId, gfdDescr, gfdExpires, gfdBadge, gfdFwd = if fwd then Just True else Nothing, gfdChannel = Nothing}
+          forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId (DCMGroupFileDescr d) `catchAllErrors` eToView
+          pure True
+
+-- | E9h5g2. The same for a part of a message of the channel that a relay forwarded (FwdChannel: no author): the message
+-- of a channel is not given to the other devices (mirrorGroupRcvItem), so this device does not have it, and the device
+-- that has it adds the part (receiveRelayedGroupFileDescr with gfdChannel). False without other devices.
+relayGroupChannelFileDescr :: User -> GroupInfo -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM Bool
+relayGroupChannelFileDescr user g@GroupInfo {membership} msgId gfdDescr gfdExpires gfdBadge
+  | not devicesSupported = pure False
+  | otherwise = do
+      devices <- withStore' (`getActiveUserDevices` user)
+      if null devices
+        then pure False
+        else do
+          let d = DeviceGroupFileDescr {gfdGroup = groupDeviceKey g, gfdMemberId = memberId' membership, gfdMsgId = msgId, gfdDescr, gfdExpires, gfdBadge, gfdFwd = Nothing, gfdChannel = Just True}
           forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId (DCMGroupFileDescr d) `catchAllErrors` eToView
           pure True
 
@@ -1300,19 +1326,70 @@ relayGroupFileDescr user g m msgId gfdDescr gfdExpires gfdBadge
 -- added to the file here as when the member sends it (deviceGroupFileDescr), when this device has the file. A device
 -- without the file ignores it (it does not relay it again).
 receiveRelayedGroupFileDescr :: User -> DeviceGroupFileDescr -> CM ()
-receiveRelayedGroupFileDescr user DeviceGroupFileDescr {gfdGroup, gfdMemberId, gfdMsgId, gfdDescr, gfdExpires, gfdBadge} = do
+receiveRelayedGroupFileDescr user DeviceGroupFileDescr {gfdGroup, gfdMemberId, gfdMsgId, gfdDescr, gfdExpires, gfdBadge, gfdFwd, gfdChannel} = do
   cxt <- asks storeCxt
   withStore' (\db -> localGroupId db user gfdGroup) >>= mapM_ (\gId -> do
     g <- withStore $ \db -> getGroupInfo db cxt user gId
-    liftIO (readTVarIO deviceGroupFileDescr) >>= mapM_ (\process -> process user g gfdMemberId gfdMsgId gfdDescr gfdExpires gfdBadge))
+    -- E9h5g2: first, as the host forwards a part even when its processing fails
+    when (gfdFwd == Just True) $ answerGroupFileDescrFwd user g gfdMemberId gfdMsgId `catchAllErrors` eToView
+    -- the author: Nothing for a message of the channel that a relay forwarded (E9h5g2)
+    let author_ = if gfdChannel == Just True then Nothing else Just gfdMemberId
+    liftIO (readTVarIO deviceGroupFileDescr) >>= mapM_ (\process -> process user g author_ gfdMsgId gfdDescr gfdExpires gfdBadge))
+
+-- | E9h5g2. A relayed part asks how the host forwards it (gfdFwd): when the message of the file is here, of that member
+-- (as validSender checks it: the member, or an owner for a message of the channel), the devices get its scope
+-- (DCMGroupFileDescrFwd); the device that has the part from the member forwards it then. Otherwise no answer.
+answerGroupFileDescrFwd :: User -> GroupInfo -> MemberId -> SharedMsgId -> CM ()
+answerGroupFileDescrFwd user@User {userId} g@GroupInfo {groupId} authorId msgId = do
+  cxt <- asks storeCxt
+  item_ <- withStore' $ \db -> runExceptT $ do
+    fileId <- getGroupFileIdBySharedMsgId db userId groupId msgId
+    getChatItemByFileId db cxt user fileId
+  fwd_ <- either (const $ pure Nothing) fwdOf item_
+  forM_ fwd_ $ \(fwdAsGroup, fwdScope) -> do
+    let (support, supportMemberId) = case fwdScope of
+          Nothing -> (False, Nothing)
+          Just GCSIMemberSupport {groupMember_} -> (True, memberId' <$> groupMember_)
+        d = DeviceGroupFileDescrFwd {gffGroup = groupDeviceKey g, gffMemberId = authorId, gffMsgId = msgId, gffAsGroup = fwdAsGroup, gffSupport = support, gffSupportMemberId = supportMemberId}
+    devices <- withStore' (`getActiveUserDevices` user)
+    forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId (DCMGroupFileDescrFwd d) `catchAllErrors` eToView
+  where
+    -- sent as the group, and the scope
+    fwdOf :: AChatItem -> CM (Maybe (Bool, Maybe GroupChatScopeInfo))
+    fwdOf = \case
+      AChatItem SCTGroup SMDRcv (GroupChat _ scopeInfo) ChatItem {chatDir = CIGroupRcv m}
+        | sameMemberId authorId m -> pure $ Just (False, scopeInfo)
+      AChatItem SCTGroup SMDRcv (GroupChat _ scopeInfo) ChatItem {chatDir = CIChannelRcv} -> do
+        cxt <- asks storeCxt
+        withStore' (\db -> runExceptT $ getGroupMemberByMemberId db cxt user g authorId) <&> \case
+          Right author | memberRole' author == GROwner -> Just (True, scopeInfo)
+          _ -> Nothing
+      _ -> pure Nothing
+
+-- | E9h5g2. The answer of the device that has the message (answerGroupFileDescrFwd): the parts that this device got
+-- from the member and relayed with gfdFwd are forwarded to the members (deviceGroupFileDescrFwd, set when the chat
+-- starts: forwardRelayedGroupFileDescr in Subscriber). A device without such parts does nothing.
+receiveGroupFileDescrFwd :: User -> DeviceGroupFileDescrFwd -> CM ()
+receiveGroupFileDescrFwd user d@DeviceGroupFileDescrFwd {gffGroup} = do
+  cxt <- asks storeCxt
+  withStore' (\db -> localGroupId db user gffGroup) >>= mapM_ (\gId -> do
+    g <- withStore $ \db -> getGroupInfo db cxt user gId
+    liftIO (readTVarIO deviceGroupFileDescrFwd) >>= mapM_ (\process -> process user g d))
+
+deviceGroupFileDescrFwd :: TVar (Maybe (User -> GroupInfo -> DeviceGroupFileDescrFwd -> CM ()))
+deviceGroupFileDescrFwd = unsafePerformIO $ newTVarIO Nothing
+{-# NOINLINE deviceGroupFileDescrFwd #-}
+
+setDeviceGroupFileDescrFwd :: (User -> GroupInfo -> DeviceGroupFileDescrFwd -> CM ()) -> IO ()
+setDeviceGroupFileDescrFwd = atomically . writeTVar deviceGroupFileDescrFwd . Just
 
 -- | The processing of a part of the description of a file that a member of a group sent (set when the chat starts,
 -- as deviceFileDescr): for a part that another device of the user relayed (receiveRelayedGroupFileDescr).
-deviceGroupFileDescr :: TVar (Maybe (User -> GroupInfo -> MemberId -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()))
+deviceGroupFileDescr :: TVar (Maybe (User -> GroupInfo -> Maybe MemberId -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()))
 deviceGroupFileDescr = unsafePerformIO $ newTVarIO Nothing
 {-# NOINLINE deviceGroupFileDescr #-}
 
-setDeviceGroupFileDescr :: (User -> GroupInfo -> MemberId -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()) -> IO ()
+setDeviceGroupFileDescr :: (User -> GroupInfo -> Maybe MemberId -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()) -> IO ()
 setDeviceGroupFileDescr = atomically . writeTVar deviceGroupFileDescr . Just
 
 -- | After the chat starts: while messages wait for a conversation, it is asked for again, less and less often, as
@@ -7256,6 +7333,7 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
       -- a message of a newer version: it is acknowledged and ignored
       Right (DCMFileDescr d) -> whenActive $ receiveRelayedFileDescr user d
       Right (DCMGroupFileDescr d) -> whenActive $ receiveRelayedGroupFileDescr user d
+      Right (DCMGroupFileDescrFwd d) -> whenActive $ receiveGroupFileDescrFwd user d
       -- media on demand (H3)
       Right (DCMFileReq r) -> whenActive $ unlessM deviceFileReqIsOff $ answerDeviceFileReq user device r
       Right (DCMFileNone n) -> whenActive $ receiveDeviceFileNone user device n
