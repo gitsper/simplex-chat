@@ -264,6 +264,10 @@ chatDeviceStressTests = do
   describe "group file descriptions" $ do
     longIt 600 "should send the description of a file sent to a group when the upload ends after the other device took the group" testDeviceGroupFileDescrWaits
     longIt 600 "should give the description of a file of a member that comes to the device without the file to the device that has it" testDeviceGroupFileDescrRelayed
+  -- E9h7b: the upload of the file of a message that was not sent (the agent refused it: another device had the
+  -- conversation) is not a standalone upload
+  describe "unsent files" $
+    longIt 300 "should show no standalone upload for the file of a message that was not sent, and still show a standalone upload" testDeviceUnsentFileNotShown
   describe "stop while copying" $ do
     longIt 600 "should give a message of the contact to every device when the copy to one device failed" testDeviceStopWhileCopying
     longIt 600 "should give a message that the user sent to every device when the copy to one device failed" testDeviceStopWhileCopyingSent
@@ -4033,6 +4037,60 @@ testDeviceGroupFileDescrRelayed ps = flip (withDevicesX 2 (\o -> o {autoAcceptFi
     labelledFor 120 10 (groupFileState (folders !! 3) dan "g-img") [("rcv_complete", Just (digestB src))]
     forM_ [d1, d2] $ \d -> labelledFor 60 11 (query_' d "SELECT COUNT(1) FROM device_files") [Only 0]
   noErrors [d1, d2, dan]
+
+-- | E9h7b. The first device sends a file of several chunks to the contact while the file server is away: the message
+-- goes, the upload waits (1, 2). The file is then taken from its item (3), which is what the first upload of a message
+-- that the agent refused looks like (CONN NOT_HELD: the second device had the conversation; the message is sent again
+-- with a new upload, or it waits). When the upload ends the device shows no standalone upload: no "upload complete"
+-- with a link, no redirect file (4; before, it uploaded a redirect file and showed its link, which the pairing in the
+-- media scale test took for the invitation, c41e), and the record of the file is deleted (5). A standalone upload
+-- (/_upload) still shows its link (6), and the contact downloads the file with it (7). No errors on the device (8).
+testDeviceUnsentFileNotShown :: HasCallStack => TestParams -> IO ()
+testDeviceUnsentFileNotShown ps = flip (withDevicesX 2 id [cathProfile] withCath) ps $ \Devs {dev} os -> do
+  let cath = head os
+      src = groupTestContent "u-file" 600000
+      srcS = groupTestContent "s-file" 600000
+      standaloneLine l = "upload complete" `isInfixOf` l || "preparing redirect file" `isInfixOf` l || "standalone" `isInfixOf` l
+      checked k = handle (\(ErrorCall e) -> error $ "check " <> show k <> ": " <> e)
+  d1 <- dev 1
+  folders <- groupFileFolders ps [d1, cath]
+  let folder1 = head folders
+      folderC = folders !! 1
+      unsentRows = query_' d1 "SELECT COUNT(1) FROM files WHERE file_name = 'u-file.bin' AND contact_id IS NOT NULL AND chat_item_id IS NULL"
+  B.writeFile (folder1 </> "u-file.bin") src
+  B.writeFile (folder1 </> "s-file.bin") srcS
+  d1 `send` "@cath before"
+  labelledFor 60 1 (rcvd cath "before") [Only 1]
+  [Only c1] <- query_' d1 "SELECT contact_id FROM contacts WHERE local_display_name = 'cath' AND is_user = 0"
+  -- the file server is away: the message of the file goes, its upload waits
+  d1 `send` ("/_send @" <> show c1 <> " json [{\"filePath\": \"u-file.bin\", \"msgContent\": {\"type\": \"file\", \"text\": \"u-file\"}}]")
+  labelledFor 60 2 (rcvd cath "u-file") [Only 1]
+  -- the file has no item now: the first upload of a message that the agent refused
+  withCCTransaction d1 (`DB.execute_` "UPDATE files SET chat_item_id = NULL WHERE file_name = 'u-file.bin'")
+  labelled 3 unsentRows [Only 1]
+  _ <- allLines d1
+  withXFTPServer ps $ do
+    -- the upload ends: the lines of the device until its record is gone (or a standalone upload shows), and after
+    let untilEnded :: Int -> [String] -> IO [String]
+        untilEnded left acc = do
+          l_ <- timeout 100000 (getTermLine d1)
+          let acc' = maybe acc (: acc) l_
+          ended <- (== [Only 0]) <$> unsentRows
+          if ended || left <= 0 || any standaloneLine acc' then (reverse acc' <>) <$> allLines d1 else untilEnded (left - 1) acc'
+    ls <- untilEnded 1200 []
+    labelledFor 0 4 (pure $ filter standaloneLine ls) []
+    labelled 5 (query_' d1 "SELECT COUNT(1) FROM files WHERE file_name = 'u-file.bin'") [Only 0]
+    -- a standalone upload shows its link, and the contact downloads the file with it
+    [Only u1] <- query_' d1 "SELECT user_id FROM users WHERE local_display_name = 'alice'"
+    d1 `send` ("/_upload " <> show u1 <> " s-file.bin")
+    doneLine <- checked (6 :: Int) $ lineWithGet d1 "upload complete. download with:"
+    labelledFor 0 6 (pure $ "s-file.bin" `isInfixOf` doneLine) True
+    uri <- checked (6 :: Int) $ getTermLine d1
+    [Only u3] <- query_' cath "SELECT user_id FROM users WHERE local_display_name = 'cath'"
+    cath `send` ("/_download " <> show u3 <> " " <> uri <> " s-file.out")
+    checked (7 :: Int) $ lineWith cath "completed standalone receiving file"
+    labelled 7 (digestB <$> B.readFile (folderC </> "s-file.out")) (digestB srcS)
+  labelledFor 0 8 (filter ("error" `isInfixOf`) <$> allLines d1) []
 
 -- the content of a file of the tests of the descriptions in a group
 groupTestContent :: String -> Int -> B.ByteString
