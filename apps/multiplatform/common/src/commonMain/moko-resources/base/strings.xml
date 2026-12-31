@@ -3485,4 +3485,7 @@
   <string name="device_history_getting_from">Getting earlier messages from %1$s…</string>
   <string name="device_history_getting">Getting earlier messages from your other devices…</string>
   <string name="device_history_no_device">Your other devices do not answer now. Earlier messages that they have come later.</string>
+  <string name="device_cant_be_reached">%1$s can\'t be reached. Remove it only if it is off or wiped.</string>
+  <string name="device_cant_be_reached_remove">Remove the device anyway</string>
+  <string name="device_state_cant_be_reached">Can\'t be reached</string>
 </resources>
