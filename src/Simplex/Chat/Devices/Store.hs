@@ -2284,8 +2284,9 @@ getItemRcvFileNoDescr db User {userId} itemId =
   maybeFirstRow fromOnly $
     DB.query
       db
-      "SELECT f.file_id FROM files f JOIN rcv_files r ON r.file_id = f.file_id LEFT JOIN xftp_file_descriptions d ON d.file_descr_id = r.file_descr_id WHERE f.user_id = ? AND f.chat_item_id = ? AND f.protocol = 'xftp' AND COALESCE(f.cancelled, 0) = 0"
-        <> " AND (r.file_descr_id IS NULL OR (d.file_descr_part_no = 0 AND d.file_descr_text = ''))"
+      ( "SELECT f.file_id FROM files f JOIN rcv_files r ON r.file_id = f.file_id LEFT JOIN xftp_file_descriptions d ON d.file_descr_id = r.file_descr_id WHERE f.user_id = ? AND f.chat_item_id = ? AND f.protocol = 'xftp' AND COALESCE(f.cancelled, 0) = 0"
+          <> " AND (r.file_descr_id IS NULL OR (d.file_descr_part_no = 0 AND d.file_descr_text = ''))"
+      )
       (userId, itemId)
 
 -- | Makes the file the file of the item.
