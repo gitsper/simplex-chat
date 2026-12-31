@@ -23,10 +23,10 @@ import Test.Hspec hiding (it)
 import ChatClient (TestCC (..), createTestChat, startTestChat, stopTestChat, testCfg, testOpts, tmpFile, withXFTPServer)
 import ChatTests.DeviceStress (Devs (..), activeDevices, allLines, codeOf, deviceIdOf, historyChatsDone, historyChatsWaiting, joinPending, labelled, labelledFor, lineWith, linkOf, longIt, ownDeviceUid, pairDevice, pendingChanges, query_', rcvd)
 import ChatTests.DeviceStress (agentQuery_', deviceProfiles, drain, outboxDiag, pairDevices, rebuildAway, withCath, withDevicesK)
-import ChatTests.Utils (cathProfile, connectUsers, createGroup3, danProfile, getInvitation, send, withCCTransaction, (##>), (<##))
+import ChatTests.Utils (cathProfile, connectUsers, createGroup3, danProfile, getInvitation, send, withCCAgentTransaction, withCCTransaction, (##>), (<##))
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently, concurrently_, mapConcurrently_)
-import Control.Concurrent.STM (atomically, readTQueue)
+import Control.Concurrent.STM (atomically, lengthTBQueue, readTQueue, readTVarIO, tryReadTMVar)
 import Control.Exception (SomeException, bracket, finally, handle, onException)
 import Control.Monad
 import Control.Monad.Except (runExceptT)
@@ -35,14 +35,19 @@ import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy.Char8 as LB
 import Data.IORef (modifyIORef, newIORef, readIORef)
 import Data.Int (Int64)
+import qualified Data.Map.Strict as M
 import Data.List (find, isInfixOf, isPrefixOf, sort, sortOn)
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
 import qualified Data.Set as S
 import qualified Data.Text as T
 import Data.Time.Clock (UTCTime (..), addUTCTime, diffUTCTime, getCurrentTime)
 import Database.SQLite.Simple (Only (..), Query)
+import Simplex.Chat.Controller (ChatController (chatLock, entityLocks, smpAgent))
 import Simplex.Chat.Devices (setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait, setDeviceOutboxCap)
 import Simplex.Chat.Options (ChatOpts (autoAcceptFileSize, markRead, optFilesFolder))
+import Simplex.Chat.Store.Shared (ChatLockEntity (..))
+import Simplex.Messaging.Agent (debugAgentLocks)
+import Simplex.Messaging.Agent.Client (AgentClient (subQ), getAgentWorkersSummary)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import qualified Simplex.Messaging.Crypto as C
 import Simplex.Messaging.Crypto.File (CryptoFile (..), CryptoFileArgs (..))
@@ -580,7 +585,7 @@ testScaleMedia full ps = do
     let jc = chatController d3
     setDeviceHistorySyncPage jc (Just 10)
     (`finally` setDeviceHistorySyncPage jc Nothing) $ do
-      start <- heldJoin [d1, d2] d3 "alice" "m-%" (pairDevice d1 2 d3)
+      start <- heldJoin [d1, d2] d3 "alice" "m-%" (pairDevice d1 2 d3 `onException` pairingDiag [d1, d2, d3])
       run <- waitCopy 105 (startTime start) [d1, d2, d3] (scaleCount d3 "alice" "m-%") (length files) ((== (1, 0)) <$> historyStateOf d3 "alice")
       copyMeasure "media-50 join-3" 3 [d1, d2] d3 "alice" "m-%" start run
     labelled 105 (scaleIds d3 "alice" "m-%") [(length files, 1)]
@@ -1664,6 +1669,49 @@ heldJoin srcs j userName pat pairing = do
   uId <- userIdOf j userName
   j `send` ("/_device history sync " <> show uId)
   pure start
+
+-- | What the devices do when a pairing shows no code (c41: the device that joined printed nothing for 20 s after
+-- /device connect, in 4 of 8 runs of the media test): the devices with the status of their agent connection (the
+-- queues, the confirmations, the commands of the agent that wait), the downloads and uploads of the agent that are not
+-- complete, the events that wait for the chat (the queue of the agent to the chat), the locks of the chat and of the
+-- agent that are held (with what holds them), the workers of the agent, and the last lines.
+pairingDiag :: [TestCC] -> IO ()
+pairingDiag ds = forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> handle (\e -> putStrLn ("DIAG pairing device " <> show i <> " not read: " <> show (e :: SomeException))) $ do
+  let cc = chatController d
+      a = smpAgent cc
+      tag = "DIAG pairing device " <> show i <> " "
+  devs <- withCCTransaction d (`DB.query_` "SELECT device_id, CAST(device_status AS TEXT), hex(agent_conn_id) FROM devices ORDER BY device_id") :: IO [(Int, String, String)]
+  putStrLn $ tag <> "devices (id, status, agent connection): " <> show devs
+  rq <- withCCAgentTransaction d (`DB.query_` "SELECT hex(conn_id), status FROM rcv_queues WHERE conn_id IN (SELECT conn_id FROM connections WHERE deleted = 0)") :: IO [(String, String)]
+  sq <- withCCAgentTransaction d (`DB.query_` "SELECT hex(conn_id), status FROM snd_queues") :: IO [(String, String)]
+  let ofDevice = filter (\(c, _) -> c `elem` map (\(_, _, c') -> c') devs)
+  putStrLn $ tag <> "queues of the devices (connection, status): receive " <> show (ofDevice rq) <> ", send " <> show (ofDevice sq)
+  confs <- withCCAgentTransaction d (`DB.query_` "SELECT hex(conn_id), accepted, created_at FROM conn_confirmations") :: IO [(String, Int, String)]
+  cmds <- withCCAgentTransaction d (`DB.query_` "SELECT hex(conn_id), CAST(command_tag AS TEXT), COALESCE(failed, 0), created_at FROM commands ORDER BY command_id") :: IO [(String, String, Int, String)]
+  putStrLn $ tag <> "confirmations (connection, accepted, at): " <> show confs <> ", commands that wait (connection, tag, failed, at): " <> show cmds
+  rcv <- withCCAgentTransaction d (`DB.query_` "SELECT rcv_file_id, status, deleted FROM rcv_files WHERE status != 'complete'") :: IO [(Int, String, Int)]
+  snd' <- withCCAgentTransaction d (`DB.query_` "SELECT snd_file_id, status, deleted FROM snd_files WHERE status != 'complete'") :: IO [(Int, String, Int)]
+  putStrLn $ tag <> "agent downloads not complete (id, status, deleted): " <> show rcv <> ", uploads not complete: " <> show snd'
+  waiting <- atomically $ lengthTBQueue (subQ a)
+  chatHeld <- atomically $ tryReadTMVar (chatLock cc)
+  entities <- readTVarIO (entityLocks cc) >>= mapM (atomically . tryReadTMVar)
+  agentLocks <- debugAgentLocks a
+  workers <- getAgentWorkersSummary a
+  putStrLn $ tag <> "events of the agent waiting for the chat: " <> show waiting <> ", chat lock: " <> show chatHeld <> ", entity locks held: " <> show [(lockName e, n) | (e, Just n) <- M.toList entities] <> ", agent locks: " <> show agentLocks
+  putStrLn $ tag <> "agent workers: " <> show workers
+  ls <- allLines d
+  putStrLn $ tag <> "last lines " <> show (map (take 160) $ drop (length ls - 15) ls)
+  where
+    lockName = \case
+      CLInvitation _ -> "invitation"
+      CLConnection c -> "connection " <> show c
+      CLContact c -> "contact " <> show c
+      CLGroup g -> "group " <> show g
+      CLUserContact c -> "user contact " <> show c
+      CLContactRequest c -> "contact request " <> show c
+      CLFile f -> "file " <> show f
+      CLBadgeUser u -> "badge user " <> show u
+      CLUserProfile -> "user profile"
 
 fixed2 :: Double -> String
 fixed2 x = show (fromIntegral (round (x * 100) :: Integer) / 100 :: Double)
