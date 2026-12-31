@@ -527,7 +527,8 @@ awayTexts cc = map fromOnly <$> withCCTransaction cc (\db -> DB.query_ db "SELEC
 -- has every message of the files once, and what is known of each file, of the last messages (the copy of the
 -- profile) and of the older ones (the pages): its name and its size, and no file record, as the files are not
 -- downloaded from the devices yet (H3) (105); the files that the user sent are on the device that gave them (106);
--- in the order of the main device (107), without an error (108).
+-- in the order of the main device (107), without an error (108). It asks for some of the old files (E9h6, H3): they
+-- come from the main device with their content (109), and no request or upload is left (110).
 testScaleMedia :: HasCallStack => Bool -> TestParams -> IO ()
 testScaleMedia full ps = do
   forM_ [1 .. 4 :: Int] $ createDirectoryIfMissing True . mediaFolder ps
@@ -588,6 +589,20 @@ testScaleMedia full ps = do
     sameList 107 jTexts srcTexts
     sameList 107 srcTexts (map mediaText files)
     errorsOn 108 d3
+    -- E9h6 (H3): the device that joined asks for some of the old files (it has no description of them): the smallest
+    -- file that each device sent and the smallest image of the contact come from the main device with their content
+    -- (109), and nothing of the requests and uploads is left (110)
+    let smallest p = take 1 $ sortOn mfSize $ filter p files
+        asked = smallest ((== 1) . mfFrom) <> smallest ((== 2) . mfFrom) <> smallest (\f -> mfFrom f == 0 && mfImage f)
+        askedTexts = map mediaText asked
+    c3 <- contactIdOf d3 "cath"
+    forM_ askedTexts $ \t -> do
+      i <- itemIdOf d3 t
+      d3 `send` ("/_device file @" <> show c3 <> " " <> show i)
+    labelledFor 300 109 ((\rows -> [r | r@(t, _, _) <- rows, t `elem` askedTexts]) <$> mediaRows (mediaFolder ps 3) d3 "m-") (sortOn fst3 $ expectedFiles "snd_complete" (filter ((/= 0) . mfFrom) asked) <> expectedFiles "rcv_complete" (filter ((== 0) . mfFrom) asked))
+    labelledFor 60 110 (query_' d3 "SELECT COUNT(1) FROM device_file_reqs") [Only 0]
+    forM_ [d1, d2] $ \d -> labelledFor 60 110 (query_' d "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+    errorsOn 110 d3
 
 -- | The device that joins stops during the copy of the history; meanwhile the first device sends files to the
 -- contact (one of 20 MB, 600 KB at the small sizes, and one over the largest chunk) and the contact sends two images

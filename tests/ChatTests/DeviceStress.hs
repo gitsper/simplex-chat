@@ -44,6 +44,9 @@ import Simplex.Chat.Devices (deviceChats, listDevices)
 import Simplex.Chat.Devices (decodeDeviceMsg, encodeDeviceMsg, setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait)
 import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), DeviceHistoryPage (..), DeviceHistoryReq (..))
 import Simplex.Chat.Devices (setDeviceFenceShut)
+import Simplex.Chat.Devices (setDeviceFileReqOff, setDeviceFileReqWait)
+import Simplex.Chat.Devices.Types (DeviceFile (..), DeviceFileNone (..), DeviceFileReq (..))
+import Simplex.Chat.Types (FileDescr (..), SharedMsgId (..))
 import Simplex.Chat.Devices (setDeviceListResendHeld, setDeviceListResendHeldAfterMe, setDeviceLoseAsk, setDeviceUsersFail)
 import Simplex.Chat.Devices.Types (DeviceIntro (..))
 import Simplex.Chat.Devices.Types (Device (deviceStatus, routerQueueFull), DeviceStatus (..))
@@ -200,6 +203,23 @@ chatDeviceStressTests = do
     longIt 300 "should copy the history of a group and of the private notes to a device that joined, without a command" testDeviceHistorySyncChats
     longIt 300 "should copy the history of the groups after the conversations with contacts and the private notes" testDeviceHistorySyncGroupsLast
     longIt 300 "should keep the other messages of a page of a group, without an error, when a member is not on the device" testDeviceHistoryGroupUnknown
+  -- E9h6 (H3): the file of a message from another device of the user
+  describe "media on demand" $ do
+    it "should read the messages of media on demand, and a later one as an unknown message" $ \_ -> do
+      decodeDeviceMsg "{\"event\":\"fileReq2\",\"params\":{\"freqId\":\"r\"}}" `shouldBe` Right (DCMUnknown "fileReq2")
+      let req = DCMFileReq DeviceFileReq {freqId = "r", freqConnId = Just (AgentConnId "c"), freqGroup = Nothing, freqMemberId = Nothing, freqMsgId = SharedMsgId "m", freqSent = True, freqDigest = Nothing}
+          none' = DCMFileNone DeviceFileNone {noneReqId = "r", noneReason = "notHere"}
+          got = DCMFileGot "r"
+          descr = FileDescr {fileDescrText = "d", fileDescrPartNo = 1, fileDescrComplete = True}
+          mirrored = DeviceFile {fileConnId = Just (AgentConnId "c"), fileGroup = Nothing, fileMemberId = Nothing, fileMsgId = SharedMsgId "m", fileSent = False, fileName = "f", fileSize = 1, fileDigest = Nothing, fileDescr = descr, fileReqId = Nothing}
+          answer = DCMFile mirrored {fileReqId = Just "r"}
+      -- check 1: each message reads back as it was written
+      forM_ [req, none', got, answer, DCMFile mirrored] $ \m -> decodeDeviceMsg (encodeDeviceMsg m) `shouldBe` Right m
+      -- check 2: a file without a request is written as before (an earlier version reads the same message)
+      B.isInfixOf "fileReqId" (encodeDeviceMsg $ DCMFile mirrored) `shouldBe` False
+    longIt 300 "should get the file of a message from the main device when the router of the contact does not have it any more" testDeviceFileFromMain
+    longIt 300 "should get the file from another device when the main device does not have it, and go on after a device that does not answer as an earlier version" testDeviceFileFromOther
+    longIt 300 "should show that a file that no device has is not available, and not ask for it again" testDeviceFileUnavailable
   describe "idle" $ do
     longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
     longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
@@ -233,6 +253,162 @@ chatDeviceStressTests = do
     longIt 3600 "should keep all messages, once and in order: 5 devices, short rounds, about 500 messages" $ testDeviceTraffic 5 60 3
     longIt 3600 "should keep all messages, once and in order: 5 devices, about 2300 messages" $ testDeviceTraffic 5 100 10
     longIt 10800 "should keep all messages, once and in order: 9 devices, about 5200 messages" $ testDeviceTraffic 9 150 15
+
+-- E9h6 (H3): media on demand. Three devices of alice and cath, the file server of the test, a folder for the files
+-- of each client (the devices from 1, cath the fourth). The contact's file comes to the device that has the
+-- conversation, which downloads it when it is up to autoAccept bytes; the other devices get the file offered (a file
+-- that is not an image). The test removes the chunk files of the file server, as the server does when the file
+-- expires: a description of the router of the contact fails with AUTH.
+withH3Devices :: HasCallStack => Integer -> (HasCallStack => TestCC -> TestCC -> TestCC -> TestCC -> IO ()) -> TestParams -> IO ()
+withH3Devices autoAccept test ps = withXFTPServer ps $ flip (withDevicesX 3 (\o -> o {autoAcceptFileSize = autoAccept}) [cathProfile] withCath) ps $ \Devs {dev, devs} os -> do
+  let cath = head os
+  ds <- devs
+  forM_ ds $ \d -> do
+    labelledFor 60 0 (activeDevices d) [Only 2]
+    labelledFor 60 0 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+  forM_ (zip [1 :: Int ..] (ds <> [cath])) $ \(i, cc) -> do
+    createDirectoryIfMissing True (h3Folder ps i)
+    cc `send` ("/_files_folder " <> h3Folder ps i)
+  B.readFile "./tests/fixtures/test.pdf" >>= B.writeFile (h3Folder ps 4 </> "test.pdf")
+  historiesCopied ds
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  test d1 d2 d3 cath
+
+h3Folder :: TestParams -> Int -> FilePath
+h3Folder ps i = tmpFile ps ("e9h6_files_" <> show i)
+
+-- the contact sends the file (test.pdf) with the text
+h3SendFile :: HasCallStack => TestCC -> String -> IO ()
+h3SendFile cath t = do
+  [Only aliceId] <- query_' cath "SELECT contact_id FROM contacts WHERE local_display_name = 'alice'"
+  cath `send` ("/_send @" <> show aliceId <> " json [{\"filePath\": \"test.pdf\", \"msgContent\": {\"type\": \"file\", \"text\": \"" <> t <> "\"}}]")
+
+h3ReqIds :: TestCC -> IO [Only String]
+h3ReqIds cc = withCCTransaction cc (`DB.query_` "SELECT req_id FROM device_file_reqs")
+
+-- the device asks for the file of the message with the text (/_device file)
+h3AskFile :: HasCallStack => TestCC -> String -> IO ()
+h3AskFile cc t = do
+  [Only ctId] <- query_' cc "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
+  [Only iId] <- withCCTransaction cc (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only t)) :: IO [Only Int]
+  cc `send` ("/_device file @" <> show ctId <> " " <> show iId)
+
+-- the status of the file of the message (without the progress)
+h3FileState :: TestCC -> String -> IO [String]
+h3FileState cc t = map (takeWhile (/= ' ') . fromOnly) <$> withCCTransaction cc (\db -> DB.query db "SELECT f.ci_file_status FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = ?" (Only t))
+
+-- the content of the complete file of the message, in the folder of the client
+h3Content :: TestParams -> Int -> TestCC -> String -> IO (Maybe B.ByteString)
+h3Content ps k cc t = do
+  rows <- withCCTransaction cc (\db -> DB.query db "SELECT f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = ? AND f.ci_file_status = 'rcv_complete'" (Only t)) :: IO [(Maybe FilePath, Maybe C.SbKey, Maybe C.CbNonce)]
+  case rows of
+    [(Just path, key, nonce)] -> either (const Nothing) (Just . LB.toStrict) <$> runExceptT (CF.readFile $ CryptoFile (h3Folder ps k </> path) (CFArgs <$> key <*> nonce))
+    _ -> pure Nothing
+
+-- the request of the device for a file: its state, the device asked (0: none), the devices that said no
+h3Req :: TestCC -> IO [(String, Int, String)]
+h3Req cc = withCCTransaction cc (`DB.query_` "SELECT state, COALESCE(device_id, 0), tried FROM device_file_reqs")
+
+-- the id that the device has for the other device
+h3DeviceId :: HasCallStack => TestCC -> TestCC -> IO Int
+h3DeviceId cc other = do
+  [Only u] <- ownDeviceUid other
+  [Only i] <- deviceIdOf cc u
+  pure i
+
+h3RemoveChunks :: HasCallStack => TestParams -> IO ()
+h3RemoveChunks ps = do
+  chunkFiles <- listDirectory (xftpServerFiles ps)
+  forM_ chunkFiles $ \f -> removeFile (xftpServerFiles ps </> f)
+
+-- | The device that has the conversation downloaded the file of the contact (1); the others have it offered (2). The
+-- router does not have the file any more. The second device asks for it: it tries the router of the contact (the
+-- description is fresh), gets AUTH, and asks the main device, which uploads the file again to the file server of
+-- the user: the second device has the file with its content (3). It says that the download ended, and the first
+-- device deletes the upload (nothing of it is on the file server any more, long before the 15 minutes without an
+-- answer, 4). The contact got nothing (5), and the third device did not ask (5).
+testDeviceFileFromMain :: HasCallStack => TestParams -> IO ()
+testDeviceFileFromMain ps = withH3Devices 1000000 (\d1 d2 d3 cath -> do
+  src <- B.readFile "./tests/fixtures/test.pdf"
+  h3SendFile cath "f1"
+  labelledFor 60 1 (h3FileState d1 "f1") ["rcv_complete"]
+  forM_ [d2, d3] $ \d -> labelledFor 60 2 (h3FileState d "f1") ["rcv_invitation"]
+  h3RemoveChunks ps
+  cathItems <- query_' cath "SELECT COUNT(1) FROM chat_items"
+  h3AskFile d2 "f1"
+  labelledFor 90 3 (h3FileState d2 "f1") ["rcv_complete"]
+  labelled 3 (h3Content ps 2 d2 "f1") (Just src)
+  labelledFor 60 4 (h3Req d2) []
+  labelledFor 60 4 (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+  labelledFor 60 4 (listDirectory (xftpServerFiles ps)) []
+  labelled 5 (query_' cath "SELECT COUNT(1) FROM chat_items") cathItems
+  labelled 5 (h3FileState d3 "f1") ["rcv_invitation"]) ps
+
+-- | The second device has the conversation and the file (10); the main device and the third device have it offered.
+-- The router does not have the file any more. The second device does with a request for a file what a version before
+-- media on demand does (it does not answer). The third device asks: the main device does not have the file, and the
+-- second device is asked (11); it took the request as a message that it does not know (nothing waits for it, 12) and
+-- uploaded nothing (13), and the messages between the devices go on (14). Asked again after its time (3 seconds
+-- here), no device is left in this round (15). With the version of media on demand the second device gives the file
+-- when the user asks again (16), and nothing of the request is left (17).
+testDeviceFileFromOther :: HasCallStack => TestParams -> IO ()
+testDeviceFileFromOther ps = withH3Devices 1000000 (\d1 d2 d3 cath -> do
+  src <- B.readFile "./tests/fixtures/test.pdf"
+  d2 `send` "@cath take"
+  labelledFor 60 10 (rcvd cath "take") [Only 1]
+  labelledFor 60 10 (held d2) [Only 1]
+  h3SendFile cath "f2"
+  labelledFor 60 10 (h3FileState d2 "f2") ["rcv_complete"]
+  forM_ [d1, d3] $ \d -> labelledFor 60 10 (h3FileState d "f2") ["rcv_invitation"]
+  h3RemoveChunks ps
+  d1Id <- h3DeviceId d3 d1
+  d2Id <- h3DeviceId d3 d2
+  setDeviceFileReqOff (chatController d2) True
+  setDeviceFileReqWait (chatController d3) (Just 3)
+  (`finally` (setDeviceFileReqOff (chatController d2) False >> setDeviceFileReqWait (chatController d3) Nothing)) $ do
+    h3AskFile d3 "f2"
+    labelledFor 90 11 (h3Req d3) [("asking", d2Id, show d1Id <> ":notHere")]
+    forM_ [d1, d2, d3] $ \d -> labelledFor 60 12 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+    labelled 13 (query_' d2 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+    labelled 13 (h3FileState d3 "f2") ["rcv_error"]
+    d3 `send` "@cath after-1"
+    labelledFor 60 14 (rcvd cath "after-1") [Only 1]
+    labelledFor 60 14 (sent d2 "after-1") [Only 1]
+    threadDelay 3500000
+    h3AskFile d3 "f2"
+    labelledFor 30 15 (h3Req d3) [("failed", 0, show d1Id <> ":notHere," <> show d2Id <> ":noAnswer")]
+  h3AskFile d3 "f2"
+  labelledFor 90 16 (h3FileState d3 "f2") ["rcv_complete"]
+  labelled 16 (h3Content ps 3 d3 "f2") (Just src)
+  labelledFor 60 17 (h3Req d3) []
+  labelledFor 60 17 (query_' d2 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+  labelled 17 (h3FileState d1 "f2") ["rcv_invitation"]) ps
+
+-- | No device downloaded the file (no file is received without asking here): each has it offered (20). The router
+-- does not have it any more. The second device asks: the main device and the third device do not have it, and the
+-- file is not available (21). Asked again, the device says so at once and asks no device again (22); nothing
+-- was uploaded, and the file stays as it was (23).
+testDeviceFileUnavailable :: HasCallStack => TestParams -> IO ()
+testDeviceFileUnavailable ps = withH3Devices 0 (\d1 d2 d3 cath -> do
+  h3SendFile cath "f3"
+  forM_ [d1, d2, d3] $ \d -> labelledFor 60 20 (h3FileState d "f3") ["rcv_invitation"]
+  h3RemoveChunks ps
+  d1Id <- h3DeviceId d2 d1
+  d3Id <- h3DeviceId d2 d3
+  h3AskFile d2 "f3"
+  labelledFor 90 21 (h3Req d2) [("unavailable", 0, show d1Id <> ":notHere," <> show d3Id <> ":notHere")]
+  forM_ [d1, d2, d3] $ \d -> labelledFor 60 22 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+  reqIds <- h3ReqIds d2
+  h3AskFile d2 "f3"
+  threadDelay 3000000
+  -- a new round would be a new request (another id)
+  labelled 22 (h3ReqIds d2) reqIds
+  labelled 22 (map (\(st, _, _) -> st) <$> h3Req d2) ["unavailable"]
+  forM_ [d1, d3] $ \d -> labelled 23 (query_' d "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+  labelled 23 (h3FileState d2 "f3") ["rcv_error"]
+  forM_ [d1, d3] $ \d -> labelled 23 (h3FileState d "f3") ["rcv_invitation"]) ps
 
 -- a test with its own time limit, in seconds
 longIt :: HasCallStack => Int -> String -> (TestParams -> Expectation) -> SpecWith TestParams
