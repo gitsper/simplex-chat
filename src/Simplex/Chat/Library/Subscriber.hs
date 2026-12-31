@@ -74,6 +74,9 @@ import Simplex.Chat.Operators
 import Simplex.Chat.Devices (deviceRcvItemTs, fileDescrNotHeld, relayFileDescr, deviceGroupItemExists, mirrorCallInvitation, callChanged, deviceItemExists, syncDeviceGroupEvent, mirrorGroupItemUpdate, mirrorGroupItemDeleted, mirrorGroupReaction, mirrorGroupReceipts, deviceFileReceived, deviceBundleRcvEvent, deviceBundleSndEvent, mirrorGroupSndFile, mirrorRcvFile, mirrorRcvFileDescr, mirrorSndFile, mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact, markMirrors, markFileMirror, unmarkMirrors)
 import Simplex.Chat.Devices.Store (MirrorKey (..), getUserDevice)
 import Simplex.Chat.Devices (groupFileDescrsNotHeld, relayGroupFileDescr)
+import Simplex.Chat.Devices (endLostCall)
+import Simplex.Chat.Devices (deviceFileRcvEvent, deviceFileUploadSndEvent)
+import Simplex.Chat.Devices (archiveRcvFile)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
 import Simplex.Chat.Types.Preferences
@@ -262,8 +265,9 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
     process user fileId = do
       (ft@FileTransferMeta {xftpRedirectFor, cancelled}, sfts) <- withStore $ \db -> getSndFileTransfer db user fileId
       cxt <- chatStoreCxt
-      -- a bundle for another device of the user is not a file of a conversation, and it is not shown
-      isBundle <- deviceBundleSndEvent user ft msg
+      -- a bundle for another device of the user is not a file of a conversation, and it is not shown; nor is a file
+      -- that this device uploads for a request of another device (H3)
+      isBundle <- deviceBundleSndEvent user ft msg >>= \b -> if b then pure True else deviceFileUploadSndEvent user ft msg
       unless (cancelled || isBundle) $ case msg of
         SFPROG sndProgress sndTotal -> do
           let status = CIFSSndTransfer {sndProgress, sndTotal}
@@ -535,7 +539,8 @@ processAgentMsgRcvFile _corrId aFileId msg = do
               renameFile xftpPath fsTargetPath
               badDigest <- case ft of
                 RcvFileTransfer {fileInvitation = FileInvitation {fileDigest = Just d}, cryptoArgs} ->
-                  (/= d) <$> cryptoFileDigest (CryptoFile fsTargetPath cryptoArgs)
+                  -- cryptoFileDigest adds the files folder to the path itself (E9h7)
+                  (/= d) <$> cryptoFileDigest (CryptoFile targetPath cryptoArgs)
                 _ -> pure False
               if badDigest
                 then do
@@ -572,6 +577,9 @@ processAgentMsgRcvFile _corrId aFileId msg = do
               forM_ aci_ cleanupACIFile
               agentXFTPDeleteRcvFile aFileId fileId
               toView $ CEvtRcvFileError user aci_ e ft
+      -- the answer of another device to a request for a file ended, or the router of the contact does not have the file
+      -- any more: the other devices are asked (H3)
+      unless (rcvFileCompleteOrCancelled ft || isBundle) $ deviceFileRcvEvent user fileId msg
 
 type ShouldDeleteGroupConns = Bool
 
@@ -2161,7 +2169,10 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
     autoAcceptFile = mapM_ $ \(ft, CIFile {fileSize}) -> do
       -- ! autoAcceptFileSize is only used in tests
       ChatConfig {autoAcceptFileSize = sz} <- asks config
-      when (sz > fileSize) $ receiveFileEvt' user ft False Nothing Nothing >>= toView
+      if sz > fileSize
+        then receiveFileEvt' user ft False Nothing Nothing >>= toView
+        -- the main device of the profile downloads the files of the profile up to its limit (E9h7, H4)
+        else archiveRcvFile user ft
 
     messageFileDescription :: Contact -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()
     messageFileDescription = contactFileDescription True cxt user
@@ -3346,7 +3357,10 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
 
     -- to any call party
     xCallEnd :: Contact -> CallId -> RcvMessage -> CM ()
-    xCallEnd ct callId msg =
+    xCallEnd ct@Contact {contactId = ctId'} callId msg = do
+      -- E9c2: a call that this device does not have (lost in a restart on a device of the user) ends on all devices
+      calls <- asks currentCalls
+      whenM (isNothing <$> atomically (TM.lookup ctId' calls)) $ endLostCall user ct callId
       msgCurrentCall ct callId "x.call.end" msg $ \Call {chatItemId} -> do
         toView $ CEvtCallEnded user ct
         (Nothing,) <$> callStatusItemContent user ct chatItemId WCSDisconnected

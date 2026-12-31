@@ -526,11 +526,13 @@ awayTexts cc = map fromOnly <$> withCCTransaction cc (\db -> DB.query_ db "SELEC
 -- and one of 20 MB (600 KB). The contact has every file of the user (101). Each holding device has every file that
 -- the user sent, from it or from the other device, with the content that was sent (102); and each file of the
 -- contact once, complete or offered (an image is downloaded when another device gives it, another file is offered
--- to the user), complete on one of them at least (103), and no download that waits (104). Then a device joins: it
+-- to the user), complete on one of them at least (103), and no download that waits (104); the main device has every
+-- file of the contact (119, E9h7: H4). Then a device joins: it
 -- has every message of the files once, and what is known of each file, of the last messages (the copy of the
 -- profile) and of the older ones (the pages): its name and its size, and no file record, as the files are not
 -- downloaded from the devices yet (H3) (105); the files that the user sent are on the device that gave them (106);
--- in the order of the main device (107), without an error (108).
+-- in the order of the main device (107), without an error (108). It asks for some of the old files (E9h6, H3): they
+-- come from the main device with their content (109), and no request or upload is left (110).
 testScaleMedia :: HasCallStack => Bool -> TestParams -> IO ()
 testScaleMedia full ps = do
   forM_ [1 .. 4 :: Int] $ createDirectoryIfMissing True . mediaFolder ps
@@ -569,6 +571,9 @@ testScaleMedia full ps = do
       labelledFor 60 104 (query_' d "SELECT COUNT(1) FROM device_files") [Only 0]
       pure cr
     labelled 103 (pure [t | t <- cathTexts, not (any (\(t', st, _) -> t' == t && st == "rcv_complete") (concat holderRows))]) []
+    -- E9h7 (H4): the main device has every file of the contact, complete with its content, also those that came to
+    -- the second device (it downloads every file that it gets a description for, up to 100 MB) (119)
+    labelledFor secs 119 ((\rows -> [r | r@(t, _, _) <- rows, t `elem` cathTexts]) <$> mediaRows (mediaFolder ps 1) d1 "m-") (expectedFiles "rcv_complete" cathFiles)
     rss <- peakRssKb
     putStrLn $ "E9h5 measure: media-50 files=" <> show (length files) <> " bytes=" <> show (sum $ map mfSize files) <> " largest=" <> show (maximum $ map mfSize files) <> " send_s=" <> fixed2 (realToFrac (diffUTCTime t1 t0)) <> " vmhwm_kb=" <> rss
     -- a device joins: the history of the files
@@ -591,6 +596,20 @@ testScaleMedia full ps = do
     sameList 107 jTexts srcTexts
     sameList 107 srcTexts (map mediaText files)
     errorsOn 108 d3
+    -- E9h6 (H3): the device that joined asks for some of the old files (it has no description of them): the smallest
+    -- file that each device sent and the smallest image of the contact come from the main device with their content
+    -- (109), and nothing of the requests and uploads is left (110)
+    let smallest p = take 1 $ sortOn mfSize $ filter p files
+        asked = smallest ((== 1) . mfFrom) <> smallest ((== 2) . mfFrom) <> smallest (\f -> mfFrom f == 0 && mfImage f)
+        askedTexts = map mediaText asked
+    c3 <- contactIdOf d3 "cath"
+    forM_ askedTexts $ \t -> do
+      i <- itemIdOf d3 t
+      d3 `send` ("/_device file @" <> show c3 <> " " <> show i)
+    labelledFor 300 109 ((\rows -> [r | r@(t, _, _) <- rows, t `elem` askedTexts]) <$> mediaRows (mediaFolder ps 3) d3 "m-") (sortOn fst3 $ expectedFiles "snd_complete" (filter ((/= 0) . mfFrom) asked) <> expectedFiles "rcv_complete" (filter ((== 0) . mfFrom) asked))
+    labelledFor 60 110 (query_' d3 "SELECT COUNT(1) FROM device_file_reqs") [Only 0]
+    forM_ [d1, d2] $ \d -> labelledFor 60 110 (query_' d "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+    errorsOn 110 d3
 
 -- | The device that joins stops during the copy of the history; meanwhile the first device sends files to the
 -- contact (one of 20 MB, 600 KB at the small sizes, and one over the largest chunk) and the contact sends two images
@@ -654,7 +673,7 @@ testScaleXftpInterrupted full n ps = do
       withXFTPServer ps $ do
         waitFiles 115 secs "device 3" j files
         rowsJ <- mediaRows (mediaFolder ps 3) j "x-"
-        sameList 115 rowsJ final
+        sameList 115 rowsJ final `onException` h3Diag [d1, d2, j]
         labelledFor 60 115 (query_' j "SELECT COUNT(1) FROM device_files") [Only 0]
         rows2 <- mediaRows (mediaFolder ps 2) d2 "x-"
         sameList 116 rows2 final
@@ -668,6 +687,14 @@ testScaleXftpInterrupted full n ps = do
       labelled 118 (length <$> scaleFiles j "device_history_files" "alice" "x-") 0
       rss <- peakRssKb
       putStrLn $ "E9h5 measure: xftp-interrupted files=" <> show (length files) <> " bytes=" <> show (sum $ map mfSize files) <> " largest=" <> show (maximum $ map mfSize files) <> " down_s=" <> fixed2 (realToFrac (diffUTCTime tUp tDown)) <> " resume_s=" <> fixed2 (realToFrac (diffUTCTime tDone tUp)) <> " vmhwm_kb=" <> rss
+
+-- the direction of each item of a file and its file records, and what media on demand (H3) did, on each device
+h3Diag :: [TestCC] -> IO ()
+h3Diag ccs = forM_ (zip [1 :: Int ..] ccs) $ \(i, cc) -> do
+  files <- withCCTransaction cc (\db -> DB.query_ db "SELECT i.item_text, i.item_sent, f.file_id, f.ci_file_status FROM chat_items i JOIN files f ON f.chat_item_id = i.chat_item_id WHERE i.item_text LIKE 'x-%' ORDER BY i.item_text") :: IO [(String, Int, Int, String)]
+  reqs <- withCCTransaction cc (\db -> DB.query_ db "SELECT chat_item_id, state, COALESCE(device_id, 0), tried FROM device_file_reqs") :: IO [(Int, String, Int, String)]
+  ups <- withCCTransaction cc (\db -> DB.query_ db "SELECT file_id, device_id, uploaded FROM device_file_uploads") :: IO [(Int, Int, Int)]
+  putStrLn $ "DIAG H3 client " <> show i <> ": files " <> show files <> ", requests " <> show reqs <> ", uploads " <> show ups
 
 -- | A file of the tests of the media: the message <tag>-<no>, who sends it (1, 2: the first or the second device,
 -- 0: the contact), its size, and whether it is an image (an image of the contact is downloaded by a device when
@@ -807,8 +834,12 @@ mediaStates cc prefix = map (\(t, s) -> (t, fileState s)) <$> withCCTransaction 
 -- | Waits for a file for each of the messages, none of them on its way (check k): the files that are complete, or
 -- offered, or failed. A failure names the messages without a file and the files on their way, each with its sender.
 waitFiles :: HasCallStack => Int -> Int -> String -> TestCC -> [MediaFile] -> IO ()
-waitFiles k secs name cc files = labelledFor secs k (settled <$> mediaStates cc prefix) (name, length files, [], [])
+waitFiles k secs name cc files = labelledFor secs k (settled <$> waitStates) (name, length files, [], [])
   where
+    -- a download of a file that the user sent from another device is complete (rcv_complete) a moment before it
+    -- becomes the file of its message (snd_complete, in another transaction, and its device_files row is deleted):
+    -- until then it is on its way, or a check right after the wait reads rcv_complete for a sent file
+    waitStates = map (\(t, s, attached) -> (t, if not attached && fileState s == "rcv_complete" then "attaching" else fileState s)) <$> withCCTransaction cc (\db -> DB.query db (fileRowsQ "i.item_text, f.ci_file_status, f.chat_item_id IS NOT NULL") (Only (prefix <> "%"))) :: IO [(String, String)]
     prefix = concatMap ((<> "-") . mfTag) (take 1 files)
     settled sts =
       ( name,
@@ -816,7 +847,7 @@ waitFiles k secs name cc files = labelledFor secs k (settled <$> mediaStates cc 
         [withSender t | t <- map mediaText files, t `notElem` map fst sts],
         [(withSender t, st) | (t, st) <- sts, st `elem` onTheWay]
       )
-    onTheWay = ["rcv_accepted", "rcv_transfer", "rcv_warning", "snd_stored", "snd_transfer", "snd_warning"]
+    onTheWay = ["rcv_accepted", "rcv_transfer", "rcv_warning", "snd_stored", "snd_transfer", "snd_warning", "attaching"]
     withSender t = t <> maybe "" (\f -> " from " <> senderName (mfFrom f)) (find ((== t) . mediaText) files)
     senderName = \case
       0 -> "cath"
@@ -864,7 +895,8 @@ endMeasure label = peakRssKb >>= \rss -> putStrLn ("E9h5 measure: end " <> label
 -- its content; 153 each device has every file that the user sent, from it or from the other device, complete with
 -- its content; 154 each file of a member is once on each device, complete or offered (never an image), and complete
 -- on one of them at least; 155 no download waits on a device (device_files); 156 no description waits for a
--- connection (device_group_file_descrs); 157 no error on the devices. In the failure lines of waitFiles "device 3"
+-- connection (device_group_file_descrs); 157 no error on the devices; 158 the main device has every file of the
+-- members (E9h7: H4). In the failure lines of waitFiles "device 3"
 -- is dan.
 testScaleGroupMedia :: HasCallStack => Bool -> TestParams -> IO ()
 testScaleGroupMedia full ps = do
@@ -903,6 +935,8 @@ testScaleGroupMedia full ps = do
       labelledFor 60 156 (query_' d "SELECT COUNT(1) FROM device_group_file_descrs") [Only 0]
       pure mr
     labelled 154 (pure [t | t <- memberTexts, not (any (\(t', st, _) -> t' == t && st == "rcv_complete") (concat deviceRows))]) []
+    -- E9h7 (H4): the main device has every file of the members, complete with its content (158)
+    labelledFor secs 158 ((\rows -> [r | r@(t, _, _) <- rows, t `elem` memberTexts]) <$> mediaRows (mediaFolder ps 1) d1 "g-") (expectedFiles "rcv_complete" memberFiles)
     rss <- peakRssKb
     putStrLn $ "E9h5 measure: group-media-48 files=" <> show (length files) <> " bytes=" <> show (sum $ map mfSize files) <> " largest=" <> show (maximum $ map mfSize files) <> " send_s=" <> fixed2 (realToFrac (diffUTCTime t1 t0)) <> " vmhwm_kb=" <> rss
     errorsOn 157 d1

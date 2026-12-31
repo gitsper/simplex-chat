@@ -4,6 +4,7 @@
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TupleSections #-}
+{-# LANGUAGE TypeOperators #-}
 
 -- | The table of the other devices of the user.
 --
@@ -152,6 +153,7 @@ module Simplex.Chat.Devices.Store
     chatHasItemsAfter,
     getItemIdsBySharedMsgIds,
     getContactIdByConn,
+    getLastCallItemId,
     setContactConnVerified,
     setMemberVerified,
     setUserMembershipDeleted,
@@ -269,6 +271,31 @@ module Simplex.Chat.Devices.Store
     createMirrorPending,
     getMirrorsPending,
     deleteMirrorPending,
+    sentMirrorPending,
+    createSndFileMirror,
+    getSndFileMirrors,
+    deleteSndFileMirror,
+    DeviceFileReqRow (..),
+    ItemFileRow (..),
+    getItemFileRow,
+    getDeviceFileReqByItem,
+    getDeviceFileReqById,
+    getDeviceFileReqByFile,
+    setDeviceFileReq,
+    deleteDeviceFileReq,
+    getItemFileId,
+    getItemChat,
+    getFileItemId,
+    clearItemFileForAnswer,
+    createDeviceFileUpload,
+    getDeviceFileUpload,
+    getDeviceFileUploadByReq,
+    touchDeviceFileUpload,
+    getStaleDeviceFileUploads,
+    deleteDeviceFileUpload,
+    getDeviceArchiveLimit,
+    setDeviceArchiveLimit,
+    getArchiveCounts,
   )
 where
 
@@ -287,6 +314,8 @@ import Simplex.Chat.Store.Direct (createDirectContact, getContact, updateContact
 import Simplex.Chat.Store.Shared (StoreError (..), createConnection_, createIncognitoProfile_, insertedRowId)
 import Simplex.Chat.Protocol (MsgReaction)
 import Simplex.FileTransfer.Description (FileDigest (..))
+import qualified Simplex.Messaging.Crypto as C
+import Simplex.Messaging.Crypto.File (CryptoFileArgs (..))
 import Simplex.Chat.Types (MemberId, AgentConnId (..), AgentRcvFileId, ConnStatus (..), ConnType (..), Connection (..), Contact (..), SecurityCode (..), SharedMsgId, StoreCxt, User (..))
 import Simplex.Messaging.Protocol (SubscriptionMode (..))
 import Simplex.Messaging.Agent.Protocol (UserId)
@@ -422,12 +451,66 @@ deviceMigrations_ =
     -- did not reach what this device had before (E9h5: the gap ended after its first page, which had messages of
     -- the copy; NULL in a gap made before: as before, any message that is here ends it).
     Migration {name = "d20270114_device_gap_floor", up = "ALTER TABLE device_gaps ADD COLUMN item_floor INTEGER;", down = Just "ALTER TABLE device_gaps DROP COLUMN item_floor;"},
+    -- device_file_reqs and device_file_uploads: media on demand between the devices (E9h, H3), see
+    -- d20270115_device_file_reqs
+    Migration {name = "d20270115_device_file_reqs", up = d20270115_device_file_reqs, down = Just "DROP INDEX idx_device_file_reqs_file;\nDROP INDEX idx_device_file_reqs_item;\nDROP TABLE device_file_reqs;\nDROP TABLE device_file_uploads;"},
     -- device_group_file_descrs: the description of a file that this device sent to a group, for the connection of a
     -- member (snd_files.connection_id), that the agent refused at the end of the upload because another device of
     -- the user had that connection (E9h5g, see groupFileDescrsNotHeld in Simplex.Chat.Devices). The row is deleted
     -- when the description was sent on the connection.
-    Migration {name = "d20270115_device_group_file_descrs", up = "CREATE TABLE device_group_file_descrs(user_id INTEGER NOT NULL, group_id INTEGER NOT NULL, file_id INTEGER NOT NULL, connection_id INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now')), PRIMARY KEY (file_id, connection_id));\nCREATE INDEX idx_device_group_file_descrs_group ON device_group_file_descrs(user_id, group_id);", down = Just "DROP INDEX idx_device_group_file_descrs_group;\nDROP TABLE device_group_file_descrs;"}
+    Migration {name = "d20270115_device_group_file_descrs", up = "CREATE TABLE device_group_file_descrs(user_id INTEGER NOT NULL, group_id INTEGER NOT NULL, file_id INTEGER NOT NULL, connection_id INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now')), PRIMARY KEY (file_id, connection_id));\nCREATE INDEX idx_device_group_file_descrs_group ON device_group_file_descrs(user_id, group_id);", down = Just "DROP INDEX idx_device_group_file_descrs_group;\nDROP TABLE device_group_file_descrs;"},
+    -- device_snd_file_mirrors: the description of a file that the user sent from this device, for another device
+    -- (device_id), from the end of the upload until its copy for that device is kept (E9d5). A row that a chat that was
+    -- stopped left is given when the chat starts (redoSndFileMirrors in Simplex.Chat.Devices): the agent gives the
+    -- descriptions of an upload once, so they are kept here until then.
+    Migration {name = "d20270116_e9d5_device_snd_file_mirrors", up = "CREATE TABLE device_snd_file_mirrors(snd_file_mirror_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, file_id INTEGER NOT NULL, device_id INTEGER NOT NULL, file_descr_text TEXT NOT NULL, created_at TEXT NOT NULL);\nCREATE INDEX idx_device_snd_file_mirrors_user ON device_snd_file_mirrors(user_id);", down = Just "DROP INDEX idx_device_snd_file_mirrors_user;\nDROP TABLE device_snd_file_mirrors;"},
+    -- device_archive: the size up to which the main device of the profile downloads the files of the messages
+    -- without asking (E9h7, H4; see deviceArchiveLimit in Simplex.Chat.Devices). No row: the default, 100 MB.
+    Migration {name = "d20270116_e9h7_device_archive", up = "CREATE TABLE device_archive(user_id INTEGER NOT NULL PRIMARY KEY, archive_limit INTEGER NOT NULL);", down = Just "DROP TABLE device_archive;"}
   ]
+
+-- device_file_reqs: the request of this device for the file of a message (chat_item_id) that it does not have (H3):
+-- state 'asking' (device_id was asked at asked_at), 'answered' (device_id uploaded it, this device downloads it as
+-- file_id), 'unavailable' (every device said that it does not have it: it is not asked for again), 'failed' (no
+-- device gave it, and one could later: the user can ask again). tried: the devices that said no in this round, as
+-- "<device id>:<reason>" separated by commas. req_json: the request (DeviceFileReq, its id is req_id), to ask the
+-- next device. One row per message.
+-- device_file_uploads: a file that this device uploaded for the request of another device (file_id: its record in
+-- files, without an item; the path there is not the path of the file of the message): deleted from the file servers
+-- when that device says that its download ended (DCMFileGot), or after a time without progress. req_json: the
+-- request (DeviceFileReq) for the answer.
+d20270115_device_file_reqs :: Text
+d20270115_device_file_reqs =
+  T.unlines
+    [ "CREATE TABLE device_file_reqs(",
+      "  req_id TEXT NOT NULL PRIMARY KEY,",
+      "  user_id INTEGER NOT NULL,",
+      "  chat_item_id INTEGER NOT NULL,",
+      "  state TEXT NOT NULL,",
+      "  device_id INTEGER,",
+      "  tried TEXT NOT NULL DEFAULT '',",
+      "  file_id INTEGER,",
+      "  req_json TEXT NOT NULL,",
+      "  asked_at TEXT,",
+      "  created_at TEXT NOT NULL,",
+      "  updated_at TEXT NOT NULL",
+      ");",
+      "CREATE INDEX idx_device_file_reqs_item ON device_file_reqs(user_id, chat_item_id);",
+      "CREATE INDEX idx_device_file_reqs_file ON device_file_reqs(file_id);",
+      "CREATE TABLE device_file_uploads(",
+      "  file_id INTEGER NOT NULL PRIMARY KEY,",
+      "  user_id INTEGER NOT NULL,",
+      "  device_id INTEGER NOT NULL,",
+      "  req_id TEXT NOT NULL,",
+      "  req_json TEXT NOT NULL,",
+      "  file_name TEXT NOT NULL,",
+      "  file_size INTEGER NOT NULL,",
+      "  file_digest BLOB,",
+      "  uploaded INTEGER NOT NULL DEFAULT 0,",
+      "  created_at TEXT NOT NULL,",
+      "  updated_at TEXT NOT NULL",
+      ");"
+    ]
 
 -- The rebuild of a device that was capped (see outboxCap and DeviceReset).
 -- On the device that sends: can_reset - the device said that it takes a reset (DCMCaps); only such a device is
@@ -842,7 +925,7 @@ type DeviceRow = (Int64, AgentConnId, Text, DeviceStatus, BoolInt, BoolInt, Bool
 
 toDevice :: DeviceRow -> Device
 toDevice (dId, acId, dName, status, BI lv, BI pv, BI ini, ts, seen, waiting) =
-  Device {deviceId = dId, agentConnId = acId, deviceName = dName, deviceStatus = status, localVerified = lv, peerVerified = pv, initiator = ini, createdAt = ts, lastSeen = seen, waiting, routerQueueFull = Nothing}
+  Device {deviceId = dId, agentConnId = acId, deviceName = dName, deviceStatus = status, localVerified = lv, peerVerified = pv, initiator = ini, createdAt = ts, lastSeen = seen, waiting, routerQueueFull = Nothing, unreachable = Nothing}
 
 -- | The device numbers and acknowledges its messages (it sent an acknowledgement), and the device of the connection.
 getDeviceFlow :: DB.Connection -> AgentConnId -> IO (Maybe (Int64, Bool))
@@ -1095,6 +1178,14 @@ gapItemFloor db User {userId} kind chatId =
           (userId, chatId)
       )
 
+-- | E9c2. The last item of a call with the contact, in either direction (see endLostCall).
+getLastCallItemId :: DB.Connection -> User -> Int64 -> IO (Maybe Int64)
+getLastCallItemId db User {userId} contactId =
+  join
+    <$> maybeFirstRow
+      fromOnly
+      (DB.query db "SELECT MAX(chat_item_id) FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_content_tag IN ('sndCall', 'rcvCall')" (userId, contactId))
+
 -- | The floor of the gap of the request (see gapItemFloor); Nothing for a gap made before it was kept.
 getDeviceGapFloor :: DB.Connection -> User -> Text -> IO (Maybe Int64)
 getDeviceGapFloor db User {userId} reqId =
@@ -1334,6 +1425,7 @@ deleteUserDevices db User {userId} = do
   DB.execute db "DELETE FROM device_join_uids WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_list_uids WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM device_mirror_pending WHERE user_id = ?" (Only userId)
+  DB.execute db "DELETE FROM device_snd_file_mirrors WHERE user_id = ?" (Only userId)
   DB.execute db "DELETE FROM devices WHERE user_id = ?" (Only userId)
 
 -- | The device and the profile that it belongs to.
@@ -2307,6 +2399,147 @@ setDeviceSndFile db User {userId} fileId itemId = do
   currentTs <- getCurrentTime
   DB.execute db "UPDATE files SET chat_item_id = ?, ci_file_status = 'snd_complete', updated_at = ? WHERE user_id = ? AND file_id = ?" (itemId, currentTs, userId, fileId)
 
+-- Media on demand between the devices (E9h, H3).
+
+-- | The request of this device for the file of a message (device_file_reqs).
+data DeviceFileReqRow = DeviceFileReqRow
+  { dfrReqId :: Text,
+    dfrItemId :: Int64,
+    dfrState :: Text,
+    dfrDeviceId :: Maybe Int64,
+    dfrTried :: Text,
+    dfrFileId :: Maybe Int64,
+    dfrReq :: Text,
+    dfrAskedAt :: Maybe UTCTime
+  }
+  deriving (Show)
+
+-- | The file of a message on this device (the newest record of the item): its record, name, size, digest, status,
+-- path (in the files folder, or a path), the key of the file on the disk, and when the file servers expire it.
+data ItemFileRow = ItemFileRow
+  { ifFileId :: Int64,
+    ifName :: String,
+    ifSize :: Integer,
+    ifDigest :: Maybe FileDigest,
+    ifStatus :: Maybe Text,
+    ifPath :: Maybe FilePath,
+    ifCryptoArgs :: Maybe CryptoFileArgs,
+    ifExpiresAt :: Maybe UTCTime,
+    ifCreatedAt :: UTCTime
+  }
+
+-- (the file that getItemFileId finds)
+getItemFileRow :: DB.Connection -> User -> Int64 -> IO (Maybe ItemFileRow)
+getItemFileRow db user@User {userId} itemId =
+  getItemFileId db user itemId >>= \case
+    Nothing -> pure Nothing
+    Just fileId ->
+      maybeFirstRow toRow $
+        DB.query
+          db
+          "SELECT file_id, file_name, file_size, file_digest, ci_file_status, file_path, file_crypto_key, file_crypto_nonce, file_expires_at, created_at FROM files WHERE user_id = ? AND file_id = ?"
+          (userId, fileId)
+  where
+    toRow :: (Int64, String, Int64, Maybe ByteString, Maybe Text, Maybe FilePath, Maybe C.SbKey, Maybe C.CbNonce) :. (Maybe UTCTime, UTCTime) -> ItemFileRow
+    toRow ((ifFileId, ifName, size, digest, ifStatus, ifPath, key, nonce) :. (ifExpiresAt, ifCreatedAt)) =
+      ItemFileRow {ifFileId, ifName, ifSize = fromIntegral size, ifDigest = FileDigest <$> digest, ifStatus, ifPath, ifCryptoArgs = CFArgs <$> key <*> nonce, ifExpiresAt, ifCreatedAt}
+
+deviceFileReqQuery :: Query
+deviceFileReqQuery = "SELECT req_id, chat_item_id, state, device_id, tried, file_id, req_json, asked_at FROM device_file_reqs"
+
+toDeviceFileReq :: (Text, Int64, Text, Maybe Int64, Text, Maybe Int64, Text, Maybe UTCTime) -> DeviceFileReqRow
+toDeviceFileReq (dfrReqId, dfrItemId, dfrState, dfrDeviceId, dfrTried, dfrFileId, dfrReq, dfrAskedAt) = DeviceFileReqRow {dfrReqId, dfrItemId, dfrState, dfrDeviceId, dfrTried, dfrFileId, dfrReq, dfrAskedAt}
+
+getDeviceFileReqByItem :: DB.Connection -> User -> Int64 -> IO (Maybe DeviceFileReqRow)
+getDeviceFileReqByItem db User {userId} itemId =
+  maybeFirstRow toDeviceFileReq $ DB.query db (deviceFileReqQuery <> " WHERE user_id = ? AND chat_item_id = ? ORDER BY updated_at DESC LIMIT 1") (userId, itemId)
+
+getDeviceFileReqById :: DB.Connection -> User -> Text -> IO (Maybe DeviceFileReqRow)
+getDeviceFileReqById db User {userId} reqId =
+  maybeFirstRow toDeviceFileReq $ DB.query db (deviceFileReqQuery <> " WHERE user_id = ? AND req_id = ?") (userId, reqId)
+
+getDeviceFileReqByFile :: DB.Connection -> User -> Int64 -> IO (Maybe DeviceFileReqRow)
+getDeviceFileReqByFile db User {userId} fileId =
+  maybeFirstRow toDeviceFileReq $ DB.query db (deviceFileReqQuery <> " WHERE user_id = ? AND file_id = ? AND state = 'answered'") (userId, fileId)
+
+-- | Writes the request of the message: the one row of the message.
+setDeviceFileReq :: DB.Connection -> User -> DeviceFileReqRow -> IO ()
+setDeviceFileReq db User {userId} DeviceFileReqRow {dfrReqId, dfrItemId, dfrState, dfrDeviceId, dfrTried, dfrFileId, dfrReq, dfrAskedAt} = do
+  ts <- getCurrentTime
+  DB.execute db "DELETE FROM device_file_reqs WHERE user_id = ? AND (chat_item_id = ? OR req_id = ?)" (userId, dfrItemId, dfrReqId)
+  DB.execute
+    db
+    "INSERT INTO device_file_reqs (req_id, user_id, chat_item_id, state, device_id, tried, file_id, req_json, asked_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)"
+    ((dfrReqId, userId, dfrItemId, dfrState, dfrDeviceId, dfrTried, dfrFileId, dfrReq) :. (dfrAskedAt, ts, ts))
+
+-- | The item of the file: the message that the file is downloaded for (device_files), or the item of its record.
+getFileItemId :: DB.Connection -> User -> Int64 -> IO (Maybe Int64)
+getFileItemId db user@User {userId} fileId =
+  getDeviceFileItem db user fileId >>= \case
+    Just itemId -> pure $ Just itemId
+    Nothing -> fmap join . maybeFirstRow fromOnly $ DB.query db "SELECT chat_item_id FROM files WHERE user_id = ? AND file_id = ?" (userId, fileId)
+
+-- | The conversation of the item: the contact or the group (its main conversation).
+getItemChat :: DB.Connection -> User -> Int64 -> IO (Maybe (Maybe Int64, Maybe Int64))
+getItemChat db User {userId} itemId =
+  maybeFirstRow id $ DB.query db "SELECT contact_id, group_id FROM chat_items WHERE user_id = ? AND chat_item_id = ?" (userId, itemId)
+
+deleteDeviceFileReq :: DB.Connection -> User -> Text -> IO ()
+deleteDeviceFileReq db User {userId} reqId = DB.execute db "DELETE FROM device_file_reqs WHERE user_id = ? AND req_id = ?" (userId, reqId)
+
+-- | The file that this device downloads for the message: the record of the file that the user sent from another
+-- device (device_files), or the newest file of the item.
+getItemFileId :: DB.Connection -> User -> Int64 -> IO (Maybe Int64)
+getItemFileId db user@User {userId} itemId =
+  getDeviceFile db user itemId >>= \case
+    Just fileId -> pure $ Just fileId
+    Nothing -> maybeFirstRow fromOnly $ DB.query db "SELECT file_id FROM files WHERE user_id = ? AND chat_item_id = ? ORDER BY file_id DESC LIMIT 1" (userId, itemId)
+
+-- | Before the file that another device uploaded for the request of this device is added to the message: the
+-- records of a file of the message that is not complete and not on its way (an offer whose description expired, a
+-- download that failed) are deleted, and so is a download of a file that the user sent from another device that did
+-- not end (device_files), so that the new file is the file of the message.
+clearItemFileForAnswer :: DB.Connection -> User -> Int64 -> IO ()
+clearItemFileForAnswer db User {userId} itemId = do
+  oldIds <- map fromOnly <$> DB.query db "SELECT file_id FROM device_files WHERE user_id = ? AND chat_item_id = ?" (userId, itemId)
+  DB.execute db "DELETE FROM device_files WHERE user_id = ? AND chat_item_id = ?" (userId, itemId)
+  forM_ (oldIds :: [Int64]) $ \fileId -> DB.execute db "DELETE FROM files WHERE user_id = ? AND file_id = ? AND chat_item_id IS NULL" (userId, fileId)
+  DB.execute db "DELETE FROM files WHERE user_id = ? AND chat_item_id = ? AND (ci_file_status IS NULL OR ci_file_status NOT IN ('rcv_complete', 'rcv_accepted', 'rcv_transfer', 'snd_stored', 'snd_transfer', 'snd_complete'))" (userId, itemId)
+
+createDeviceFileUpload :: DB.Connection -> User -> Int64 -> Int64 -> Text -> Text -> String -> Integer -> Maybe FileDigest -> IO ()
+createDeviceFileUpload db User {userId} fileId dId reqId reqJson fileName fileSize fileDigest = do
+  ts <- getCurrentTime
+  DB.execute
+    db
+    "INSERT INTO device_file_uploads (file_id, user_id, device_id, req_id, req_json, file_name, file_size, file_digest, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)"
+    ((fileId, userId, dId, reqId, reqJson, fileName, fromIntegral fileSize :: Int64, fileDigest) :. (ts, ts))
+
+-- | The upload for a request of a device: the device, the request (its JSON), the name, the size and the digest of
+-- the file, and whether the upload ended.
+getDeviceFileUpload :: DB.Connection -> Int64 -> IO (Maybe (Int64, Text, String, Integer, Maybe FileDigest, Bool))
+getDeviceFileUpload db fileId =
+  maybeFirstRow toUpload $ DB.query db "SELECT device_id, req_json, file_name, file_size, file_digest, uploaded FROM device_file_uploads WHERE file_id = ?" (Only fileId)
+  where
+    toUpload :: (Int64, Text, String, Int64, Maybe ByteString, BoolInt) -> (Int64, Text, String, Integer, Maybe FileDigest, Bool)
+    toUpload (dId, reqJson, name, size, digest, BI uploaded) = (dId, reqJson, name, fromIntegral size, FileDigest <$> digest, uploaded)
+
+getDeviceFileUploadByReq :: DB.Connection -> User -> Int64 -> Text -> IO (Maybe Int64)
+getDeviceFileUploadByReq db User {userId} dId reqId =
+  maybeFirstRow fromOnly $ DB.query db "SELECT file_id FROM device_file_uploads WHERE user_id = ? AND device_id = ? AND req_id = ?" (userId, dId, reqId)
+
+-- | The upload made progress (or ended, True): its time without progress starts again.
+touchDeviceFileUpload :: DB.Connection -> Int64 -> Bool -> IO ()
+touchDeviceFileUpload db fileId uploaded = do
+  ts <- getCurrentTime
+  DB.execute db "UPDATE device_file_uploads SET updated_at = ?, uploaded = MAX(uploaded, ?) WHERE file_id = ?" (ts, BI uploaded, fileId)
+
+getStaleDeviceFileUploads :: DB.Connection -> User -> UTCTime -> IO [Int64]
+getStaleDeviceFileUploads db User {userId} before =
+  map fromOnly <$> DB.query db "SELECT file_id FROM device_file_uploads WHERE user_id = ? AND updated_at < ?" (userId, before)
+
+deleteDeviceFileUpload :: DB.Connection -> Int64 -> IO ()
+deleteDeviceFileUpload db fileId = DB.execute db "DELETE FROM device_file_uploads WHERE file_id = ?" (Only fileId)
+
 deletePendingSend :: DB.Connection -> Int64 -> IO ()
 deletePendingSend db pendingId = DB.execute db "DELETE FROM device_pending_sends WHERE pending_id = ?" (Only pendingId)
 
@@ -2745,3 +2978,55 @@ getMirrorsPending db User {userId} ts =
 
 deleteMirrorPending :: DB.Connection -> Int64 -> IO ()
 deleteMirrorPending db mId = DB.execute db "DELETE FROM device_mirror_pending WHERE mirror_pending_id = ?" (Only mId)
+
+-- | E9d5: the record of the copies of a message that the user sent (to the contact: Left contact_id, to the group:
+-- Right group_id) is there: a chat that was stopped did not give the item to all devices, or a thread gives it now.
+sentMirrorPending :: DB.Connection -> User -> Either Int64 Int64 -> SharedMsgId -> IO Bool
+sentMirrorPending db User {userId} chat smId = not . null <$> case chat of
+  Left ctId -> pendingRows "contact_id = ?" ctId
+  Right gId -> pendingRows "group_id = ? AND group_member_id IS NULL" gId
+  where
+    pendingRows :: Query -> Int64 -> IO [Only Int]
+    pendingRows cond cId = DB.query db ("SELECT 1 FROM device_mirror_pending WHERE user_id = ? AND " <> cond <> " AND shared_msg_id = ? LIMIT 1") (userId, cId, smId)
+
+-- | E9d5 (d20270116_e9d5_device_snd_file_mirrors): the description of the file (file_id) that the user sent, for the
+-- device, until its copy for the device is kept.
+createSndFileMirror :: DB.Connection -> User -> Int64 -> Int64 -> Text -> UTCTime -> IO Int64
+createSndFileMirror db User {userId} fId dId dText ts = do
+  DB.execute db "INSERT INTO device_snd_file_mirrors (user_id, file_id, device_id, file_descr_text, created_at) VALUES (?,?,?,?,?)" (userId, fId, dId, dText, ts)
+  insertedRowId db
+
+-- | The rows of the profile written before this time, in the order they were written: (row, file, device, description).
+getSndFileMirrors :: DB.Connection -> User -> UTCTime -> IO [(Int64, Int64, Int64, Text)]
+getSndFileMirrors db User {userId} ts =
+  DB.query db "SELECT snd_file_mirror_id, file_id, device_id, file_descr_text FROM device_snd_file_mirrors WHERE user_id = ? AND created_at < ? ORDER BY snd_file_mirror_id" (userId, ts)
+
+deleteSndFileMirror :: DB.Connection -> Int64 -> IO ()
+deleteSndFileMirror db mId = DB.execute db "DELETE FROM device_snd_file_mirrors WHERE snd_file_mirror_id = ?" (Only mId)
+
+-- The main device as the archive of the files of the profile (E9h7, H4).
+
+-- | The size up to which this device downloads the files of the messages without asking when it is the main device
+-- of the profile (device_archive); Nothing: the default.
+getDeviceArchiveLimit :: DB.Connection -> User -> IO (Maybe Integer)
+getDeviceArchiveLimit db User {userId} =
+  maybeFirstRow (\(Only l) -> toInteger (l :: Int64)) $ DB.query db "SELECT archive_limit FROM device_archive WHERE user_id = ?" (Only userId)
+
+setDeviceArchiveLimit :: DB.Connection -> User -> Integer -> IO ()
+setDeviceArchiveLimit db User {userId} limit =
+  DB.execute db "INSERT INTO device_archive (user_id, archive_limit) VALUES (?,?) ON CONFLICT (user_id) DO UPDATE SET archive_limit = EXCLUDED.archive_limit" (userId, fromInteger limit :: Int64)
+
+-- | The files that this device did not fetch: the received files of the messages here (and the files that the user
+-- sent from another device, device_files) that are neither here nor on their way (offered, failed, cancelled); and,
+-- of the files that this device asked the other devices for, those that no device had (device_file_reqs
+-- 'unavailable': on the main device, the files that expired before any device fetched them).
+getArchiveCounts :: DB.Connection -> User -> IO (Int, Int)
+getArchiveCounts db User {userId} = do
+  notFetched <-
+    maybeFirstRow fromOnly $
+      DB.query
+        db
+        "SELECT COUNT(1) FROM files WHERE user_id = ? AND ci_file_status LIKE 'rcv%' AND ci_file_status NOT LIKE 'rcv_complete%' AND ci_file_status NOT LIKE 'rcv_accepted%' AND ci_file_status NOT LIKE 'rcv_transfer%' AND ci_file_status NOT LIKE 'rcv_warning%' AND (chat_item_id IS NOT NULL OR file_id IN (SELECT file_id FROM device_files WHERE user_id = ?))"
+        (userId, userId)
+  expired <- maybeFirstRow fromOnly $ DB.query db "SELECT COUNT(1) FROM device_file_reqs WHERE user_id = ? AND state = 'unavailable'" (Only userId)
+  pure (fromMaybe 0 notFetched, fromMaybe 0 expired)

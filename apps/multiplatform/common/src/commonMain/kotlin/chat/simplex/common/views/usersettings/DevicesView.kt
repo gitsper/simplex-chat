@@ -45,7 +45,7 @@ import kotlinx.serialization.json.*
 
 private const val SEEN_JUST_NOW_SECS = 120L
 
-private data class DeviceRow(val id: Long, val name: String, val status: String, val localVerified: Boolean, val peerVerified: Boolean, val lastSeen: String? = null, val routerQueueFull: Boolean = false, val waiting: Int = 0) {
+private data class DeviceRow(val id: Long, val name: String, val status: String, val localVerified: Boolean, val peerVerified: Boolean, val lastSeen: String? = null, val routerQueueFull: Boolean = false, val waiting: Int = 0, val unreachable: Boolean = false) {
   val title: String get() = name.ifEmpty { "Device $id" }
   val active: Boolean get() = status == "active"
   // the user removed the device here and it did not leave yet (it is offline)
@@ -56,6 +56,11 @@ private data class DeviceRow(val id: Long, val name: String, val status: String,
   // E9f3d: the notice of the removal waits for the router of the device, which refuses it: its queue is full
   // (the field is not there in the JSON of a core before it)
   val waitsForRouter: Boolean get() = (removing || forgotten) && routerQueueFull
+  // E9f3b: the router of the device refuses the notice of a takeover or a removal (AUTH), and the device was not
+  // removed without it: what waits for the notice ends when the router accepts it, or when the user removes the
+  // device here (only if it is off or wiped). The field is not there in the JSON of a core before it.
+  val cantBeReached: Boolean get() = unreachable && !forgotten
+  val cantBeReachedText: String get() = generalGetString(MR.strings.device_cant_be_reached).format(title)
   // seconds since this device last heard from the device; null: never
   private val lastSeenSecs: Long?
     get() = lastSeen?.let { runCatching { kotlinx.datetime.Instant.parse(it) }.getOrNull() }?.let { (kotlinx.datetime.Clock.System.now() - it).inWholeSeconds }
@@ -87,6 +92,9 @@ private data class DevicesInfo(
   val links: Map<Long, DeviceLink> = emptyMap(),
   // another device removed this device from the profile (E9y)
   val profileRemoved: Boolean = false,
+  // E9h7 (H4): on the main device, the files of the messages that it did not fetch (over its limit, or that expired
+  // before any device fetched them)
+  val filesNotFetched: Int = 0,
   val loaded: Boolean = false
 ) {
   val activeDevices: List<DeviceRow> get() = devices.filter { it.active }
@@ -111,10 +119,15 @@ private fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?
 private fun deviceRow(el: JsonElement?): DeviceRow? {
   val o = el as? JsonObject ?: return null
   val id = o.long("deviceId") ?: return null
-  return DeviceRow(id, o.str("deviceName") ?: "", o.str("deviceStatus") ?: "", o.bool("localVerified"), o.bool("peerVerified"), o.str("lastSeen"), o.bool("routerQueueFull"), o.int("waiting"))
+  return DeviceRow(id, o.str("deviceName") ?: "", o.str("deviceStatus") ?: "", o.bool("localVerified"), o.bool("peerVerified"), o.str("lastSeen"), o.bool("routerQueueFull"), o.int("waiting"), o.bool("unreachable"))
 }
 
-private suspend fun loadDevices(userId: Long): DevicesInfo? = devicesInfoOf(DeviceState.cmd("/_devices $userId").first)
+private suspend fun loadDevices(userId: Long): DevicesInfo? =
+  devicesInfoOf(DeviceState.cmd("/_devices $userId").first)?.let { i ->
+    // E9h7 (H4): the main device is the archive of the files of the profile
+    val a = if (i.thisIsMain && i.activeDevices.isNotEmpty()) DeviceState.cmd("/_device archive $userId").first else null
+    if (a != null && a.str("type") == "deviceArchive") i.copy(filesNotFetched = a.int("filesNotFetched")) else i
+  }
 
 // The list of the devices in a response of the core (/_devices, /_device switch all), or null when it is not there.
 private fun devicesInfoOf(res: JsonObject?): DevicesInfo? {
@@ -325,6 +338,9 @@ fun DevicesView() {
       if (others.isNotEmpty()) {
         StateRow(painterResource(MR.images.ic_star), "Main device", i.mainName)
         StateRow(painterResource(if (appPlatform.isDesktop) MR.images.ic_desktop else MR.images.ic_smartphone), "Chats on this device", "${(i.chatCount - i.chatsElsewhere).coerceAtLeast(0)} of ${i.chatCount}")
+        if (i.thisIsMain && i.filesNotFetched > 0) {
+          StateRow(painterResource(MR.images.ic_download), "Files not fetched", "${i.filesNotFetched}")
+        }
       }
     }
     if (others.isNotEmpty()) {
@@ -347,6 +363,7 @@ fun DevicesView() {
       DeviceItem(painterResource(if (appPlatform.isDesktop) MR.images.ic_desktop else MR.images.ic_smartphone), "This device", if (others.isEmpty()) "" else if (i.thisIsMain) "Main device" else "", null, null)
       i.devices.forEach { d ->
         val status = when {
+          d.cantBeReached -> d.cantBeReachedText
           d.waitsForRouter -> stringResource(MR.strings.device_removal_waits_for_router)
           d.removing -> "Being removed: it leaves when it is online"
           d.forgotten -> "Being removed: its chats are on this device"
@@ -566,7 +583,7 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
     AppBarTitle(d.title)
     ProgressSection()
     SectionView {
-      StateRow(painterResource(MR.images.ic_desktop), "State", if (d.active) "Connected" else if (d.waitsForRouter) stringResource(MR.strings.device_removal_waits_for_router) else if (d.removing || d.forgotten) "Being removed" else if (d.needsCode) "Not confirmed" else "Connecting")
+      StateRow(painterResource(MR.images.ic_desktop), "State", if (d.cantBeReached) stringResource(MR.strings.device_state_cant_be_reached) else if (d.active) "Connected" else if (d.waitsForRouter) stringResource(MR.strings.device_removal_waits_for_router) else if (d.removing || d.forgotten) "Being removed" else if (d.needsCode) "Not confirmed" else "Connecting")
       if (d.active || d.removing || d.forgotten) StateRow(painterResource(MR.images.ic_schedule), "Last seen", d.lastSeenText?.removePrefix("Seen ") ?: "Not yet")
       if (d.active) StateRow(painterResource(MR.images.ic_star), "Main device", if (isMain) "Yes" else "No")
       if (d.active) StateRow(painterResource(MR.images.ic_schedule), stringResource(MR.strings.device_details_messages_waiting), if (d.waiting > 0) d.waiting.toString() else stringResource(MR.strings.device_details_messages_waiting_none))
@@ -628,6 +645,30 @@ private fun DeviceDetailsView(userId: Long, d: DeviceRow, i: DevicesInfo, close:
     if (d.active) {
       SectionDividerSpaced()
       DeviceLinkSection(userId, d)
+    }
+    // E9f3b: the way out while the router of the device refuses its notice: the removal without the device (forget)
+    if (d.cantBeReached) {
+      SectionDividerSpaced()
+      SectionView {
+        SectionItemView({
+          AlertManager.shared.showAlertDialog(
+            title = "Remove ${d.title}?",
+            text = d.cantBeReachedText + "\n\nThis device then takes the chats that were on it: those contacts see that the encryption was agreed again. Do not use that device with this profile after that: add it again instead.",
+            confirmText = "Remove anyway",
+            destructive = true,
+            onConfirm = {
+              withBGApi {
+                val (_, err) = withProgress("Removing ${d.title}…") { DeviceState.cmd("/_device forget $userId ${d.id}") }
+                if (err != null) showError(err) else toast("${d.title} was removed.")
+                onChange()
+                DeviceState.refresh()
+                close()
+              }
+            }
+          )
+        }) { Text(stringResource(MR.strings.device_cant_be_reached_remove), color = MaterialTheme.colors.error) }
+      }
+      SectionTextFooter(d.cantBeReachedText)
     }
     // a forgotten device was removed already: it is listed only until the router of the device accepted the notice
     if (!d.forgotten) {

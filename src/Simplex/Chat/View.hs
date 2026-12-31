@@ -315,6 +315,8 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
       [ viewDeviceName d <> ": it is the main device of the profile when all your devices answered" <> (if null waiting then "" else ", waiting for device(s) " <> plain (T.intercalate ", " [tshow i | Device {deviceId = i} <- waiting])),
         "until then no device is added or removed; to stop it: /device main 0"
       ]
+  CRDeviceFile u itemId st d_ -> ttyUser u [viewDeviceFile itemId st d_]
+  CRDeviceArchive u isMain limit notFetched expired -> ttyUser u [viewDeviceArchive isMain limit notFetched expired]
   CRDeviceHistory u (AChatInfo _ cInfo) d_ done -> ttyUser u [viewHistoryChat cInfo <> ": " <> maybe (if done then "no device has earlier messages" else "no device to ask for earlier messages") (\d -> "earlier messages asked from " <> viewDeviceName d) d_]
   CRDeviceChatsGiven u n -> ttyUser u [plain $ show n <> " connection(s) given to the main device"]
   CRDeviceRemoved u d@Device {deviceStatus} -> ttyUser u [viewDeviceName d <> case deviceStatus of
@@ -548,6 +550,7 @@ chatEventToView hu ChatConfig {logLevel, showReactions, showReceipts, testView} 
   CEvtDeviceActive u d -> ttyUser u [viewDeviceName d <> ": confirmed on both devices"]
   CEvtDeviceMain u mainId -> ttyUser u [viewMainDevice mainId]
   CEvtDeviceSwitch u d (SwitchProgress qd phase _) -> ttyUser u [viewDeviceName d <> ": " <> (case qd of QDRcv -> "this device "; QDSnd -> "the other device ") <> viewSwitchPhase phase | phase == SPStarted || phase == SPCompleted]
+  CEvtDeviceUnreachable u d@Device {deviceId = dId} -> ttyUser u [viewDeviceName d <> ": can't be reached. Remove it only if it is off or wiped: " <> highlight' ("/device forget " <> show dId)]
   CEvtDeviceRemoved u d -> ttyUser u [viewDeviceName d <> ": the other device removed this device from the profile. The conversations are on the other device: this device cannot send or receive in this profile"]
   CEvtContactLease u ct held ->
     ttyUser u [ttyContact' ct <> (if held then ": this device has the conversation now" else ": another device of yours has the conversation now")]
@@ -556,6 +559,7 @@ chatEventToView hu ChatConfig {logLevel, showReactions, showReceipts, testView} 
   CEvtDeviceChatsChanged u -> ttyUser u ["the chats changed on another device"]
   CEvtDeviceHolds _ -> []
   -- an answer without messages is not shown: the background copy asks every conversation of a device that joined
+  CEvtDeviceFile u itemId st d_ -> ttyUser u [viewDeviceFile itemId st d_]
   CEvtDeviceHistory _ _ 0 _ _ -> []
   CEvtDeviceHistory u (AChatInfo _ cInfo) n more_ done -> ttyUser u [viewHistoryChat cInfo <> ": " <> sShow n <> " earlier message(s) from another device" <> (if more_ then ", it has more" else if done then ", no device has more" else "")]
   CEvtDeviceTags u tags -> ttyUser u [plain $ "the lists of chats changed on another device: " <> T.unpack (T.intercalate ", " [t | ChatTag {chatTagText = t} <- tags])]
@@ -1126,6 +1130,16 @@ viewHistoryChat = \case
   LocalChat _ -> "private notes"
   _ -> "conversation"
 
+viewDeviceFile :: Int64 -> Text -> Maybe Device -> StyledString
+viewDeviceFile itemId st d_ = plain ("file of item " <> tshow itemId <> ": " <> st) <> maybe "" (\d -> ", " <> viewDeviceName d) d_
+
+viewDeviceArchive :: Bool -> Integer -> Int -> Int -> StyledString
+viewDeviceArchive isMain limit notFetched expired =
+  plain $
+    "archive: "
+      <> (if isMain then "main device, files up to " <> show limit <> " bytes without asking" else "not the main device (limit " <> show limit <> " bytes on the main device)")
+      <> ", not fetched: " <> show notFetched <> ", expired before any device fetched them: " <> show expired
+
 viewDeviceName :: Device -> StyledString
 viewDeviceName Device {deviceId, deviceName} = plain $ "device " <> tshow deviceId <> (if T.null deviceName then "" else " (" <> deviceName <> ")")
 
@@ -1140,8 +1154,11 @@ viewMainDevice = \case
     | otherwise -> "this device does not know which device is the main device of the profile"
 
 viewDevice :: Device -> StyledString
-viewDevice d@Device {deviceStatus, localVerified, peerVerified, routerQueueFull} = viewDeviceName d <> ": " <> plain (textEncode deviceStatus <> verified <> routerWait)
+viewDevice d@Device {deviceStatus, localVerified, peerVerified, routerQueueFull, unreachable} = viewDeviceName d <> ": " <> plain (textEncode deviceStatus <> verified <> routerWait <> unreachableWait)
   where
+    -- E9f3b: the router of the device refuses a notice with AUTH
+    unreachableWait :: Text
+    unreachableWait = if unreachable == Just True then ", can't be reached: remove it only if it is off or wiped" else ""
     -- E9f3d: the notice of the removal waits for the router of the device
     routerWait :: Text
     routerWait = if routerQueueFull == Just True then ", waiting for the device's router (its queue is full)" else ""

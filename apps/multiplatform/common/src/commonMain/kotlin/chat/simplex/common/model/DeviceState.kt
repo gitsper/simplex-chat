@@ -23,6 +23,11 @@ enum class DeviceMark { Waiting, Elsewhere, Here }
 enum class HistoryWait { Asking, Waiting, NoDevice, Failed }
 class HistoryAsk(val wait: HistoryWait, val deviceName: String?, val at: Long)
 
+// E9h6 (H3): the file of a message that this device does not have, asked for from the other devices of the user.
+// state is what the core said: asking (deviceName: the device asked), offline (that device is not online),
+// downloading, unavailable (no device has the file), failed (no device answered now; the user can ask again).
+class FileAsk(val state: String, val deviceName: String?)
+
 object DeviceState {
   // the active profile has other devices that the user confirmed
   val activeDevices = mutableStateOf(0)
@@ -240,9 +245,58 @@ object DeviceState {
     }
   }
 
+  // E9h6 (H3): the files that the user asked for from the other devices, by the id of the item
+  val fileAsks = mutableStateOf<Map<Long, FileAsk>>(emptyMap())
+
+  // E9h6 (H3): the user tapped a file of the open chat that this device cannot get from the file servers (its
+  // description is missing or the servers no longer have it): the core asks the other devices of the user.
+  // The answer, and later what the devices said, come as deviceFile (the response and the event).
+  fun askFile(chatId: String, itemId: Long) {
+    if (activeDevices.value == 0 || chatModel.remoteHostId() != null || chatModel.chatRunning.value != true) return
+    if (fileAsks.value[itemId]?.state == "unavailable") return
+    withBGApi {
+      val (res, _) = cmd("/_device file $chatId $itemId")
+      if (res != null && (res["type"] as? JsonPrimitive)?.contentOrNull == "deviceFile") onFileAnswer(res)
+    }
+  }
+
+  // E9h7: the other devices are asked for a file only when the file servers do not have it (AUTH, or no file on the
+  // server: the core keeps that error as its text), or when they were asked for it before (a download from a device
+  // failed); as the core decides it (decideDeviceFile)
+  fun canAskFile(e: FileError, itemId: Long): Boolean =
+    e is FileError.Auth || (e is FileError.Other && e.fileError.contains("XFTP") && e.fileError.contains("NO_FILE")) || fileAsks.value.containsKey(itemId)
+
+  private fun onFileAnswer(o: JsonObject) {
+    val userId = ((o["user"] as? JsonObject)?.get("userId") as? JsonPrimitive)?.longOrNull
+    if (userId == null || userId != chatModel.currentUser.value?.userId) return
+    val itemId = (o["deviceFileItemId"] as? JsonPrimitive)?.longOrNull ?: return
+    val state = (o["deviceFileState"] as? JsonPrimitive)?.contentOrNull ?: return
+    val device = (o["device_"] ?: o["device"]) as? JsonObject
+    val deviceName = (device?.get("deviceName") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+    // the file is here: the item shows it as any file
+    fileAsks.value = if (state == "here") fileAsks.value - itemId else fileAsks.value + (itemId to FileAsk(state, deviceName))
+  }
+
+  // E9h6 (H3): the line under a file that the user asked for from the other devices, or null
+  fun fileLine(itemId: Long): String? {
+    val asked = fileAsks.value[itemId] ?: return null
+    val name = asked.deviceName ?: generalGetString(MR.strings.device_file_other_device)
+    return when (asked.state) {
+      "asking" -> generalGetString(MR.strings.device_file_getting_from).format(name)
+      "downloading" -> if (asked.deviceName != null) generalGetString(MR.strings.device_file_getting_from).format(name) else null
+      "offline" -> generalGetString(MR.strings.device_file_offline).format(name)
+      "unavailable" -> generalGetString(MR.strings.device_file_unavailable)
+      else -> null
+    }
+  }
+
   fun onEvent(r: CR) {
     if (r is CR.Response && r.type == "deviceHistory") {
       onHistoryEvent(r.json)
+      return
+    }
+    if (r is CR.Response && r.type == "deviceFile") {
+      kotlin.runCatching { Json.parseToJsonElement(r.json).jsonObject }.getOrNull()?.let { onFileAnswer(it) }
       return
     }
     if (r is CR.Response && r.type in eventTypes) withBGApi {

@@ -214,6 +214,7 @@ undocumentedEvents =
     "CEvtDeviceRemoved",
     "CEvtDeviceConnected",
     "CEvtDeviceProfileCopied",
+    "CEvtDeviceUnreachable",
     "CEvtDuplicateGroupMessage",
     "CEvtGroupMemberRatchetSync",
     "CEvtGroupMemberSwitch",

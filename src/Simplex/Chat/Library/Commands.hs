@@ -1708,6 +1708,8 @@ processChatCommand_ cxt nm = \case
           -- this device keeps the conversation while it has the call
           keepCallConnection ct True
           toView $ CEvtNewChatItems user [AChatItem SCTDirect SMDSnd (DirectChat ct) ci]
+          -- E9c2: the other devices of the user show the outgoing call
+          mirrorCallOut user ct callId ci
           ok user
       else throwCmdError $ "feature not allowed " <> T.unpack (chatFeatureNameText CFCalls)
   SendCallInvitation cName callType -> withUser $ \user -> do
@@ -1733,7 +1735,11 @@ processChatCommand_ cxt nm = \case
             offer = CallOffer {callType, rtcSession, callDhPubKey, callVersion}
             callState' = CallOfferSent {localCallType = callType, peerCallType, localCallSession = rtcSession, sharedKey}
             aciContent = ACIContent SMDRcv $ CIRcvCall CISCallAccepted 0
-        (SndMessage {msgId}, _) <- sendDirectContactMessage user ct (XCallOffer callId offer)
+        -- E9c2: this device keeps the conversation from before its offer. Kept only after the offer (callChanged),
+        -- the conversation could go in between to another device of the user where the user answered at the same
+        -- moment, and that device would send a second offer: the answer of the contact would come to that device.
+        keepCallConnection ct True
+        (SndMessage {msgId}, _) <- sendDirectContactMessage user ct (XCallOffer callId offer) `catchAllErrors` \e -> keepCallConnection ct False >> throwError e
         withFastStore' $ \db -> setDirectChatItemRead db user contactId chatItemId
         updateDirectChatItemView user ct chatItemId aciContent False False Nothing $ Just msgId
         pure $ Just call {callState = callState'}
@@ -3944,6 +3950,9 @@ processChatCommand_ cxt nm = \case
   APIDeviceChats userId -> withUserId userId deviceChats
   APIDeviceHistory chatRef count_ -> withUser $ \user -> requestDeviceHistory user chatRef count_
   APIDeviceHistorySync userId -> withUserId userId $ \user -> syncDeviceHistory user >> ok user
+  APIDeviceFile chatRef itemId -> withUser $ \user -> requestDeviceFile user chatRef itemId
+  APIDeviceArchive userId limit_ -> withUserId userId $ \user -> deviceArchive user limit_
+  DeviceArchive limit_ -> withUser $ \User {userId} -> processChatCommand cxt nm $ APIDeviceArchive userId limit_
   DeviceHistory cName count_ -> withContactName cName $ \ctId -> APIDeviceHistory (ChatRef CTDirect ctId Nothing) count_
   DeviceGroupHistory gName count_ -> withUser $ \user -> do
     groupId <- withFastStore $ \db -> getGroupIdByName db user gName
@@ -7453,6 +7462,9 @@ chatCommandP =
       "/_devices " *> (APIListDevices <$> A.decimal),
       "/_device chats " *> (APIDeviceChats <$> A.decimal),
       "/_device history sync " *> (APIDeviceHistorySync <$> A.decimal),
+      "/_device file " *> (APIDeviceFile <$> chatRefP <* A.space <*> A.decimal),
+      "/_device archive " *> (APIDeviceArchive <$> A.decimal <*> optional (" limit=" *> A.decimal)),
+      "/device archive" *> (DeviceArchive <$> optional (" limit=" *> A.decimal)),
       "/_device history " *> (APIDeviceHistory <$> chatRefP <*> optional (A.space *> A.decimal)),
       "/device history #" *> (DeviceGroupHistory <$> displayNameP <*> optional (A.space *> A.decimal)),
       "/device history *" *> (DeviceNotesHistory <$> optional (A.space *> A.decimal)),
