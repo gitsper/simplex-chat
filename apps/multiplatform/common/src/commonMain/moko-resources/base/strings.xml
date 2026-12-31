@@ -3485,4 +3485,8 @@
   <string name="device_history_getting_from">Getting earlier messages from %1$s…</string>
   <string name="device_history_getting">Getting earlier messages from your other devices…</string>
   <string name="device_history_no_device">Your other devices do not answer now. Earlier messages that they have come later.</string>
+  <string name="device_file_getting_from">Getting from %1$s…</string>
+  <string name="device_file_offline">This file is on %1$s, which is offline</string>
+  <string name="device_file_unavailable">This file is no longer available</string>
+  <string name="device_file_other_device">your other device</string>
 </resources>
