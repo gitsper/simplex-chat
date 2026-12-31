@@ -985,11 +985,39 @@ toAllDevices user msg = do
   forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId msg `catchAllErrors` eToView
 
 -- | The waiting message was sent (or its item deleted): its row goes, and the other devices remove their copies.
+-- E9p: the row goes in the transaction that keeps the "done" for every device (toAllDevicesWith). When the row went
+-- first and the "done" was kept for each device after it, a chat that stopped between them left some devices without
+-- the "done": their copy of the message stayed beside the sent message for ever, and nothing gave the "done" again
+-- (the random schedules, seed 12 of 4 devices, check 5: m2-14 twice on devices 3 and 4, chat-c41e). Now the row
+-- stays when the chat stops before the transaction: the next try finds it, and the "done" is given then.
 pendingSent :: User -> Bool -> Int64 -> CM ()
 pendingSent user isGroup pendingId = do
   uid_ <- withStore' $ \db -> getPendingUid db isGroup pendingId
-  withStore' $ \db -> if isGroup then deletePendingGroupSend db pendingId else deletePendingSend db pendingId
-  forM_ uid_ $ toAllDevices user . DCMPendingDone
+  let deleteRow db = if isGroup then deletePendingGroupSend db pendingId else deletePendingSend db pendingId
+  case uid_ of
+    Nothing -> withStore' deleteRow
+    Just uid -> toAllDevicesWith user (DCMPendingDone uid) deleteRow
+
+-- | E9p. As toAllDevices, and the change of the database is made in the transaction that keeps the message for every
+-- device that numbers (see sendDeviceChatMsg): a chat that stops keeps both or neither. The messages are given to the
+-- agent after it; a device that does not number (an earlier version) gets it from the agent after the transaction.
+toAllDevicesWith :: User -> DeviceChatMsg -> (DB.Connection -> IO ()) -> CM ()
+toAllDevicesWith user msg change = do
+  let body = encodeDeviceMsg msg
+  rs <- withStore' $ \db -> do
+    devices <- getActiveUserDevices db user
+    kept <- forM devices $ \d@Device {agentConnId = acId} ->
+      getDeviceFlow db acId >>= \case
+        Just (dId, True) ->
+          -- nothing is kept for a device that is to be rebuilt (as sendDeviceChatMsg)
+          ifM (deviceToRebuild db dId) (pure Nothing) (outboxAdd db dId body $> Just (Left (dId, acId)))
+        _ -> pure $ Just (Right d)
+    change db
+    pure $ catMaybes kept
+  forM_ (lefts rs) $ \(dId, AgentConnId acId) -> do
+    capped <- capOutbox dId `catchAllErrors` \_ -> pure False
+    unless capped $ void . forkIO $ withOutboxLock acId (giveOutbox dId acId) `catchAllErrors` \_ -> pure ()
+  forM_ (rights rs) $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId msg `catchAllErrors` eToView
 
 -- | A message that waits on another device: it is shown here; with pendingTake this device sends it.
 receivePending :: User -> Device -> DevicePending -> CM ()

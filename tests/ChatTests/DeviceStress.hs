@@ -267,6 +267,8 @@ chatDeviceStressTests = do
   describe "stop while copying" $ do
     longIt 600 "should give a message of the contact to every device when the copy to one device failed" testDeviceStopWhileCopying
     longIt 600 "should give a message that the user sent to every device when the copy to one device failed" testDeviceStopWhileCopyingSent
+    -- E9p: the "done" of a message that waited, for a device that the stop left without it
+    longIt 600 "should remove the copy of a waiting message on every device when the device that sent it stopped before the done for one device" testDevicePendingDoneStop
     longIt 600 "should give the messages of a group to every device when the copy to one device failed" testDeviceStopWhileCopyingGroup
     longIt 600 "should give the file of a message of the contact to every device when the copy to one device failed" testDeviceStopWhileCopyingFile
     -- E9d5: a file that the user sends, to the contact and to a group
@@ -3600,6 +3602,56 @@ testDeviceStopWhileCopyingSent = withDevicesX 3 id [cathProfile] withCath $ \Dev
   forM_ [d1', d2, d3] $ \d -> labelled 9 (sent d "y") [Only 1]
   labelled 10 (rcvd cath "y") [Only 1]
   labelledFor 30 11 (mirrorsPending d1') [Only 0]
+
+-- | E9p (random schedules, seed 12 of 4 devices, check 5, chat-c41e: m2-14 twice on devices 3 and 4, the sent
+-- message beside the copy of it, which was still in device_pending_copies). The second device keeps a message while
+-- the first device, which has the conversation, is offline; the third device shows the copy of it. When the first
+-- device is back, the second device sends the message, and the chat stops after the "done" was kept for one device
+-- and before it was kept for the other (the trigger stands for the stop: it refuses the "done" for the device with
+-- the largest id on the second device, as stopCopiesTo). Before E9p the row of the waiting message was gone by then,
+-- and that device kept its copy for ever. Now the row and the "done" for every device are kept together: the row
+-- stays, and after the start the "done" goes to every device. Each device has the message once, and no copy.
+testDevicePendingDoneStop :: HasCallStack => TestParams -> IO ()
+testDevicePendingDoneStop = withDevicesC shortWaitCfg 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} os -> do
+  let cath = head os
+      t = "pc"
+      copies d = query_' d "SELECT COUNT(1) FROM device_pending_copies"
+      waiting d = query_' d "SELECT COUNT(1) FROM device_pending_sends"
+  ds0 <- devs
+  forM_ ds0 $ \d -> do
+    labelled 1 (activeDevices d) [Only 2]
+    labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  labelled 3 (held d1) [Only 1]
+  historiesCopied ds0
+  stopDev 1
+  void $ sendTimed d2 ("@cath " <> t) t
+  labelled 4 (waiting d2) [Only 1]
+  -- the third device shows the copy
+  labelledFor 30 5 (copies d3) [Only 1]
+  labelled 6 (sent d3 t) [Only 1]
+  withCCTransaction d2 (`DB.execute_` "CREATE TEMP TRIGGER e9p_done BEFORE INSERT ON device_outbox WHEN NEW.device_id = (SELECT MAX(device_id) FROM devices) AND instr(CAST(NEW.body AS TEXT), '\"event\":\"pendingDone\"') > 0 BEGIN SELECT RAISE(ABORT, 'E9p: the chat stops here'); END")
+  startDev 1
+  d1' <- dev 1
+  labelledFor 90 7 (rcvd cath t) [Only 1] `onException` leaseDiag [d1', d2]
+  labelledFor 60 8 (sent d2 t) [Only 1]
+  threadDelay 5000000
+  -- the stop was made where it was meant: a device still has its copy
+  c1 <- copies d1'
+  c3 <- copies d3
+  when (sum (map fromOnly (c1 <> c3)) < 1) $ expectationFailure $ "check 9: no device kept its copy, the trigger did not stop the done: " <> show (c1, c3)
+  stopDev 2
+  startDev 2
+  d2' <- dev 2
+  -- the copies are removed on every device
+  forM_ [d1', d3] $ \d -> labelledFor 60 10 (copies d) [Only 0]
+  labelledFor 60 11 (waiting d2') [Only 0]
+  -- once on every device, and once at the contact
+  threadDelay 3000000
+  forM_ [d1', d2', d3] $ \d -> labelled 12 (sent d t) [Only 1]
+  labelled 13 (rcvd cath t) [Only 1]
 
 -- | E9d4. The same for a group: a message of a member (a message of a group that comes again is dropped before its
 -- item, at SEDuplicateGroupMessage) and a message that the user sends.
