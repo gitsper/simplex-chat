@@ -240,6 +240,10 @@ data DeviceChatMsg
     -- file came to another device of the user, which has the file, and this device got the conversation before the
     -- description (E9h5, see DeviceFileDescr). A device with an earlier version does not know it.
     DCMFileDescr DeviceFileDescr
+  | -- | the same for a file that a member of a group sent: the message of the file came to the device of the user
+    -- that had the connection of the member then, which has the file (E9h5g, see DeviceGroupFileDescr). A device
+    -- with an earlier version does not know it.
+    DCMGroupFileDescr DeviceGroupFileDescr
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -623,6 +627,18 @@ data DeviceFileDescr = DeviceFileDescr
   }
   deriving (Eq, Show)
 
+-- | The same for a file that a member of a group sent: the group (its id that the devices share, see groupDeviceKey)
+-- and the member that sent the message of the file (gfdMemberId, gfdMsgId).
+data DeviceGroupFileDescr = DeviceGroupFileDescr
+  { gfdGroup :: Text,
+    gfdMemberId :: MemberId,
+    gfdMsgId :: SharedMsgId,
+    gfdDescr :: FileDescr,
+    gfdExpires :: Maybe UTCTime,
+    gfdBadge :: Maybe BadgeProof
+  }
+  deriving (Eq, Show)
+
 data DeviceFile = DeviceFile
   { fileConnId :: Maybe AgentConnId,
     fileGroup :: Maybe Text,
@@ -791,6 +807,8 @@ $(JQ.deriveJSON defaultJSON ''DeviceFile)
 
 $(JQ.deriveJSON defaultJSON ''DeviceFileDescr)
 
+$(JQ.deriveJSON defaultJSON ''DeviceGroupFileDescr)
+
 $(JQ.deriveJSON defaultJSON ''DeviceRead)
 
 $(JQ.deriveJSON defaultJSON ''DeviceIntro)
@@ -878,6 +896,7 @@ instance FromJSON DeviceChatMsg where
       "ack" -> (\(n, resend) e -> DCMAck n resend (fromMaybe 0 e)) <$> o .: "params" <*> o .:? "e"
       "pending" -> DCMPending <$> o .: "params"
       "fileDescr" -> DCMFileDescr <$> o .: "params"
+      "groupFileDescr" -> DCMGroupFileDescr <$> o .: "params"
       "pendingDone" -> DCMPendingDone <$> o .: "params"
       "bundle" -> DCMBundle <$> o .: "params"
       "bundleRcv" -> uncurry DCMBundleRcv <$> o .: "params"
@@ -921,6 +940,7 @@ deviceChatMsgTag = \case
   DCMCall _ -> "call"
   DCMPending _ -> "pending"
   DCMFileDescr _ -> "fileDescr"
+  DCMGroupFileDescr _ -> "groupFileDescr"
   DCMPendingDone _ -> "pendingDone"
   DCMBundle _ -> "bundle"
   DCMBundleRcv _ _ -> "bundleRcv"
@@ -975,6 +995,7 @@ deviceChatMsgParams = \case
   DCMMain m _ -> Just $ toJSON m
   DCMPending p -> Just $ toJSON p
   DCMFileDescr d -> Just $ toJSON d
+  DCMGroupFileDescr d -> Just $ toJSON d
   DCMPendingDone u -> Just $ toJSON u
   DCMBundle b -> Just $ toJSON b
   DCMBundleRcv n ok -> Just $ toJSON (n, ok)

@@ -136,6 +136,10 @@ module Simplex.Chat.Devices.Store
     getPendingSendContactIds,
     getWaitingFileDescrs,
     setWaitingFileDescrSent,
+    createWaitingGroupFileDescr,
+    deleteWaitingGroupFileDescr,
+    getWaitingGroupFileDescrs,
+    getWaitingGroupFileDescrGroupIds,
     getDeviceActions,
     deleteDeviceAction,
     getItemSharedMsgIds,
@@ -416,7 +420,12 @@ deviceMigrations_ =
     -- before the copy kept any of its messages (see gapItemFloor). A page of the gap that has a message of the copy
     -- did not reach what this device had before (E9h5: the gap ended after its first page, which had messages of
     -- the copy; NULL in a gap made before: as before, any message that is here ends it).
-    Migration {name = "d20270114_device_gap_floor", up = "ALTER TABLE device_gaps ADD COLUMN item_floor INTEGER;", down = Just "ALTER TABLE device_gaps DROP COLUMN item_floor;"}
+    Migration {name = "d20270114_device_gap_floor", up = "ALTER TABLE device_gaps ADD COLUMN item_floor INTEGER;", down = Just "ALTER TABLE device_gaps DROP COLUMN item_floor;"},
+    -- device_group_file_descrs: the description of a file that this device sent to a group, for the connection of a
+    -- member (snd_files.connection_id), that the agent refused at the end of the upload because another device of
+    -- the user had that connection (E9h5g, see groupFileDescrsNotHeld in Simplex.Chat.Devices). The row is deleted
+    -- when the description was sent on the connection.
+    Migration {name = "d20270115_device_group_file_descrs", up = "CREATE TABLE device_group_file_descrs(user_id INTEGER NOT NULL, group_id INTEGER NOT NULL, file_id INTEGER NOT NULL, connection_id INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now')), PRIMARY KEY (file_id, connection_id));\nCREATE INDEX idx_device_group_file_descrs_group ON device_group_file_descrs(user_id, group_id);", down = Just "DROP INDEX idx_device_group_file_descrs_group;\nDROP TABLE device_group_file_descrs;"}
   ]
 
 -- The rebuild of a device that was capped (see outboxCap and DeviceReset).
@@ -1733,6 +1742,48 @@ waitingFileDescrsFrom =
 setWaitingFileDescrSent :: DB.Connection -> Int64 -> Int64 -> Int64 -> IO ()
 setWaitingFileDescrSent db fileId connId msgDeliveryId =
   DB.execute db "UPDATE snd_files SET last_inline_msg_delivery_id = ? WHERE file_id = ? AND connection_id = ?" (msgDeliveryId, fileId, connId)
+
+-- | E9h5g. The description of the file that this device sent to the group waits for the connection of the member
+-- (connection_id), which another device of the user has (groupFileDescrsNotHeld in Simplex.Chat.Devices).
+createWaitingGroupFileDescr :: DB.Connection -> User -> Int64 -> Int64 -> Int64 -> IO ()
+createWaitingGroupFileDescr db User {userId} groupId fileId connId =
+  DB.execute
+    db
+    "INSERT OR IGNORE INTO device_group_file_descrs (user_id, group_id, file_id, connection_id) VALUES (?,?,?,?)"
+    (userId, groupId, fileId, connId)
+
+-- | The description was sent on the connection (or it is not to be sent any more).
+deleteWaitingGroupFileDescr :: DB.Connection -> Int64 -> Int64 -> IO ()
+deleteWaitingGroupFileDescr db fileId connId =
+  DB.execute db "DELETE FROM device_group_file_descrs WHERE file_id = ? AND connection_id = ?" (fileId, connId)
+
+-- | The descriptions that wait for connections of members of the group (createWaitingGroupFileDescr), with what
+-- sending them needs: the file, the connection (its id and its agent id), the message, the description for that
+-- member (as the end of the upload gave it, updateSndFTDescrXFTP), the expiry. A file that was cancelled or whose
+-- message was deleted is not sent (as getWaitingFileDescrs for a contact).
+getWaitingGroupFileDescrs :: DB.Connection -> User -> Int64 -> IO [(Int64, Int64, AgentConnId, SharedMsgId, Text, Maybe UTCTime)]
+getWaitingGroupFileDescrs db User {userId} groupId =
+  DB.query
+    db
+    ( "SELECT w.file_id, w.connection_id, c.agent_conn_id, i.shared_msg_id, d.file_descr_text, f.file_expires_at "
+        <> waitingGroupFileDescrsFrom
+        <> " AND w.group_id = ? ORDER BY w.file_id, w.connection_id"
+    )
+    (userId, groupId)
+
+-- | The groups with descriptions that wait for connections of members (as getWaitingGroupFileDescrs has them).
+getWaitingGroupFileDescrGroupIds :: DB.Connection -> User -> IO [Int64]
+getWaitingGroupFileDescrGroupIds db User {userId} =
+  map fromOnly <$> DB.query db ("SELECT DISTINCT w.group_id " <> waitingGroupFileDescrsFrom) (Only userId)
+
+waitingGroupFileDescrsFrom :: Query
+waitingGroupFileDescrsFrom =
+  "FROM device_group_file_descrs w JOIN files f ON f.file_id = w.file_id AND f.group_id = w.group_id"
+    <> " JOIN snd_files s ON s.file_id = w.file_id AND s.connection_id = w.connection_id"
+    <> " JOIN xftp_file_descriptions d ON d.file_descr_id = s.file_descr_id"
+    <> " JOIN chat_items i ON i.chat_item_id = f.chat_item_id JOIN connections c ON c.connection_id = w.connection_id"
+    <> " WHERE w.user_id = ? AND COALESCE(f.cancelled, 0) = 0 AND d.file_descr_complete = 1"
+    <> " AND i.item_sent = 1 AND i.shared_msg_id IS NOT NULL AND i.item_deleted = 0"
 
 createDeviceAction :: DB.Connection -> User -> Text -> IO ()
 createDeviceAction db User {userId} action = DB.execute db "INSERT INTO device_actions (user_id, action) VALUES (?,?)" (userId, action)

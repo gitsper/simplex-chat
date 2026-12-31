@@ -67,6 +67,9 @@ module Simplex.Chat.Devices
     queueGroupSends,
     pendingGroupSendMode,
     sendPendingGroupWhenHeld,
+    groupFileDescrsNotHeld,
+    relayGroupFileDescr,
+    setDeviceGroupFileDescr,
     memberLeaseChanged,
     syncDeviceGroupMember,
     syncDeviceGroupEvent,
@@ -189,6 +192,8 @@ import Simplex.Chat.Protocol (ChatMsgEvent (..), GrpMemDel (..), ConnectionEntit
 import Simplex.Chat.Store.Connections (getConnectionEntity)
 import Simplex.Chat.Store.Direct (getContact, getUserContacts)
 import Simplex.Chat.Store.Groups (getGroupMember, getGroupMemberByMemberId)
+import Simplex.Chat.Store.Groups (getGroupMembers, getGroupRelayMembers)
+import Simplex.Chat.Library.Internal (readyMemberConn, sendDirectMemberMessage, withGroupLock)
 import Simplex.Chat.Store.Shared (StoreError (SEGroupMemberNotFoundByMemberId), getGroupInfo, getProfileById, getUserChatTags)
 import Control.Monad.Except (ExceptT (..), catchError, throwError)
 import qualified UnliftIO.Exception as UE
@@ -1069,6 +1074,9 @@ sendUserPendingMessages user = do
   forM_ groupIds $ \groupId -> (`catchAllErrors` eToView) $ do
     notHeld <- withStore' (`getGroupConnsNotHeld` groupId)
     when (null notHeld) $ withStore (\db -> getGroupInfo db cxt user groupId) >>= sendPendingGroupMessages user
+  -- E9h5g: the descriptions of files sent to a group, on the connections of members that this device has
+  descrGroupIds <- withStore' (`getWaitingGroupFileDescrGroupIds` user)
+  forM_ descrGroupIds $ \groupId -> void (sendWaitingGroupFileDescrs user groupId) `catchAllErrors` eToView
 
 -- | The messages that wait for a conversation are asked for again when another device of the user shows that it is
 -- online (it acknowledges, or says what it has), and when the chat starts: the device that has the conversation
@@ -1121,10 +1129,126 @@ requestWaiting user = when devicesSupported . void . forkIO $ (`catchAllErrors` 
             liftIO $ threadDelay $ ceiling (wait * 1000000) + 200000
             requestWaiting user
           Nothing -> pure ()
+  -- E9h5g: the descriptions of files sent to a group that wait for connections of members
+  requestWaitingGroupFileDescrs user self
 
 -- | Asks the other devices of the user for these connections of members of a group.
 requestGroupConnections :: User -> [AgentConnId] -> CM ()
 requestGroupConnections user = mapM_ $ \(AgentConnId acId) -> requestConn user acId `catchAllErrors` eToView
+
+-- | E9h5g. The agent refused the description of a file that this device sent to a group, on these connections of
+-- members: the upload ended after another device of the user took them (it sent to the group in between). As for a
+-- contact (fileDescrNotHeld, Kacper 2026-12-30: this device takes the conversation back to send it), the description
+-- waits for each such connection (device_group_file_descrs), this device asks for these connections
+-- (requestWaiting), and the description is sent on each one when this device has it (sendWaitingGroupFileDescrs).
+-- In a group the description goes to each member on the connection of the member, and the lease is per
+-- connection: the description for a member waits for that connection only, not for the whole group (the messages
+-- that wait for a group wait for all its connections, queueGroupSends, because they go to every member).
+groupFileDescrsNotHeld :: User -> GroupInfo -> FileTransferId -> [Connection] -> CM ()
+groupFileDescrsNotHeld user GroupInfo {groupId} fileId conns = when (devicesSupported && not (null conns)) $ do
+  withStore' $ \db -> forM_ conns $ \Connection {connId, agentConnId} -> do
+    createWaitingGroupFileDescr db user groupId fileId connId
+    setConnHeld db agentConnId False
+  logWarn "device: the description of a file waits for connections of members of a group, which another device of the user has"
+  requestWaiting user
+
+-- | Sends the descriptions that wait for connections of members of the group (groupFileDescrsNotHeld) on the
+-- connections that this device has now, in parts as the end of the upload sends them, and deletes the row of each
+-- when its last part was sent. A refusal (another device took the connection again) leaves the row for the next
+-- time. A row whose member has no ready connection any more (the member left) is deleted. The result: the
+-- connections whose descriptions still wait, as this device does not have them.
+sendWaitingGroupFileDescrs :: User -> GroupId -> CM [AgentConnId]
+sendWaitingGroupFileDescrs user groupId = withGroupLock "deviceGroupFileDescrs" groupId $ do
+  waiting <- withStore' $ \db -> getWaitingGroupFileDescrs db user groupId
+  if null waiting
+    then pure []
+    else do
+      cxt <- asks storeCxt
+      g <- withStore $ \db -> getGroupInfo db cxt user groupId
+      ms <- withStore' $ \db -> if useRelays' g then getGroupRelayMembers db cxt user g else getGroupMembers db cxt user g
+      let conns = M.fromList [(cId, conn) | (_, conn@Connection {connId = cId}) <- mapMaybe readyMemberConn ms]
+      partSize <- asks $ xftpDescrPartSize . config
+      fmap catMaybes . forM waiting $ \(fId, cId, acId, sharedMsgId, descrText, expires) -> case M.lookup cId conns of
+        Nothing -> Nothing <$ withStore' (\db -> deleteWaitingGroupFileDescr db fId cId)
+        Just conn ->
+          ifM (not <$> withStore' (`getConnHeld` acId)) (pure $ Just acId) $ do
+            (_, descrBadge) <- withStore' (`getFileBadgeProofs` fId)
+            let parts = splitFileDescr partSize (maybe partSize (const badgeDescrPartSize) descrBadge) descrText
+            r <- tryAllErrors $ forM_ (L.toList parts) $ \fd@FileDescr {fileDescrComplete = complete} ->
+              sendDirectMemberMessage conn (XMsgFileDescr sharedMsgId fd expires (if complete then descrBadge else Nothing)) groupId
+            case r of
+              Right () -> Nothing <$ withStore' (\db -> deleteWaitingGroupFileDescr db fId cId)
+              Left ChatErrorAgent {agentError = CONN NOT_HELD _} -> Just acId <$ withStore' (\db -> setConnHeld db acId False)
+              Left e -> Nothing <$ eToView e
+
+-- | requestWaiting for the descriptions that wait for connections of members (groupFileDescrsNotHeld): what can be
+-- sent is sent, and the connections that this device does not have are asked for, as for the messages that wait
+-- for a group (the first connection stands for the group, not more often than once in 8 seconds).
+requestWaitingGroupFileDescrs :: User -> [AgentConnId] -> CM ()
+requestWaitingGroupFileDescrs user self = do
+  groupIds <- withStore' (`getWaitingGroupFileDescrGroupIds` user)
+  forM_ groupIds $ \groupId -> (`catchAllErrors` \_ -> pure ()) $
+    sendWaitingGroupFileDescrs user groupId >>= \case
+      [] -> pure ()
+      conns@(c : _) -> do
+        let key = (c, self)
+        now <- liftIO getCurrentTime
+        ask <- liftIO $ atomically $ stateTVar deviceWaitingAsked $ \m -> case M.lookup key m of
+          Just (t, later) | diffUTCTime now t < 8 -> (if later then Nothing else Just (8 - diffUTCTime now t), M.insert key (t, True) m)
+          _ -> (Just 0, M.insert key (now, False) m)
+        case ask of
+          Just 0 -> requestGroupConnections user conns
+          Just wait -> void . forkIO $ do
+            liftIO $ threadDelay $ ceiling (wait * 1000000) + 200000
+            requestWaiting user
+          Nothing -> pure ()
+
+-- | E9h5g. A part of the description of a file that a member of a group sent came to this device, and this device
+-- does not have the file of the message: the message came to another device of the user, which had the connection
+-- of the member then and has the file, and the connection that the description came on moved here before it (or
+-- the message is not on this device yet). In a group the description can also come on another connection than the
+-- message: a member that forwards it. As relayFileDescr for a contact: the part is given to the other devices, and
+-- the device that has the file adds it (receiveRelayedGroupFileDescr), then gives the whole description to the
+-- others (mirrorRcvFileDescr). False when this device has a file for the message, or the message is not of this
+-- member.
+relayGroupFileDescr :: User -> GroupInfo -> GroupMember -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM Bool
+relayGroupFileDescr user g m msgId gfdDescr gfdExpires gfdBadge
+  | not devicesSupported = pure False
+  | otherwise =
+      withStore' (\db -> runExceptT $ getGroupMemberCIBySharedMsgId db user g (memberId' m) msgId) >>= \case
+        Right (CChatItem SMDRcv ChatItem {meta = CIMeta {itemId}}) -> do
+          (hasFile, deviceFile) <- withStore' $ \db -> (,) <$> itemHasFile db user itemId <*> getDeviceFile db user itemId
+          relayTo (not hasFile && isNothing deviceFile)
+        Right _ -> pure False
+        Left _ -> relayTo True
+  where
+    relayTo withoutFile = do
+      devices <- withStore' (`getActiveUserDevices` user)
+      if not withoutFile || null devices
+        then pure False
+        else do
+          let d = DeviceGroupFileDescr {gfdGroup = groupDeviceKey g, gfdMemberId = memberId' m, gfdMsgId = msgId, gfdDescr, gfdExpires, gfdBadge}
+          forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId (DCMGroupFileDescr d) `catchAllErrors` eToView
+          pure True
+
+-- | A part of the description of a file of a member that another device of the user relayed (relayGroupFileDescr):
+-- added to the file here as when the member sends it (deviceGroupFileDescr), when this device has the file. A device
+-- without the file ignores it (it does not relay it again).
+receiveRelayedGroupFileDescr :: User -> DeviceGroupFileDescr -> CM ()
+receiveRelayedGroupFileDescr user DeviceGroupFileDescr {gfdGroup, gfdMemberId, gfdMsgId, gfdDescr, gfdExpires, gfdBadge} = do
+  cxt <- asks storeCxt
+  withStore' (\db -> localGroupId db user gfdGroup) >>= mapM_ (\gId -> do
+    g <- withStore $ \db -> getGroupInfo db cxt user gId
+    liftIO (readTVarIO deviceGroupFileDescr) >>= mapM_ (\process -> process user g gfdMemberId gfdMsgId gfdDescr gfdExpires gfdBadge))
+
+-- | The processing of a part of the description of a file that a member of a group sent (set when the chat starts,
+-- as deviceFileDescr): for a part that another device of the user relayed (receiveRelayedGroupFileDescr).
+deviceGroupFileDescr :: TVar (Maybe (User -> GroupInfo -> MemberId -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()))
+deviceGroupFileDescr = unsafePerformIO $ newTVarIO Nothing
+{-# NOINLINE deviceGroupFileDescr #-}
+
+setDeviceGroupFileDescr :: (User -> GroupInfo -> MemberId -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()) -> IO ()
+setDeviceGroupFileDescr = atomically . writeTVar deviceGroupFileDescr . Just
 
 -- | After the chat starts: while messages wait for a conversation, it is asked for again, less and less often, as
 -- queueContactSends does for a message that the user sent in this run of the chat (its thread ended with the chat
@@ -1142,7 +1266,8 @@ repeatWaiting user = do
         whenM running $ do
           contactIds <- withStore' (`getPendingSendContactIds` user)
           groupIds <- withStore' (`getPendingSendGroupIds` user)
-          unless (null contactIds && null groupIds) $ requestWaiting user >> again ds
+          descrGroupIds <- withStore' (`getWaitingGroupFileDescrGroupIds` user)
+          unless (null contactIds && null groupIds && null descrGroupIds) $ requestWaiting user >> again ds
   void . forkIO $ again [30, 60, 120, 300, 600, 900, 900, 900, 1800, 1800, 3600, 3600] `catchAllErrors` \_ -> pure ()
 
 -- when this device asked for the conversation last, and that a request after it is to be made
@@ -1540,6 +1665,10 @@ memberLeaseChanged user gInfo@GroupInfo {groupId} Connection {agentConnId} held 
   n <- withStore' $ \db -> setConnHeld db agentConnId held >> length <$> getGroupConnsNotHeld db groupId
   when held $ connsUsed [agentConnId]
   when held $ tellHolds user [agentConnId]
+  -- E9h5g: the descriptions of files sent to the group that waited for this connection (groupFileDescrsNotHeld)
+  when held $ do
+    waiting <- withStore' $ \db -> elem groupId <$> getWaitingGroupFileDescrGroupIds db user
+    when waiting $ void . forkIO $ (waitForcedSync agentConnId >> void (sendWaitingGroupFileDescrs user groupId)) `catchAllErrors` eToView
   when (held && n == 0) $ do
     toView $ CEvtGroupLease user gInfo True
     -- not in the thread that processes the messages from the agent: sending takes the lock of the group
@@ -6359,6 +6488,7 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
         joinCopyEnded user dId
       -- a message of a newer version: it is acknowledged and ignored
       Right (DCMFileDescr d) -> whenActive $ receiveRelayedFileDescr user d
+      Right (DCMGroupFileDescr d) -> whenActive $ receiveRelayedGroupFileDescr user d
       Right (DCMUnknown _) -> pure ()
       Left _ -> pure ()
     requestWaiting user
