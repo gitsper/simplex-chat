@@ -315,6 +315,7 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
       [ viewDeviceName d <> ": it is the main device of the profile when all your devices answered" <> (if null waiting then "" else ", waiting for device(s) " <> plain (T.intercalate ", " [tshow i | Device {deviceId = i} <- waiting])),
         "until then no device is added or removed; to stop it: /device main 0"
       ]
+  CRDeviceFile u itemId st d_ -> ttyUser u [viewDeviceFile itemId st d_]
   CRDeviceHistory u (AChatInfo _ cInfo) d_ done -> ttyUser u [viewHistoryChat cInfo <> ": " <> maybe (if done then "no device has earlier messages" else "no device to ask for earlier messages") (\d -> "earlier messages asked from " <> viewDeviceName d) d_]
   CRDeviceChatsGiven u n -> ttyUser u [plain $ show n <> " connection(s) given to the main device"]
   CRDeviceRemoved u d@Device {deviceStatus} -> ttyUser u [viewDeviceName d <> case deviceStatus of
@@ -556,6 +557,7 @@ chatEventToView hu ChatConfig {logLevel, showReactions, showReceipts, testView} 
   CEvtDeviceChatsChanged u -> ttyUser u ["the chats changed on another device"]
   CEvtDeviceHolds _ -> []
   -- an answer without messages is not shown: the background copy asks every conversation of a device that joined
+  CEvtDeviceFile u itemId st d_ -> ttyUser u [viewDeviceFile itemId st d_]
   CEvtDeviceHistory _ _ 0 _ _ -> []
   CEvtDeviceHistory u (AChatInfo _ cInfo) n more_ done -> ttyUser u [viewHistoryChat cInfo <> ": " <> sShow n <> " earlier message(s) from another device" <> (if more_ then ", it has more" else if done then ", no device has more" else "")]
   CEvtDeviceTags u tags -> ttyUser u [plain $ "the lists of chats changed on another device: " <> T.unpack (T.intercalate ", " [t | ChatTag {chatTagText = t} <- tags])]
@@ -1125,6 +1127,9 @@ viewHistoryChat = \case
   GroupChat g _ -> ttyGroup' g
   LocalChat _ -> "private notes"
   _ -> "conversation"
+
+viewDeviceFile :: Int64 -> Text -> Maybe Device -> StyledString
+viewDeviceFile itemId st d_ = plain ("file of item " <> tshow itemId <> ": " <> st) <> maybe "" (\d -> ", " <> viewDeviceName d) d_
 
 viewDeviceName :: Device -> StyledString
 viewDeviceName Device {deviceId, deviceName} = plain $ "device " <> tshow deviceId <> (if T.null deviceName then "" else " (" <> deviceName <> ")")

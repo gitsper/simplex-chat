@@ -73,6 +73,7 @@ import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
 import Simplex.Chat.Devices (deviceRcvItemTs, fileDescrNotHeld, relayFileDescr, deviceGroupItemExists, mirrorCallInvitation, callChanged, deviceItemExists, syncDeviceGroupEvent, mirrorGroupItemUpdate, mirrorGroupItemDeleted, mirrorGroupReaction, mirrorGroupReceipts, deviceFileReceived, deviceBundleRcvEvent, deviceBundleSndEvent, mirrorGroupSndFile, mirrorRcvFile, mirrorRcvFileDescr, mirrorSndFile, mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact, markMirrors, markFileMirror, unmarkMirrors)
 import Simplex.Chat.Devices.Store (MirrorKey (..), getUserDevice)
+import Simplex.Chat.Devices (deviceFileRcvEvent, deviceFileUploadSndEvent)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
 import Simplex.Chat.Types.Preferences
@@ -261,8 +262,9 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
     process user fileId = do
       (ft@FileTransferMeta {xftpRedirectFor, cancelled}, sfts) <- withStore $ \db -> getSndFileTransfer db user fileId
       cxt <- chatStoreCxt
-      -- a bundle for another device of the user is not a file of a conversation, and it is not shown
-      isBundle <- deviceBundleSndEvent user ft msg
+      -- a bundle for another device of the user is not a file of a conversation, and it is not shown; nor is a file
+      -- that this device uploads for a request of another device (H3)
+      isBundle <- deviceBundleSndEvent user ft msg >>= \b -> if b then pure True else deviceFileUploadSndEvent user ft msg
       unless (cancelled || isBundle) $ case msg of
         SFPROG sndProgress sndTotal -> do
           let status = CIFSSndTransfer {sndProgress, sndTotal}
@@ -543,6 +545,9 @@ processAgentMsgRcvFile _corrId aFileId msg = do
               forM_ aci_ cleanupACIFile
               agentXFTPDeleteRcvFile aFileId fileId
               toView $ CEvtRcvFileError user aci_ e ft
+      -- the answer of another device to a request for a file ended, or the router of the contact does not have the file
+      -- any more: the other devices are asked (H3)
+      unless (rcvFileCompleteOrCancelled ft || isBundle) $ deviceFileRcvEvent user fileId msg
 
 type ShouldDeleteGroupConns = Bool
 

@@ -3942,6 +3942,7 @@ processChatCommand_ cxt nm = \case
   APIDeviceChats userId -> withUserId userId deviceChats
   APIDeviceHistory chatRef count_ -> withUser $ \user -> requestDeviceHistory user chatRef count_
   APIDeviceHistorySync userId -> withUserId userId $ \user -> syncDeviceHistory user >> ok user
+  APIDeviceFile chatRef itemId -> withUser $ \user -> requestDeviceFile user chatRef itemId
   DeviceHistory cName count_ -> withContactName cName $ \ctId -> APIDeviceHistory (ChatRef CTDirect ctId Nothing) count_
   DeviceGroupHistory gName count_ -> withUser $ \user -> do
     groupId <- withFastStore $ \db -> getGroupIdByName db user gName
@@ -7451,6 +7452,7 @@ chatCommandP =
       "/_devices " *> (APIListDevices <$> A.decimal),
       "/_device chats " *> (APIDeviceChats <$> A.decimal),
       "/_device history sync " *> (APIDeviceHistorySync <$> A.decimal),
+      "/_device file " *> (APIDeviceFile <$> chatRefP <* A.space <*> A.decimal),
       "/_device history " *> (APIDeviceHistory <$> chatRefP <*> optional (A.space *> A.decimal)),
       "/device history #" *> (DeviceGroupHistory <$> displayNameP <*> optional (A.space *> A.decimal)),
       "/device history *" *> (DeviceNotesHistory <$> optional (A.space *> A.decimal)),

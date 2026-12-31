@@ -132,6 +132,12 @@ module Simplex.Chat.Devices
     setDeviceUsersFail,
     syncDeviceContact,
     processDeviceMessage,
+    requestDeviceFile,
+    deviceFileRcvEvent,
+    deviceFileUploadSndEvent,
+    setDeviceFileReqWait,
+    setDeviceFileUploadLimit,
+    setDeviceFileReqOff,
   )
 where
 
@@ -226,6 +232,9 @@ import Simplex.Messaging.Protocol (MsgFlags (..), unsafeMsgId)
 import qualified Simplex.Messaging.Protocol as SMP
 import Simplex.Messaging.Encoding.String (strDecode, strEncode)
 import Simplex.Messaging.Util (tryAllErrors, allFinally, safeDecodeUtf8, catchAllErrors, ifM, unlessM, whenM)
+import Control.Applicative ((<|>))
+import Simplex.Chat.Library.Internal (cryptoFileDigest, toFSFilePath)
+import qualified Simplex.FileTransfer.Transport as XFTP
 
 #if defined(dbPostgres)
 -- The agent has no device connections with a PostgreSQL database: the commands fail in checkDevicesSupported before these.
@@ -3092,7 +3101,7 @@ mirrorFile user chat fileSent fileMsgId fileName fileSize fileDigest descrs = ca
       devices <- withStore' (`getActiveUserDevices` user)
       forM_ (zip devices descrs) $ \(Device {agentConnId = AgentConnId acId}, descr) ->
         forM_ (splitFileDescr deviceDescrPartSize deviceDescrPartSize descr) $ \fileDescr ->
-          sendDeviceChatMsg acId (DCMFile DeviceFile {fileConnId, fileGroup, fileMemberId, fileMsgId, fileSent, fileName, fileSize, fileDigest, fileDescr}) `catchAllErrors` eToView
+          sendDeviceChatMsg acId (DCMFile DeviceFile {fileConnId, fileGroup, fileMemberId, fileMsgId, fileSent, fileName, fileSize, fileDigest, fileDescr, fileReqId = Nothing}) `catchAllErrors` eToView
       pure $ drop (length devices) descrs
 
 -- Files up to this size are downloaded when another device gives them: the files that the user sent from it,
@@ -3336,6 +3345,457 @@ deviceFileReceived user fileId =
         getChatItemByFileId db cxt user fileId
       toView $ CEvtChatItemUpdated user (itemUpdate aci)
       pure True
+
+-- Media on demand between the devices (E9h, H3; design: research/E9h-history-media-sync.md, section 4).
+--
+-- A device that does not have the file of a message (it came as history, or the description of the file expired on
+-- the router of the contact) asks the other devices of the user for it (DCMFileReq): the main device first, then the
+-- others, one after another. A device that has the file complete uploads it again to the file servers of the user
+-- (for one recipient, with a new key: the agent encrypts it as any file that the user sends) and answers with
+-- DCMFile with the id of the request; the asking device adds it to the message and downloads it, and says when the
+-- download ended (DCMFileGot): the uploading device deletes the file from the file servers then, or after a time
+-- without progress (deviceFileUploadLimit). A device that does not have it answers DCMFileNone. When every device
+-- said that it does not have the file, the message shows that it is not available, and it is not asked for again.
+-- The contact, its routers and its file servers see nothing of it: the request and the answers go between the
+-- devices, and the file goes through the file servers of the user.
+
+-- The seconds that a device waits for the answer of the device that it asked for a file: when the user asks again
+-- after this time and no answer came, the next device is asked (a device with an earlier version does not answer).
+-- 600, or for a client when a test set it.
+deviceFileReqWait :: TVar (M.Map String Int)
+deviceFileReqWait = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceFileReqWait #-}
+
+-- The seconds without progress (from the last progress of the upload, or its end) after which a file that this
+-- device uploaded for another device is deleted from the file servers when that device did not say that its
+-- download ended. 900, or for a client when a test set it.
+deviceFileUploadLimit :: TVar (M.Map String Int)
+deviceFileUploadLimit = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceFileUploadLimit #-}
+
+setDeviceFileReqWait :: ChatController -> Maybe Int -> IO ()
+setDeviceFileReqWait = setBundleSetting deviceFileReqWait
+
+setDeviceFileUploadLimit :: ChatController -> Maybe Int -> IO ()
+setDeviceFileUploadLimit = setBundleSetting deviceFileUploadLimit
+
+-- For the tests: the clients (clientKey) that do with a request for a file what a version before H3 does (see
+-- DCMUnknown): they do not answer.
+deviceFileReqOff :: TVar (S.Set String)
+deviceFileReqOff = unsafePerformIO $ newTVarIO S.empty
+{-# NOINLINE deviceFileReqOff #-}
+
+setDeviceFileReqOff :: ChatController -> Bool -> IO ()
+#if defined(dbPostgres)
+setDeviceFileReqOff _ _ = pure ()
+#else
+setDeviceFileReqOff ChatController {chatStore = DBStore {dbFilePath}} off = atomically $ modifyTVar' deviceFileReqOff $ (if off then S.insert else S.delete) dbFilePath
+#endif
+
+deviceFileReqIsOff :: CM Bool
+deviceFileReqIsOff = S.member <$> clientKey <*> liftIO (readTVarIO deviceFileReqOff)
+
+-- The requests of a client for files are made and answered one at a time.
+deviceFileLocks :: TVar (M.Map String (TMVar ()))
+deviceFileLocks = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE deviceFileLocks #-}
+
+-- A file larger than this is not uploaded for another device (the soft limit of the file size of the apps).
+deviceFileMaxSize :: Integer
+deviceFileMaxSize = 1073741824
+
+-- The statuses of a file that is on this device, and of a file on its way to it.
+fileHereStatuses, fileComingStatuses :: [Text]
+fileHereStatuses = ["rcv_complete", "snd_stored", "snd_transfer", "snd_complete"]
+fileComingStatuses = ["rcv_accepted", "rcv_transfer", "rcv_warning"]
+
+-- The reasons of DCMFileNone after which no device is asked again.
+fileNoneFinal :: [Text]
+fileNoneFinal = ["notHere", "deleted", "tooLarge"]
+
+-- | The message of a file as the devices name it (as DeviceFile does), with its item here.
+data FileItemRef = FileItemRef
+  { firItemId :: Int64,
+    firConnId :: Maybe AgentConnId,
+    firGroup :: Maybe Text,
+    firMemberId :: Maybe MemberId,
+    firMsgId :: SharedMsgId,
+    firSent :: Bool
+  }
+
+rcvMemberId :: CIDirection 'CTGroup d -> Maybe MemberId
+rcvMemberId = \case
+  CIGroupRcv GroupMember {memberId} -> Just memberId
+  _ -> Nothing
+
+msgDirSent :: SMsgDirection d -> Bool
+msgDirSent = \case
+  SMDSnd -> True
+  SMDRcv -> False
+
+fileItemRef :: User -> ChatRef -> Int64 -> CM FileItemRef
+fileItemRef user (ChatRef cType chatId scope) itemId = do
+  cxt <- asks storeCxt
+  case (cType, scope) of
+    (CTDirect, _) -> do
+      ct <- withStore $ \db -> getContact db cxt user chatId
+      connId <- case ct of
+        Contact {activeConn = Just Connection {agentConnId}} -> pure agentConnId
+        _ -> throwCmdError "the contact has no connection"
+      CChatItem md ChatItem {meta = CIMeta {itemSharedMsgId}} <- withStore $ \db -> getDirectChatItem db user chatId itemId
+      msgId <- maybe (throwCmdError "the message has no id") pure itemSharedMsgId
+      pure FileItemRef {firItemId = itemId, firConnId = Just connId, firGroup = Nothing, firMemberId = Nothing, firMsgId = msgId, firSent = msgDirSent md}
+    (CTGroup, _) -> do
+      gInfo <- withStore $ \db -> getGroupInfo db cxt user chatId
+      CChatItem md ChatItem {chatDir, meta = CIMeta {itemSharedMsgId}} <- withStore $ \db -> getGroupChatItem db user gInfo itemId
+      msgId <- maybe (throwCmdError "the message has no id") pure itemSharedMsgId
+      pure FileItemRef {firItemId = itemId, firConnId = Nothing, firGroup = Just $ groupDeviceKey gInfo, firMemberId = rcvMemberId chatDir, firMsgId = msgId, firSent = msgDirSent md}
+    _ -> throwCmdError "a file can be asked for in a conversation with a contact or in a group"
+
+-- | The file of a message that this device does not have (the command /_device file): it is downloaded from the
+-- router of the contact when the description is fresh (the message is younger than the time the router keeps a
+-- file), otherwise the other devices are asked for it (see askDeviceFile).
+requestDeviceFile :: User -> ChatRef -> Int64 -> CM ChatResponse
+requestDeviceFile user chatRef itemId = do
+  checkDevicesSupported
+  ref <- fileItemRef user chatRef itemId
+  withClientLock deviceFileLocks (decideDeviceFile user ref True) >>= \case
+    Left (st, d_) -> pure $ CRDeviceFile user itemId st d_
+    -- outside the lock: the receive takes the lock of the file
+    Right (fileId, fileName) -> do
+      if firSent ref
+        then startDeviceSndDownload user fileId fileName
+        else do
+          ft <- setFileToEncrypt =<< withStore (\db -> getRcvFileTransfer db user fileId)
+          receiveFileEvt' user ft False Nothing Nothing >>= toView
+      pure $ CRDeviceFile user itemId "downloading" Nothing
+
+-- | What this device does for the file of the message (with the lock): Left - the state (a device was asked, or
+-- nothing is to be done); Right - the file (its record and name) is downloaded with the description that this
+-- device has (not when the description failed: fromPeer is False).
+decideDeviceFile :: User -> FileItemRef -> Bool -> CM (Either (Text, Maybe Device) (Int64, String))
+decideDeviceFile user ref@FileItemRef {firItemId = itemId} fromPeer = do
+  file_ <- withStore' $ \db -> getItemFileRow db user itemId
+  req_ <- withStore' $ \db -> getDeviceFileReqByItem db user itemId
+  now <- liftIO getCurrentTime
+  wait <- bundleSetting deviceFileReqWait 600
+  let status = file_ >>= \ItemFileRow {ifStatus} -> ifStatus
+      askedDevice :: Maybe Int64 -> CM (Maybe Device)
+      askedDevice = \case
+        Just dId -> either (const Nothing) Just <$> withStore' (\db -> runExceptT $ getDevice db user dId)
+        Nothing -> pure Nothing
+      askedState d_ = (if maybe False (deviceOffline now) d_ then "offline" else "asking", d_)
+  case req_ of
+    _ | maybe False (`elem` fileHereStatuses) status -> pure $ Left ("here", Nothing)
+    _ | maybe False (`elem` fileComingStatuses) status -> pure $ Left ("downloading", Nothing)
+    Just DeviceFileReqRow {dfrState = "unavailable"} -> pure $ Left ("unavailable", Nothing)
+    Just DeviceFileReqRow {dfrState = "answered", dfrDeviceId} -> (\d_ -> Left ("downloading", d_)) <$> askedDevice dfrDeviceId
+    Just DeviceFileReqRow {dfrState = "asking", dfrDeviceId, dfrAskedAt = Just askedAt}
+      | diffUTCTime now askedAt < fromIntegral wait -> Left . askedState <$> askedDevice dfrDeviceId
+    _ -> do
+      fresh <- if fromPeer then peerDescrFresh now file_ else pure Nothing
+      case fresh of
+        Just f -> pure $ Right f
+        Nothing -> do
+          -- the device that did not answer in its time is not asked again in this round
+          let tried = case req_ of
+                Just DeviceFileReqRow {dfrState = "asking", dfrDeviceId = Just dId, dfrTried} -> addFileTried dfrTried dId "noAnswer"
+                _ -> ""
+          hist_ <- withStore' $ \db -> getHistoryFile db user itemId
+          let digest = (file_ >>= \ItemFileRow {ifDigest} -> ifDigest) <|> (hist_ >>= \DeviceHistoryFile {hfDigest} -> hfDigest)
+          Left <$> askDeviceFile user itemId (fileReqOf ref digest) tried
+  where
+    -- the description that this device has is of the router of the contact (a received file) or of the file servers
+    -- of the user (a file that the user sent from another device), and the file is younger than they keep it
+    peerDescrFresh now = \case
+      Just ItemFileRow {ifFileId, ifName, ifStatus = Just "rcv_invitation", ifExpiresAt, ifCreatedAt}
+        | now < fromMaybe (addUTCTime 172800 ifCreatedAt) ifExpiresAt ->
+            withStore' (\db -> runExceptT $ getRcvFileTransfer db user ifFileId) >>= \case
+              Right RcvFileTransfer {xftpRcvFile = Just XFTPRcvFile {rcvFileDescription = RcvFileDescr {fileDescrComplete = True}}} -> pure $ Just (ifFileId, ifName)
+              _ -> pure Nothing
+      _ -> pure Nothing
+
+fileReqOf :: FileItemRef -> Maybe FileDigest -> DeviceFileReq
+fileReqOf FileItemRef {firConnId, firGroup, firMemberId, firMsgId, firSent} freqDigest =
+  DeviceFileReq {freqId = "", freqConnId = firConnId, freqGroup = firGroup, freqMemberId = firMemberId, freqMsgId = firMsgId, freqSent = firSent, freqDigest}
+
+-- | Asks the next device that did not say no in this round (tried) for the file: the main device first, then the
+-- others. When no device is left: "unavailable" when every device said that it does not have the file (it is not
+-- asked for again), "failed" otherwise (a device could give it later: the user can ask again). With the lock.
+askDeviceFile :: User -> Int64 -> DeviceFileReq -> Text -> CM (Text, Maybe Device)
+askDeviceFile user itemId req tried = do
+  devices <- withStore' (`getActiveUserDevices` user)
+  mainId <- withStore' (`getMainDevice` user)
+  now <- liftIO getCurrentTime
+  reqId <- liftIO $ UUID.toText <$> V4.nextRandom
+  let said = fileTried tried
+      (mains, others) = partition (\Device {deviceId} -> Just deviceId == mainId) devices
+      req' = req {freqId = reqId}
+      row st dId_ = DeviceFileReqRow {dfrReqId = reqId, dfrItemId = itemId, dfrState = st, dfrDeviceId = dId_, dfrTried = tried, dfrFileId = Nothing, dfrReq = safeDecodeUtf8 $ LB.toStrict $ J.encode req', dfrAskedAt = Just now}
+  case filter (\Device {deviceId} -> deviceId `notElem` map fst said) (mains <> others) of
+    d@Device {deviceId = dId, agentConnId = AgentConnId acId} : _ -> do
+      withStore' $ \db -> setDeviceFileReq db user $ row "asking" (Just dId)
+      sendDeviceChatMsg acId $ DCMFileReq req'
+      pure (if deviceOffline now d then "offline" else "asking", Just d)
+    [] -> do
+      let st = if not (null said) && all ((`elem` fileNoneFinal) . snd) said && all (\Device {deviceId} -> deviceId `elem` map fst said) devices then "unavailable" else "failed"
+      withStore' $ \db -> setDeviceFileReq db user $ row st Nothing
+      pure (st, Nothing)
+
+-- A device from which this device has had no message for 3 minutes is shown as offline (the device answers a
+-- request that it got at once, with its acknowledgement).
+deviceOffline :: UTCTime -> Device -> Bool
+deviceOffline now Device {lastSeen} = maybe True (\t -> diffUTCTime now t > 180) lastSeen
+
+-- The devices that said no in this round, with their reasons: "<device id>:<reason>", separated by commas.
+fileTried :: Text -> [(Int64, Text)]
+fileTried = mapMaybe said . filter (not . T.null) . T.splitOn ","
+  where
+    said t = case T.splitOn ":" t of
+      [i, reason] -> (\n -> (n, reason)) <$> readMaybe (T.unpack i)
+      _ -> Nothing
+
+addFileTried :: Text -> Int64 -> Text -> Text
+addFileTried tried dId reason = (if T.null tried then "" else tried <> ",") <> T.pack (show dId) <> ":" <> reason
+
+-- | The answer of the device that was asked: it does not give the file. The next device is asked.
+receiveDeviceFileNone :: User -> Device -> DeviceFileNone -> CM ()
+receiveDeviceFileNone user Device {deviceId = dId} DeviceFileNone {noneReqId, noneReason} =
+  withClientLock deviceFileLocks $
+    withStore' (\db -> getDeviceFileReqById db user noneReqId) >>= mapM_ (\DeviceFileReqRow {dfrItemId, dfrState, dfrDeviceId, dfrTried, dfrReq} ->
+      when (dfrState == "asking" && dfrDeviceId == Just dId) $ do
+        let reason = if noneReason `elem` fileNoneFinal then noneReason else "retryLater"
+        askNextFile user dfrItemId dfrReq $ addFileTried dfrTried dId reason)
+
+askNextFile :: User -> Int64 -> Text -> Text -> CM ()
+askNextFile user itemId reqJson tried = case J.eitherDecodeStrict' (encodeUtf8 reqJson) of
+  Right req -> do
+    (st, d_) <- askDeviceFile user itemId req tried
+    toView $ CEvtDeviceFile user itemId st d_
+  Left _ -> pure ()
+
+-- | A part of the description of the file that the device uploaded for the request of this device: the file is the
+-- file of the message (instead of a file of the message that is not complete) and is downloaded whatever its size.
+receiveDeviceFileAnswer :: User -> Device -> Text -> DeviceFile -> CM ()
+receiveDeviceFileAnswer user device@Device {deviceId = dId} reqId f@DeviceFile {fileName, fileSent, fileDigest, fileDescr = FileDescr {fileDescrPartNo, fileDescrComplete}} =
+  withClientLock deviceFileLocks $ withStore' (\db -> getDeviceFileReqById db user reqId) >>= mapM_ answer
+  where
+    answer r@DeviceFileReqRow {dfrItemId = itemId, dfrState, dfrDeviceId, dfrTried, dfrReq, dfrFileId}
+      | dfrDeviceId /= Just dId = pure ()
+      | dfrState == "asking" && fileDescrPartNo == 1 =
+          if digestDiffers dfrReq
+            then do
+              -- not the file of the message: the device deletes its upload, and the next device is asked
+              withDevice $ \acId -> sendDeviceChatMsg acId $ DCMFileGot reqId
+              askNextFile user itemId dfrReq $ addFileTried dfrTried dId "deleted"
+            else do
+              withStore' $ \db -> clearItemFileForAnswer db user itemId
+              receiveDeviceFile user f
+              fileId_ <- withStore' $ \db -> getItemFileId db user itemId
+              withStore' $ \db -> setDeviceFileReq db user r {dfrState = "answered", dfrFileId = fileId_}
+              when fileDescrComplete $ startAnswerDownload fileId_
+              toView $ CEvtDeviceFile user itemId "downloading" (Just device)
+      | dfrState == "answered" && fileDescrPartNo > 1 = do
+          receiveDeviceFile user f
+          when fileDescrComplete $ startAnswerDownload dfrFileId
+      | otherwise = pure ()
+    digestDiffers reqJson = case (J.eitherDecodeStrict' (encodeUtf8 reqJson), fileDigest) of
+      (Right DeviceFileReq {freqDigest = Just d}, Just d') -> d /= d'
+      _ -> False
+    withDevice a = (`catchAllErrors` \_ -> pure ()) $ do
+      Device {agentConnId = AgentConnId acId} <- withStore $ \db -> getDevice db user dId
+      a acId
+    -- receiveDeviceFile downloads only the small files without asking: this file was asked for
+    startAnswerDownload = mapM_ $ \fileId -> do
+      ft@RcvFileTransfer {fileStatus} <- withStore $ \db -> getRcvFileTransfer db user fileId
+      when (fileStatus == RFSNew) $
+        if fileSent
+          then startDeviceSndDownload user fileId fileName
+          else do
+            ft' <- setFileToEncrypt ft
+            -- the file servers are those of the user
+            receiveFileEvt' user ft' True Nothing Nothing >>= toView
+
+-- | Downloads the file that the user sent from another device (its description is whole): as receiveDeviceFile does
+-- for such a file up to deviceSndFileAutoSize.
+startDeviceSndDownload :: User -> Int64 -> String -> CM ()
+startDeviceSndDownload user fileId fileName = do
+  ft <- setFileToEncrypt =<< withStore (\db -> getRcvFileTransfer db user fileId)
+  let RcvFileTransfer {cryptoArgs} = ft
+  filePath <- getRcvFilePath fileId Nothing fileName False
+  RcvFileDescr {fileDescrText} <- withStore $ \db -> do
+    liftIO $ acceptDeviceFile db user fileId filePath
+    getRcvFileDescrByRcvFileId db fileId
+  rd <- parseFileDescription fileDescrText
+  aFileId <- withAgent $ \a -> xftpPrepareReceiveFile a (aUserId user) rd cryptoArgs True
+  withStore' $ \db -> do
+    updateRcvFileStatus db fileId FSConnected
+    updateCIFileStatus db user fileId $ CIFSRcvTransfer 0 1
+    updateRcvFileAgentId db fileId (Just $ AgentRcvFileId aFileId)
+  withAgent (`xftpStartReceiveFile` aFileId)
+
+-- | The download of a file ended (not of a bundle): when it was the answer of a device to a request, that device is
+-- told (it deletes its upload), and when the download failed the next device is asked. When the description of the
+-- router of the contact (or of another device) failed with AUTH (the router does not have the file any more), the
+-- other devices are asked for it.
+deviceFileRcvEvent :: User -> Int64 -> AEvent 'AERcvFile -> CM ()
+deviceFileRcvEvent user fileId rcvEvent = when devicesSupported $ (`catchAllErrors` eToView) $ case rcvEvent of
+  RFDONE _ -> void $ answerEnded True
+  RFERR e -> do
+    wasAnswer <- answerEnded False
+    case e of
+      XFTP _ XFTP.AUTH | not wasAnswer -> askAfterAuth
+      _ -> pure ()
+  _ -> pure ()
+  where
+    answerEnded ok =
+      withClientLock deviceFileLocks $
+        withStore' (\db -> getDeviceFileReqByFile db user fileId) >>= \case
+          Nothing -> pure False
+          Just DeviceFileReqRow {dfrReqId, dfrItemId, dfrDeviceId, dfrTried, dfrReq} -> do
+            forM_ dfrDeviceId $ \dId -> (`catchAllErrors` \_ -> pure ()) $ do
+              Device {agentConnId = AgentConnId acId} <- withStore $ \db -> getDevice db user dId
+              sendDeviceChatMsg acId $ DCMFileGot dfrReqId
+            if ok
+              then withStore' $ \db -> deleteDeviceFileReq db user dfrReqId
+              else askNextFile user dfrItemId dfrReq $ maybe dfrTried (\dId -> addFileTried dfrTried dId "retryLater") dfrDeviceId
+            pure True
+    askAfterAuth = do
+      devices <- withStore' (`getActiveUserDevices` user)
+      unless (null devices) $ do
+        itemId_ <- withStore' $ \db -> getFileItemId db user fileId
+        forM_ itemId_ $ \itemId ->
+          withStore' (\db -> getItemChat db user itemId) >>= mapM_ (\itemChat -> do
+            let chatRef_ = case itemChat of
+                  (Just ctId, _) -> Just $ ChatRef CTDirect ctId Nothing
+                  (_, Just gId) -> Just $ ChatRef CTGroup gId Nothing
+                  _ -> Nothing
+            -- a message without an id is not asked for
+            forM_ chatRef_ $ \chatRef -> (`catchAllErrors` \_ -> pure ()) $ do
+              ref <- fileItemRef user chatRef itemId
+              withClientLock deviceFileLocks (decideDeviceFile user ref False) >>= \case
+                Left (st, d_) -> toView $ CEvtDeviceFile user itemId st d_
+                Right _ -> pure ())
+
+-- | A device asks for the file of a message (with the lock of its messages: not processed again when the chat stops
+-- before it is recorded; the upload is in another thread). The file is uploaded once for a request.
+answerDeviceFileReq :: User -> Device -> DeviceFileReq -> CM ()
+answerDeviceFileReq user Device {deviceId = dId, agentConnId = AgentConnId acId} req@DeviceFileReq {freqId, freqConnId, freqGroup, freqMemberId, freqMsgId, freqSent, freqDigest} = do
+  endStaleFileUploads user `catchAllErrors` \_ -> pure ()
+  existing <- withStore' $ \db -> getDeviceFileUploadByReq db user dId freqId
+  when (isNothing existing) $ void . forkIO $ answer `catchAllErrors` \e -> eToView e >> none "retryLater"
+  where
+    answer =
+      reqItemId >>= \case
+        Nothing -> none "notHere"
+        Just itemId ->
+          withStore' (\db -> getItemFileRow db user itemId) >>= \case
+            Just ItemFileRow {ifStatus = Just st, ifPath, ifCryptoArgs, ifName, ifSize, ifDigest}
+              | st `elem` fileHereStatuses -> case ifPath of
+                  Nothing -> none "deleted"
+                  Just path
+                    | ifSize > deviceFileMaxSize -> none "tooLarge"
+                    | otherwise -> do
+                        let src = CryptoFile path ifCryptoArgs
+                        -- a file that is not on the disk any more, or cannot be read
+                        tryAllErrors (cryptoFileDigest src) >>= \case
+                          Left _ -> none "deleted"
+                          Right digest
+                            | maybe False (/= digest) (freqDigest <|> ifDigest) -> none "deleted"
+                            | otherwise -> upload src ifName ifSize digest
+            _ -> none "notHere"
+    none reason = sendDeviceChatMsg acId $ DCMFileNone DeviceFileNone {noneReqId = freqId, noneReason = reason}
+    reqItemId :: CM (Maybe Int64)
+    reqItemId = case (freqConnId, freqGroup) of
+      (Just connId, _) ->
+        withStore' (\db -> getContactIdByConn db user connId) >>= \case
+          Nothing -> pure Nothing
+          Just contactId ->
+            withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId freqMsgId) >>= \case
+              Right (CChatItem md ChatItem {meta = CIMeta {itemId}}) | msgDirSent md == freqSent -> pure $ Just itemId
+              _ -> pure Nothing
+      (_, Just key) -> do
+        cxt <- asks storeCxt
+        withStore' (\db -> localGroupId db user key) >>= \case
+          Nothing -> pure Nothing
+          Just groupId -> do
+            gInfo <- withStore $ \db -> getGroupInfo db cxt user groupId
+            m_ <- forM freqMemberId $ \mId -> withStore $ \db -> getGroupMemberByMemberId db cxt user gInfo mId
+            let gmId_ = (\GroupMember {groupMemberId} -> groupMemberId) <$> m_
+            withStore' (\db -> runExceptT $ getGroupChatItemBySharedMsgId db user gInfo gmId_ freqMsgId) >>= \case
+              Right (CChatItem md ChatItem {meta = CIMeta {itemId}}) | msgDirSent md == freqSent -> pure $ Just itemId
+              _ -> pure Nothing
+      _ -> pure Nothing
+    upload (CryptoFile path cfArgs) name size digest = do
+      fsPath <- ExceptT $ Right <$> toFSFilePath path
+      aFileId <- withAgent $ \a -> xftpPrepareSendFile a (aUserId user) (CryptoFile fsPath cfArgs) (roundedFDCount 1) Nothing
+      chSize <- asks $ fileChunkSize . config
+      -- the record of the upload has no item, and not the path of the file of the message: nothing that ends the
+      -- record touches that file
+      withStore' $ \db -> do
+        FileTransferMeta {fileId} <- createSndFileTransferXFTP db user Nothing (CryptoFile "device-file" Nothing) (xftpFileInvitation "device-file" size dummyFileDescr) (AgentSndFileId aFileId) Nothing chSize
+        createDeviceFileUpload db user fileId dId freqId (safeDecodeUtf8 $ LB.toStrict $ J.encode req) name size (Just digest)
+      withAgent (`xftpStartSendFile` aFileId)
+      staleLater user
+
+-- the uploads that did not progress in their time are ended after it
+staleLater :: User -> CM ()
+staleLater user = do
+  limit <- bundleSetting deviceFileUploadLimit 900
+  void . forkIO $ (liftIO (threadDelay $ (limit + 1) * 1000000) >> endStaleFileUploads user) `catchAllErrors` \_ -> pure ()
+
+-- | The event of the agent for a file that this device uploads for a request of another device; False for any other
+-- file. When the upload ends, the device gets the description (DCMFile with the id of the request).
+deviceFileUploadSndEvent :: User -> FileTransferMeta -> AEvent 'AESndFile -> CM Bool
+deviceFileUploadSndEvent user FileTransferMeta {fileId} sndEvent =
+  withStore' (\db -> getDeviceFileUpload db fileId) >>= \case
+    Nothing -> pure False
+    Just (dId, reqJson, name, size, digest, _) -> do
+      (`catchAllErrors` eToView) $ do
+        Device {agentConnId = AgentConnId acId} <- withStore $ \db -> getDevice db user dId
+        let req_ = J.eitherDecodeStrict' (encodeUtf8 reqJson)
+            none = forM_ req_ $ \DeviceFileReq {freqId} -> sendDeviceChatMsg acId $ DCMFileNone DeviceFileNone {noneReqId = freqId, noneReason = "retryLater"}
+        case sndEvent of
+          SFPROG {} -> withStore' $ \db -> touchDeviceFileUpload db fileId False
+          SFDONE sndDescr rfds _ -> do
+            -- the description of the sender: the file is deleted from the file servers with it
+            withStore' $ \db -> do
+              setSndFTPrivateSndDescr db user fileId (safeDecodeUtf8 $ strEncode sndDescr) Nothing
+              touchDeviceFileUpload db fileId True
+            case (rfds, req_) of
+              (rfd : _, Right DeviceFileReq {freqId, freqConnId, freqGroup, freqMemberId, freqMsgId, freqSent}) -> do
+                forM_ (splitFileDescr deviceDescrPartSize deviceDescrPartSize $ safeDecodeUtf8 $ strEncode rfd) $ \fileDescr ->
+                  sendDeviceChatMsg acId $ DCMFile DeviceFile {fileConnId = freqConnId, fileGroup = freqGroup, fileMemberId = freqMemberId, fileMsgId = freqMsgId, fileSent = freqSent, fileName = name, fileSize = size, fileDigest = digest, fileDescr, fileReqId = Just freqId}
+                staleLater user
+              _ -> none >> endDeviceFileUpload user fileId
+          SFERR _ -> none >> endDeviceFileUpload user fileId
+          _ -> pure ()
+      pure True
+
+-- | The device that asked says that its download of the file ended: the upload is deleted from the file servers.
+receiveDeviceFileGot :: User -> Device -> Text -> CM ()
+receiveDeviceFileGot user Device {deviceId = dId} reqId =
+  withStore' (\db -> getDeviceFileUploadByReq db user dId reqId) >>= mapM_ (endDeviceFileUpload user)
+
+-- | Ends a file that this device uploaded for another device: deleted from the file servers (an upload that did not
+-- end is stopped), and its record is deleted. The file of the message is not touched.
+endDeviceFileUpload :: User -> Int64 -> CM ()
+endDeviceFileUpload user fileId = do
+  ft_ <- withStore' $ \db -> runExceptT $ getFileTransferMeta db user fileId
+  forM_ ft_ $ \FileTransferMeta {xftpSndFile} ->
+    forM_ xftpSndFile $ \XFTPSndFile {agentSndFileId = AgentSndFileId aFileId, privateSndFileDescr} -> (`catchAllErrors` \_ -> pure ()) $ do
+      sfd_ <- maybe (pure Nothing) (\t -> either (const Nothing) Just <$> tryAllErrors (parseFileDescription t)) privateSndFileDescr
+      case sfd_ of
+        Just sfd -> withAgent $ \a -> liftIO $ xftpDeleteSndFileRemote a (aUserId user) aFileId sfd
+        Nothing -> withAgent $ \a -> liftIO $ xftpDeleteSndFileInternal a aFileId
+  withStore' $ \db -> deleteBundleFileRow db fileId >> deleteDeviceFileUpload db fileId
+
+endStaleFileUploads :: User -> CM ()
+endStaleFileUploads user = do
+  limit <- bundleSetting deviceFileUploadLimit 900
+  ts <- liftIO getCurrentTime
+  stale <- withStore' $ \db -> getStaleDeviceFileUploads db user $ addUTCTime (negate $ fromIntegral limit) ts
+  forM_ stale $ endDeviceFileUpload user
 
 -- The contact as the other devices get it; with the incognito profile of the user, when there is one.
 deviceContactOf :: User -> Contact -> CM (Maybe DeviceContact)
@@ -6293,6 +6753,8 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
             giveLater
       Right (DCMGroupItem i) -> whenActive $ receiveDeviceGroupItem user i
       Right (DCMNote n) -> whenActive $ receiveDeviceNote user n
+      -- the answer to a request of this device for the file of a message (H3)
+      Right (DCMFile f@DeviceFile {fileReqId = Just reqId}) -> whenActive $ receiveDeviceFileAnswer user device reqId f
       Right (DCMFile f) -> whenActive $ receiveDeviceFile user f
       Right (DCMRead r) -> whenActive $ receiveDeviceRead user r
       Right (DCMAction a) -> whenActive $ receiveDeviceAction user a
@@ -6359,6 +6821,10 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
         joinCopyEnded user dId
       -- a message of a newer version: it is acknowledged and ignored
       Right (DCMFileDescr d) -> whenActive $ receiveRelayedFileDescr user d
+      -- media on demand (H3)
+      Right (DCMFileReq r) -> whenActive $ unlessM deviceFileReqIsOff $ answerDeviceFileReq user device r
+      Right (DCMFileNone n) -> whenActive $ receiveDeviceFileNone user device n
+      Right (DCMFileGot reqId) -> whenActive $ receiveDeviceFileGot user device reqId
       Right (DCMUnknown _) -> pure ()
       Left _ -> pure ()
     requestWaiting user
