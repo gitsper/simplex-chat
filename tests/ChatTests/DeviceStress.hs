@@ -4328,7 +4328,7 @@ testDeviceUnreachable = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, s
     seen8 <- seenLineWithin 20 d1 "can't be reached: remove it only if it is off or wiped"
     unless seen8 $ expectationFailure "check 8: /devices does not say that the second device can't be reached"
     -- check 9: the takeover waits, past the time in which it ended when AUTH counted as read (the notices age in
-    -- 34 s: the fence interval of the agent, its grace and the tolerance of the clocks)
+    -- 36 s: the fence interval of the agent, its grace, the tolerance of the clocks and the send deadline)
     now <- getCurrentTime
     threadDelay $ max 0 $ round ((50 - realToFrac (diffUTCTime now t0)) * 1000000 :: Double)
     labelled 9 (held d1) [Only 0]

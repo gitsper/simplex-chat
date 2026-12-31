@@ -220,7 +220,7 @@ import Simplex.Messaging.Crypto.Ratchet (pattern PQEncOff)
 import UnliftIO.Directory (getTemporaryDirectory, removeFile)
 import Simplex.Messaging.Agent
 import Simplex.Messaging.Agent.Env.SQLite (AgentConfig (leaseFence))
-import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..), fenceClockTolerance, fenceElapsed, getFenceTime)
+import Simplex.Messaging.Agent.Lease.Clock (FenceConfig (..), fenceClockTolerance, fenceElapsed, fenceSendDeadline, getFenceTime)
 import Simplex.Messaging.Agent.Protocol
 import Simplex.Messaging.Client (NetworkRequestMode (..))
 import Simplex.Messaging.Crypto.Ratchet (pattern IKPQOn, pattern PQSupportOn)
@@ -4741,7 +4741,8 @@ commitRemovalLater user dId = forkAging user "remove" $ do
 -- | The time after which a notice that the router accepted has aged (E9m, F2): the device that it is for has read
 -- it, or does not act any more (a device acts only while it read all its messages from the other devices within
 -- the fence interval, R-FENCE of the agent). The time of the agent for the notices of its forced takeovers
--- (finishForce): the fence interval, its grace and the tolerance of the clocks.
+-- (finishForce): the fence interval, its grace, the tolerance of the clocks and the send deadline δ (E9vf3: the
+-- longest time from a holder's fence check to its write).
 agingDelta :: CM NominalDiffTime
 agingDelta = do
   ck <- clientKey
@@ -4749,7 +4750,7 @@ agingDelta = do
     Just secs -> pure $ fromIntegral secs
     Nothing -> do
       FenceConfig {fenceInterval, fenceGrace} <- asks $ leaseFence . agentConfig . config
-      pure $ fenceInterval + fenceGrace + fenceClockTolerance
+      pure $ fenceInterval + fenceGrace + fenceClockTolerance + fenceSendDeadline
 
 -- The aging time of a client in seconds, for the tests only (see setDeviceAging): they do not wait the time of
 -- the agent. The agent keeps its time for its own notices.
