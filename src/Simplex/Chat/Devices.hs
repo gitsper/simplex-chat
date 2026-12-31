@@ -146,6 +146,7 @@ module Simplex.Chat.Devices
     deviceArchive,
     archiveRcvFile,
     fileGoneFromRouter,
+    unsentFileSndEvent,
   )
 where
 
@@ -246,6 +247,7 @@ import Simplex.Messaging.Encoding.String (strDecode, strEncode)
 import Simplex.Messaging.Util (tryAllErrors, allFinally, safeDecodeUtf8, catchAllErrors, ifM, unlessM, whenM)
 import Control.Applicative ((<|>))
 import Simplex.Chat.Library.Internal (cryptoFileDigest, toFSFilePath)
+import Simplex.Chat.Store.Messages (lookupChatItemByFileId)
 import qualified Simplex.FileTransfer.Transport as XFTP
 
 #if defined(dbPostgres)
@@ -4062,6 +4064,32 @@ deviceFileUploadSndEvent user FileTransferMeta {fileId} sndEvent =
           SFERR _ -> none >> endDeviceFileUpload user fileId
           _ -> pure ()
       pure True
+
+-- | E9h7b: the event of the agent for the file of a message that was not sent; False for any other file. The upload of
+-- the file of a message starts before the message is sent (sendContactContentMessages, sendGroupContentMessages_):
+-- when the agent refuses the message because another device of the user has the conversation (CONN NOT_HELD), the
+-- message is sent again with a new upload of its file, or it waits and gets a new upload when it is sent. The first
+-- upload has no item then. It is not a standalone upload (/_upload has no conversation): nothing of it is shown (no
+-- "upload complete" with a link, no redirect file), its file is deleted from the file servers when the upload ends,
+-- and its record is deleted (not the file on the disk: the message that is sent again uses it).
+-- With the lock of the conversation (processAgentMsgSndFile), which the send holds: the item of a message that was
+-- sent is there by then.
+unsentFileSndEvent :: User -> Maybe ChatRef -> FileTransferMeta -> AEvent 'AESndFile -> CM Bool
+unsentFileSndEvent user cRef_ FileTransferMeta {fileId, xftpRedirectFor, xftpSndFile} sndEvent
+  | isNothing cRef_ || isJust xftpRedirectFor = pure False
+  | otherwise = do
+      cxt <- asks storeCxt
+      withStore (\db -> lookupChatItemByFileId db cxt user fileId) >>= \case
+        Just _ -> pure False
+        Nothing -> do
+          (`catchAllErrors` eToView) $ case sndEvent of
+            SFDONE sndDescr _ _ -> do
+              forM_ xftpSndFile $ \XFTPSndFile {agentSndFileId = AgentSndFileId aFileId} ->
+                withAgent $ \a -> liftIO $ xftpDeleteSndFileRemote a (aUserId user) aFileId sndDescr
+              withStore' (`deleteBundleFileRow` fileId)
+            SFERR _ -> withStore' (`deleteBundleFileRow` fileId)
+            _ -> pure ()
+          pure True
 
 -- | The device that asked says that its download of the file ended: the upload is deleted from the file servers.
 receiveDeviceFileGot :: User -> Device -> Text -> CM ()

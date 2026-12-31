@@ -77,6 +77,7 @@ import Simplex.Chat.Devices (groupFileDescrsNotHeld, relayGroupFileDescr)
 import Simplex.Chat.Devices (endLostCall)
 import Simplex.Chat.Devices (deviceFileRcvEvent, deviceFileUploadSndEvent)
 import Simplex.Chat.Devices (archiveRcvFile)
+import Simplex.Chat.Devices (unsentFileSndEvent)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
 import Simplex.Chat.Types.Preferences
@@ -244,7 +245,7 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
     Right (cRef_, fileId) ->
       withEntityLock_ cRef_ . withFileLock "processAgentMsgSndFile" fileId $
         withStore' (`getUserByASndFileId` AgentSndFileId aFileId) >>= \case
-          Just user -> process user fileId `catchAllErrors` eToView
+          Just user -> process cRef_ user fileId `catchAllErrors` eToView
           _ -> do
             unless sndFileEnded deleteAgentFile
             throwChatError $ CENoSndFileUser $ AgentSndFileId aFileId
@@ -261,14 +262,16 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
       Just (ChatRef CTDirect contactId _) -> withContactLock "processAgentMsgSndFile" contactId
       Just (ChatRef CTGroup groupId _scope) -> withGroupLock "processAgentMsgSndFile" groupId
       _ -> id
-    process :: User -> FileTransferId -> CM ()
-    process user fileId = do
+    process :: Maybe ChatRef -> User -> FileTransferId -> CM ()
+    process cRef_ user fileId = do
       (ft@FileTransferMeta {xftpRedirectFor, cancelled}, sfts) <- withStore $ \db -> getSndFileTransfer db user fileId
       cxt <- chatStoreCxt
       -- a bundle for another device of the user is not a file of a conversation, and it is not shown; nor is a file
       -- that this device uploads for a request of another device (H3)
       isBundle <- deviceBundleSndEvent user ft msg >>= \b -> if b then pure True else deviceFileUploadSndEvent user ft msg
-      unless (cancelled || isBundle) $ case msg of
+      -- nor is the file of a message that was not sent (another device had the conversation, E9h7b)
+      isUnsent <- if isBundle then pure False else unsentFileSndEvent user cRef_ ft msg
+      unless (cancelled || isBundle || isUnsent) $ case msg of
         SFPROG sndProgress sndTotal -> do
           let status = CIFSSndTransfer {sndProgress, sndTotal}
           ci <- withStore $ \db -> do
