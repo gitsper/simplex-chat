@@ -86,6 +86,9 @@ chatDeviceScaleTests = do
     measured ("asked-twice msgs-" <> show szIntMsgs) ("should keep each message once when the pages of a conversation are asked twice: " <> show szIntMsgs <> " messages") $ testScaleAskedTwice szIntMsgs
     forM_ (take 1 szGroups) $ \g ->
       measured ("group-twice-" <> show g <> " msgs-" <> show szGroupMsgs) ("should keep each message of a large group once when its pages are asked twice: " <> show g <> " members, " <> show szGroupMsgs <> " messages") $ testScaleGroup True g szGroupMsgs
+  -- E9h5g
+  describe "group media" $
+    measured ("group-media-48 " <> sizeName <> " bytes-" <> show (sum $ map mfSize $ groupMediaFiles full)) ("should keep each of 48 files of mixed size sent to a group while its connections move between the devices, on the members and on both devices: " <> sizeName <> " sizes") $ testScaleGroupMedia full
 
 -- | The sizes of the scale tests: small ones that run in a few minutes, and the sizes of the card (E9H5_SCALE=full).
 data ScaleSizes = ScaleSizes
@@ -849,6 +852,123 @@ historyFileTexts cc prefix fileSent onlyHere =
 -- the size of a test and the most memory of the process at its end (one test alone in a unit: the peak of the test)
 endMeasure :: String -> IO ()
 endMeasure label = peakRssKb >>= \rss -> putStrLn ("E9h5 measure: end " <> label <> " vmhwm_kb=" <> rss)
+
+-- Files in a group (E9h5g, checks 150-157).
+
+-- | Files in a group while its connections move between the two devices of the user: 48 files of mixed size (the
+-- sizes of testScaleMedia, small and full) from the first device, the second device, cath and dan in turn. Each send
+-- of a device takes the connections of the group, so the upload of a device can end while the other device has
+-- them (the description waits for them: groupFileDescrsNotHeld), and the description of a file of a member can come
+-- to the device that did not get its message (it gives it to the other device: relayGroupFileDescr). 150 the group
+-- is on both devices, and each message reaches the other clients; 151 cath and 152 dan have every file, complete with
+-- its content; 153 each device has every file that the user sent, from it or from the other device, complete with
+-- its content; 154 each file of a member is once on each device, complete or offered (never an image), and complete
+-- on one of them at least; 155 no download waits on a device (device_files); 156 no description waits for a
+-- connection (device_group_file_descrs); 157 no error on the devices. In the failure lines of waitFiles "device 3"
+-- is dan.
+testScaleGroupMedia :: HasCallStack => Bool -> TestParams -> IO ()
+testScaleGroupMedia full ps = do
+  forM_ [1 .. 4 :: Int] $ createDirectoryIfMissing True . mediaFolder ps
+  withXFTPServer ps $ withGroupMediaDevices ps $ \Devs {dev} os -> do
+    let cath = head os
+        dan = os !! 1
+        files = groupMediaFiles full
+        userFiles = filter ((`elem` [1, 2]) . mfFrom) files
+        memberFiles = filter ((`elem` [0, 3]) . mfFrom) files
+        userTexts = map mediaText userFiles
+        memberTexts = map mediaText memberFiles
+        secs = mediaWait files
+        memberFileOk (t, st, c) = case find ((== t) . mediaText) memberFiles of
+          Just f -> (st == "rcv_complete" && c == Just (mediaDigest f)) || (st == "rcv_invitation" && not (mfImage f) && isNothing c)
+          Nothing -> False
+    d1 <- dev 1
+    d2 <- dev 2
+    labelledFor 60 150 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+    writeGroupMediaFiles ps files
+    clients <- forM [(1, d1), (2, d2), (0, cath), (3, dan)] $ \(i, cc) -> (\g -> (i, cc, g)) <$> teamIdOf cc
+    t0 <- getCurrentTime
+    forM_ files $ sendGroupMedia clients
+    forM_ [(151, "cath", cath), (152, "dan", dan), (153, "device 1", d1), (153, "device 2", d2)] $ \(k, name, cc) -> waitFiles k secs name cc files
+    t1 <- getCurrentTime
+    forM_ [(151, 3, cath, 0), (152, 4, dan, 3)] $ \(k, folder, cc, own) -> do
+      rows <- mediaRows (mediaFolder ps folder) cc "g-"
+      sameList k rows (sortOn fst3 $ expectedFiles "rcv_complete" (filter ((/= own) . mfFrom) files) <> expectedFiles "snd_complete" (filter ((== own) . mfFrom) files))
+    deviceRows <- forM [(1, d1), (2, d2)] $ \(i, d) -> do
+      rows <- mediaRows (mediaFolder ps i) d "g-"
+      sameList 153 [r | r@(t, _, _) <- rows, t `elem` userTexts] (expectedFiles "snd_complete" userFiles)
+      let mr = [r | r@(t, _, _) <- rows, t `elem` memberTexts]
+      sameList 154 (map fst3 mr) (sort memberTexts)
+      labelled 154 (pure [t | r@(t, _, _) <- mr, not (memberFileOk r)]) []
+      labelledFor 60 155 (query_' d "SELECT COUNT(1) FROM device_files") [Only 0]
+      labelledFor 60 156 (query_' d "SELECT COUNT(1) FROM device_group_file_descrs") [Only 0]
+      pure mr
+    labelled 154 (pure [t | t <- memberTexts, not (any (\(t', st, _) -> t' == t && st == "rcv_complete") (concat deviceRows))]) []
+    rss <- peakRssKb
+    putStrLn $ "E9h5 measure: group-media-48 files=" <> show (length files) <> " bytes=" <> show (sum $ map mfSize files) <> " largest=" <> show (maximum $ map mfSize files) <> " send_s=" <> fixed2 (realToFrac (diffUTCTime t1 t0)) <> " vmhwm_kb=" <> rss
+    errorsOn 157 d1
+    errorsOn 157 d2
+
+-- | The 48 files of testScaleGroupMedia: the files of testScaleMedia, from the first device (1), the second one (2),
+-- cath (0) and dan (3) in turn.
+groupMediaFiles :: Bool -> [MediaFile]
+groupMediaFiles full = [f {mfTag = "g", mfFrom = mfNo f `mod` 4} | f <- take 48 (mediaFiles full)]
+
+-- the files in the folders of their senders (the clients of withGroupMediaDevices: the devices, cath, dan)
+writeGroupMediaFiles :: TestParams -> [MediaFile] -> IO ()
+writeGroupMediaFiles ps = mapM_ $ \f -> B.writeFile (mediaFolder ps (folderOf $ mfFrom f) </> mediaName f) (mediaContent f)
+  where
+    folderOf = \case
+      0 -> 3
+      3 -> 4
+      i -> i
+
+-- the id of the group "team" on the client
+teamIdOf :: HasCallStack => TestCC -> IO Int
+teamIdOf cc =
+  query_' cc "SELECT group_id FROM groups WHERE local_display_name = 'team'" >>= \case
+    [Only g] -> pure g
+    r -> error $ "the group team: " <> show r
+
+-- | Sends the file to the group from its sender (by mfFrom, each client with its id of the group), and waits until
+-- the message is with each of the other clients (check 150; the other device has it as sent).
+sendGroupMedia :: HasCallStack => [(Int, TestCC, Int)] -> MediaFile -> IO ()
+sendGroupMedia clients f@MediaFile {mfFrom, mfImage} =
+  case [(cc, g) | (i, cc, g) <- clients, i == mfFrom] of
+    (cc, g) : _ -> do
+      cc `send` ("/_send #" <> show g <> " json [{\"filePath\": \"" <> mediaName f <> "\", \"msgContent\": " <> mc <> "}]")
+      forM_ [(i, o) | (i, o, _) <- clients, i /= mfFrom] $ \(i, o) ->
+        labelledFor 60 150 (count o (i `elem` [1, 2] && mfFrom `elem` [1, 2])) [Only 1]
+    [] -> expectationFailure $ "check 150: no sender " <> show mfFrom
+  where
+    count :: TestCC -> Bool -> IO [Only Int]
+    count o ownSent = withCCTransaction o $ \db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text = ? AND item_sent = ?" (mediaText f, fromEnum ownSent)
+    mc
+      | mfImage = "{\"type\": \"image\", \"text\": \"" <> mediaText f <> "\", \"image\": \"data:image/jpg;base64," <> B.unpack (B64.encode "e9h5 preview") <> "\"}"
+      | otherwise = "{\"type\": \"file\", \"text\": \"" <> mediaText f <> "\"}"
+
+-- | As withMediaDevices, for a group: two devices, cath and dan (the clients 3 and 4, with their folders of files),
+-- and the group "team" of the first device with cath and dan before the devices are paired.
+withGroupMediaDevices :: HasCallStack => TestParams -> (HasCallStack => Devs -> [TestCC] -> IO ()) -> IO ()
+withGroupMediaDevices ps test =
+  bracket
+    (mapM (\(p, i) -> createTestChat ps testCfg (optsOf i) (show i) False p) (zip (deviceProfiles 2 <> [cathProfile, danProfile]) [1 :: Int ..]) >>= newIORef . map Just)
+    (\ref -> readIORef ref >>= mapConcurrently_ (mapM_ (stopTestChat ps)))
+    $ \ref -> do
+      ccs <- catMaybes <$> readIORef ref
+      let ds = take 2 ccs
+          os = drop 2 ccs
+          dev i = readIORef ref >>= maybe (error $ "device " <> show i <> " is stopped") pure . (!! (i - 1))
+          setAt i v = modifyIORef ref $ \l -> take (i - 1) l <> [v] <> drop i l
+          stopDev i = dev i >>= stopTestChat ps >> setAt i Nothing
+          startDev i = readIORef ref >>= \l -> when (isNothing (l !! (i - 1))) $ startTestChat ps testCfg (optsOf i) (show i) >>= setAt i . Just
+          devs = catMaybes . take 2 <$> readIORef ref
+      createGroup3 "team" (head ds) (head os) (os !! 1)
+      pairDevices ds
+      test Devs {dev, stopDev, startDev, devs} os
+      threadDelay 1000000
+      readIORef ref >>= mapConcurrently_ drain . catMaybes
+  where
+    optsOf i = testOpts {markRead = False, autoAcceptFileSize = mediaAutoAccept, optFilesFolder = Just (mediaFolder ps i)}
 
 -- Concurrency (checks 70-85, and 38 in testScaleGroup).
 

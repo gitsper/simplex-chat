@@ -215,6 +215,10 @@ chatDeviceStressTests = do
     longIt 1800 "should send and receive files while the conversation moves: 3 devices, 24 files" $ testDeviceFileTraffic 3 6
     longIt 1800 "should give a device that was offline all that it missed: 600 messages" $ testDeviceOffline 30 10
     longIt 3600 "should lose nothing when a device restarts while the conversation moves: 3 devices, 18 restarts" $ testDeviceRestarts 18
+  -- E9h5g: the description of a file in a group while the connections of the group move between the devices
+  describe "group file descriptions" $ do
+    longIt 600 "should send the description of a file sent to a group when the upload ends after the other device took the group" testDeviceGroupFileDescrWaits
+    longIt 600 "should give the description of a file of a member that comes to the device without the file to the device that has it" testDeviceGroupFileDescrRelayed
   describe "stop while copying" $ do
     longIt 600 "should give a message of the contact to every device when the copy to one device failed" testDeviceStopWhileCopying
     longIt 600 "should give a message that the user sent to every device when the copy to one device failed" testDeviceStopWhileCopyingSent
@@ -3371,6 +3375,120 @@ testDeviceFileTraffic n rounds ps = withXFTPServer ps $ flip (withDevicesX n (\o
   cs <- contents (n + 1) cath
   length (filter (== Just src) cs) `shouldBe` rounds * (n + 1)
   (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
+
+-- | E9h5g. The upload of a file that the first device sent to the group ends after the second device took the
+-- connections of the group (it sent to the group in between; the file server was away until then): the agent
+-- refuses the description on the connections of both members. The description waits for each connection, without
+-- an error (12), the first device takes the connections back (9) and sends it, and each member gets the file with
+-- its content (7). Before, the description was lost and the file stayed accepted on the members for good (the same
+-- gap as c44628ba for a contact).
+testDeviceGroupFileDescrWaits :: HasCallStack => TestParams -> IO ()
+testDeviceGroupFileDescrWaits ps = flip (withDevicesX 2 (\o -> o {autoAcceptFileSize = 1000000}) [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1))) ps $ \Devs {dev} os -> do
+  let cath = head os
+      dan = os !! 1
+      src = groupTestContent "g-file" 20000
+  d1 <- dev 1
+  d2 <- dev 2
+  labelled 1 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+  folders <- groupFileFolders ps [d1, d2, cath, dan]
+  B.writeFile (head folders </> "g-file.bin") src
+  g1 <- groupIdOf d1
+  d1 `send` "#team before"
+  forM_ [cath, dan] $ \c -> labelledFor 60 2 (rcvd c "before") [Only 1]
+  -- the file server is away: the message of the file goes, its upload waits
+  d1 `send` ("/_send #" <> g1 <> " json [{\"filePath\": \"g-file.bin\", \"msgContent\": {\"type\": \"file\", \"text\": \"g-file\"}}]")
+  forM_ [cath, dan] $ \c -> labelledFor 60 3 (rcvd c "g-file") [Only 1]
+  -- the second device takes the connections of the group
+  d2 `send` "#team taken"
+  forM_ [cath, dan] $ \c -> labelledFor 60 4 (rcvd c "taken") [Only 1]
+  labelledFor 60 5 (groupConnsNotHeld d1) [Only 2]
+  forM_ [(2, cath), (3, dan)] $ \(i, c) -> labelled 6 (map fst <$> groupFileState (folders !! i) c "g-file") ["rcv_accepted"]
+  withXFTPServer ps $ do
+    -- the upload ends: the description waits for the connections, the first device takes them back and sends it
+    forM_ [(2, cath), (3, dan)] $ \(i, c) ->
+      labelledFor 120 7 (groupFileState (folders !! i) c "g-file") [("rcv_complete", Just (digestB src))] `onException` leaseDiag [d1, d2]
+    labelledFor 60 8 (query_' d1 "SELECT COUNT(1) FROM device_group_file_descrs") [Only 0]
+    labelledFor 60 9 (groupConnsNotHeld d1) [Only 0]
+    labelled 10 (groupFileState (head folders) d1 "g-file") [("snd_complete", Just (digestB src))]
+    labelledFor 120 11 (groupFileState (folders !! 1) d2 "g-file") [("snd_complete", Just (digestB src))]
+  -- the refusal of the agent is not shown
+  labelled 12 (filter ("NOT_HELD" `isInfixOf`) <$> allLines d1) []
+  noErrors [d2, cath, dan]
+
+-- | E9h5g. A member (cath) sends an image to the group while the file server is away: its message comes to the
+-- first device, which has the connections of the group and keeps the file (4); the second device has the message
+-- without the file (5). The second device takes the connections (7), and the server is back: the description of
+-- cath comes to the second device, which gives it to the first one; the first device downloads the image (8) and
+-- gives the whole description to the second device as for any file that it received, which downloads it too (9).
+-- Before, the second device dropped the description (the file was not found) and the image stayed accepted on the
+-- first device (the same gap as b61e26f8 for a contact).
+testDeviceGroupFileDescrRelayed :: HasCallStack => TestParams -> IO ()
+testDeviceGroupFileDescrRelayed ps = flip (withDevicesX 2 (\o -> o {autoAcceptFileSize = 1000000}) [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1))) ps $ \Devs {dev} os -> do
+  let cath = head os
+      dan = os !! 1
+      src = groupTestContent "g-img" 30000
+  d1 <- dev 1
+  d2 <- dev 2
+  labelled 1 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+  folders <- groupFileFolders ps [d1, d2, cath, dan]
+  B.writeFile (folders !! 2 </> "g-img.jpg") src
+  gc <- groupIdOf cath
+  d1 `send` "#team before"
+  forM_ [cath, dan] $ \c -> labelledFor 60 2 (rcvd c "before") [Only 1]
+  cath `send` ("/_send #" <> gc <> " json [{\"filePath\": \"g-img.jpg\", \"msgContent\": {\"type\": \"image\", \"text\": \"g-img\", \"image\": \"data:image/jpg;base64," <> B.unpack (B64.encode "e9h5g preview") <> "\"}}]")
+  forM_ [d1, d2, dan] $ \c -> labelledFor 60 3 (rcvd c "g-img") [Only 1]
+  labelled 4 (map fst <$> groupFileState (head folders) d1 "g-img") ["rcv_accepted"]
+  labelled 5 (groupFileState (folders !! 1) d2 "g-img") []
+  -- the second device takes the connections of the group
+  d2 `send` "#team taken"
+  forM_ [cath, dan] $ \c -> labelledFor 60 6 (rcvd c "taken") [Only 1]
+  labelledFor 60 7 (groupConnsNotHeld d1) [Only 2]
+  withXFTPServer ps $ do
+    labelledFor 120 8 (groupFileState (head folders) d1 "g-img") [("rcv_complete", Just (digestB src))] `onException` leaseDiag [d1, d2]
+    labelledFor 120 9 (groupFileState (folders !! 1) d2 "g-img") [("rcv_complete", Just (digestB src))]
+    labelledFor 120 10 (groupFileState (folders !! 3) dan "g-img") [("rcv_complete", Just (digestB src))]
+    forM_ [d1, d2] $ \d -> labelledFor 60 11 (query_' d "SELECT COUNT(1) FROM device_files") [Only 0]
+  noErrors [d1, d2, dan]
+
+-- the content of a file of the tests of the descriptions in a group
+groupTestContent :: String -> Int -> B.ByteString
+groupTestContent t n = B.take n $ B.concat $ replicate (n `div` (length t + 1) + 1) (B.pack (t <> " "))
+
+digestB :: B.ByteString -> B.ByteString
+digestB = B64.encode . C.sha256Hash
+
+-- a folder for the files of each client (the devices, then the others), set in the client
+groupFileFolders :: TestParams -> [TestCC] -> IO [FilePath]
+groupFileFolders ps ccs = forM (zip [1 :: Int ..] ccs) $ \(i, cc) -> do
+  let folder = tmpFile ps ("e9h5g_files_" <> show i)
+  createDirectoryIfMissing True folder
+  cc `send` ("/_files_folder " <> folder)
+  pure folder
+
+-- the id of the group "team" on the client
+groupIdOf :: HasCallStack => TestCC -> IO String
+groupIdOf cc =
+  query_' cc "SELECT group_id FROM groups WHERE local_display_name = 'team'" >>= \case
+    [Only g] -> pure (show g)
+    r -> error $ "the group team: " <> show r
+
+-- the connections of members of groups that this device does not have
+groupConnsNotHeld :: TestCC -> IO [Only Int]
+groupConnsNotHeld cc = query_' cc "SELECT COUNT(1) FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id WHERE c.group_member_id IS NOT NULL AND l.held = 0"
+
+-- | The status of the file of the group message with the text (its first word), and the digest of its content when
+-- it is complete (read from the folder of the client): one for each file of the message.
+groupFileState :: FilePath -> TestCC -> String -> IO [(String, Maybe B.ByteString)]
+groupFileState folder cc text = do
+  rows <- withCCTransaction cc (\db -> DB.query db "SELECT f.ci_file_status, f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.group_id IS NOT NULL AND i.item_text = ?" (Only text)) :: IO [(String, Maybe FilePath, Maybe C.SbKey, Maybe C.CbNonce)]
+  forM rows $ \(st, path_, key, nonce) -> do
+    let s = takeWhile (/= ' ') st
+    c <- case path_ of
+      Just path
+        | s `elem` ["rcv_complete", "snd_complete"] ->
+            either (const Nothing) (Just . digestB . LB.toStrict) <$> runExceptT (CF.readFile $ CryptoFile (folder </> path) (CFArgs <$> key <*> nonce))
+      _ -> pure Nothing
+    pure (s, c)
 
 -- | A device is stopped while the other two devices and the contact exchange `rounds * k * 2` messages (the
 -- conversation moves between the two devices) and the user reacts to a message. When it starts again it gets all
