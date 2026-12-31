@@ -141,6 +141,9 @@ module Simplex.Chat.Devices
     setDeviceFileReqWait,
     setDeviceFileUploadLimit,
     setDeviceFileReqOff,
+    deviceArchive,
+    archiveRcvFile,
+    fileGoneFromRouter,
   )
 where
 
@@ -3244,7 +3247,7 @@ deviceRcvFileAutoSize = 522240
 -- The file of a message that another device gave before. The file of a received message is the file of the
 -- item at once, as when the contact sends it; the file of a sent message is downloaded first.
 receiveDeviceFile :: User -> DeviceFile -> CM ()
-receiveDeviceFile user@User {userId} DeviceFile {fileConnId, fileGroup, fileMemberId, fileMsgId, fileSent, fileName, fileSize, fileDigest, fileDescr = fileDescr@FileDescr {fileDescrPartNo, fileDescrComplete}} = do
+receiveDeviceFile user@User {userId} DeviceFile {fileConnId, fileGroup, fileMemberId, fileMsgId, fileSent, fileName, fileSize, fileDigest, fileDescr = fileDescr@FileDescr {fileDescrPartNo, fileDescrComplete}, fileReqId} = do
   cxt <- asks storeCxt
   chSize <- asks $ fileChunkSize . config
   -- as when a contact sends a file: the description is empty at first, and its parts are added
@@ -3271,12 +3274,15 @@ receiveDeviceFile user@User {userId} DeviceFile {fileConnId, fileGroup, fileMemb
   where
     receive :: StoreCxt -> Int64 -> Bool -> (DB.Connection -> ExceptT StoreError IO RcvFileTransfer) -> CM ()
     receive cxt itemId auto createFT = do
+      -- E9h7 (H4): the main device of the profile downloads every file up to its limit (an answer to a request of
+      -- this device is downloaded by receiveDeviceFileAnswer)
+      archive <- if isJust fileReqId then pure False else maybe False (fileSize <=) <$> deviceArchiveLimit user
       fileId_ <- withStore' $ \db -> getDeviceFile db user itemId
       hasFile <- withStore' $ \db -> itemHasFile db user itemId
       case fileId_ of
         Just fileId | fileDescrPartNo > 1 -> do
           void $ withStore $ \db -> appendRcvFD db userId fileId fileDescr
-          when fileDescrComplete $ ready cxt fileId auto
+          when fileDescrComplete $ ready cxt fileId auto archive
         Nothing | fileDescrPartNo == 1 && not hasFile -> do
           fileId <- withStore $ \db -> do
             RcvFileTransfer {fileId} <- createFT db
@@ -3286,13 +3292,13 @@ receiveDeviceFile user@User {userId} DeviceFile {fileConnId, fileGroup, fileMemb
           withStore' $ \db -> do
             createDeviceFile db user itemId fileId
             unless fileSent $ setFileItem db user fileId itemId
-          when fileDescrComplete $ ready cxt fileId auto
+          when fileDescrComplete $ ready cxt fileId auto archive
         _ -> pure ()
     sentItem :: SMsgDirection d -> Bool
     sentItem = \case SMDSnd -> True; SMDRcv -> False
-    ready :: StoreCxt -> Int64 -> Bool -> CM ()
-    ready cxt fileId auto
-      | fileSent = when (fileSize <= deviceSndFileAutoSize) $ do
+    ready :: StoreCxt -> Int64 -> Bool -> Bool -> CM ()
+    ready cxt fileId auto archive
+      | fileSent = when (fileSize <= deviceSndFileAutoSize || archive) $ do
           ft <- setFileToEncrypt =<< withStore (\db -> getRcvFileTransfer db user fileId)
           let RcvFileTransfer {cryptoArgs} = ft
           filePath <- getRcvFilePath fileId Nothing fileName False
@@ -3312,7 +3318,7 @@ receiveDeviceFile user@User {userId} DeviceFile {fileConnId, fileGroup, fileMemb
           withStore' $ \db -> deleteDeviceFile db user fileId
           aci <- withStore $ \db -> getChatItemByFileId db cxt user fileId
           toView $ CEvtChatItemUpdated user (itemUpdate aci)
-          when (fileSize <= deviceRcvFileAutoSize && auto) $ do
+          when ((fileSize <= deviceRcvFileAutoSize && auto) || archive) $ do
             ft <- setFileToEncrypt =<< withStore (\db -> getRcvFileTransfer db user fileId)
             receiveFileEvt' user ft False Nothing Nothing >>= toView
     autoRcv :: CIContent d -> Bool
@@ -3608,7 +3614,9 @@ decideDeviceFile user ref@FileItemRef {firItemId = itemId} fromPeer = do
   req_ <- withStore' $ \db -> getDeviceFileReqByItem db user itemId
   now <- liftIO getCurrentTime
   wait <- bundleSetting deviceFileReqWait 600
-  let status = file_ >>= \ItemFileRow {ifStatus} -> ifStatus
+  -- the first word of the status (the progress of a transfer and the error of a failure follow it)
+  let status = T.takeWhile (/= ' ') <$> (file_ >>= \ItemFileRow {ifStatus} -> ifStatus)
+      fullStatus = file_ >>= \ItemFileRow {ifStatus} -> ifStatus
       askedDevice :: Maybe Int64 -> CM (Maybe Device)
       askedDevice = \case
         Just dId -> either (const Nothing) Just <$> withStore' (\db -> runExceptT $ getDevice db user dId)
@@ -3621,6 +3629,9 @@ decideDeviceFile user ref@FileItemRef {firItemId = itemId} fromPeer = do
     Just DeviceFileReqRow {dfrState = "answered", dfrDeviceId} -> (\d_ -> Left ("downloading", d_)) <$> askedDevice dfrDeviceId
     Just DeviceFileReqRow {dfrState = "asking", dfrDeviceId, dfrAskedAt = Just askedAt}
       | diffUTCTime now askedAt < fromIntegral wait -> Left . askedState <$> askedDevice dfrDeviceId
+    -- E9h7: a download that failed while the router still has the file (not AUTH or no file) is not asked for from
+    -- the other devices; a file that the devices were asked for before is (its download from a device failed)
+    Nothing | status == Just "rcv_error" && not (maybe False fileGoneStatus fullStatus) -> pure $ Left ("error", Nothing)
     _ -> do
       fresh <- if fromPeer then peerDescrFresh now file_ else pure Nothing
       case fresh of
@@ -3773,7 +3784,7 @@ deviceFileRcvEvent user fileId rcvEvent = when devicesSupported $ (`catchAllErro
   RFERR e -> do
     wasAnswer <- answerEnded False
     case e of
-      XFTP _ XFTP.AUTH | not wasAnswer -> askAfterAuth
+      _ | fileGoneFromRouter e && not wasAnswer -> askAfterAuth
       _ -> pure ()
   _ -> pure ()
   where
@@ -3925,6 +3936,70 @@ endStaleFileUploads user = do
   ts <- liftIO getCurrentTime
   stale <- withStore' $ \db -> getStaleDeviceFileUploads db user $ addUTCTime (negate $ fromIntegral limit) ts
   forM_ stale $ endDeviceFileUpload user
+
+-- | The router does not have the file (any more): AUTH (the file was deleted or expired), or no file on it (E9h7).
+-- Only then are the other devices asked for it; a download that failed in another way is not (the router has it).
+fileGoneFromRouter :: AgentErrorType -> Bool
+fileGoneFromRouter = \case
+  XFTP _ XFTP.AUTH -> True
+  XFTP _ XFTP.NO_FILE -> True
+  _ -> False
+
+-- | The same for the status of a file whose download failed (ci_file_status): "rcv_error auth", or no file on the
+-- router (agentFileError keeps other errors as their text).
+fileGoneStatus :: Text -> Bool
+fileGoneStatus st = case T.words st of
+  "rcv_error" : "auth" : _ -> True
+  "rcv_error" : "other" : rest -> any ("NO_FILE" `T.isInfixOf`) rest && any ("XFTP" `T.isInfixOf`) rest
+  _ -> False
+
+-- The main device as the archive of the files of the profile (E9h7, H4; design: research/E9h-history-media-sync.md,
+-- section 4.4 and decision 1).
+--
+-- The main device of the profile downloads without asking every file that it gets a description for, from the
+-- contact or a member (archiveRcvFile) or from another device (receiveDeviceFile), up to its limit (100 MB, or what
+-- the user set with /_device archive); a larger file when the user asks for it. The other devices download as before
+-- (the images and voice messages that the apps download). When the router no longer has the file (the main device
+-- was offline past the time the router keeps it, and another device fetched it meanwhile), the download fails with
+-- AUTH and the main device asks the other devices for it (askAfterAuth: the request of H3, in the other direction).
+-- A file that no device has is recorded as such (device_file_reqs 'unavailable'): it expired before any device
+-- fetched it. The contacts, the members and their routers see nothing new: the main device downloads with the
+-- description that it has, as the device that the user taps it on would, and a file from another device comes
+-- through the file servers of the user.
+
+-- The size up to which the main device downloads a file without asking, when the user did not set it: 100 MB.
+deviceArchiveDefault :: Integer
+deviceArchiveDefault = 104857600
+
+-- | The limit of the main device: Nothing when this device is not the main device of a profile with other devices,
+-- or has no folder for the files (a terminal client without one would download into the folder of downloads).
+deviceArchiveLimit :: User -> CM (Maybe Integer)
+deviceArchiveLimit user
+  | not devicesSupported = pure Nothing
+  | otherwise = do
+      folder <- chatReadVar filesFolder
+      (devices, mainId, limit_) <- withStore' $ \db -> (,,) <$> getActiveUserDevices db user <*> getMainDevice db user <*> getDeviceArchiveLimit db user
+      pure $ if isJust folder && not (null devices) && isNothing mainId then Just (fromMaybe deviceArchiveDefault limit_) else Nothing
+
+-- | A file of the contact or of a member that came to this device with its message: the main device downloads it up
+-- to its limit (with the description of the contact or the member, when it is whole: as an accepted file).
+archiveRcvFile :: User -> RcvFileTransfer -> CM ()
+archiveRcvFile user ft@RcvFileTransfer {fileStatus, xftpRcvFile, fileProhibited, fileInvitation = FileInvitation {fileSize}} =
+  when (fileStatus == RFSNew && isJust xftpRcvFile && isNothing fileProhibited) $ (`catchAllErrors` eToView) $
+    deviceArchiveLimit user >>= mapM_ (\limit -> when (fileSize <= limit) $ do
+      encrypt <- chatReadVar encryptLocalFiles
+      ft' <- if encrypt then setFileToEncrypt ft else pure ft
+      receiveFileEvt' user ft' False Nothing Nothing >>= toView)
+
+-- | /_device archive: whether this device is the archive, its limit (set when given), the files that it did not
+-- fetch and those that expired before any device fetched them.
+deviceArchive :: User -> Maybe Integer -> CM ChatResponse
+deviceArchive user limit_ = do
+  checkDevicesSupported
+  forM_ limit_ $ \l -> withStore' $ \db -> setDeviceArchiveLimit db user (max 0 l)
+  archive_ <- deviceArchiveLimit user
+  (limit, (notFetched, expired)) <- withStore' $ \db -> (,) <$> getDeviceArchiveLimit db user <*> getArchiveCounts db user
+  pure $ CRDeviceArchive user (isJust archive_) (fromMaybe deviceArchiveDefault limit) notFetched expired
 
 -- The contact as the other devices get it; with the incognito profile of the user, when there is one.
 deviceContactOf :: User -> Contact -> CM (Maybe DeviceContact)

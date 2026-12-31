@@ -287,6 +287,9 @@ module Simplex.Chat.Devices.Store
     touchDeviceFileUpload,
     getStaleDeviceFileUploads,
     deleteDeviceFileUpload,
+    getDeviceArchiveLimit,
+    setDeviceArchiveLimit,
+    getArchiveCounts,
   )
 where
 
@@ -449,7 +452,10 @@ deviceMigrations_ =
     -- member (snd_files.connection_id), that the agent refused at the end of the upload because another device of
     -- the user had that connection (E9h5g, see groupFileDescrsNotHeld in Simplex.Chat.Devices). The row is deleted
     -- when the description was sent on the connection.
-    Migration {name = "d20270115_device_group_file_descrs", up = "CREATE TABLE device_group_file_descrs(user_id INTEGER NOT NULL, group_id INTEGER NOT NULL, file_id INTEGER NOT NULL, connection_id INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now')), PRIMARY KEY (file_id, connection_id));\nCREATE INDEX idx_device_group_file_descrs_group ON device_group_file_descrs(user_id, group_id);", down = Just "DROP INDEX idx_device_group_file_descrs_group;\nDROP TABLE device_group_file_descrs;"}
+    Migration {name = "d20270115_device_group_file_descrs", up = "CREATE TABLE device_group_file_descrs(user_id INTEGER NOT NULL, group_id INTEGER NOT NULL, file_id INTEGER NOT NULL, connection_id INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now')), PRIMARY KEY (file_id, connection_id));\nCREATE INDEX idx_device_group_file_descrs_group ON device_group_file_descrs(user_id, group_id);", down = Just "DROP INDEX idx_device_group_file_descrs_group;\nDROP TABLE device_group_file_descrs;"},
+    -- device_archive: the size up to which the main device of the profile downloads the files of the messages
+    -- without asking (E9h7, H4; see deviceArchiveLimit in Simplex.Chat.Devices). No row: the default, 100 MB.
+    Migration {name = "d20270116_e9h7_device_archive", up = "CREATE TABLE device_archive(user_id INTEGER NOT NULL PRIMARY KEY, archive_limit INTEGER NOT NULL);", down = Just "DROP TABLE device_archive;"}
   ]
 
 -- device_file_reqs: the request of this device for the file of a message (chat_item_id) that it does not have (H3):
@@ -2940,3 +2946,30 @@ getMirrorsPending db User {userId} ts =
 
 deleteMirrorPending :: DB.Connection -> Int64 -> IO ()
 deleteMirrorPending db mId = DB.execute db "DELETE FROM device_mirror_pending WHERE mirror_pending_id = ?" (Only mId)
+
+-- The main device as the archive of the files of the profile (E9h7, H4).
+
+-- | The size up to which this device downloads the files of the messages without asking when it is the main device
+-- of the profile (device_archive); Nothing: the default.
+getDeviceArchiveLimit :: DB.Connection -> User -> IO (Maybe Integer)
+getDeviceArchiveLimit db User {userId} =
+  maybeFirstRow (\(Only l) -> toInteger (l :: Int64)) $ DB.query db "SELECT archive_limit FROM device_archive WHERE user_id = ?" (Only userId)
+
+setDeviceArchiveLimit :: DB.Connection -> User -> Integer -> IO ()
+setDeviceArchiveLimit db User {userId} limit =
+  DB.execute db "INSERT INTO device_archive (user_id, archive_limit) VALUES (?,?) ON CONFLICT (user_id) DO UPDATE SET archive_limit = EXCLUDED.archive_limit" (userId, fromInteger limit :: Int64)
+
+-- | The files that this device did not fetch: the received files of the messages here (and the files that the user
+-- sent from another device, device_files) that are neither here nor on their way (offered, failed, cancelled); and,
+-- of the files that this device asked the other devices for, those that no device had (device_file_reqs
+-- 'unavailable': on the main device, the files that expired before any device fetched them).
+getArchiveCounts :: DB.Connection -> User -> IO (Int, Int)
+getArchiveCounts db User {userId} = do
+  notFetched <-
+    maybeFirstRow fromOnly $
+      DB.query
+        db
+        "SELECT COUNT(1) FROM files WHERE user_id = ? AND ci_file_status LIKE 'rcv%' AND ci_file_status NOT LIKE 'rcv_complete%' AND ci_file_status NOT LIKE 'rcv_accepted%' AND ci_file_status NOT LIKE 'rcv_transfer%' AND ci_file_status NOT LIKE 'rcv_warning%' AND (chat_item_id IS NOT NULL OR file_id IN (SELECT file_id FROM device_files WHERE user_id = ?))"
+        (userId, userId)
+  expired <- maybeFirstRow fromOnly $ DB.query db "SELECT COUNT(1) FROM device_file_reqs WHERE user_id = ? AND state = 'unavailable'" (Only userId)
+  pure (fromMaybe 0 notFetched, fromMaybe 0 expired)

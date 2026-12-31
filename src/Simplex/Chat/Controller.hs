@@ -743,6 +743,8 @@ data ChatCommand
   | DeviceNotesHistory (Maybe Int)
   | APIDeviceHistorySync {userId :: UserId}
   | APIDeviceFile {chatRef :: ChatRef, chatItemId :: ChatItemId}
+  | APIDeviceArchive {userId :: UserId, archiveLimit :: Maybe Integer}
+  | DeviceArchive (Maybe Integer)
   | APISetMainDevice {userId :: UserId, deviceId :: Int64, mainLost :: Bool}
   | SetMainDevice Int64 Bool
   | APIGiveDeviceChats {userId :: UserId}
@@ -1022,6 +1024,11 @@ data ChatResponse
     -- device was asked), "offline" (the device was asked and is offline: it gives the file when it is online),
     -- "unavailable" (no device has the file: it is not asked for again) or "failed" (no device gave it now)
     CRDeviceFile {user :: User, deviceFileItemId :: Int64, deviceFileState :: Text, device_ :: Maybe Device}
+  | -- | the main device as the archive of the files of the profile (E9h7, H4): archiveMain - this device is the main
+    -- device of a profile with other devices and downloads the files of the messages up to archiveLimit bytes without
+    -- asking; filesNotFetched - the received files of the messages here that are neither here nor on their way;
+    -- filesExpired - the files that this device asked the other devices for and that no device had
+    CRDeviceArchive {user :: User, archiveMain :: Bool, archiveLimit :: Integer, filesNotFetched :: Int, filesExpired :: Int}
   | CRDeviceChatsGiven {user :: User, given :: Int}
   | CRDeviceRemoved {user :: User, device :: Device}
   | -- | the connection to another device of the user: its routers, and the change of the receiving address

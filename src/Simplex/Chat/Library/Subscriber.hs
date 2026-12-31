@@ -75,6 +75,7 @@ import Simplex.Chat.Devices (deviceRcvItemTs, fileDescrNotHeld, relayFileDescr, 
 import Simplex.Chat.Devices.Store (MirrorKey (..), getUserDevice)
 import Simplex.Chat.Devices (groupFileDescrsNotHeld, relayGroupFileDescr)
 import Simplex.Chat.Devices (deviceFileRcvEvent, deviceFileUploadSndEvent)
+import Simplex.Chat.Devices (archiveRcvFile)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
 import Simplex.Chat.Types.Preferences
@@ -2166,7 +2167,10 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
     autoAcceptFile = mapM_ $ \(ft, CIFile {fileSize}) -> do
       -- ! autoAcceptFileSize is only used in tests
       ChatConfig {autoAcceptFileSize = sz} <- asks config
-      when (sz > fileSize) $ receiveFileEvt' user ft False Nothing Nothing >>= toView
+      if sz > fileSize
+        then receiveFileEvt' user ft False Nothing Nothing >>= toView
+        -- the main device of the profile downloads the files of the profile up to its limit (E9h7, H4)
+        else archiveRcvFile user ft
 
     messageFileDescription :: Contact -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()
     messageFileDescription = contactFileDescription True cxt user

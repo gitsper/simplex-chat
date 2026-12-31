@@ -316,6 +316,7 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
         "until then no device is added or removed; to stop it: /device main 0"
       ]
   CRDeviceFile u itemId st d_ -> ttyUser u [viewDeviceFile itemId st d_]
+  CRDeviceArchive u isMain limit notFetched expired -> ttyUser u [viewDeviceArchive isMain limit notFetched expired]
   CRDeviceHistory u (AChatInfo _ cInfo) d_ done -> ttyUser u [viewHistoryChat cInfo <> ": " <> maybe (if done then "no device has earlier messages" else "no device to ask for earlier messages") (\d -> "earlier messages asked from " <> viewDeviceName d) d_]
   CRDeviceChatsGiven u n -> ttyUser u [plain $ show n <> " connection(s) given to the main device"]
   CRDeviceRemoved u d@Device {deviceStatus} -> ttyUser u [viewDeviceName d <> case deviceStatus of
@@ -1131,6 +1132,13 @@ viewHistoryChat = \case
 
 viewDeviceFile :: Int64 -> Text -> Maybe Device -> StyledString
 viewDeviceFile itemId st d_ = plain ("file of item " <> tshow itemId <> ": " <> st) <> maybe "" (\d -> ", " <> viewDeviceName d) d_
+
+viewDeviceArchive :: Bool -> Integer -> Int -> Int -> StyledString
+viewDeviceArchive isMain limit notFetched expired =
+  plain $
+    "archive: "
+      <> (if isMain then "main device, files up to " <> show limit <> " bytes without asking" else "not the main device (limit " <> show limit <> " bytes on the main device)")
+      <> ", not fetched: " <> show notFetched <> ", expired before any device fetched them: " <> show expired
 
 viewDeviceName :: Device -> StyledString
 viewDeviceName Device {deviceId, deviceName} = plain $ "device " <> tshow deviceId <> (if T.null deviceName then "" else " (" <> deviceName <> ")")
