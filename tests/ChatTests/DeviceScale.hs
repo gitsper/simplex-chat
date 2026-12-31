@@ -1682,6 +1682,9 @@ pairingDiag ds = forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> handle (\e -> putStrL
       tag = "DIAG pairing device " <> show i <> " "
   devs <- withCCTransaction d (`DB.query_` "SELECT device_id, CAST(device_status AS TEXT), hex(agent_conn_id) FROM devices ORDER BY device_id") :: IO [(Int, String, String)]
   putStrLn $ tag <> "devices (id, status, agent connection): " <> show devs
+  users <- withCCTransaction d (`DB.query_` "SELECT user_id, local_display_name, active_user FROM users ORDER BY user_id") :: IO [(Int, String, Int)]
+  conns <- withCCAgentTransaction d (`DB.query_` "SELECT hex(conn_id), conn_mode, deleted FROM connections ORDER BY conn_id") :: IO [(String, String, Int)]
+  putStrLn $ tag <> "users (id, name, active): " <> show users <> ", agent connections (connection, mode, deleted): " <> show conns
   rq <- withCCAgentTransaction d (`DB.query_` "SELECT hex(conn_id), status FROM rcv_queues WHERE conn_id IN (SELECT conn_id FROM connections WHERE deleted = 0)") :: IO [(String, String)]
   sq <- withCCAgentTransaction d (`DB.query_` "SELECT hex(conn_id), status FROM snd_queues") :: IO [(String, String)]
   let ofDevice = filter (\(c, _) -> c `elem` map (\(_, _, c') -> c') devs)

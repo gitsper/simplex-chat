@@ -15,7 +15,7 @@ import ChatTests.Direct (serialize, testCallType, testWebRTCCallOffer, testWebRT
 import ChatTests.Utils
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently, concurrently_, mapConcurrently_)
-import Control.Exception (SomeException, bracket, finally, handle, onException)
+import Control.Exception (ErrorCall (..), SomeException, bracket, finally, handle, onException)
 import Data.Time.Clock (UTCTime (..), addUTCTime, diffUTCTime, getCurrentTime)
 import Control.Monad
 import Control.Monad.Except (runExceptT)
@@ -6370,10 +6370,19 @@ lineWithGet :: HasCallStack => TestCC -> String -> IO String
 lineWithGet cc s = getTermLine cc >>= \l -> if s `isInfixOf` l then pure l else lineWithGet cc s
 
 linkOf :: HasCallStack => TestCC -> IO String
-linkOf d = getTermLine d >>= \l -> if "simplex:" `isInfixOf` l || "https://" `isInfixOf` l then pure l else linkOf d
+linkOf d = go []
+  where
+    go acc = skippedLine acc d >>= \l -> if "simplex:" `isInfixOf` l || "https://" `isInfixOf` l then pure l else go (l : acc)
 
 codeOf :: HasCallStack => TestCC -> IO String
-codeOf d = do
-  line <- getTermLine d
-  if "compare this code with the code on the other device:" `isInfixOf` line then getTermLine d else codeOf d
+codeOf d = go []
+  where
+    go acc = do
+      line <- skippedLine acc d
+      if "compare this code with the code on the other device:" `isInfixOf` line then getTermLine d else go (line : acc)
+
+-- the next line of the terminal; when there is none, the error says which lines were skipped before (E9h7, c41d: a
+-- device that joined printed two lines and no code, and the lines were lost)
+skippedLine :: HasCallStack => [String] -> TestCC -> IO String
+skippedLine acc d = handle (\(ErrorCall e) -> error $ e <> ", after the lines " <> show (map (take 300) $ reverse acc)) (getTermLine d)
 #endif
