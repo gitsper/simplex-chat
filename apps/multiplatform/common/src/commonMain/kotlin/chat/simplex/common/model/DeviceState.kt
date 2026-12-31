@@ -260,6 +260,12 @@ object DeviceState {
     }
   }
 
+  // E9h7: the other devices are asked for a file only when the file servers do not have it (AUTH, or no file on the
+  // server: the core keeps that error as its text), or when they were asked for it before (a download from a device
+  // failed); as the core decides it (decideDeviceFile)
+  fun canAskFile(e: FileError, itemId: Long): Boolean =
+    e is FileError.Auth || (e is FileError.Other && e.fileError.contains("XFTP") && e.fileError.contains("NO_FILE")) || fileAsks.value.containsKey(itemId)
+
   private fun onFileAnswer(o: JsonObject) {
     val userId = ((o["user"] as? JsonObject)?.get("userId") as? JsonPrimitive)?.longOrNull
     if (userId == null || userId != chatModel.currentUser.value?.userId) return

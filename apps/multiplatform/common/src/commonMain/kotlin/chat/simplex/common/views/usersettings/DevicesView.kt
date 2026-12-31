@@ -92,6 +92,9 @@ private data class DevicesInfo(
   val links: Map<Long, DeviceLink> = emptyMap(),
   // another device removed this device from the profile (E9y)
   val profileRemoved: Boolean = false,
+  // E9h7 (H4): on the main device, the files of the messages that it did not fetch (over its limit, or that expired
+  // before any device fetched them)
+  val filesNotFetched: Int = 0,
   val loaded: Boolean = false
 ) {
   val activeDevices: List<DeviceRow> get() = devices.filter { it.active }
@@ -119,7 +122,12 @@ private fun deviceRow(el: JsonElement?): DeviceRow? {
   return DeviceRow(id, o.str("deviceName") ?: "", o.str("deviceStatus") ?: "", o.bool("localVerified"), o.bool("peerVerified"), o.str("lastSeen"), o.bool("routerQueueFull"), o.int("waiting"), o.bool("unreachable"))
 }
 
-private suspend fun loadDevices(userId: Long): DevicesInfo? = devicesInfoOf(DeviceState.cmd("/_devices $userId").first)
+private suspend fun loadDevices(userId: Long): DevicesInfo? =
+  devicesInfoOf(DeviceState.cmd("/_devices $userId").first)?.let { i ->
+    // E9h7 (H4): the main device is the archive of the files of the profile
+    val a = if (i.thisIsMain && i.activeDevices.isNotEmpty()) DeviceState.cmd("/_device archive $userId").first else null
+    if (a != null && a.str("type") == "deviceArchive") i.copy(filesNotFetched = a.int("filesNotFetched")) else i
+  }
 
 // The list of the devices in a response of the core (/_devices, /_device switch all), or null when it is not there.
 private fun devicesInfoOf(res: JsonObject?): DevicesInfo? {
@@ -330,6 +338,9 @@ fun DevicesView() {
       if (others.isNotEmpty()) {
         StateRow(painterResource(MR.images.ic_star), "Main device", i.mainName)
         StateRow(painterResource(if (appPlatform.isDesktop) MR.images.ic_desktop else MR.images.ic_smartphone), "Chats on this device", "${(i.chatCount - i.chatsElsewhere).coerceAtLeast(0)} of ${i.chatCount}")
+        if (i.thisIsMain && i.filesNotFetched > 0) {
+          StateRow(painterResource(MR.images.ic_download), "Files not fetched", "${i.filesNotFetched}")
+        }
       }
     }
     if (others.isNotEmpty()) {

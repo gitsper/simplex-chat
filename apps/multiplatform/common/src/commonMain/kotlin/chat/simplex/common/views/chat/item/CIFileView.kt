@@ -103,7 +103,9 @@ fun CIFileView(
             FileProtocol.LOCAL -> {}
           }
         // E9h6 (H3): the file servers no longer have the file: the other devices of the user are asked for it
-        file.fileStatus is CIFileStatus.RcvError && DeviceState.activeDevices.value > 0 && chatModel.chatId.value != null ->
+        // (E9h7: only then, or when they were asked before; another error is shown as before)
+        file.fileStatus is CIFileStatus.RcvError && DeviceState.activeDevices.value > 0 && chatModel.chatId.value != null &&
+          DeviceState.canAskFile(file.fileStatus.rcvFileError, meta.itemId) ->
           DeviceState.askFile(chatModel.chatId.value!!, meta.itemId)
         file.fileStatus is CIFileStatus.RcvError ->
           showFileErrorAlert(file.fileStatus.rcvFileError, file)
