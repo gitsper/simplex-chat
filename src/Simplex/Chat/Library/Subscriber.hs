@@ -538,7 +538,8 @@ processAgentMsgRcvFile _corrId aFileId msg = do
               renameFile xftpPath fsTargetPath
               badDigest <- case ft of
                 RcvFileTransfer {fileInvitation = FileInvitation {fileDigest = Just d}, cryptoArgs} ->
-                  (/= d) <$> cryptoFileDigest (CryptoFile fsTargetPath cryptoArgs)
+                  -- cryptoFileDigest adds the files folder to the path itself (E9h7)
+                  (/= d) <$> cryptoFileDigest (CryptoFile targetPath cryptoArgs)
                 _ -> pure False
               if badDigest
                 then do
