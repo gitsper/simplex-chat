@@ -449,7 +449,7 @@ testDeviceFileAskOnlyGone ps = withH3Devices 1000000 (\d1 d2 _d3 cath -> do
   h4SetFileStatus d2 "f5" "rcv_error other network"
   void $ allLines d2
   h3AskFile d2 "f5"
-  labelledFor 30 80 (filter ("file of item " `isPrefixOf`) <$> allLines d2) ["file of item " <> show iId <> ": error"]
+  labelledClock 30 80 (filter ("file of item " `isPrefixOf`) <$> allLines d2) ["file of item " <> show iId <> ": error"]
   labelled 81 (h3Req d2) []
   labelled 81 (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
   labelled 81 (h3FileState d2 "f5") ["rcv_error"]
@@ -460,6 +460,18 @@ testDeviceFileAskOnlyGone ps = withH3Devices 1000000 (\d1 d2 _d3 cath -> do
   labelled 82 (h3Content ps 2 d2 "f5") (Just src)
   labelledFor 60 83 (h3Req d2) []
   labelledFor 60 83 (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]) ps
+
+-- | For a test of media on demand that failed: on each device the records of the files (id, item, status, the
+-- download of the agent), the requests, the uploads, the downloads and uploads of the agent, and the last lines.
+h3FileDiag :: [TestCC] -> IO ()
+h3FileDiag ds = forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> handle (\e -> putStrLn ("DIAG device " <> show i <> " not read: " <> show (e :: SomeException))) $ do
+  files <- withCCTransaction d (`DB.query_` "SELECT f.file_id, f.chat_item_id, f.ci_file_status, hex(r.agent_rcv_file_id) FROM files f LEFT JOIN rcv_files r ON r.file_id = f.file_id ORDER BY f.file_id") :: IO [(Int, Maybe Int, Maybe String, Maybe String)]
+  reqs <- withCCTransaction d (`DB.query_` "SELECT req_id, chat_item_id, state, device_id, tried, file_id FROM device_file_reqs") :: IO [(String, Int, String, Maybe Int, String, Maybe Int)]
+  uploads <- withCCTransaction d (`DB.query_` "SELECT file_id, device_id, req_id, uploaded, updated_at FROM device_file_uploads") :: IO [(Int, Int, String, Int, String)]
+  rcv <- withCCAgentTransaction d (`DB.query_` "SELECT rcv_file_id, status, deleted, error FROM rcv_files") :: IO [(Int, String, Int, Maybe String)]
+  snd' <- withCCAgentTransaction d (`DB.query_` "SELECT snd_file_id, status, deleted, error FROM snd_files") :: IO [(Int, String, Int, Maybe String)]
+  ls <- allLines d
+  putStrLn $ "DIAG device " <> show i <> " files (id, item, status, agent file) " <> show files <> ", requests " <> show reqs <> ", uploads " <> show uploads <> ", agent rcv_files " <> show rcv <> ", agent snd_files " <> show snd' <> ", last lines " <> show (map (take 160) $ drop (length ls - 15) ls)
 
 -- the status of the file of the message with the text, as the test writes it
 h4SetFileStatus :: TestCC -> String -> String -> IO ()
@@ -481,6 +493,8 @@ testDeviceFileGroupFromMain ps = withXFTPServer ps $ flip (withDevicesX 2 (\o ->
   labelledFor 60 70 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
   folders <- groupFileFolders ps [d1, d2, cath, dan]
   B.writeFile (folders !! 2 </> "g-doc.bin") src
+  -- as the contact tests of H3 (withH3Devices): the background copy of the history has ended
+  historiesCopied [d1, d2]
   gc <- groupIdOf cath
   cath `send` ("/_send #" <> gc <> " json [{\"filePath\": \"g-doc.bin\", \"msgContent\": {\"type\": \"file\", \"text\": \"g-doc\"}}]")
   forM_ [d1, d2, dan] $ \c -> labelledFor 60 70 (rcvd c "g-doc") [Only 1]
@@ -491,7 +505,7 @@ testDeviceFileGroupFromMain ps = withXFTPServer ps $ flip (withDevicesX 2 (\o ->
   g2 <- groupIdOf d2
   [Only iId] <- withCCTransaction d2 (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only ("g-doc" :: String))) :: IO [Only Int]
   d2 `send` ("/_device file #" <> g2 <> " " <> show iId)
-  labelledFor 90 72 (groupFileState (folders !! 1) d2 "g-doc") [("rcv_complete", Just (digestB src))] `onException` leaseDiag [d1, d2]
+  labelledFor 90 72 (groupFileState (folders !! 1) d2 "g-doc") [("rcv_complete", Just (digestB src))] `onException` (h3FileDiag [d1, d2] >> leaseDiag [d1, d2])
   labelledFor 60 73 (h3Req d2) []
   labelledFor 60 73 (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
   labelledFor 60 73 (listDirectory (xftpServerFiles ps)) []
@@ -556,6 +570,20 @@ h4FileId cc t =
     [Only fId] -> pure fId
     r -> error $ "the file of " <> t <> ": " <> show (r :: [Only Int])
 
+-- | As labelledFor, with the time by the clock: an action that reads the lines of a client (allLines) takes a second
+-- or more, and labelledFor counts its tries of 100 ms (in c39c a failing check of lines ran into the time limit of
+-- the test instead of naming its check).
+labelledClock :: (HasCallStack, Eq a, Show a) => Int -> Int -> IO a -> a -> IO ()
+labelledClock secs k action expected = do
+  end <- addUTCTime (fromIntegral secs) <$> getCurrentTime
+  let go = do
+        r <- action
+        now <- getCurrentTime
+        if r == expected
+          then pure ()
+          else if now > end then expectationFailure ("check " <> show k <> ": expected " <> show expected <> ", got " <> show r) else threadDelay 100000 >> go
+  go
+
 -- what the device says of itself as the archive (/device archive)
 h4Archive :: TestCC -> IO [String]
 h4Archive cc = do
@@ -600,8 +628,8 @@ testDeviceArchiveFiles ps = withH4Devices (\Devs {dev} cath -> do
   -- after the main device downloaded both: the second device still offers them
   labelled 42 (h3FileState d2 "a2") ["rcv_invitation"]
   labelled 41 (h3FileState d2 "a1") ["rcv_invitation"]
-  labelled 44 (h4Archive d1) [h4ArchiveLine True 104857600 0 0]
-  labelled 45 (h4Archive d2) [h4ArchiveLine False 104857600 2 0]) ps
+  labelledClock 30 44 (h4Archive d1) [h4ArchiveLine True 104857600 0 0]
+  labelledClock 30 45 (h4Archive d2) [h4ArchiveLine False 104857600 2 0]) ps
 
 -- | The limit of the main device, set by the command (1 MB here instead of the 100 MB of the apps, so that the test
 -- moves no 100 MB), is kept (50). A file of 1.5 MB (the case of a file of 150 MB) is not downloaded: it is offered
@@ -616,16 +644,16 @@ testDeviceArchiveLimit ps = withH4Devices (\Devs {dev} cath -> do
   B.writeFile (h4Folder ps 3 </> "b2.bin") small
   d1 `send` "/device archive limit=1048576"
   labelledFor 30 50 (query_' d1 "SELECT archive_limit FROM device_archive") [Only 1048576]
-  labelled 50 (h4Archive d1) [h4ArchiveLine True 1048576 0 0]
+  labelledClock 30 50 (h4Archive d1) [h4ArchiveLine True 1048576 0 0]
   h4SendFile cath "b1.bin" "b1"
   h4SendFile cath "b2.bin" "b2"
   labelledFor 120 52 (h4FileState ps 1 d1 "b2") [("rcv_complete", Just (digestB small))]
   labelled 51 (h4FileState ps 1 d1 "b1") [("rcv_invitation", Nothing)]
-  labelled 53 (h4Archive d1) [h4ArchiveLine True 1048576 1 0]
+  labelledClock 30 53 (h4Archive d1) [h4ArchiveLine True 1048576 1 0]
   fId <- h4FileId d1 "b1"
   d1 `send` ("/freceive " <> show fId)
   labelledFor 120 54 (h4FileState ps 1 d1 "b1") [("rcv_complete", Just (digestB big))]
-  labelled 55 (h4Archive d1) [h4ArchiveLine True 1048576 0 0]) ps
+  labelledClock 30 55 (h4Archive d1) [h4ArchiveLine True 1048576 0 0]) ps
 
 -- | The main device is offline past the time the router keeps a file, while the second device has the conversation:
 -- the contact sends two files; the user fetches the first one on the second device, nobody fetches the second one
@@ -663,7 +691,7 @@ testDeviceArchiveBackfill ps = withH4Devices (\Devs {dev, stopDev, startDev} cat
   labelledFor 120 62 (h4FileState ps 1 d1' "c1") [("rcv_complete", Just (digestB c1))]
   labelledFor 120 63 (h3Req d1') [("unavailable", 0, show d2Id <> ":notHere")]
   labelled 63 (h3FileState d1' "c2") ["rcv_error"]
-  labelled 64 (h4Archive d1') [h4ArchiveLine True 104857600 1 1]
+  labelledClock 30 64 (h4Archive d1') [h4ArchiveLine True 104857600 1 1]
   labelledFor 60 65 (query_' d2 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
   labelledFor 60 65 (listDirectory (xftpServerFiles ps)) []
   labelled 66 (query_' cath "SELECT COUNT(1) FROM chat_items") cathItems) ps
