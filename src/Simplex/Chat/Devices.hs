@@ -1947,8 +1947,8 @@ callChanged user ct byUser old new_ = unless (not devicesSupported) $ (`catchAll
 
 -- | E9c2. The contact ended a call that this device does not have: the device that had it was restarted in the
 -- call (an answered call is not kept over a restart, only an invitation is), or gave the conversation after its
--- restart. The last item of a call with the contact that did not end (accepted, connecting, in progress, or calling
--- for longer than an invitation rings) is ended here, and the other devices of the user are told ("end" with the
+-- restart. The last item of a call with the contact that did not end (calling or ringing, accepted, connecting, in
+-- progress) is ended here, and the other devices of the user are told ("end" with the
 -- status): the device that was restarted in the call and the others show it ended. Only with other devices: a
 -- profile without them keeps what it did.
 endLostCall :: User -> Contact -> CallId -> CM ()
@@ -1956,13 +1956,10 @@ endLostCall user ct@Contact {contactId} callId = unless (not devicesSupported) $
   devices <- withStore' (`getActiveUserDevices` user)
   -- with the lock of the contact: the message of the contact is processed with it
   unless (null devices) $ do
-    ttl <- asks (callInvitationTTL . config)
-    now <- liftIO getCurrentTime
     withStore' (\db -> getLastCallItemId db user contactId) >>= mapM_ (\itemId -> do
-      CChatItem _ ChatItem {meta = CIMeta {itemSharedMsgId, itemTs}, content} <- withStore $ \db -> getDirectChatItem db user contactId itemId
-      let lost = \case
-            CISCallPending -> diffUTCTime now itemTs > ttl
-            st -> st `elem` [CISCallAccepted, CISCallNegotiated, CISCallProgress]
+      CChatItem _ ChatItem {meta = CIMeta {itemSharedMsgId}, content} <- withStore $ \db -> getDirectChatItem db user contactId itemId
+      -- the end of the contact means that the call is over: also a call that was calling or ringing (missed then)
+      let lost st = st `elem` [CISCallPending, CISCallAccepted, CISCallNegotiated, CISCallProgress]
           unfinished = case content of
             CIRcvCall st _ -> lost st
             CISndCall st _ -> lost st
