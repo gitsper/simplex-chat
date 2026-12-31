@@ -549,10 +549,10 @@ testDeviceSentFileAttached ps = withXFTPServer ps $ flip (withDevicesX 2 id [cat
   folders <- groupFileFolders ps [d1, d2, cath]
   B.writeFile (head folders </> "s-doc.bin") src
   historiesCopied [d1, d2]
-  watchFileStates d2
+  deviceWatchFileStates d2
   [Only ctId] <- query_' d1 "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
   d1 `send` ("/_send @" <> show ctId <> " json [{\"filePath\": \"s-doc.bin\", \"msgContent\": {\"type\": \"file\", \"text\": \"s-doc\"}}]")
-  labelledFor 120 330 (sentFileState (folders !! 1) d2 "s-doc") [("snd_complete", Just (digestB src))]
+  labelledFor 120 330 (deviceSentFileState (folders !! 1) d2 "s-doc") [("snd_complete", Just (digestB src))]
   labelledFor 30 331 (query_' d2 "SELECT COUNT(1) FROM device_files") [Only 0]
   labelled 332 (query_' d2 "SELECT COUNT(1) > 0 FROM e9h5h_seen WHERE status LIKE 'rcv_transfer%' AND attached = 0 AND device_row = 1") [Only 1]
   labelled 333 (withCCTransaction d2 (`DB.query_` "SELECT file_id, status, attached, device_row FROM e9h5h_seen WHERE status LIKE 'rcv_complete%'")) ([] :: [(Int, String, Int, Int)])
@@ -573,33 +573,33 @@ testDeviceSentFileFails ps = withH4Devices (\Devs {dev, stopDev, startDev} cath 
   d2 <- dev 2
   let src = groupTestContent "e-doc" 300000
   B.writeFile (h4Folder ps 1 </> "e-doc.bin") src
-  watchFileStates d2
+  deviceWatchFileStates d2
   stopDev 2
   [Only ctId] <- query_' d1 "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
   d1 `send` ("/_send @" <> show ctId <> " json [{\"filePath\": \"e-doc.bin\", \"msgContent\": {\"type\": \"file\", \"text\": \"e-doc\"}}]")
-  labelledFor 120 340 (sentFileState (h4Folder ps 1) d1 "e-doc") [("snd_complete", Just (digestB src))]
+  labelledFor 120 340 (deviceSentFileState (h4Folder ps 1) d1 "e-doc") [("snd_complete", Just (digestB src))]
   labelledFor 60 340 (rcvd cath "e-doc") [Only 1]
   h3RemoveChunks ps
   labelled 340 (listDirectory (xftpServerFiles ps)) []
   startDev 2
   d2' <- dev 2
   labelledFor 120 340 (query_' d2' "SELECT COUNT(1) > 0 FROM e9h5h_seen WHERE status LIKE 'rcv_error%' AND attached = 0 AND device_row = 1") [Only 1]
-  labelledFor 180 341 (sentFileState (h4Folder ps 2) d2' "e-doc") [("snd_complete", Just (digestB src))] `onException` h3FileDiag [d1, d2']
+  labelledFor 180 341 (deviceSentFileState (h4Folder ps 2) d2' "e-doc") [("snd_complete", Just (digestB src))] `onException` h3FileDiag [d1, d2']
   labelled 342 (withCCTransaction d2' (`DB.query_` "SELECT file_id, status, attached, device_row FROM e9h5h_seen WHERE status LIKE 'rcv_complete%'")) ([] :: [(Int, String, Int, Int)])
   rcvLines <- filter ("receiving" `isInfixOf`) <$> allLines d2'
   unless (null rcvLines) $ expectationFailure ("check 343: the second device showed a received file: " <> show rcvLines)) ps
 
 -- E9h5h: a table of the client that a trigger fills with every state of its file rows (also the states inside a
 -- transaction): the status, whether the row has its item, and whether it has a device_files row
-watchFileStates :: TestCC -> IO ()
-watchFileStates cc = withCCTransaction cc $ \db -> do
+deviceWatchFileStates :: TestCC -> IO ()
+deviceWatchFileStates cc = withCCTransaction cc $ \db -> do
   DB.execute_ db "CREATE TABLE e9h5h_seen (file_id INTEGER, status TEXT, attached INTEGER, device_row INTEGER)"
   DB.execute_ db "CREATE TRIGGER e9h5h_seen_insert AFTER INSERT ON files BEGIN INSERT INTO e9h5h_seen VALUES (NEW.file_id, NEW.ci_file_status, NEW.chat_item_id IS NOT NULL, EXISTS (SELECT 1 FROM device_files df WHERE df.file_id = NEW.file_id)); END"
   DB.execute_ db "CREATE TRIGGER e9h5h_seen_update AFTER UPDATE OF ci_file_status, chat_item_id ON files BEGIN INSERT INTO e9h5h_seen VALUES (NEW.file_id, NEW.ci_file_status, NEW.chat_item_id IS NOT NULL, EXISTS (SELECT 1 FROM device_files df WHERE df.file_id = NEW.file_id)); END"
 
 -- the status of the file of the sent message with the text (to a contact), and the digest of its content when complete
-sentFileState :: FilePath -> TestCC -> String -> IO [(String, Maybe B.ByteString)]
-sentFileState folder cc text = do
+deviceSentFileState :: FilePath -> TestCC -> String -> IO [(String, Maybe B.ByteString)]
+deviceSentFileState folder cc text = do
   rows <- withCCTransaction cc (\db -> DB.query db "SELECT f.ci_file_status, f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.contact_id IS NOT NULL AND i.item_sent = 1 AND i.item_text = ?" (Only text)) :: IO [(String, Maybe FilePath, Maybe C.SbKey, Maybe C.CbNonce)]
   forM rows $ \(st, path_, key, nonce) -> do
     let s' = takeWhile (/= ' ') st
@@ -3804,7 +3804,7 @@ testDeviceStopWhileCopyingSentFile inGroup stop ps = withServer $ flip (withDevi
   d1 `send` ("/_send " <> chatRef <> " json [{\"filePath\": \"s-file.bin\", \"msgContent\": {\"type\": \"file\", \"text\": \"" <> t <> "\"}}]")
   forM_ contacts $ \c -> labelledFor 60 5 (rcvd c t) [Only 1]
   labelledFor 60 6 (sent d2 t) [Only 1]
-  let complete k i d = labelledFor 120 k (sentFileState (folders !! (i - 1)) d t) [("snd_complete", Just (digestB src))]
+  let complete k i d = labelledFor 120 k (deviceSentFileState (folders !! (i - 1)) d t) [("snd_complete", Just (digestB src))]
       restart = do
         stopDev 1
         startDev 1
@@ -3816,8 +3816,8 @@ testDeviceStopWhileCopyingSentFile inGroup stop ps = withServer $ flip (withDevi
       labelledFor 60 8 (sent d3 t) [Only 1]
       threadDelay 3000000
       -- the upload waits for the file server: no description yet, on any device
-      labelled 9 ((\st -> length st == 1 && notElem "snd_complete" (map fst st)) <$> sentFileState (head folders) d1 t) True
-      forM_ [(2, d2), (3, d3)] $ \(i, d) -> labelled 10 (sentFileState (folders !! (i - 1)) d t) []
+      labelled 9 ((\st -> length st == 1 && notElem "snd_complete" (map fst st)) <$> deviceSentFileState (head folders) d1 t) True
+      forM_ [(2, d2), (3, d3)] $ \(i, d) -> labelled 10 (deviceSentFileState (folders !! (i - 1)) d t) []
       labelledFor 30 11 ((,) <$> mirrorsPending d1 <*> sndFileMirrors d1) ([Only 0], [Only 0])
       restart
     _ -> do
@@ -3827,7 +3827,7 @@ testDeviceStopWhileCopyingSentFile inGroup stop ps = withServer $ flip (withDevi
       -- the stop was made where it was meant: the third device has no copy of the description (and of the item when
       -- the stop was before it), and the records stay
       labelled 8 (sent d3 t) [Only (if stop == StopBeforeItem then 0 else 1)] `onException` copyDiag [d1, d2, d3] t
-      labelled 9 (sentFileState (folders !! 2) d3 t) []
+      labelled 9 (deviceSentFileState (folders !! 2) d3 t) []
       labelled 10 (mirrorsPending d1) [Only 1]
       labelled 11 (sndFileMirrors d1) [Only 1]
       restart
@@ -3840,7 +3840,7 @@ testDeviceStopWhileCopyingSentFile inGroup stop ps = withServer $ flip (withDevi
     threadDelay 3000000
     forM_ (zip [1 ..] [d1', d2, d3]) $ \(i, d) -> do
       labelled 14 (sent d t) [Only 1]
-      labelled 15 (sentFileState (folders !! (i - 1)) d t) [("snd_complete", Just (digestB src))]
+      labelled 15 (deviceSentFileState (folders !! (i - 1)) d t) [("snd_complete", Just (digestB src))]
     forM_ contacts $ \c -> labelled 16 (rcvd c t) [Only 1]
     labelledFor 30 17 ((,) <$> mirrorsPending d1' <*> sndFileMirrors d1') ([Only 0], [Only 0])
   where
@@ -3852,8 +3852,8 @@ testDeviceStopWhileCopyingSentFile inGroup stop ps = withServer $ flip (withDevi
 -- | E9d5: the status of the file of the message that the user sent with the text, and the digest of its content when
 -- it is complete (read from the folder of the client): one for each file of the message. A device has the file of a
 -- message that the user sent from another device when it downloaded it.
-sentFileState :: FilePath -> TestCC -> String -> IO [(String, Maybe B.ByteString)]
-sentFileState folder cc text = do
+deviceSentFileState :: FilePath -> TestCC -> String -> IO [(String, Maybe B.ByteString)]
+deviceSentFileState folder cc text = do
   rows <- withCCTransaction cc (\db -> DB.query db "SELECT f.ci_file_status, f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = 1 AND i.item_text = ?" (Only text)) :: IO [(String, Maybe FilePath, Maybe C.SbKey, Maybe C.CbNonce)]
   forM rows $ \(st, path_, key, nonce) -> do
     let s = takeWhile (/= ' ') st
