@@ -174,6 +174,17 @@ The composable routes based on `cItem.content` and `cItem.meta.itemDeleted`:
 
 `ChatItemReactions` row renders below each message bubble, showing emoji reaction counts. Tapping own reactions removes them; tapping others' opens a member list dropdown.
 
+The emoji of a reaction is 16sp and its count 14sp.
+Each reaction is a pill (`reactionPillColor`): a neutral tint, or the accent tint and an accent outline for the user's own reactions, which a tap removes.
+The pill is the touch target; the space between two emoji (16dp) is mostly padding inside the pills (6dp each), with a 4dp gap between pills.
+The row wraps (`FlowRow`) when the reactions don't fit in one line; for sent messages in the bubble layout the lines align to the end.
+The reaction row of the context menu (`MsgReactionsMenu`) has cells of at least 36dp × 36dp (the height of the row before) with 18sp emoji;
+they share the width of the menu, so that the row needs no scrolling.
+A tap (click) on a message whose reaction row would not be empty shows only that row (`QuickReactionsPopup`), in a
+popup below the message at its start (received) or end (sent) edge, or above the message when there is no room below
+(`BelowElseAbovePositionProvider`), so that the popup does not cover the message. Not while messages are selected, not
+when the tap shows the status alert, and on Android not when it shows the go-to button (search, forwarded messages).
+
 ### Context Menu
 
 Long-press or right-click opens a dropdown menu with context-sensitive actions (see section 6).

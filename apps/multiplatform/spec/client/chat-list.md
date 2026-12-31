@@ -192,6 +192,15 @@ Each chat preview row contains:
 
 When `chatModelDraftChatId` matches the chat ID, the preview shows a draft indicator (pencil icon) with the draft message text instead of the last chat item.
 
+### Reaction Display
+
+When `chat.previewReaction` is not null, that is the last reaction was sent after the last chat item,
+the preview shows "reacted 👍 to:" or "you reacted 👍 to:" (`reactionPreviewText`) and the text of the item,
+in place of the last chat item and without its media.
+In a group the name of the member is shown first,
+and only the user's reactions and the reactions to the user's items are shown.
+The timestamp, the unread badge and the position of the chat in the list do not change.
+
 ### Inactive Indicators
 
 - Inactive contacts: cancel icon overlay on profile image.

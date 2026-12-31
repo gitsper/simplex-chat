@@ -222,7 +222,7 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
   CRConnectionIncognitoUpdated u c customUserProfile -> ttyUser u $ viewConnectionIncognitoUpdated c customUserProfile testView
   CRConnectionUserChanged u c c' nu -> ttyUser u $ viewConnectionUserChanged showFullLinks u c nu c'
   CRConnectionPlan u connLink planSimplexName otherSimplexName connectionPlan -> ttyUser u $ viewConnectionPlan cfg connLink planSimplexName connectionPlan <> otherSimplexNameNote otherSimplexName
-  CRNewPreparedChat u (AChat _ (Chat cInfo _ _)) -> ttyUser u $ case cInfo of
+  CRNewPreparedChat u (AChat _ (Chat cInfo _ _ _)) -> ttyUser u $ case cInfo of
     DirectChat ct -> [ttyContact' ct <> ": contact is prepared"]
     GroupChat g _ -> [ttyGroup' g <> ": group is prepared"]
     _ -> ["prepared chat error: unexpected type"]
@@ -396,7 +396,7 @@ chatResponseToView hu cfg@ChatConfig {logLevel, showReactions, showFullLinks, te
     testViewChats chats = [sShow $ map toChatView chats]
       where
         toChatView :: AChat -> (Text, Text, Maybe ConnStatus)
-        toChatView (AChat _ (Chat cInfo items _)) = case cInfo of
+        toChatView (AChat _ (Chat cInfo items _ _)) = case cInfo of
           DirectChat Contact {localDisplayName, activeConn} -> ("@" <> localDisplayName, toCIPreview items Nothing, connStatus <$> activeConn)
           GroupChat GroupInfo {membership, localDisplayName} _scopeInfo -> ("#" <> localDisplayName, toCIPreview items (Just membership), Nothing)
           LocalChat _ -> ("*", toCIPreview items Nothing, Nothing)
@@ -734,7 +734,7 @@ viewHostEvent p h = map toUpper (B.unpack $ strEncode p) <> " host " <> B.unpack
 viewChats :: CurrentTime -> TimeZone -> [AChat] -> [StyledString]
 viewChats ts tz = concatMap chatPreview . reverse
   where
-    chatPreview (AChat _ (Chat chat items _)) = case items of
+    chatPreview (AChat _ (Chat chat items _ _)) = case items of
       CChatItem _ ci : _ -> case viewChatItem chat ci True ts tz of
         s : _ -> [let s' = sTake 120 s in if sLength s' < sLength s then s' <> "..." else s']
         _ -> chatName
@@ -1043,11 +1043,11 @@ viewItemReaction showReactions chat CIReaction {chatDir, chatItem = CChatItem md
     view from msg
       | showReactions = viewReceivedReaction from msg reactionText ts tz sentAt
       | otherwise = []
-    reactionText = plain $ (if added then "+ " else "- ") <> [emoji]
+    reactionText = plain $ (if added then "+ " else "- ") <> emoji
     emoji = case reaction of
       MREmoji (MREmojiChar c) -> c
-      _ -> '?'
-    sentText = plain $ (if added then "added " else "removed ") <> [emoji]
+      _ -> "?"
+    sentText = plain $ (if added then "added " else "removed ") <> emoji
 
 viewItemReactions :: ChatItem c d -> [StyledString]
 viewItemReactions ChatItem {reactions} = ["      " <> viewReactions reactions | not (null reactions)]
@@ -1055,7 +1055,7 @@ viewItemReactions ChatItem {reactions} = ["      " <> viewReactions reactions | 
     viewReactions = mconcat . intersperse " " . map viewReaction
     viewReaction CIReactionCount {reaction = MRUnknown {}} = "?"
     viewReaction CIReactionCount {reaction = MREmoji (MREmojiChar emoji), userReacted, totalReacted} =
-      plain [emoji, ' '] <> (if userReacted then styled Italic else plain) (show totalReacted)
+      plain (emoji <> " ") <> (if userReacted then styled Italic else plain) (show totalReacted)
 
 viewTestInfo :: Bool -> ChatItem c d -> [StyledString]
 viewTestInfo testView ChatItem {content} = maybe [] (viewMsgTestInfo testView) $ ciMsgContent content
@@ -2250,7 +2250,7 @@ viewGroupUpdated
         | null prefs = []
         | otherwise = bold' "updated group preferences:" : prefs
         where
-          prefs = mapMaybe viewPref ((if useRelays' g' then channelGroupFeatures else regularGroupFeatures) <> [AGF SGFMsgPriority])
+          prefs = mapMaybe viewPref ((if useRelays' g' then channelGroupFeatures else regularGroupFeatures) <> [AGF SGFMsgPriority] <> [AGF SGFAnyEmojiReactions | not (useRelays' g')])
           viewPref (AGF f)
             | pref gps == pref gps' = Nothing
             | otherwise = Just . plain $ groupPreferenceText (pref gps')
@@ -2282,7 +2282,7 @@ viewGroupProfile g@GroupInfo {groupProfile = GroupProfile {shortDescr, descripti
     <> maybe [] (const ["has profile image"]) image
     <> maybe [] ((bold' "welcome message:" :) . map plain . T.lines) description
     <> viewChatLayout chatLayout
-    <> (bold' "group preferences:" : map viewPref ((if useRelays' g then channelGroupFeatures else regularGroupFeatures) <> [AGF SGFMsgPriority]))
+    <> (bold' "group preferences:" : map viewPref ((if useRelays' g then channelGroupFeatures else regularGroupFeatures) <> [AGF SGFMsgPriority] <> [AGF SGFAnyEmojiReactions | not (useRelays' g)]))
   where
     viewPref (AGF f) = plain $ groupPreferenceText (pref gps)
       where

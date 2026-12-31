@@ -2,6 +2,7 @@ package chat.simplex.common.views.usersettings
 
 import SectionBottomSpacer
 import SectionItemViewSpaceBetween
+import androidx.compose.desktop.ui.tooling.preview.Preview
 import androidx.compose.runtime.Composable
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -21,7 +22,7 @@ import androidx.compose.ui.unit.sp
 import chat.simplex.common.model.ChatModel
 import chat.simplex.common.platform.ColumnWithScrollBar
 import chat.simplex.common.ui.theme.*
-import chat.simplex.common.views.call.parseRTCIceServers
+import chat.simplex.common.views.call.*
 import chat.simplex.common.views.helpers.*
 import chat.simplex.res.*
 
@@ -35,6 +36,8 @@ fun RTCServersView(
   var isUserRTCServers by remember { mutableStateOf(userRTCServers.isNotEmpty()) }
   var editRTCServers by remember { mutableStateOf(!isUserRTCServers) }
   val userRTCServersStr = remember { mutableStateOf(if (isUserRTCServers) userRTCServers.joinToString(separator = "\n") else "") }
+  val testing = remember { mutableStateOf(false) }
+  val testResults = remember { mutableStateOf<List<IceServerTestLine>?>(null) }
   fun saveUserRTCServers() {
     val srvs = userRTCServersStr.value.split("\n")
     if (srvs.isNotEmpty() && srvs.toSet().size == srvs.size && parseRTCIceServers(srvs) != null) {
@@ -86,6 +89,17 @@ fun RTCServersView(
     },
     saveRTCServers = ::saveUserRTCServers,
     editOn = { editRTCServers = true },
+    testing = testing.value,
+    testResults = testResults.value,
+    testServers = {
+      testing.value = true
+      testResults.value = null
+      val lines = userRTCServersStr.value.split("\n")
+      withBGApi {
+        testResults.value = testIceServers(lines)
+        testing.value = false
+      }
+    },
   )
 }
 
@@ -98,6 +112,9 @@ fun RTCServersLayout(
   cancelEdit: () -> Unit,
   saveRTCServers: () -> Unit,
   editOn: () -> Unit,
+  testing: Boolean,
+  testResults: List<IceServerTestLine>?,
+  testServers: () -> Unit,
 ) {
   ColumnWithScrollBar {
     AppBarTitle(stringResource(MR.strings.your_ICE_servers))
@@ -143,6 +160,8 @@ fun RTCServersLayout(
                     saveRTCServers()
                   })
                 )
+                Spacer(Modifier.padding(horizontal = 8.dp))
+                TestServersButton(testing, testServers)
               }
             }
             Column(horizontalAlignment = Alignment.End) {
@@ -174,22 +193,70 @@ fun RTCServersLayout(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
           ) {
-            Column {
+            Row {
               Text(
                 stringResource(MR.strings.edit_verb),
                 color = MaterialTheme.colors.primary,
                 modifier = Modifier
                   .clickable(onClick = editOn)
               )
+              Spacer(Modifier.padding(horizontal = 8.dp))
+              TestServersButton(testing, testServers)
             }
             Column(horizontalAlignment = Alignment.End) {
               howToButton()
             }
           }
         }
+        if (testing) {
+          Text(stringResource(MR.strings.ice_servers_testing), color = MaterialTheme.colors.secondary)
+        }
+        testResults?.forEach { IceServerTestResultView(it) }
       }
       SectionBottomSpacer()
     }
+  }
+}
+
+@Composable
+private fun TestServersButton(testing: Boolean, testServers: () -> Unit) {
+  Text(
+    stringResource(MR.strings.smp_servers_test_servers),
+    color = if (testing) MaterialTheme.colors.secondary else MaterialTheme.colors.primary,
+    modifier = Modifier.clickable(enabled = !testing, onClick = testServers)
+  )
+}
+
+@Composable
+private fun IceServerTestResultView(line: IceServerTestLine) {
+  val ok = line.result is IceServerTestResult.Ok
+  Row(verticalAlignment = Alignment.Top) {
+    Icon(
+      painterResource(if (ok) MR.images.ic_check_filled else MR.images.ic_error_filled),
+      contentDescription = null,
+      tint = if (ok) SimplexGreen else MaterialTheme.colors.error,
+      modifier = Modifier.padding(end = 8.dp).size(20.dp)
+    )
+    Column {
+      Text(line.server, style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 14.sp))
+      Text(iceServerTestResultText(line.result), color = MaterialTheme.colors.secondary, fontSize = 14.sp)
+    }
+  }
+}
+
+private fun iceServerTestResultText(r: IceServerTestResult): String = when (r) {
+  is IceServerTestResult.Ok ->
+    String.format(generalGetString(if (r.relay) MR.strings.ice_server_test_relay_works else MR.strings.ice_server_test_server_replies), r.rttMs)
+  is IceServerTestResult.Failed -> when (val e = r.error) {
+    IceServerTestError.InvalidAddress -> generalGetString(MR.strings.ice_server_test_invalid_address)
+    IceServerTestError.NoCredentials -> generalGetString(MR.strings.ice_server_test_no_credentials)
+    IceServerTestError.HostNotFound -> generalGetString(MR.strings.ice_server_test_host_not_found)
+    IceServerTestError.NoResponse -> generalGetString(MR.strings.ice_server_test_no_response)
+    is IceServerTestError.Connection -> String.format(generalGetString(MR.strings.ice_server_test_connection_error), e.message)
+    IceServerTestError.TlsCertificate -> generalGetString(MR.strings.ice_server_test_tls_certificate_error)
+    is IceServerTestError.Tls -> String.format(generalGetString(MR.strings.ice_server_test_tls_error), e.message)
+    IceServerTestError.WrongCredentials -> generalGetString(MR.strings.ice_server_test_wrong_credentials)
+    is IceServerTestError.Server -> String.format(generalGetString(MR.strings.ice_server_test_server_error), e.code, e.reason)
   }
 }
 
@@ -204,6 +271,30 @@ private fun howToButton() {
     Icon(
       painterResource(MR.images.ic_open_in_new), stringResource(MR.strings.how_to), tint = MaterialTheme.colors.primary,
       modifier = Modifier.padding(horizontal = 5.dp)
+    )
+  }
+}
+
+@Preview
+@Composable
+fun PreviewRTCServersLayoutTestResults() {
+  SimpleXTheme {
+    RTCServersLayout(
+      isUserRTCServers = true,
+      editRTCServers = false,
+      userRTCServersStr = remember { mutableStateOf("stun:turn.example.com:3478\nturn:user:password@turn.example.com:3478\nturns:user:password@turn.example.com:443?transport=tcp\nturn:user:password@turn.example.com") },
+      isUserRTCServersOnOff = {},
+      cancelEdit = {},
+      saveRTCServers = {},
+      editOn = {},
+      testing = false,
+      testResults = listOf(
+        IceServerTestLine("stun:turn.example.com:3478", IceServerTestResult.Ok(relay = false, rttMs = 42)),
+        IceServerTestLine("turn:turn.example.com:3478", IceServerTestResult.Failed(IceServerTestError.WrongCredentials)),
+        IceServerTestLine("turns:turn.example.com:443?transport=tcp", IceServerTestResult.Ok(relay = true, rttMs = 85)),
+        IceServerTestLine("turn:user:password@turn.example.com", IceServerTestResult.Failed(IceServerTestError.InvalidAddress)),
+      ),
+      testServers = {},
     )
   }
 }

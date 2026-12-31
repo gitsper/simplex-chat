@@ -123,6 +123,13 @@
           "type": "integer",
           "metadata": {"comment": "-1 silent, 0 normal, 1 high"}
         },
+        "album": {
+          "properties": {
+            "albumId": {"ref": "base64url"},
+            "albumIdx": {"type": "integer", "metadata": {"comment": "0-based position in the album"}},
+            "albumSize": {"type": "integer", "metadata": {"comment": "number of messages in the album, 2 to 10"}}
+          }
+        },
         "quote": {
           "properties": {
             "msgRef": {"ref": "msgRef"},
@@ -191,7 +198,7 @@
           "properties": {
             "emoji": {
               "type": "string",
-              "metadata": {"comment": "emoji character"}
+              "metadata": {"comment": "one fully-qualified RGI emoji sequence, up to 16 code points; the 8 reactions of earlier versions are single characters (U+2764 without U+FE0F)"}
             }
           }
         }
@@ -392,6 +399,14 @@
         "capabilities": {
           "properties": {
             "encryption": {"type": "boolean"}
+          },
+          "optionalProperties": {
+            "videoCodecs": {
+              "elements": {"type": "string"},
+              "metadata": {
+                "format": "video codecs whose frames the client encrypts and decrypts, in the order of preference, e.g. [\"h264\", \"vp8\"]; absent means [\"vp8\"]"
+              }
+            }
           }
         }
       }

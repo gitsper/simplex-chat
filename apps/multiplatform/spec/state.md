@@ -249,7 +249,8 @@ data class Chat(
     val remoteHostId: Long?,
     val chatInfo: ChatInfo,
     val chatItems: List<ChatItem>,
-    val chatStats: ChatStats = ChatStats()
+    val chatStats: ChatStats = ChatStats(),
+    val lastReaction: CIReaction? = null
 )
 ```
 
@@ -261,6 +262,7 @@ data class Chat(
 | `chatInfo` | `ChatInfo` | Sealed class: `Direct`, `Group`, `Local`, `ContactRequest`, `ContactConnection`, `InvalidJSON` |
 | `chatItems` | `List<ChatItem>` | Latest chat items (summary; full list is in `ChatsContext.chatItems`) |
 | `chatStats` | `ChatStats` | Unread counts and stats |
+| `lastReaction` | `CIReaction?` | Last reaction of the chat: from the core's chat preview, then from reaction events (`ChatsContext.updateLastReaction`). `previewReaction` returns it while it is newer than the last item |
 
 <a id="ChatStats"></a>
 
@@ -472,6 +474,7 @@ val appPrefs: AppPreferences by lazy { AppPreferences() }
 | `oneHandUI` | `Boolean` | `true` | One-hand mode |
 | `chatBottomBar` | `Boolean` | `true` | Bottom bar in chat |
 | `chatLayout` | `ChatLayoutMode` | `Classic` | App chat layout (`activeChatLayout`) |
+| `emojiSkinTone` | `Int` | 0 | Skin tone of the desktop emoji picker (`SkinTone` ordinal, 0 = default yellow) |
 
 #### Remote Access (lines 238-243)
 

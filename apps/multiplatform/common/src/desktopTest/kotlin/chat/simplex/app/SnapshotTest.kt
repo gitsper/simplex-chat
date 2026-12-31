@@ -64,6 +64,8 @@ private val previewScenes = listOf(
   SnapshotScene("TerminalView.PreviewTerminalLayout") { PreviewTerminalLayout() },
   SnapshotScene("IncomingCallAlertView.PreviewIncomingCallAlertLayout") { PreviewIncomingCallAlertLayout() },
   SnapshotScene("ChatInfoView.PreviewChatInfoLayout") { chat.simplex.common.views.chat.PreviewChatInfoLayout() },
+  SnapshotScene("ChatMediaView.PreviewChatMediaGrid") { PreviewChatMediaGrid() },
+  SnapshotScene("ChatMediaView.PreviewChatMediaFiles") { PreviewChatMediaFiles() },
   SnapshotScene("ChatInfoView.PreviewDeleteContactDialogNotify") { PreviewDeleteContactDialogNotify() },
   SnapshotScene("ChatInfoView.PreviewDeleteContactDialogAsk") { PreviewDeleteContactDialogAsk() },
   SnapshotScene("ChatInfoView.PreviewDeleteContactKeepConversationDialog") { PreviewDeleteContactKeepConversationDialog() },
@@ -191,6 +193,7 @@ private val previewScenes = listOf(
   SnapshotScene("UserAddressView.PreviewUserAddressLayoutAddressCreated") { PreviewUserAddressLayoutAddressCreated() },
   SnapshotScene("SetSimplexNameView.PreviewSetSimplexDomainView") { PreviewSetSimplexDomainView() },
   SnapshotScene("SetSimplexNameView.PreviewSetSimplexDomainViewNoName") { PreviewSetSimplexDomainViewNoName() },
+  SnapshotScene("RTCServers.PreviewRTCServersLayoutTestResults") { PreviewRTCServersLayoutTestResults() },
   SnapshotScene("AdvancedNetworkSettings.PreviewAdvancedNetworkSettingsLayout") { PreviewAdvancedNetworkSettingsLayout() },
   SnapshotScene("NetworkAndServers.PreviewNetworkAndServersLayout") { PreviewNetworkAndServersLayout() },
 )
