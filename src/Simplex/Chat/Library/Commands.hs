@@ -297,6 +297,8 @@ startChatController mainApp enableSndFiles serviceRequests = do
       if mainApp
         then do
           startXFTP xftpStartWorkers
+          -- the descriptions of the uploads that ended while the chat did not keep them (E9d5b)
+          void $ forkIO redoSndFilesDone
           void $ forkIO $ startFilesToReceive users
           void $ forkIO $ void $ runExceptT $ forM_ users helloDevices
           void $ forkIO $ void $ runExceptT deviceIdleWorker

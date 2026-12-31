@@ -287,6 +287,9 @@ chatDeviceStressTests = do
     longIt 600 "should give a file that the user sent to a group to every device when the device stopped before the copies of the item" $ testDeviceStopWhileCopyingSentFile True StopBeforeItem
     longIt 600 "should give a file that the user sent to a group to every device when the device stopped during the upload" $ testDeviceStopWhileCopyingSentFile True StopInUpload
     longIt 600 "should give a file that the user sent to a group to every device when the device stopped before the copies of the description" $ testDeviceStopWhileCopyingSentFile True StopBeforeDescr
+    -- E9d5b: the stop between the agent's SFDONE and the chat's record of the descriptions
+    longIt 600 "should give a file that the user sent to the contact and to every device when the device stopped before it kept the descriptions of the upload" $ testDeviceStopAfterSentFileDone False
+    longIt 600 "should give a file that the user sent to a group and to every device when the device stopped before it kept the descriptions of the upload" $ testDeviceStopAfterSentFileDone True
   describe "stop after the agent took a message" $ do
     longIt 600 "should not send a waiting message twice when the device stops before it records that the agent took it" $ testDeviceStopAfterTaken False
     longIt 600 "should not send a waiting message twice when its receipt comes before the device starts again" $ testDeviceStopAfterTaken True
@@ -3948,6 +3951,82 @@ testDeviceStopWhileCopyingSentFile inGroup stop ps = withServer $ flip (withDevi
     profiles = if inGroup then [cathProfile, danProfile] else [cathProfile]
     setup :: HasCallStack => TestCC -> [TestCC] -> IO ()
     setup d1 os = if inGroup then createGroup3 "team" d1 (head os) (os !! 1) else withCath d1 os
+
+-- | E9d5b. The first device sends a file (s-file.bin, 20000 bytes) to cath (or to the group "team" of cath and dan) and
+-- stops after the agent gave the descriptions of the upload (SFDONE) and before the chat kept any of them: a trigger
+-- makes the first write of SFDONE fail (the description of the sender), as when the chat stops there. Before, the upload
+-- was deleted in the agent then, and its descriptions were lost for the contact (or the members) and for the devices.
+-- Now the agent keeps it until the chat processed SFDONE, and the chat processes it again when it starts
+-- (redoSndFilesDone): the contacts get the description, and every device has the file.
+testDeviceStopAfterSentFileDone :: HasCallStack => Bool -> TestParams -> IO ()
+testDeviceStopAfterSentFileDone inGroup ps = withXFTPServer ps $ flip (withDevicesX 3 id profiles setup) ps $ \Devs {dev, stopDev, startDev, devs} os -> do
+  let t = "s-file"
+      src = groupTestContent t 20000
+      contacts = take (length profiles) os
+  ds0 <- devs
+  forM_ ds0 $ \d -> do
+    labelled 1 (activeDevices d) [Only 2]
+    labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+    when inGroup $ labelledFor 60 3 (query_' d "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  -- the first device has the conversation
+  labelled 4 (if inGroup then groupConnsNotHeld d1 else map (\(Only h) -> Only (1 - h)) <$> held d1) [Only 0]
+  historiesCopied ds0
+  folders <- groupFileFolders ps (ds0 <> contacts)
+  B.writeFile (head folders </> "s-file.bin") src
+  chatRef <-
+    if inGroup
+      then ("#" <>) <$> groupIdOf d1
+      else do
+        [Only ctId] <- query_' d1 "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
+        pure ("@" <> show ctId)
+  -- the stop: the first write of SFDONE for this file fails (the triggers end with the connection)
+  withCCTransaction d1 (`DB.execute_` "CREATE TEMP TRIGGER e9d5b_done BEFORE UPDATE OF private_snd_file_descr ON files WHEN NEW.private_snd_file_descr IS NOT NULL AND OLD.file_name = 's-file.bin' BEGIN SELECT RAISE(ABORT, 'E9d5b: the chat stops here'); END")
+  d1 `send` ("/_send " <> chatRef <> " json [{\"filePath\": \"s-file.bin\", \"msgContent\": {\"type\": \"file\", \"text\": \"" <> t <> "\"}}]")
+  forM_ contacts $ \c -> labelledFor 60 5 (rcvd c t) [Only 1]
+  forM_ [d2, d3] $ \d -> labelledFor 60 6 (sent d t) [Only 1]
+  -- the upload is complete in the agent of the first device, and SFDONE was processed (and failed at the trigger)
+  labelledFor 120 7 (completeUploads d1) [Only 1]
+  threadDelay 3000000
+  -- the agent still has the complete upload: the chat did not delete it
+  labelled 8 (completeUploads d1) [Only 1]
+  -- the stop was where it was meant: nothing of SFDONE was kept, and no one has the description
+  labelled 9 (query_' d1 "SELECT COUNT(1) FROM files WHERE file_name = 's-file.bin' AND private_snd_file_descr IS NOT NULL") [Only 0]
+  forM_ [(2, d2), (3, d3)] $ \(i, d) -> labelled 10 (sentFileState (folders !! (i - 1)) d t) []
+  forM_ contacts $ \c -> labelled 11 (rcvdDescrs c t) [Only 0]
+  stopDev 1
+  startDev 1
+  d1' <- dev 1
+  d1' `send` ("/_files_folder " <> head folders)
+  -- SFDONE again: the contacts get the description, and every device has the file
+  forM_ contacts $ \c -> labelledFor 120 12 (rcvdDescrs c t) [Only 1]
+  let complete k i d = labelledFor 120 k (sentFileState (folders !! (i - 1)) d t) [("snd_complete", Just (digestB src))]
+  complete 13 1 d1'
+  complete 13 2 d2
+  complete 13 3 d3 `onException` copyDiag [d1', d2, d3] t
+  -- once on every device, with one file; the message was not sent again
+  threadDelay 3000000
+  forM_ (zip [1 ..] [d1', d2, d3]) $ \(i, d) -> do
+    labelled 14 (sent d t) [Only 1]
+    labelled 15 (sentFileState (folders !! (i - 1)) d t) [("snd_complete", Just (digestB src))]
+  forM_ contacts $ \c -> do
+    labelled 16 (rcvd c t) [Only 1]
+    labelled 16 (rcvdDescrs c t) [Only 1]
+  -- the upload is deleted in the agent once SFDONE was processed, and no record of a copy is left
+  labelledFor 30 17 (completeUploads d1') [Only 0]
+  labelledFor 30 17 ((,) <$> mirrorsPending d1' <*> sndFileMirrors d1') ([Only 0], [Only 0])
+  where
+    profiles = if inGroup then [cathProfile, danProfile] else [cathProfile]
+    setup :: HasCallStack => TestCC -> [TestCC] -> IO ()
+    setup d1 os = if inGroup then createGroup3 "team" d1 (head os) (os !! 1) else withCath d1 os
+    -- the complete uploads of s-file.bin that the agent keeps
+    completeUploads :: TestCC -> IO [Only Int]
+    completeUploads d = withCCAgentTransaction d (`DB.query_` "SELECT COUNT(1) FROM snd_files WHERE status = 'complete' AND path LIKE '%s-file.bin'")
+    -- the received items with the text whose file has its whole description
+    rcvdDescrs :: TestCC -> String -> IO [Only Int]
+    rcvdDescrs c text = withCCTransaction c $ \db -> DB.query db "SELECT COUNT(1) FROM chat_items i JOIN files f ON f.chat_item_id = i.chat_item_id JOIN rcv_files r ON r.file_id = f.file_id JOIN xftp_file_descriptions fd ON fd.file_descr_id = r.file_descr_id WHERE i.item_sent = 0 AND i.item_text = ? AND fd.file_descr_complete = 1" (Only text)
 
 -- | E9d5: the status of the file of the message that the user sent with the text, and the digest of its content when
 -- it is complete (read from the folder of the client): one for each file of the message. A device has the file of a
