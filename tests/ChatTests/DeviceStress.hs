@@ -6372,7 +6372,10 @@ lineWithGet cc s = getTermLine cc >>= \l -> if s `isInfixOf` l then pure l else 
 linkOf :: HasCallStack => TestCC -> IO String
 linkOf d = go []
   where
-    go acc = skippedLine acc d >>= \l -> if "simplex:" `isInfixOf` l || "https://" `isInfixOf` l then pure l else go (l : acc)
+    -- the link after the line of the invitation: a link in an earlier line is not it (E9h7, c41e: the main device
+    -- printed "upload complete. download with:" and the link of a file before, and the device that joined used it)
+    go acc = skippedLine acc d >>= \l -> if "open this invitation link on your other device:" `isInfixOf` l then link (l : acc) else go (l : acc)
+    link acc = skippedLine acc d >>= \l -> if "simplex:" `isInfixOf` l || "https://" `isInfixOf` l then pure l else link (l : acc)
 
 codeOf :: HasCallStack => TestCC -> IO String
 codeOf d = go []
