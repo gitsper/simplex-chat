@@ -707,6 +707,7 @@ object ChatModel {
               decreaseCounterInPrimaryContext(rhId, cInfo.id, pItem)
             }
           }
+          updateLastReactionItem(i, cItem)
         } else {
           addChat(Chat(remoteHostId = rhId, chatInfo = cInfo, chatItems = arrayListOf(cItem)))
           itemAdded = true
@@ -753,6 +754,7 @@ object ChatModel {
             changeUnreadCounterInPrimaryContext(rhId, currentUser.value!!, userChange)
             updateChatTagReadInPrimaryContext(chats[i], wasUnread)
           }
+          updateLastReactionItem(i, cItem)
           if (asNew) {
             popChatCollector.throttlePopChat(chat.remoteHostId, chat.id, currentPosition = i)
           }
@@ -803,6 +805,37 @@ object ChatModel {
       }
     }
 
+    // In groups, only the user's reactions and the reactions to the user's items, as in the core's chat previews.
+    fun updateLastReaction(rhId: Long?, cInfo: ChatInfo, r: CIReaction, added: Boolean) {
+      if (cInfo.groupChatScope() != null) return
+      val i = getChatIndex(rhId, cInfo.id)
+      if (i < 0) return
+      val chat = chats[i]
+      val last = chat.lastReaction
+      if (added) {
+        val ci = r.chatItem
+        val shown = cInfo !is ChatInfo.Group || r.chatDir.sent || (ci.chatDir is CIDirection.GroupSnd && !ci.meta.showGroupAsSender)
+        if (shown && (last == null || r.sentAt >= last.sentAt)) {
+          chats[i] = chat.copy(lastReaction = r)
+        }
+      } else if (last != null && last.chatItem.id == r.chatItem.id && last.reaction.text == r.reaction.text && sameReactionSender(last.chatDir, r.chatDir)) {
+        chats[i] = chat.copy(lastReaction = null)
+      }
+    }
+
+    private fun sameReactionSender(d1: CIDirection, d2: CIDirection): Boolean =
+      if (d1 is CIDirection.GroupRcv && d2 is CIDirection.GroupRcv) d1.groupMember.groupMemberId == d2.groupMember.groupMemberId
+      else d1.sent == d2.sent
+
+    // the item of the last reaction follows the updates of the item, so that the chat list does not show its old text
+    private fun updateLastReactionItem(i: Int, cItem: ChatItem, removed: Boolean = false) {
+      val chat = chats[i]
+      val r = chat.lastReaction
+      if (r != null && r.chatItem.id == cItem.id) {
+        chats[i] = chat.copy(lastReaction = if (removed) null else CIReaction(r.chatDir, cItem, r.sentAt, r.reaction))
+      }
+    }
+
     fun removeChatItem(rhId: Long?, cInfo: ChatInfo, cItem: ChatItem) {
       // update chat list
       if (cInfo.groupChatScope() == null) {
@@ -818,6 +851,7 @@ object ChatModel {
           if (pItem?.id == cItem.id) {
             chats[i] = chat.copy(chatItems = arrayListOf(ChatItem.deletedItemDummy))
           }
+          updateLastReactionItem(i, cItem, removed = true)
         }
       }
       // remove from current scope
@@ -906,7 +940,7 @@ object ChatModel {
       if (i >= 0) {
         decreaseUnreadCounter(rhId, currentUser.value!!, chats[i].chatInfo.countedForUser(chats[i].chatStats.unreadCount, chats[i].chatStats.unreadSilent))
         val chatBefore = chats[i]
-        chats[i] = chats[i].copy(chatItems = arrayListOf(), chatStats = Chat.ChatStats(), chatInfo = cInfo)
+        chats[i] = chats[i].copy(chatItems = arrayListOf(), chatStats = Chat.ChatStats(), chatInfo = cInfo, lastReaction = null)
         markChatTagRead(chatBefore)
       }
       // clear current chat
@@ -1580,10 +1614,18 @@ data class Chat(
   val remoteHostId: Long?,
   val chatInfo: ChatInfo,
   val chatItems: List<ChatItem>,
-  val chatStats: ChatStats = ChatStats()
+  val chatStats: ChatStats = ChatStats(),
+  val lastReaction: CIReaction? = null
 ) {
   @Transient
   var popTs: Instant? = null
+
+  // the reaction that the chat list shows in place of the last item: only one sent after that item
+  val previewReaction: CIReaction? get() {
+    val r = lastReaction ?: return null
+    val ci = chatItems.lastOrNull() ?: return null
+    return if (r.chatItem.meta.itemDeleted == null && r.sentAt > ci.meta.itemTs) r else null
+  }
 
   val nextSendGrpInv: Boolean
     get() = when (chatInfo) {
@@ -2870,6 +2912,7 @@ data class GroupInfo (
       GroupFeature.History -> p.history.on
       GroupFeature.Support -> p.support.on
       GroupFeature.SignMessages -> p.signMessages.on
+      GroupFeature.AnyEmojiReactions -> p.anyEmojiReactions.on && !useRelays
     }
   }
 
@@ -3794,6 +3837,14 @@ data class ChatItem (
       else -> null
     }
 
+  /** The album this item is shown in: an image or video with its file, not deleted, not live. */
+  val albumId: String?
+    get() {
+      val album = meta.album ?: return null
+      val mc = content.msgContent
+      return if ((mc is MsgContent.MCImage || mc is MsgContent.MCVideo) && file != null && meta.itemDeleted == null && !meta.isLive) album.albumId else null
+    }
+
   val mergeCategory: CIMergeCategory?
     get() = if (meta.itemDeleted != null) {
       if (chatDir.sent) CIMergeCategory.SndItemDeleted else CIMergeCategory.RcvItemDeleted
@@ -4197,6 +4248,14 @@ sealed class CIDirection {
   }
 }
 
+// Images and videos sent together: each is a separate chat item, shown in one bubble.
+@Serializable
+data class MsgAlbum(
+  val albumId: String,
+  val albumIdx: Int,
+  val albumSize: Int
+)
+
 @Serializable
 data class CIMeta (
   val itemId: Long,
@@ -4216,7 +4275,8 @@ data class CIMeta (
   val editable: Boolean,
   val showGroupAsSender: Boolean,
   val msgVerified: MsgVerified? = null,
-  val priority: Int? = null
+  val priority: Int? = null,
+  val album: MsgAlbum? = null
 ) {
   val timestampText: String get() = getTimestampText(itemTs, true)
 
@@ -4780,14 +4840,14 @@ class CIReactionCount(val reaction: MsgReaction, val userReacted: Boolean, val t
 
 @Serializable(with = MsgReactionSerializer::class)
 sealed class MsgReaction {
-  @Serializable(with = MsgReactionSerializer::class) class Emoji(val emoji: MREmojiChar): MsgReaction()
+  // any emoji, in the form the core sends it (one spelling per emoji)
+  @Serializable(with = MsgReactionSerializer::class) class Emoji(val emoji: String): MsgReaction() {
+    constructor(emoji: MREmojiChar): this(emoji.value)
+  }
   @Serializable(with = MsgReactionSerializer::class) class Unknown(val type: String? = null, val json: JsonElement): MsgReaction()
 
   val text: String get() = when (this) {
-    is Emoji -> when (emoji) {
-      MREmojiChar.Heart -> "❤️"
-      else -> emoji.value
-    }
+    is Emoji -> if (emoji == MREmojiChar.Heart.value) "❤️" else emoji
     is Unknown -> "?"
   }
 
@@ -4806,6 +4866,18 @@ sealed class MsgReaction {
   }
 }
 
+// The core validates reaction emoji, but sends the ones it does not accept (e.g., of a newer Unicode version) in the same JSON.
+// This check only keeps text that is not an emoji out of reaction chips.
+fun isReactionEmoji(s: String): Boolean {
+  val cps = s.codePoints().toArray()
+  if (cps.isEmpty() || cps.size > 16) return false
+  val keycap = cps.contains(0x20E3)
+  return cps.all { cp ->
+    if (cp < 0x80) keycap && (cp == '#'.code || cp == '*'.code || cp in '0'.code..'9'.code)
+    else !Character.isLetterOrDigit(cp) && !Character.isWhitespace(cp) && !Character.isISOControl(cp) && Character.getType(cp) != Character.SPACE_SEPARATOR.toInt()
+  }
+}
+
 object MsgReactionSerializer : KSerializer<MsgReaction> {
   override val descriptor: SerialDescriptor = buildSerialDescriptor("MsgReaction", PolymorphicKind.SEALED) {
     element("Emoji", buildClassSerialDescriptor("Emoji") {
@@ -4820,13 +4892,8 @@ object MsgReactionSerializer : KSerializer<MsgReaction> {
     return if (json is JsonObject && "type" in json) {
       when(val t = json["type"]?.jsonPrimitive?.content ?: "") {
         "emoji" -> {
-          val msgReaction = try {
-            val emoji = decoder.json.decodeFromString<MREmojiChar>(json["emoji"].toString())
-            MsgReaction.Emoji(emoji)
-          } catch (e: Throwable) {
-            MsgReaction.Unknown(t, json)
-          }
-          msgReaction
+          val emoji = (json["emoji"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+          if (emoji != null && isReactionEmoji(emoji)) MsgReaction.Emoji(emoji) else MsgReaction.Unknown(t, json)
         }
         else -> MsgReaction.Unknown(t, json)
       }
@@ -4841,7 +4908,7 @@ object MsgReactionSerializer : KSerializer<MsgReaction> {
       is MsgReaction.Emoji ->
         buildJsonObject {
           put("type", "emoji")
-          put("emoji", json.encodeToJsonElement(value.emoji))
+          put("emoji", value.emoji)
         }
       is MsgReaction.Unknown -> value.json
     }

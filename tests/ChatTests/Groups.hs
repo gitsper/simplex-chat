@@ -19,7 +19,7 @@ import ChatTests.Profiles (addTestBadge, futureDate, invalidLink, issueTestBadge
 import ChatTests.Utils
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently_)
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO, writeTVar)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTMVar, readTVar, readTVarIO, writeTVar)
 import Control.Monad (forM_, void, when)
 import Control.Monad.Except (runExceptT)
 import Control.Monad.Reader (runReaderT)
@@ -37,7 +37,7 @@ import Data.List (find, intercalate, isInfixOf, isSubsequenceOf, isSuffixOf)
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 import Simplex.Chat.Badges (FileSizeLimits (..))
-import Simplex.Chat.Controller (ChatController (ChatController, chatStore, smpAgent, subscriptionMode), ChatConfig (..), ChatError (ChatErrorStore), ChatEvent (CEvtChatItemUpdated, CEvtDuplicateGroupMessage, CEvtNewChatItems), ChatHooks (..), ChatLogLevel (..), ChatResponse (CRApiChat, CRApiChats), defaultChatHooks, withAgent, withStore, withStore')
+import Simplex.Chat.Controller (ChatController (ChatController, chatStore, deliveryJobWorkers, deliveryTaskWorkers, smpAgent, subscriptionMode), ChatConfig (..), ChatError (ChatErrorStore), ChatEvent (CEvtChatItemUpdated, CEvtDuplicateGroupMessage, CEvtNewChatItems), ChatHooks (..), ChatLogLevel (..), ChatResponse (CRApiChat, CRApiChats), defaultChatHooks, withAgent, withStore, withStore')
 import Simplex.Chat.Core (sendChatCmdStr)
 import Simplex.Chat.Library.Internal (chatStoreCxt, encodeConnInfo, getShortLinkConnReq, memberInfo, sendDirectMemberMessage, sendGroupMessage', uniqueMsgMentions, updatedMentionNames)
 import Simplex.Chat.Markdown (parseMaybeMarkdownList)
@@ -208,6 +208,7 @@ chatGroupTests = do
 #endif
   describe "group message reactions" $ do
     it "set group message reactions" testSetGroupMessageReactions
+    it "set any emoji as reactions when the group allows it" testGroupAnyEmojiReactions
   describe "group delivery receipts" $ do
     it "should send delivery receipts in group" testSendGroupDeliveryReceipts
     it "should send delivery receipts in group depending on configuration" testConfigureGroupDeliveryReceipts
@@ -243,6 +244,7 @@ chatGroupTests = do
     it "prohibited for member with previous version" testInviteMemberViaGroupPrevVersion
   describe "group message forwarding" $ do
     it "forward messages between invitee and introduced (x.msg.new)" testGroupMsgForwardMessage
+    it "stop delivery workers when they have no work" testGroupMsgForwardWorkersStop
     it "reject forwarded content attributed to own membership" testGroupMsgForwardOwnMembershipRejected
     it "forward batched messages" testGroupMsgForwardBatched
     it "forward reports to moderators, don't forward to members (x.msg.new, MCReport)" testGroupMsgForwardReport
@@ -256,6 +258,7 @@ chatGroupTests = do
     it "forward message reaction (x.msg.react)" testGroupMsgForwardReaction
     it "forward message deletion (x.msg.del)" testGroupMsgForwardDeletion
     it "forward file (x.msg.file.descr)" testGroupMsgForwardFile
+    it "send file description to member connected before upload completes" testGroupMsgForwardFileConnectedBeforeUpload
     it "forward role change (x.grp.mem.role)" testGroupMsgForwardChangeRole
     it "forward new member announcement (x.grp.mem.new)" testGroupMsgForwardNewMember
     it "forward member leaving (x.grp.leave)" testGroupMsgForwardLeave
@@ -272,6 +275,7 @@ chatGroupTests = do
     it "file received from member with badge proof is received from history" testGroupHistoryRcvFileBadgeProof
     it "history is not sent if preference is disabled" testGroupHistoryPreferenceOff
     it "host's file" testGroupHistoryHostFile
+    it "album keeps its marker" testGroupHistoryAlbum
     it "member's file" testGroupHistoryMemberFile
     it "large file with text" testGroupHistoryLargeFile
     it "multiple files" testGroupHistoryMultipleFiles
@@ -314,6 +318,7 @@ chatGroupTests = do
     it "app fixtures: channel subscribers" testBlockChannelFixtures
   describe "group member inactivity" $ do
     it "mark member inactive on reaching quota" testGroupMemberInactive
+    it "send file description to member with inactive connection, and in group history" testGroupFileDescrInactiveMember
   describe "group member reports" $ do
     it "should send report to group owner, admins and moderators, but not other users" testGroupMemberReports
   describe "group member mentions" $ do
@@ -2063,6 +2068,7 @@ testGroupDescription = testChat4 aliceProfile bobProfile cathProfile danProfile 
       alice <## "Recent history: on"
       alice <## "Chat with admins: on"
       alice <## "Message priority: on for admins"
+      alice <## "Any emoji reactions: off"
     bobAddedDan :: HasCallStack => TestCC -> IO ()
     bobAddedDan cc = do
       cc <## "#team: bob added dan (Daniel) to the group (connecting...)"
@@ -5184,6 +5190,85 @@ testSetGroupMessageReactions =
       cath <# "#team alice> hi"
       cath <## "      👍 1"
 
+testGroupAnyEmojiReactions :: HasCallStack => TestParams -> IO ()
+testGroupAnyEmojiReactions =
+  testChat3 aliceProfile bobProfile cathProfile $
+    \alice bob cath -> do
+      createGroup3 "team" alice bob cath
+      threadDelay 1000000
+      alice #> "#team hi"
+      bob <# "#team alice> hi"
+      cath <# "#team alice> hi"
+      itemId' <- lastItemId alice
+      bob ##> "+\x1F64F\x1F3FD #team hi"
+      bob <## "bad chat command: feature not allowed Any emoji reactions"
+      bob ##> "+1 #team hi"
+      bob <## "added \x1F44D"
+      alice <# "#team bob> > alice hi"
+      alice <## "    + \x1F44D"
+      cath <# "#team bob> > alice hi"
+      cath <## "    + \x1F44D"
+      setAnyEmoji alice bob cath "on"
+      alice #$> ("/_get chat #1 count=1", chat, [(1, "Any emoji reactions: on")])
+      (bob ##> "/_get chat #1 count=1" >> chat <$> getTermLine bob) `shouldEventuallyReturn` [(0, "Any emoji reactions: on")]
+      bob ##> "+\x1F64F\x1F3FD #team hi"
+      bob <## "added \x1F64F\x1F3FD"
+      alice <# "#team bob> > alice hi"
+      alice <## "    + \x1F64F\x1F3FD"
+      cath <# "#team bob> > alice hi"
+      cath <## "    + \x1F64F\x1F3FD"
+      cath ##> "+\x1F64F\x1F3FC #team hi"
+      cath <## "added \x1F64F\x1F3FC"
+      alice <# "#team cath> > alice hi"
+      alice <## "    + \x1F64F\x1F3FC"
+      bob <# "#team cath> > alice hi"
+      bob <## "    + \x1F64F\x1F3FC"
+      cath ##> "-\x1F64F\x1F3FC #team hi"
+      cath <## "removed \x1F64F\x1F3FC"
+      alice <# "#team cath> > alice hi"
+      alice <## "    - \x1F64F\x1F3FC"
+      bob <# "#team cath> > alice hi"
+      bob <## "    - \x1F64F\x1F3FC"
+      alice ##> ("/_reaction members 1 #1 " <> itemId' <> " {\"type\": \"emoji\", \"emoji\": \"\x1F64F\x1F3FD\"}")
+      alice <## "1 member(s) reacted"
+      -- when the group no longer allows them, they can be removed but not added
+      setAnyEmoji alice bob cath "off"
+      cath ##> "+\x1F64F #team hi"
+      cath <## "bad chat command: feature not allowed Any emoji reactions"
+      bob ##> "-\x1F64F\x1F3FD #team hi"
+      bob <## "removed \x1F64F\x1F3FD"
+      alice <# "#team bob> > alice hi"
+      alice <## "    - \x1F64F\x1F3FD"
+      cath <# "#team bob> > alice hi"
+      cath <## "    - \x1F64F\x1F3FD"
+      -- the two preference changes are the newest items
+      alice ##> "/tail #team 3"
+      alice <# "#team hi"
+      alice <## "      \x1F44D 1"
+      alice <# "#team Any emoji reactions: on"
+      alice <# "#team Any emoji reactions: off"
+      cath ##> "/tail #team 3"
+      cath <# "#team alice> hi"
+      cath <## "      \x1F44D 1"
+      cath <# "#team alice> Any emoji reactions: on"
+      cath <# "#team alice> Any emoji reactions: off"
+  where
+    setAnyEmoji :: HasCallStack => TestCC -> TestCC -> TestCC -> String -> IO ()
+    setAnyEmoji alice bob cath onOff = do
+      alice ##> ("/set emoji #team " <> onOff)
+      alice <## "updated group preferences:"
+      alice <## ("Any emoji reactions: " <> onOff)
+      concurrentlyN_
+        [ do
+            bob <## "alice updated group #team: (signed)"
+            bob <## "updated group preferences:"
+            bob <## ("Any emoji reactions: " <> onOff),
+          do
+            cath <## "alice updated group #team: (signed)"
+            cath <## "updated group preferences:"
+            cath <## ("Any emoji reactions: " <> onOff)
+        ]
+
 testSendGroupDeliveryReceipts :: HasCallStack => TestParams -> IO ()
 testSendGroupDeliveryReceipts ps =
   withNewTestChatCfg ps cfg "alice" aliceProfile $ \alice -> do
@@ -6413,6 +6498,27 @@ testGroupMsgForwardMessage =
       cath ##> "/tail #team 2"
       cath <# "#team bob> hi there [>>]"
       cath <# "#team hey team"
+
+testGroupMsgForwardWorkersStop :: HasCallStack => TestParams -> IO ()
+testGroupMsgForwardWorkersStop =
+  testChat3 aliceProfile bobProfile cathProfile $
+    \alice bob cath -> do
+      createGroup3 "team" alice bob cath
+      setupGroupForwarding alice bob cath
+      -- the second message is forwarded by the workers started again
+      forM_ ["hi there", "hey again"] $ \msg -> do
+        bob #> ("#team " <> msg)
+        alice <# ("#team bob> " <> msg)
+        cath <# ("#team bob> " <> msg <> " [>>]")
+        deliveryWorkers alice `shouldEventuallyReturn` (True, 0)
+  where
+    -- whether there are delivery task and job workers, and how many of them have a running thread
+    deliveryWorkers :: TestCC -> IO (Bool, Int)
+    deliveryWorkers cc = atomically $ do
+      let ChatController {deliveryTaskWorkers, deliveryJobWorkers} = chatController cc
+      ws <- (<>) <$> (M.elems <$> readTVar deliveryTaskWorkers) <*> (M.elems <$> readTVar deliveryJobWorkers)
+      running <- length . filter isJust <$> mapM (readTMVar . action) ws
+      pure (length ws >= 2, running)
 
 testGroupMsgForwardOwnMembershipRejected :: HasCallStack => TestParams -> IO ()
 testGroupMsgForwardOwnMembershipRejected =
@@ -7698,6 +7804,58 @@ testGroupMsgForwardFile =
       dest <- B.readFile (tmpFile cath "test.jpg")
       dest `shouldBe` src
 
+testGroupMsgForwardFileConnectedBeforeUpload :: HasCallStack => TestParams -> IO ()
+testGroupMsgForwardFileConnectedBeforeUpload =
+  testChat3 aliceProfile bobProfile cathProfile $
+    \alice bob cath -> do
+      createGroup3 "team" alice bob cath
+      threadDelay 1000000
+      setMemberConnStatus bob "cath" "joined"
+      setMemberConnStatus cath "bob" "joined"
+      setupGroupForwardingVectors alice bob cath
+
+      bob #> "/f #team ./tests/fixtures/test.jpg"
+      bob <## "use /fc 1 to cancel sending"
+      concurrentlyN_
+        [ do
+            alice <# "#team bob> sends file test.jpg (136.5 KiB / 139737 bytes)"
+            alice <## "use /fr 1 [<dir>/ | <path>] to receive it",
+          do
+            cath <# "#team bob> sends file test.jpg (136.5 KiB / 139737 bytes) [>>]"
+            cath <## "use /fr 1 [<dir>/ | <path>] to receive it [>>]"
+        ]
+
+      setMemberConnStatus bob "cath" "ready"
+      setMemberConnStatus cath "bob" "ready"
+      updateGroupForwardingVectors alice "bob" "cath" MRConnected
+
+      withXFTPServer alice $ do
+        bob `skipUploadWarnings` "completed uploading file 1 (test.jpg) for #team"
+        cath ##> ("/fr 1 " <> tmpDir cath)
+        cath
+          <### [ ConsoleString $ "saving file 1 from bob to " <> tmpFile cath "test.jpg",
+                 "started receiving file 1 (test.jpg) from bob"
+               ]
+        cath <## "completed receiving file 1 (test.jpg) from bob"
+        src <- B.readFile "./tests/fixtures/test.jpg"
+        dest <- B.readFile (tmpFile cath "test.jpg")
+        dest `shouldBe` src
+  where
+    setMemberConnStatus cc memberName status =
+      void $ withCCTransaction cc $ \db ->
+        DB.execute
+          db
+          [sql|
+            UPDATE connections SET conn_status = ?
+            WHERE group_member_id IN (SELECT group_member_id FROM group_members WHERE local_display_name = ?)
+          |]
+          (status :: String, memberName :: String)
+    skipUploadWarnings cc line = do
+      l <- getTermLine cc
+      if l == "warning:  uploading file 1 (test.jpg) for #team"
+        then getTermLine cc >> skipUploadWarnings cc line
+        else l `shouldBe` line
+
 testGroupMsgForwardChangeRole :: HasCallStack => TestParams -> IO ()
 testGroupMsgForwardChangeRole =
   testChat3 aliceProfile bobProfile cathProfile $
@@ -8181,6 +8339,50 @@ testGroupHistoryHostFile =
       src <- B.readFile "./tests/fixtures/test.jpg"
       dest <- B.readFile (tmpFile cath "test.jpg")
       dest `shouldBe` src
+
+testGroupHistoryAlbum :: HasCallStack => TestParams -> IO ()
+testGroupHistoryAlbum =
+  testChat3 aliceProfile bobProfile cathProfile $
+    \alice bob cath -> withXFTPServer alice $ do
+      createGroup2 "team" alice bob
+
+      let cm1 = composedMediaJson "image" "./tests/fixtures/test.jpg" ""
+          cm2 = composedMediaJson "image" "./tests/fixtures/logo.jpg" ""
+      alice ##> ("/_send #1 json [" <> cm1 <> "," <> cm2 <> "]")
+      alice <# "/f #team ./tests/fixtures/test.jpg"
+      alice <## "use /fc 1 to cancel sending"
+      alice <# "/f #team ./tests/fixtures/logo.jpg"
+      alice <## "use /fc 2 to cancel sending"
+      alice
+        <### [ "completed uploading file 1 (test.jpg) for #team",
+               "completed uploading file 2 (logo.jpg) for #team"
+             ]
+      bob <# "#team alice> sends file test.jpg (136.5 KiB / 139737 bytes)"
+      bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
+      bob <# "#team alice> sends file logo.jpg (31.3 KiB / 32080 bytes)"
+      bob <## "use /fr 2 [<dir>/ | <path>] to receive it"
+
+      connectUsers alice cath
+      addMember "team" alice cath GRAdmin
+      cath ##> "/j team"
+      concurrentlyN_
+        [ alice <## "#team: cath joined the group",
+          cath
+            <### [ "#team: you joined the group",
+                   WithTime "#team alice> sends file test.jpg (136.5 KiB / 139737 bytes) [>>]",
+                   "use /fr 1 [<dir>/ | <path>] to receive it [>>]",
+                   WithTime "#team alice> sends file logo.jpg (31.3 KiB / 32080 bytes) [>>]",
+                   "use /fr 2 [<dir>/ | <path>] to receive it [>>]",
+                   "#team: member bob (Bob) is connected"
+                 ],
+          do
+            bob <## "#team: alice added cath (Catherine) to the group (connecting...)"
+            bob <## "#team: new member cath is connected"
+        ]
+
+      albumId <- albumOf 2 =<< chatItemAlbums alice "/_get chat #1 content=image count=2"
+      forM_ [bob, cath] $ \cc ->
+        (albumOf 2 =<< chatItemAlbums cc "/_get chat #1 content=image count=2") `shouldReturn` albumId
 
 testGroupHistoryMemberFile :: HasCallStack => TestParams -> IO ()
 testGroupHistoryMemberFile =
@@ -10129,6 +10331,108 @@ testGroupMemberInactive ps = do
         bob <# "#team alice> hi"
         bob #> "#team hey"
         alice <# "#team bob> hey"
+  where
+    serverCfg' =
+      (smpServerCfg ps)
+        { transports = [(smpTestPort2 ps, transport @TLS, False)],
+          msgQueueQuota = 2
+        }
+    fastRetryInterval = defaultReconnectInterval {initialInterval = 50_000} -- same as in agent tests
+    cfg' =
+      testCfg
+        { agentConfig =
+            testAgentCfg
+              { quotaExceededTimeout = 1,
+                messageRetryInterval = RetryInterval2 {riFast = fastRetryInterval, riSlow = fastRetryInterval}
+              }
+        }
+    opts' =
+      testOpts
+        { coreOptions =
+            testCoreOpts
+              { smpServers = ["smp://LcJUMfVhwD8yxjAiSaDzzGF3-kLG4Uh0Fl_ZIjrRwjI=:server_password@localhost:7003"]
+              }
+        }
+
+testGroupFileDescrInactiveMember :: HasCallStack => TestParams -> IO ()
+testGroupFileDescrInactiveMember ps = do
+  withSmpServer' serverCfg' . withXFTPServer ps $ do
+    withNewTestChatCfgOpts ps cfg' testOpts "alice" aliceProfile $ \alice -> do
+      withNewTestChatCfgOpts ps cfg' opts' "bob" bobProfile $ \bob -> do
+        createGroup2 "team" alice bob
+
+        alice #> "#team hi"
+        bob <# "#team alice> hi"
+        bob #> "#team hey"
+        alice <# "#team bob> hey"
+        threadDelay 1000000
+
+      -- bob is offline
+      alice #> "#team 1"
+      alice #> "#team 2"
+      alice #> "#team 3"
+      alice <## "[#team bob] connection is marked as inactive"
+
+      alice #> "/f #team ./tests/fixtures/test.jpg"
+      alice <## "use /fc 1 to cancel sending"
+      alice <## "completed uploading file 1 (test.jpg) for #team"
+
+      -- the file message and its description wait for bob
+      pgmCount <- withCCTransaction alice $ \db ->
+        DB.query_ db "SELECT count(1) FROM pending_group_messages" :: IO [[Int]]
+      pgmCount `shouldBe` [[2]]
+
+      threadDelay 1500000
+
+      withTestChatCfgOpts ps cfg' opts' "bob" $ \bob -> do
+        bob
+          <### [ "subscribed 2 connections on server localhost",
+                 WithTime "#team alice> 1"
+               ]
+        bob <# "#team alice> 2"
+        bob <#. "#team alice> skipped message ID"
+        alice <## "[#team bob] inactive connection is marked as active"
+
+        bob <# "#team alice> sends file test.jpg (136.5 KiB / 139737 bytes)"
+        bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
+        bob ##> ("/fr 1 " <> tmpFile bob "test_bob.jpg")
+        bob
+          <### [ ConsoleString $ "saving file 1 from alice to " <> tmpFile bob "test_bob.jpg",
+                 "started receiving file 1 (test.jpg) from alice"
+               ]
+        bob <## "completed receiving file 1 (test.jpg) from alice"
+        src <- B.readFile "./tests/fixtures/test.jpg"
+        B.readFile (tmpFile bob "test_bob.jpg") `shouldReturn` src
+
+        -- the description sent to bob is in the history that alice sends
+        withNewTestChat ps "cath" cathProfile $ \cath -> do
+          connectUsers alice cath
+          addMember "team" alice cath GRAdmin
+          cath ##> "/j team"
+          concurrentlyN_
+            [ alice <## "#team: cath joined the group",
+              cath
+                <### [ "#team: you joined the group",
+                       WithTime "#team alice> hi [>>]",
+                       WithTime "#team bob> hey [>>]",
+                       WithTime "#team alice> 1 [>>]",
+                       WithTime "#team alice> 2 [>>]",
+                       WithTime "#team alice> 3 [>>]",
+                       WithTime "#team alice> sends file test.jpg (136.5 KiB / 139737 bytes) [>>]",
+                       "use /fr 1 [<dir>/ | <path>] to receive it [>>]",
+                       "#team: member bob (Bob) is connected"
+                     ],
+              do
+                bob <## "#team: alice added cath (Catherine) to the group (connecting...)"
+                bob <## "#team: new member cath is connected"
+            ]
+          cath ##> ("/fr 1 " <> tmpFile cath "test_cath.jpg")
+          cath
+            <### [ ConsoleString $ "saving file 1 from alice to " <> tmpFile cath "test_cath.jpg",
+                   "started receiving file 1 (test.jpg) from alice"
+                 ]
+          cath <## "completed receiving file 1 (test.jpg) from alice"
+          B.readFile (tmpFile cath "test_cath.jpg") `shouldReturn` src
   where
     serverCfg' =
       (smpServerCfg ps)

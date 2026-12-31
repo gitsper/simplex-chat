@@ -1,4 +1,5 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
@@ -10,12 +11,14 @@ module Simplex.Chat.Mobile.File
     cChatReadFile,
     cChatEncryptFile,
     cChatDecryptFile,
+#if !defined(noImage)
     cChatResizeImageUri,
     cChatResizeImage,
     cChatResizeImageFileUri,
     cChatResizeImageFile,
     cChatResizeImageFdUri,
     cChatResizeImageFd,
+#endif
     WriteFileResult (..),
     ReadFileResult (..),
     chatWriteFile,
@@ -23,7 +26,6 @@ module Simplex.Chat.Mobile.File
   )
 where
 
-import Codec.Picture (DynamicImage)
 import Control.Monad
 import Control.Monad.Except
 import Control.Monad.IO.Class
@@ -31,7 +33,6 @@ import qualified Data.Aeson as J
 import qualified Data.Aeson.TH as JQ
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
-import qualified Data.ByteString.Base64.Lazy as LB64
 import qualified Data.ByteString.Lazy as LB
 import qualified Data.ByteString.Lazy.Char8 as LB'
 import Data.Char (chr)
@@ -42,9 +43,7 @@ import Foreign.Marshal.Alloc (mallocBytes)
 import Foreign.Ptr
 import Foreign.StablePtr
 import Foreign.Storable (poke, pokeByteOff)
-import GHC.IO.Handle.FD (fdToHandle)
 import Simplex.Chat.Controller (ChatController (..))
-import Simplex.Chat.Image (ColourProfile, ImageFormat (..), decodeResizable, imageFormat, maxDecodeMemoryMB, resizeImage, resizeImageDataUri)
 import Simplex.Chat.Mobile.Shared
 import Simplex.Chat.Util (chunkSize, encryptFile)
 import Simplex.Messaging.Crypto.File (CryptoFile (..), CryptoFileArgs (..), CryptoFileHandle, FTCryptoError (..))
@@ -52,8 +51,15 @@ import qualified Simplex.Messaging.Crypto.File as CF
 import Simplex.Messaging.Encoding.String
 import Simplex.Messaging.Parsers (dropPrefix, sumTypeJSON)
 import Simplex.Messaging.Util (catchAll)
+import UnliftIO (Handle, IOMode (..), atomically, withFile)
+#if !defined(noImage)
+import Codec.Picture (DynamicImage)
+import qualified Data.ByteString.Base64.Lazy as LB64
+import GHC.IO.Handle.FD (fdToHandle)
+import Simplex.Chat.Image (ColourProfile, ImageFormat (..), decodeResizable, imageFormat, maxDecodeMemoryMB, resizeImage, resizeImageDataUri)
 import System.Posix.Internals (c_close)
-import UnliftIO (Handle, IOMode (..), atomically, bracket, hClose, hFileSize, onException, tryIO, withBinaryFile, withFile)
+import UnliftIO (bracket, hClose, hFileSize, onException, tryIO, withBinaryFile)
+#endif
 
 data WriteFileResult
   = WFResult {cryptoArgs :: CryptoFileArgs}
@@ -150,6 +156,7 @@ chatDecryptFile fromPath keyStr nonceStr toPath = fromLeft "" <$> runCatchExcept
       liftIO $ B.hPut w ch
       when (size' > 0) $ decryptChunks r w size'
 
+#if !defined(noImage)
 cChatResizeImageUri :: Ptr Word8 -> CInt -> CInt -> IO CString
 cChatResizeImageUri ptr len = cResizeImageUri $ getByteString ptr len
 
@@ -205,6 +212,7 @@ cResizeImage :: (LB.ByteString -> LB.ByteString) -> (DynamicImage -> ColourProfi
 cResizeImage encode resize input = do
   r <- runCatchExceptT $ ExceptT . uncurry resize =<< ExceptT (decodeResizable =<< input)
   newCStringFromLazyBS $ either (const "") encode r
+#endif
 
 runCatchExceptT :: ExceptT String IO a -> IO (Either String a)
 runCatchExceptT action = runExceptT action `catchAll` (pure . Left . show)

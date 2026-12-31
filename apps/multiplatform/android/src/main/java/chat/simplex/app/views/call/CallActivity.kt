@@ -218,7 +218,11 @@ fun CallActivityView() {
       .collect { collapsed ->
         when {
           collapsed -> {
-            if (!platform.androidPictureInPictureAllowed() || !callHasVideo()) {
+            if (getKeyguardManager(activity).isKeyguardLocked) {
+              // the call answered with a headset on the lock screen continues without the call screen, so the screen can turn off (CallTelecom.kt)
+              CallService.startService()
+              activity.finish()
+            } else if (!platform.androidPictureInPictureAllowed() || !callHasVideo()) {
               activity.moveTaskToBack(true)
               activity.startActivity(Intent(activity, MainActivity::class.java))
             } else if (!activity.isInPictureInPictureMode && activity.lifecycle.currentState == Lifecycle.State.RESUMED) {
@@ -373,6 +377,7 @@ fun IncomingCallLockScreenAlertLayout(
 ) {
   Column(
     Modifier
+      .systemBarsPadding()
       .padding(30.dp)
       .fillMaxSize(),
     horizontalAlignment = Alignment.CenterHorizontally

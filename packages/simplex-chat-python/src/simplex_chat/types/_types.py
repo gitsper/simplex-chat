@@ -11,6 +11,7 @@ class AChat(TypedDict):
     chatInfo: "ChatInfo"
     chatItems: list["ChatItem"]
     chatStats: "ChatStats"
+    lastReaction: NotRequired["CIReaction"]
 
 class AChatItem(TypedDict):
     chatInfo: "ChatInfo"
@@ -758,6 +759,7 @@ class CIMeta(TypedDict):
     itemLive: NotRequired[bool]
     userMention: bool
     priority: NotRequired[int]  # int
+    album: NotRequired["MsgAlbum"]
     hasLink: bool
     deletable: bool
     editable: bool
@@ -2132,6 +2134,7 @@ class FullGroupPreferences(TypedDict):
     signMessages: "GroupPreference"
     msgPriority: "RoleGroupPreference"
     editing: "EditingGroupPreference"
+    anyEmojiReactions: "GroupPreference"
     commands: list["ChatBotCommand"]
 
 class FullPreferences(TypedDict):
@@ -2175,7 +2178,7 @@ class GroupDirectInvitation(TypedDict):
     fromGroupMemberConnId_: NotRequired[int]  # int64
     groupDirectInvStartedConnection: bool
 
-GroupFeature = Literal["timedMessages", "directMessages", "fullDelete", "reactions", "voice", "files", "simplexLinks", "reports", "history", "support", "sessions", "comments", "signMessages", "msgPriority", "editing"]
+GroupFeature = Literal["timedMessages", "directMessages", "fullDelete", "reactions", "voice", "files", "simplexLinks", "reports", "history", "support", "sessions", "comments", "signMessages", "msgPriority", "editing", "anyEmojiReactions"]
 
 GroupFeatureEnabled = Literal["on", "off"]
 
@@ -2334,6 +2337,7 @@ class GroupPreferences(TypedDict):
     signMessages: NotRequired["GroupPreference"]
     msgPriority: NotRequired["RoleGroupPreference"]
     editing: NotRequired["EditingGroupPreference"]
+    anyEmojiReactions: NotRequired["GroupPreference"]
     commands: NotRequired[list["ChatBotCommand"]]
 
 class GroupProfile(TypedDict):
@@ -2578,6 +2582,11 @@ class MemberDeliveryStatus(TypedDict):
     groupMemberId: int  # int64
     memberDeliveryStatus: "GroupSndStatus"
     sentViaProxy: NotRequired[bool]
+
+class MsgAlbum(TypedDict):
+    albumId: str
+    albumIdx: int  # int
+    albumSize: int  # int
 
 # Connection link sent in a message - only short links are allowed.
 

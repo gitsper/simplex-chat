@@ -818,7 +818,7 @@ sendPendingMessages user@User {userId = pendingUserId} ct@Contact {contactId} = 
             Nothing -> withContactLock "devicePendingSends" contactId $ do
               let mc = MCText text
               msgs_ <- sendDirectContactMessages user ct $ L.singleton $ XMsgNew $ mcSimple mc
-              let itemsData = map (fmap $ \msg -> NewSndChatItemData msg (CISndMsgContent mc) (msgContentTexts mc) M.empty Nothing Nothing Nothing MPNormal) msgs_
+              let itemsData = map (fmap $ \msg -> NewSndChatItemData msg (CISndMsgContent mc) (msgContentTexts mc) M.empty Nothing Nothing Nothing MPNormal Nothing) msgs_
               cis <- rights <$> saveSndChatItems user (CDDirectSnd ct) False itemsData Nothing False
               -- when it was not sent (this device gave the conversation again), the message stays pending
               if null cis
@@ -7201,7 +7201,7 @@ sendProfileCopy user@User {profile = userProfile} rebuild device@Device {agentCo
     -- a profile can be without the notes
     notes <- withStore $ \db ->
       liftIO (runExceptT $ getUserNoteFolderId db user) >>= \case
-        Right nfId -> (\(Chat _ notes _, _) -> notes) <$> getLocalChat db user nfId Nothing (CPLast copiedHistoryItems) Nothing
+        Right nfId -> (\(Chat {chatItems = notes}, _) -> notes) <$> getLocalChat db user nfId Nothing (CPLast copiedHistoryItems) Nothing
         Left _ -> pure []
     forM_ notes $ \case
       CChatItem SMDSnd ChatItem {meta = CIMeta {itemTs}, content = CISndMsgContent mc, file = Nothing} -> send $ DCMNote DeviceNote {noteContent = mc, noteTime = itemTs}
@@ -7237,7 +7237,7 @@ sendProfileCopy user@User {profile = userProfile} rebuild device@Device {agentCo
 -- given), as in the copy of the profile.
 sendContactHistory :: User -> ConnId -> StoreCxt -> Contact -> DeviceContact -> CM ()
 sendContactHistory user acId cxt Contact {contactId} DeviceContact {contactConnId = itemConnId} = do
-  (Chat _ cis _, _) <- withStore $ \db -> getDirectChat db cxt user contactId Nothing (CPLast copiedHistoryItems) Nothing
+  (Chat {chatItems = cis}, _) <- withStore $ \db -> getDirectChat db cxt user contactId Nothing (CPLast copiedHistoryItems) Nothing
   -- what is known of the file of each message, as a page of the history gives it (itemHistoryMore): without it the
   -- device knew of no file of the last messages, only of the older ones that came by pages, and nothing later
   -- gives it (the pages are of the messages before these) (E9h5, the test of the media of the history)

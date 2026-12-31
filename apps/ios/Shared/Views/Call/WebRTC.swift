@@ -118,8 +118,8 @@ struct CallMediaSources: Equatable, Codable {
 
 enum WCallCommand: Equatable, Encodable, Decodable {
     case capabilities(media: CallMediaType)
-    case start(media: CallMediaType, aesKey: String? = nil, iceServers: [RTCIceServer]? = nil, relay: Bool? = nil)
-    case offer(offer: String, iceCandidates: String, media: CallMediaType, aesKey: String? = nil, iceServers: [RTCIceServer]? = nil, relay: Bool? = nil)
+    case start(media: CallMediaType, aesKey: String? = nil, iceServers: [RTCIceServer]? = nil, relay: Bool? = nil, capabilities: CallCapabilities? = nil)
+    case offer(offer: String, iceCandidates: String, media: CallMediaType, aesKey: String? = nil, iceServers: [RTCIceServer]? = nil, relay: Bool? = nil, capabilities: CallCapabilities? = nil)
     case answer(answer: String, iceCandidates: String)
     case ice(iceCandidates: String, session: String? = nil)
     case media(source: CallMediaSource, enable: Bool)
@@ -137,6 +137,7 @@ enum WCallCommand: Equatable, Encodable, Decodable {
         case enable
         case iceServers
         case relay
+        case capabilities
     }
 
     var cmdType: String {
@@ -159,13 +160,14 @@ enum WCallCommand: Equatable, Encodable, Decodable {
         case let .capabilities(media):
             try container.encode("capabilities", forKey: .type)
             try container.encode(media, forKey: .media)
-        case let .start(media, aesKey, iceServers, relay):
+        case let .start(media, aesKey, iceServers, relay, capabilities):
             try container.encode("start", forKey: .type)
             try container.encode(media, forKey: .media)
             try container.encode(aesKey, forKey: .aesKey)
             try container.encode(iceServers, forKey: .iceServers)
             try container.encode(relay, forKey: .relay)
-        case let .offer(offer, iceCandidates, media, aesKey, iceServers, relay):
+            try container.encodeIfPresent(capabilities, forKey: .capabilities)
+        case let .offer(offer, iceCandidates, media, aesKey, iceServers, relay, capabilities):
             try container.encode("offer", forKey: .type)
             try container.encode(offer, forKey: .offer)
             try container.encode(iceCandidates, forKey: .iceCandidates)
@@ -173,6 +175,7 @@ enum WCallCommand: Equatable, Encodable, Decodable {
             try container.encode(aesKey, forKey: .aesKey)
             try container.encode(iceServers, forKey: .iceServers)
             try container.encode(relay, forKey: .relay)
+            try container.encodeIfPresent(capabilities, forKey: .capabilities)
         case let .answer(answer, iceCandidates):
             try container.encode("answer", forKey: .type)
             try container.encode(answer, forKey: .answer)
@@ -202,7 +205,8 @@ enum WCallCommand: Equatable, Encodable, Decodable {
             let aesKey = try? container.decode(String.self, forKey: CodingKeys.aesKey)
             let iceServers = try container.decode(([RTCIceServer]?).self, forKey: .iceServers)
             let relay = try container.decode((Bool?).self, forKey: .relay)
-            self = .start(media: media, aesKey: aesKey, iceServers: iceServers, relay: relay)
+            let capabilities = try container.decodeIfPresent(CallCapabilities.self, forKey: .capabilities)
+            self = .start(media: media, aesKey: aesKey, iceServers: iceServers, relay: relay, capabilities: capabilities)
         case "offer":
             let offer = try container.decode(String.self, forKey: CodingKeys.offer)
             let iceCandidates = try container.decode(String.self, forKey: CodingKeys.iceCandidates)
@@ -210,7 +214,8 @@ enum WCallCommand: Equatable, Encodable, Decodable {
             let aesKey = try? container.decode(String.self, forKey: CodingKeys.aesKey)
             let iceServers = try container.decode(([RTCIceServer]?).self, forKey: .iceServers)
             let relay = try container.decode((Bool?).self, forKey: .relay)
-            self = .offer(offer: offer, iceCandidates: iceCandidates, media: media, aesKey: aesKey, iceServers: iceServers, relay: relay)
+            let capabilities = try container.decodeIfPresent(CallCapabilities.self, forKey: .capabilities)
+            self = .offer(offer: offer, iceCandidates: iceCandidates, media: media, aesKey: aesKey, iceServers: iceServers, relay: relay, capabilities: capabilities)
         case "answer":
             let answer = try container.decode(String.self, forKey: CodingKeys.answer)
             let iceCandidates = try container.decode(String.self, forKey: CodingKeys.iceCandidates)
