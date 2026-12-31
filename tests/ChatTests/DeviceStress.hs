@@ -4008,9 +4008,9 @@ testDeviceUnreachable = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, s
   [(i3, _)] <- connOn d1 u3
   [(_, AgentConnId c21)] <- connOn d2 u1
   -- check 4: no device is marked, and the JSON of a device has no field for it
-  before <- devicesOf d1
-  labelled 4 (pure $ map unreachable before) [Nothing, Nothing]
-  labelled 4 (pure $ any (B.isInfixOf "\"unreachable\"" . LB.toStrict . J.encode) before) False
+  listed <- devicesOf d1
+  labelled 4 (pure $ map unreachable listed) [Nothing, Nothing]
+  labelled 4 (pure $ any (B.isInfixOf "\"unreachable\"" . LB.toStrict . J.encode) listed) False
   -- the second device deletes its queue at the router without telling, and is off; the third one is lost
   runExceptT (deleteConnection (smpAgent $ chatController d2) NRMBackground c21) >>= either (\e -> expectationFailure $ "the second device did not delete its connection: " <> show e) pure
   stopDev 2
@@ -4056,7 +4056,7 @@ testDeviceUnreachable = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, s
       forM_ [("device 1", d1), ("cath", cath)] $ \(name, c) -> allLines c >>= \ls -> putStrLn ("DIAG " <> name <> " lines: " <> show (drop (length ls - 16) ls))
 
 -- E9f3b: the devices in the list of the devices (listDevices)
-devicesOf :: HasCallStack => TestCC -> IO [Device]
+devicesOf :: TestCC -> IO [Device]
 devicesOf cc = withCCUser cc $ \u ->
   runExceptT (listDevices u) `runReaderT` chatController cc >>= \case
     Right (CRDevices _ ds _ _ _ _ _ _) -> pure ds
