@@ -827,8 +827,12 @@ mediaStates cc prefix = map (\(t, s) -> (t, fileState s)) <$> withCCTransaction 
 -- | Waits for a file for each of the messages, none of them on its way (check k): the files that are complete, or
 -- offered, or failed. A failure names the messages without a file and the files on their way, each with its sender.
 waitFiles :: HasCallStack => Int -> Int -> String -> TestCC -> [MediaFile] -> IO ()
-waitFiles k secs name cc files = labelledFor secs k (settled <$> mediaStates cc prefix) (name, length files, [], [])
+waitFiles k secs name cc files = labelledFor secs k (settled <$> waitStates) (name, length files, [], [])
   where
+    -- a download of a file that the user sent from another device is complete (rcv_complete) a moment before it
+    -- becomes the file of its message (snd_complete, in another transaction, and its device_files row is deleted):
+    -- until then it is on its way, or a check right after the wait reads rcv_complete for a sent file
+    waitStates = map (\(t, s, attached) -> (t, if not attached && fileState s == "rcv_complete" then "attaching" else fileState s)) <$> withCCTransaction cc (\db -> DB.query db (fileRowsQ "i.item_text, f.ci_file_status, f.chat_item_id IS NOT NULL") (Only (prefix <> "%"))) :: IO [(String, String)]
     prefix = concatMap ((<> "-") . mfTag) (take 1 files)
     settled sts =
       ( name,
@@ -836,7 +840,7 @@ waitFiles k secs name cc files = labelledFor secs k (settled <$> mediaStates cc 
         [withSender t | t <- map mediaText files, t `notElem` map fst sts],
         [(withSender t, st) | (t, st) <- sts, st `elem` onTheWay]
       )
-    onTheWay = ["rcv_accepted", "rcv_transfer", "rcv_warning", "snd_stored", "snd_transfer", "snd_warning"]
+    onTheWay = ["rcv_accepted", "rcv_transfer", "rcv_warning", "snd_stored", "snd_transfer", "snd_warning", "attaching"]
     withSender t = t <> maybe "" (\f -> " from " <> senderName (mfFrom f)) (find ((== t) . mediaText) files)
     senderName = \case
       0 -> "cath"
