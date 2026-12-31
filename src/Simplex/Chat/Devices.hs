@@ -113,7 +113,7 @@ module Simplex.Chat.Devices
     mirrorSndFile,
     mirrorGroupSndFile,
     deviceFileDescrCount,
-    deviceFileReceived,
+    itemUpdate,
     deviceBundleSndEvent,
     deviceBundleRcvEvent,
     setDeviceBundleWait,
@@ -3616,21 +3616,6 @@ receiveDeviceRead user DeviceRead {readConnId, readGroup, readTime, readMsgIds} 
 
 itemUpdate :: AChatItem -> AChatItemUpdate
 itemUpdate (AChatItem c d cInfo ci) = AChatItemUpdate c d cInfo ci ci
-
--- | The download of a file that the user sent from another device ended: it becomes the file of the message.
--- False for any other file.
-deviceFileReceived :: User -> Int64 -> CM Bool
-deviceFileReceived user fileId =
-  withStore' (\db -> getDeviceFileItem db user fileId) >>= \case
-    Nothing -> pure False
-    Just itemId -> do
-      cxt <- asks storeCxt
-      aci <- withStore $ \db -> do
-        liftIO $ setDeviceSndFile db user fileId itemId
-        liftIO $ deleteDeviceFile db user fileId
-        getChatItemByFileId db cxt user fileId
-      toView $ CEvtChatItemUpdated user (itemUpdate aci)
-      pure True
 
 -- Media on demand between the devices (E9h, H3; design: research/E9h-history-media-sync.md, section 4).
 --

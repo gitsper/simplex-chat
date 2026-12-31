@@ -71,8 +71,10 @@ import Simplex.Chat.Store.Profiles
 import Simplex.Chat.Store.RelayRequests
 import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
-import Simplex.Chat.Devices (deviceRcvItemTs, fileDescrNotHeld, relayFileDescr, deviceGroupItemExists, mirrorCallInvitation, callChanged, deviceItemExists, syncDeviceGroupEvent, mirrorGroupItemUpdate, mirrorGroupItemDeleted, mirrorGroupReaction, mirrorGroupReceipts, deviceFileReceived, deviceBundleRcvEvent, deviceBundleSndEvent, mirrorGroupSndFile, mirrorRcvFile, mirrorRcvFileDescr, mirrorSndFile, mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact, markMirrors, markFileMirror, unmarkMirrors)
+import Simplex.Chat.Devices (deviceRcvItemTs, fileDescrNotHeld, relayFileDescr, deviceGroupItemExists, mirrorCallInvitation, callChanged, deviceItemExists, syncDeviceGroupEvent, mirrorGroupItemUpdate, mirrorGroupItemDeleted, mirrorGroupReaction, mirrorGroupReceipts, deviceBundleRcvEvent, deviceBundleSndEvent, mirrorGroupSndFile, mirrorRcvFile, mirrorRcvFileDescr, mirrorSndFile, mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact, markMirrors, markFileMirror, unmarkMirrors)
 import Simplex.Chat.Devices.Store (MirrorKey (..), getUserDevice)
+import Simplex.Chat.Devices.Store (attachDeviceSndFile)
+import Simplex.Chat.Devices (itemUpdate)
 import Simplex.Chat.Devices (groupFileDescrsNotHeld, relayGroupFileDescr)
 import Simplex.Chat.Devices (endLostCall)
 import Simplex.Chat.Devices (deviceFileRcvEvent, deviceFileUploadSndEvent)
@@ -549,16 +551,21 @@ processAgentMsgRcvFile _corrId aFileId msg = do
                   agentXFTPDeleteRcvFile aFileId fileId
                   forM_ upd_ $ toView . CEvtChatItemUpdated user
                 else do
-                  ci_ <- withStore $ \db -> do
-                    liftIO $ do
+                  (attached, ci_) <- withStore $ \db -> do
+                    attached <- liftIO $ do
                       updateRcvFileStatus db fileId FSComplete
-                      updateCIFileStatus db user fileId CIFSRcvComplete
-                    lookupChatItemByFileId db cxt user fileId
+                      -- a file that the user sent from another device becomes the file of its message in this
+                      -- transaction: it is never a complete received file (E9h5h)
+                      sentFile <- attachDeviceSndFile db user fileId
+                      unless sentFile $ updateCIFileStatus db user fileId CIFSRcvComplete
+                      pure sentFile
+                    (attached,) <$> lookupChatItemByFileId db cxt user fileId
                   agentXFTPDeleteRcvFile aFileId fileId
                   case ci_ of
-                    Just ci -> toView $ CEvtRcvFileComplete user ci
-                    -- a file that the user sent from another device becomes the file of its message
-                    Nothing -> unlessM (deviceFileReceived user fileId) $ toView $ CEvtRcvStandaloneFileComplete user fsTargetPath ft
+                    Just ci
+                      | attached -> toView $ CEvtChatItemUpdated user (itemUpdate ci)
+                      | otherwise -> toView $ CEvtRcvFileComplete user ci
+                    Nothing -> unless attached $ toView $ CEvtRcvStandaloneFileComplete user fsTargetPath ft
         RFWARN e -> do
           ci <- withStore $ \db -> do
             liftIO $ updateCIFileStatus db user fileId (CIFSRcvWarning $ agentFileError e)

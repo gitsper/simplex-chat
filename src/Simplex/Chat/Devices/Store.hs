@@ -190,6 +190,7 @@ module Simplex.Chat.Devices.Store
     setFileItem,
     acceptDeviceFile,
     setDeviceSndFile,
+    attachDeviceSndFile,
     setConnHeld,
     groupHeldElsewhere,
     setItemQuote,
@@ -2398,6 +2399,21 @@ setDeviceSndFile :: DB.Connection -> User -> Int64 -> Int64 -> IO ()
 setDeviceSndFile db User {userId} fileId itemId = do
   currentTs <- getCurrentTime
   DB.execute db "UPDATE files SET chat_item_id = ?, ci_file_status = 'snd_complete', updated_at = ? WHERE user_id = ? AND file_id = ?" (itemId, currentTs, userId, fileId)
+
+-- | E9h5h: the download of a file that the user sent from another device ended. In the transaction that ends the
+-- download, the file becomes the file of its message (snd_complete) and its device_files row is deleted, so the file
+-- is never a received file that is complete (rcv_complete without a message). False for any other file: it is
+-- received as before.
+attachDeviceSndFile :: DB.Connection -> User -> Int64 -> IO Bool
+attachDeviceSndFile db user@User {userId} fileId
+  | not devicesSupported = pure False
+  | otherwise =
+      maybeFirstRow fromOnly (DB.query db "SELECT df.chat_item_id FROM device_files df JOIN files f ON f.file_id = df.file_id WHERE df.user_id = ? AND df.file_id = ? AND f.chat_item_id IS NULL" (userId, fileId)) >>= \case
+        Nothing -> pure False
+        Just itemId -> do
+          setDeviceSndFile db user fileId itemId
+          deleteDeviceFile db user fileId
+          pure True
 
 -- Media on demand between the devices (E9h, H3).
 
