@@ -742,6 +742,7 @@ data ChatCommand
   | DeviceGroupHistory GroupName (Maybe Int)
   | DeviceNotesHistory (Maybe Int)
   | APIDeviceHistorySync {userId :: UserId}
+  | APIDeviceFile {chatRef :: ChatRef, chatItemId :: ChatItemId}
   | APISetMainDevice {userId :: UserId, deviceId :: Int64, mainLost :: Bool}
   | SetMainDevice Int64 Bool
   | APIGiveDeviceChats {userId :: UserId}
@@ -1016,6 +1017,11 @@ data ChatResponse
     -- or (without a device) no device has older messages
     -- (chatInfo: a contact, a group or the private notes)
     CRDeviceHistory {user :: User, chatInfo :: AChatInfo, device_ :: Maybe Device, historyComplete :: Bool}
+  | -- | the file of a message that this device does not have (E9h, H3): deviceFileState is "here" (the file is on
+    -- this device), "downloading" (from the router of the contact, or from the device that gave it), "asking" (the
+    -- device was asked), "offline" (the device was asked and is offline: it gives the file when it is online),
+    -- "unavailable" (no device has the file: it is not asked for again) or "failed" (no device gave it now)
+    CRDeviceFile {user :: User, deviceFileItemId :: Int64, deviceFileState :: Text, device_ :: Maybe Device}
   | CRDeviceChatsGiven {user :: User, given :: Int}
   | CRDeviceRemoved {user :: User, device :: Device}
   | -- | the connection to another device of the user: its routers, and the change of the receiving address
@@ -1185,6 +1191,8 @@ data ChatEvent
     -- read the conversation again), historyMore: it has more of them; historyComplete: no device has older messages
     -- (chatInfo: a contact, a group or the private notes)
     CEvtDeviceHistory {user :: User, chatInfo :: AChatInfo, historyItems :: Int, historyMore :: Bool, historyComplete :: Bool}
+  | -- | the state of the file of a message that this device asked the other devices for changed (see CRDeviceFile)
+    CEvtDeviceFile {user :: User, deviceFileItemId :: Int64, deviceFileState :: Text, device_ :: Maybe Device}
   | -- | another device said which conversations it has: the apps read where the conversations are again
     CEvtDeviceHolds {user :: User}
   | CEvtDeviceProfileCopied {user :: User, device :: Device, contactCount :: Int, sent :: Bool}

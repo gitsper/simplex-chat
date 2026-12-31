@@ -73,6 +73,8 @@ import Simplex.Chat.Store.Shared
 import Simplex.Chat.Operators
 import Simplex.Chat.Devices (deviceRcvItemTs, fileDescrNotHeld, relayFileDescr, deviceGroupItemExists, mirrorCallInvitation, callChanged, deviceItemExists, syncDeviceGroupEvent, mirrorGroupItemUpdate, mirrorGroupItemDeleted, mirrorGroupReaction, mirrorGroupReceipts, deviceFileReceived, deviceBundleRcvEvent, deviceBundleSndEvent, mirrorGroupSndFile, mirrorRcvFile, mirrorRcvFileDescr, mirrorSndFile, mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact, markMirrors, markFileMirror, unmarkMirrors)
 import Simplex.Chat.Devices.Store (MirrorKey (..), getUserDevice)
+import Simplex.Chat.Devices (groupFileDescrsNotHeld, relayGroupFileDescr)
+import Simplex.Chat.Devices (deviceFileRcvEvent, deviceFileUploadSndEvent)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
 import Simplex.Chat.Types.Preferences
@@ -261,8 +263,9 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
     process user fileId = do
       (ft@FileTransferMeta {xftpRedirectFor, cancelled}, sfts) <- withStore $ \db -> getSndFileTransfer db user fileId
       cxt <- chatStoreCxt
-      -- a bundle for another device of the user is not a file of a conversation, and it is not shown
-      isBundle <- deviceBundleSndEvent user ft msg
+      -- a bundle for another device of the user is not a file of a conversation, and it is not shown; nor is a file
+      -- that this device uploads for a request of another device (H3)
+      isBundle <- deviceBundleSndEvent user ft msg >>= \b -> if b then pure True else deviceFileUploadSndEvent user ft msg
       unless (cancelled || isBundle) $ case msg of
         SFPROG sndProgress sndTotal -> do
           let status = CIFSSndTransfer {sndProgress, sndTotal}
@@ -339,8 +342,13 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
                       withStore' $ \db -> do
                         createExtraSndFTDescrs db user fileId extraDescrs
                         forM_ descrBadge $ createFileBadgeProof db fileId BPKDescription
-                      forM_ (L.nonEmpty rfdsMemberFTs) $ \rfdsMemberFTs' ->
-                        sendFileDescriptions (GroupId groupId) rfdsMemberFTs' sharedMsgId fileExpires descrBadge
+                      -- the upload can end after another device of the user took connections of members: the
+                      -- agent refuses the description on them then. It waits for each such connection, and it is
+                      -- sent when this device has it again (groupFileDescrsNotHeld, E9h5g)
+                      forM_ (L.nonEmpty rfdsMemberFTs) $ \rfdsMemberFTs' -> do
+                        rs <- sendFileDescriptionsTo True (GroupId groupId) rfdsMemberFTs' sharedMsgId fileExpires descrBadge
+                        let notHeldConns = M.elems $ M.fromList [(connId, conn) | (conn@Connection {connId}, Left e) <- maybe [] L.toList rs, connNotHeld e]
+                        groupFileDescrsNotHeld user g fileId notHeldConns
                       ci' <- withStore $ \db -> do
                         liftIO $ updateCIFileStatus db user fileId CIFSSndComplete
                         getChatItemByFileId db cxt user fileId
@@ -369,14 +377,19 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
         fileDescrText :: FilePartyI p => ValidFileDescription p -> T.Text
         fileDescrText = safeDecodeUtf8 . strEncode
         sendFileDescriptions :: ConnOrGroupId -> NonEmpty (Connection, SndFileTransfer, RcvFileDescrText) -> SharedMsgId -> Maybe UTCTime -> Maybe BadgeProof -> CM (Maybe (NonEmpty (Either ChatError ([Int64], PQEncryption))))
-        sendFileDescriptions connOrGroupId connsTransfersDescrs sharedMsgId fileExpires descrBadge = do
+        sendFileDescriptions connOrGroupId connsTransfersDescrs sharedMsgId fileExpires descrBadge =
+          fmap (L.map snd) <$> sendFileDescriptionsTo False connOrGroupId connsTransfersDescrs sharedMsgId fileExpires descrBadge
+        -- the same, with the connection of each result; with waitNotHeld, the refusals because another device of the
+        -- user has the connection are not shown as errors (they wait, see groupFileDescrsNotHeld)
+        sendFileDescriptionsTo :: Bool -> ConnOrGroupId -> NonEmpty (Connection, SndFileTransfer, RcvFileDescrText) -> SharedMsgId -> Maybe UTCTime -> Maybe BadgeProof -> CM (Maybe (NonEmpty (Connection, Either ChatError ([Int64], PQEncryption))))
+        sendFileDescriptionsTo waitNotHeld connOrGroupId connsTransfersDescrs sharedMsgId fileExpires descrBadge = do
           lift . void . withStoreBatch' $ \db -> L.map (\(_, sft, rfdText) -> updateSndFTDescrXFTP db user sft rfdText) connsTransfersDescrs
           partSize <- asks $ xftpDescrPartSize . config
           let connsIdsEvts = connDescrEvents partSize
           sndMsgs_ <- lift $ createSndMessages $ L.map snd connsIdsEvts
           let (errs, msgReqs) = partitionEithers . L.toList $ L.zipWith (fmap . toMsgReq) connsIdsEvts sndMsgs_
-          delivered <- mapM deliverMessages (L.nonEmpty msgReqs)
-          let errs' = errs <> maybe [] (lefts . L.toList) delivered
+          delivered <- mapM (\reqs -> L.zip (L.map (\(conn, _, _) -> conn) reqs) <$> deliverMessages reqs) (L.nonEmpty msgReqs)
+          let errs' = errs <> filter (\e -> not (waitNotHeld && connNotHeld e)) (maybe [] (lefts . map snd . L.toList) delivered)
           unless (null errs') $ toView $ CEvtChatErrors errs'
           pure delivered
           where
@@ -389,6 +402,10 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
             toMsgReq :: (Connection, (ConnOrGroupId, Maybe MsgSigning, ChatMsgEvent 'Json)) -> SndMessage -> ChatMsgReq
             toMsgReq (conn, _) SndMessage {msgId, msgBody} =
               (conn, MsgFlags {notification = hasNotification XMsgFileDescr_}, (vrValue msgBody, [msgId]))
+        connNotHeld :: ChatError -> Bool
+        connNotHeld = \case
+          ChatErrorAgent {agentError = CONN NOT_HELD _} -> True
+          _ -> False
         sendFileError :: FileError -> Text -> StoreCxt -> FileTransferMeta -> CM ()
         sendFileError ferr err cxt ft = do
           logError $ "Sent file error: " <> err
@@ -411,6 +428,20 @@ contactFileDescription relay cxt user@User {userId} ct@Contact {contactId} share
     Left e -> do
       relayed <- if relay then relayFileDescr user ct sharedMsgId fileDescr fileExpires fileBadge else pure False
       unless relayed $ throwError $ ChatErrorStore e
+
+-- | A part of the description of a file that a member of a group sent, which another device of the user relayed
+-- (relayGroupFileDescr, E9h5g): added to the file of the message when this device has it and the message is of that
+-- member (as validSender checks it for a description from the member); otherwise ignored, and not relayed again.
+relayedGroupFileDescription :: StoreCxt -> User -> GroupInfo -> MemberId -> SharedMsgId -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()
+relayedGroupFileDescription cxt user@User {userId} g@GroupInfo {groupId} authorId sharedMsgId fileDescr fileExpires fileBadge =
+  withStore' (\db -> runExceptT $ getGroupFileIdBySharedMsgId db userId groupId sharedMsgId) >>= \case
+    Left _ -> pure ()
+    Right fileId ->
+      withStore (\db -> getChatItemByFileId db cxt user fileId) >>= \case
+        aci@(AChatItem SCTGroup SMDRcv (GroupChat _ _) ChatItem {chatDir = CIGroupRcv m, meta = CIMeta {showGroupAsSender}})
+          | sameMemberId authorId m ->
+              processRcvFileDescr cxt user (rcvGroupChatBinding g (Just m) showGroupAsSender fileBadge) fileId aci fileDescr fileExpires fileBadge
+        _ -> pure ()
 
 processRcvFileDescr :: StoreCxt -> User -> Maybe ByteString -> FileTransferId -> AChatItem -> FileDescr -> Maybe UTCTime -> Maybe BadgeProof -> CM ()
 processRcvFileDescr cxt user@User {userId} binding_ fileId aci fileDescr fileExpires fileBadge = withFileLock "processFDMessage" fileId $ do
@@ -543,6 +574,9 @@ processAgentMsgRcvFile _corrId aFileId msg = do
               forM_ aci_ cleanupACIFile
               agentXFTPDeleteRcvFile aFileId fileId
               toView $ CEvtRcvFileError user aci_ e ft
+      -- the answer of another device to a request for a file ended, or the router of the contact does not have the file
+      -- any more: the other devices are asked (H3)
+      unless (rcvFileCompleteOrCancelled ft || isBundle) $ deviceFileRcvEvent user fileId msg
 
 type ShouldDeleteGroupConns = Bool
 
@@ -2143,6 +2177,10 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
       | otherwise =
           fileDescription `catchAllErrors` \case
             ChatErrorStore (SEFileIdNotFoundBySharedMsgId _) | maybe False blockedByAdmin m_ -> pure Nothing
+            -- this device does not have the file of the message: another device of the user that has it adds the
+            -- part (relayGroupFileDescr, E9h5g); this device does not forward it
+            e@(ChatErrorStore (SEFileIdNotFoundBySharedMsgId _)) | Just m <- m_ ->
+              ifM (relayGroupFileDescr user g m sharedMsgId fileDescr fileExpires fileBadge) (pure Nothing) (throwError e)
             e -> throwError e
       where
         fileDescription = do

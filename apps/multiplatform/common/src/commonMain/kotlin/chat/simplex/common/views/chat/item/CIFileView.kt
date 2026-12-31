@@ -102,6 +102,9 @@ fun CIFileView(
               )
             FileProtocol.LOCAL -> {}
           }
+        // E9h6 (H3): the file servers no longer have the file: the other devices of the user are asked for it
+        file.fileStatus is CIFileStatus.RcvError && DeviceState.activeDevices.value > 0 && chatModel.chatId.value != null ->
+          DeviceState.askFile(chatModel.chatId.value!!, meta.itemId)
         file.fileStatus is CIFileStatus.RcvError ->
           showFileErrorAlert(file.fileStatus.rcvFileError, file)
         file.fileStatus is CIFileStatus.RcvWarning ->
@@ -235,6 +238,10 @@ fun CIFileView(
             file.fileName,
             maxLines = 1
           )
+          val deviceLine = DeviceState.fileLine(meta.itemId)
+          if (deviceLine != null) {
+            Text(deviceLine, color = secondaryColor, fontSize = 14.sp, maxLines = 2)
+          }
           Text(
             buildAnnotatedString {
               append(formatBytes(file.fileSize))

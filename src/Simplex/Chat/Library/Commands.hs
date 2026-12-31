@@ -255,6 +255,8 @@ startChatController mainApp enableSndFiles serviceRequests = do
   liftIO $ setDeviceCommand $ \cmd -> chatStoreCxt >>= \cxt -> processChatCommand_ cxt NRMBackground cmd
   -- a part of the description of a file of a contact that another device of the user relayed (E9h5)
   liftIO $ setDeviceFileDescr $ \u c mId d e b -> chatStoreCxt >>= \cx -> contactFileDescription False cx u c mId d e b
+  -- the same for a file of a member of a group (E9h5g)
+  liftIO $ setDeviceGroupFileDescr $ \u g aId mId d e b -> chatStoreCxt >>= \cx -> relayedGroupFileDescription cx u g aId mId d e b
   atomically $ writeTVar deviceItemHook $ Just mirrorGroupEventItem
   asks smpAgent >>= liftIO . resumeAgentClient
   chatWriteVar' processServiceRequests serviceRequests
@@ -3942,6 +3944,7 @@ processChatCommand_ cxt nm = \case
   APIDeviceChats userId -> withUserId userId deviceChats
   APIDeviceHistory chatRef count_ -> withUser $ \user -> requestDeviceHistory user chatRef count_
   APIDeviceHistorySync userId -> withUserId userId $ \user -> syncDeviceHistory user >> ok user
+  APIDeviceFile chatRef itemId -> withUser $ \user -> requestDeviceFile user chatRef itemId
   DeviceHistory cName count_ -> withContactName cName $ \ctId -> APIDeviceHistory (ChatRef CTDirect ctId Nothing) count_
   DeviceGroupHistory gName count_ -> withUser $ \user -> do
     groupId <- withFastStore $ \db -> getGroupIdByName db user gName
@@ -7451,6 +7454,7 @@ chatCommandP =
       "/_devices " *> (APIListDevices <$> A.decimal),
       "/_device chats " *> (APIDeviceChats <$> A.decimal),
       "/_device history sync " *> (APIDeviceHistorySync <$> A.decimal),
+      "/_device file " *> (APIDeviceFile <$> chatRefP <* A.space <*> A.decimal),
       "/_device history " *> (APIDeviceHistory <$> chatRefP <*> optional (A.space *> A.decimal)),
       "/device history #" *> (DeviceGroupHistory <$> displayNameP <*> optional (A.space *> A.decimal)),
       "/device history *" *> (DeviceNotesHistory <$> optional (A.space *> A.decimal)),

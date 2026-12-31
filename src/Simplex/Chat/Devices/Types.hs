@@ -246,6 +246,18 @@ data DeviceChatMsg
     -- file came to another device of the user, which has the file, and this device got the conversation before the
     -- description (E9h5, see DeviceFileDescr). A device with an earlier version does not know it.
     DCMFileDescr DeviceFileDescr
+  | -- | the same for a file that a member of a group sent: the message of the file came to the device of the user
+    -- that had the connection of the member then, which has the file (E9h5g, see DeviceGroupFileDescr). A device
+    -- with an earlier version does not know it.
+    DCMGroupFileDescr DeviceGroupFileDescr
+  | -- | the sending device asks for the file of a message that it does not have (H3, see DeviceFileReq). A device
+    -- with an earlier version does not know it and does not answer (see DCMUnknown).
+    DCMFileReq DeviceFileReq
+  | -- | the receiving device cannot give the file that it was asked for (see DeviceFileNone)
+    DCMFileNone DeviceFileNone
+  | -- | the download of the file that the receiving device uploaded for this request ended (in any way): the
+    -- receiving device deletes the file from the file servers
+    DCMFileGot Text
   | DCMUnknown Text
   deriving (Eq, Show)
 
@@ -629,6 +641,18 @@ data DeviceFileDescr = DeviceFileDescr
   }
   deriving (Eq, Show)
 
+-- | The same for a file that a member of a group sent: the group (its id that the devices share, see groupDeviceKey)
+-- and the member that sent the message of the file (gfdMemberId, gfdMsgId).
+data DeviceGroupFileDescr = DeviceGroupFileDescr
+  { gfdGroup :: Text,
+    gfdMemberId :: MemberId,
+    gfdMsgId :: SharedMsgId,
+    gfdDescr :: FileDescr,
+    gfdExpires :: Maybe UTCTime,
+    gfdBadge :: Maybe BadgeProof
+  }
+  deriving (Eq, Show)
+
 data DeviceFile = DeviceFile
   { fileConnId :: Maybe AgentConnId,
     fileGroup :: Maybe Text,
@@ -639,7 +663,37 @@ data DeviceFile = DeviceFile
     fileName :: String,
     fileSize :: Integer,
     fileDigest :: Maybe FileDigest,
-    fileDescr :: FileDescr
+    fileDescr :: FileDescr,
+    -- | the request that this file answers (H3, see DeviceFileReq): the sending device uploaded it again for the
+    -- receiving device, which downloads it whatever its size. Nothing: the file as a device gives it without a
+    -- request (a device with an earlier version reads only this).
+    fileReqId :: Maybe Text
+  }
+  deriving (Eq, Show)
+
+-- | A request for the file of a message (H3): the message is named as in DeviceFile (the connection of the contact,
+-- or the key of the group and the member that sent it; the id of the message; whether the user sent it), with the
+-- digest of the file when the asking device knows it. The device that has the file complete uploads it again to the
+-- file servers of the user, for one recipient and with a new key (as any file that the user sends), and answers with
+-- DCMFile with the id of the request (fileReqId); otherwise with DCMFileNone. A device with an earlier version does
+-- not answer: the asking device asks the next device when it did not get an answer in its time.
+data DeviceFileReq = DeviceFileReq
+  { freqId :: Text,
+    freqConnId :: Maybe AgentConnId,
+    freqGroup :: Maybe Text,
+    freqMemberId :: Maybe MemberId,
+    freqMsgId :: SharedMsgId,
+    freqSent :: Bool,
+    freqDigest :: Maybe FileDigest
+  }
+  deriving (Eq, Show)
+
+-- | The device that was asked for a file does not give it: "notHere" (it never had it), "deleted" (it had it, the
+-- file is not on the disk any more or does not match its digest), "tooLarge", or "retryLater" (the upload failed:
+-- the asking device can ask again later). Another reason (of a later version) is read as "retryLater".
+data DeviceFileNone = DeviceFileNone
+  { noneReqId :: Text,
+    noneReason :: Text
   }
   deriving (Eq, Show)
 
@@ -797,6 +851,12 @@ $(JQ.deriveJSON defaultJSON ''DeviceFile)
 
 $(JQ.deriveJSON defaultJSON ''DeviceFileDescr)
 
+$(JQ.deriveJSON defaultJSON ''DeviceGroupFileDescr)
+
+$(JQ.deriveJSON defaultJSON ''DeviceFileReq)
+
+$(JQ.deriveJSON defaultJSON ''DeviceFileNone)
+
 $(JQ.deriveJSON defaultJSON ''DeviceRead)
 
 $(JQ.deriveJSON defaultJSON ''DeviceIntro)
@@ -884,6 +944,10 @@ instance FromJSON DeviceChatMsg where
       "ack" -> (\(n, resend) e -> DCMAck n resend (fromMaybe 0 e)) <$> o .: "params" <*> o .:? "e"
       "pending" -> DCMPending <$> o .: "params"
       "fileDescr" -> DCMFileDescr <$> o .: "params"
+      "groupFileDescr" -> DCMGroupFileDescr <$> o .: "params"
+      "fileReq" -> DCMFileReq <$> o .: "params"
+      "fileNone" -> DCMFileNone <$> o .: "params"
+      "fileGot" -> DCMFileGot <$> o .: "params"
       "pendingDone" -> DCMPendingDone <$> o .: "params"
       "bundle" -> DCMBundle <$> o .: "params"
       "bundleRcv" -> uncurry DCMBundleRcv <$> o .: "params"
@@ -927,6 +991,10 @@ deviceChatMsgTag = \case
   DCMCall _ -> "call"
   DCMPending _ -> "pending"
   DCMFileDescr _ -> "fileDescr"
+  DCMGroupFileDescr _ -> "groupFileDescr"
+  DCMFileReq _ -> "fileReq"
+  DCMFileNone _ -> "fileNone"
+  DCMFileGot _ -> "fileGot"
   DCMPendingDone _ -> "pendingDone"
   DCMBundle _ -> "bundle"
   DCMBundleRcv _ _ -> "bundleRcv"
@@ -981,6 +1049,10 @@ deviceChatMsgParams = \case
   DCMMain m _ -> Just $ toJSON m
   DCMPending p -> Just $ toJSON p
   DCMFileDescr d -> Just $ toJSON d
+  DCMGroupFileDescr d -> Just $ toJSON d
+  DCMFileReq r -> Just $ toJSON r
+  DCMFileNone n -> Just $ toJSON n
+  DCMFileGot r -> Just $ toJSON r
   DCMPendingDone u -> Just $ toJSON u
   DCMBundle b -> Just $ toJSON b
   DCMBundleRcv n ok -> Just $ toJSON (n, ok)
