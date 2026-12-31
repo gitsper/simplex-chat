@@ -152,6 +152,7 @@ module Simplex.Chat.Devices.Store
     chatHasItemsAfter,
     getItemIdsBySharedMsgIds,
     getContactIdByConn,
+    getLastCallItemId,
     setContactConnVerified,
     setMemberVerified,
     setUserMembershipDeleted,
@@ -1160,6 +1161,14 @@ gapItemFloor db User {userId} kind chatId =
           (if kind == "group" then "SELECT MAX(chat_item_id) FROM chat_items WHERE user_id = ? AND group_id = ?" else "SELECT MAX(chat_item_id) FROM chat_items WHERE user_id = ? AND contact_id = ?")
           (userId, chatId)
       )
+
+-- | E9c2. The last item of a call with the contact, in either direction (see endLostCall).
+getLastCallItemId :: DB.Connection -> User -> Int64 -> IO (Maybe Int64)
+getLastCallItemId db User {userId} contactId =
+  join
+    <$> maybeFirstRow
+      fromOnly
+      (DB.query db "SELECT MAX(chat_item_id) FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_content_tag IN ('sndCall', 'rcvCall')" (userId, contactId))
 
 -- | The floor of the gap of the request (see gapItemFloor); Nothing for a gap made before it was kept.
 getDeviceGapFloor :: DB.Connection -> User -> Text -> IO (Maybe Int64)

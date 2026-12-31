@@ -60,6 +60,7 @@ module Simplex.Chat.Devices
     DeviceLinkAction (..),
     mirrorCallInvitation,
     mirrorCallOut,
+    endLostCall,
     callChanged,
     keepCallConnection,
     takeGroupNow,
@@ -164,6 +165,7 @@ import Data.Maybe (catMaybes, mapMaybe)
 import Text.Read (readMaybe)
 import Control.Concurrent.Async (Async, asyncThreadId)
 import Simplex.Chat.Library.Internal (ciContentHasLink)
+import Simplex.Chat.Library.Internal (callStatusItemContent)
 import Simplex.Chat.Store.Messages (createNewChatItemNoMsg, getLocalChatItem)
 import qualified Data.UUID as UUID
 import qualified Data.UUID.V4 as V4
@@ -1943,6 +1945,39 @@ callChanged user ct byUser old new_ = unless (not devicesSupported) $ (`catchAll
             _ -> Nothing
       sendDeviceCall user ct $ \connId -> DeviceCall {dcStep = s, dcConnId = connId, dcCallId = callId, dcInvitation = Nothing, dcMsgId = itemSharedMsgId, dcTime = ts, dcDuration = duration, dcStatus = status}
 
+-- | E9c2. The contact ended a call that this device does not have: the device that had it was restarted in the
+-- call (an answered call is not kept over a restart, only an invitation is), or gave the conversation after its
+-- restart. The last item of a call with the contact that did not end (accepted, connecting, in progress, or calling
+-- for longer than an invitation rings) is ended here, and the other devices of the user are told ("end" with the
+-- status): the device that was restarted in the call and the others show it ended. Only with other devices: a
+-- profile without them keeps what it did.
+endLostCall :: User -> Contact -> CallId -> CM ()
+endLostCall user ct@Contact {contactId} callId = unless (not devicesSupported) $ (`catchAllErrors` eToView) $ do
+  devices <- withStore' (`getActiveUserDevices` user)
+  -- with the lock of the contact: the message of the contact is processed with it
+  unless (null devices) $ do
+    ttl <- asks (callInvitationTTL . config)
+    now <- liftIO getCurrentTime
+    withStore' (\db -> getLastCallItemId db user contactId) >>= mapM_ (\itemId -> do
+      CChatItem _ ChatItem {meta = CIMeta {itemSharedMsgId, itemTs}, content} <- withStore $ \db -> getDirectChatItem db user contactId itemId
+      let lost = \case
+            CISCallPending -> diffUTCTime now itemTs > ttl
+            st -> st `elem` [CISCallAccepted, CISCallNegotiated, CISCallProgress]
+          unfinished = case content of
+            CIRcvCall st _ -> lost st
+            CISndCall st _ -> lost st
+            _ -> False
+      when unfinished $
+        callStatusItemContent user ct itemId WCSDisconnected >>= mapM_ (\aci -> do
+          updateDirectChatItemView user ct itemId aci False False Nothing Nothing
+          let ended = case aci of
+                ACIContent _ (CIRcvCall st d) -> Just (st, d)
+                ACIContent _ (CISndCall st d) -> Just (st, d)
+                _ -> Nothing
+          forM_ ended $ \(st, d) -> do
+            ts <- liftIO getCurrentTime
+            sendDeviceCall user ct $ \connId -> DeviceCall {dcStep = "end", dcConnId = connId, dcCallId = callId, dcInvitation = Nothing, dcMsgId = itemSharedMsgId, dcTime = ts, dcDuration = if st == CISCallEnded then Just d else Nothing, dcStatus = Just st}))
+
 -- | While this device has a call with the contact, it does not give the conversation to another device of the user.
 keepCallConnection :: Contact -> Bool -> CM ()
 keepCallConnection Contact {activeConn} keep =
@@ -2013,8 +2048,10 @@ receiveDeviceCall user DeviceCall {dcStep, dcConnId, dcCallId, dcInvitation, dcM
           -- the call that the user answered on another device ended
           Nothing -> forM_ dcMsgId $ \smId ->
             itemOf smId >>= \case
-              Right (CChatItem SMDRcv ChatItem {meta = CIMeta {itemId}, content = CIRcvCall CISCallAccepted _}) -> forM_ dcDuration $ \d ->
-                updateDirectChatItemView user ct itemId (ACIContent SMDRcv $ CIRcvCall CISCallEnded d) False False Nothing Nothing
+              -- E9c2: also the item of a device that was restarted in the call (connecting, in progress)
+              Right (CChatItem SMDRcv ChatItem {meta = CIMeta {itemId}, content = CIRcvCall st _})
+                | st `elem` [CISCallAccepted, CISCallNegotiated, CISCallProgress] -> forM_ dcDuration $ \d ->
+                    updateDirectChatItemView user ct itemId (ACIContent SMDRcv $ CIRcvCall CISCallEnded d) False False Nothing Nothing
               -- E9c2: the outgoing call of another device ended there: the same status here
               Right (CChatItem SMDSnd ChatItem {meta = CIMeta {itemId}, content = CISndCall st _})
                 | not (callComplete st) ->

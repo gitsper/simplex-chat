@@ -4665,7 +4665,8 @@ testDeviceCallAnswerTogether = withDevices 3 $ \ds cath -> do
 -- does it when the media stop: the chat core has no time limit of a call); the device that stopped had the
 -- conversation and kept it for the call. After its restart it keeps it no more: another device takes it.
 -- The same without the end of the contact: after the restart the conversation can be taken while the contact
--- still has the call, and the call ends for the contact later.
+-- still has the call, and the call ends for the contact later. In both, the end of the contact comes to a device
+-- without the call, which ends the call item there and on the other devices (endLostCall).
 testDeviceCallAnswererStops :: HasCallStack => TestParams -> IO ()
 testDeviceCallAnswererStops = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} os -> do
   let cath = head os
@@ -4698,6 +4699,9 @@ testDeviceCallAnswererStops = withDevicesX 3 id [cathProfile] withCath $ \Devs {
   labelled 8 (held d1) [Only 1]
   d2 <- dev 2
   labelled 9 (currentCallsOf d2) 0
+  -- check 16: the restarted device got the end of the contact for the call that it lost in the restart: the call
+  -- ended there and on the other devices
+  devs >>= mapM_ (\d -> labelled 16 (callItemsLike "incoming call: ended%" d) [Only 1])
   threadDelay 1000000
   -- round 2: the third device answers and stops, and is started again while the contact still has the call
   answerOn 1 3
@@ -4710,6 +4714,9 @@ testDeviceCallAnswererStops = withDevicesX 3 id [cathProfile] withCath $ \Devs {
   cath `send` ("/_call end @" <> ca)
   -- check 12: the call ended for the contact
   labelled 12 (callItemsLike "outgoing call: ended%" cath) [Only 2]
+  -- check 17: the first device got the end and has no call: it ended the call that did not end, and the other
+  -- devices did too, also the device that was restarted in the call
+  devs >>= mapM_ (\d -> labelled 17 (callItemsLike "incoming call: ended%" d) [Only 2])
   labelled 13 (currentCallsOf cath) 0
   -- check 14: the conversation works from the third device
   d3 <- dev 3

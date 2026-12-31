@@ -74,6 +74,7 @@ import Simplex.Chat.Operators
 import Simplex.Chat.Devices (deviceRcvItemTs, fileDescrNotHeld, relayFileDescr, deviceGroupItemExists, mirrorCallInvitation, callChanged, deviceItemExists, syncDeviceGroupEvent, mirrorGroupItemUpdate, mirrorGroupItemDeleted, mirrorGroupReaction, mirrorGroupReceipts, deviceFileReceived, deviceBundleRcvEvent, deviceBundleSndEvent, mirrorGroupSndFile, mirrorRcvFile, mirrorRcvFileDescr, mirrorSndFile, mirrorReceipts, connStillHeld, syncDeviceGroupMember, memberLeaseChanged, mirrorGroupRcvItem, contactLeaseChanged, contactSubscriptionEnded, mirrorItemUpdate, mirrorItemsDelete, mirrorRcvItem, mirrorReaction, processDeviceMessage, syncDeviceContact, markMirrors, markFileMirror, unmarkMirrors)
 import Simplex.Chat.Devices.Store (MirrorKey (..), getUserDevice)
 import Simplex.Chat.Devices (groupFileDescrsNotHeld, relayGroupFileDescr)
+import Simplex.Chat.Devices (endLostCall)
 import Simplex.Chat.Devices (deviceFileRcvEvent, deviceFileUploadSndEvent)
 import Simplex.Chat.Types
 import Simplex.Chat.Types.MemberRelations
@@ -3351,7 +3352,10 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
 
     -- to any call party
     xCallEnd :: Contact -> CallId -> RcvMessage -> CM ()
-    xCallEnd ct callId msg =
+    xCallEnd ct@Contact {contactId = ctId'} callId msg = do
+      -- E9c2: a call that this device does not have (lost in a restart on a device of the user) ends on all devices
+      calls <- asks currentCalls
+      whenM (isNothing <$> atomically (TM.lookup ctId' calls)) $ endLostCall user ct callId
       msgCurrentCall ct callId "x.call.end" msg $ \Call {chatItemId} -> do
         toView $ CEvtCallEnded user ct
         (Nothing,) <$> callStatusItemContent user ct chatItemId WCSDisconnected
