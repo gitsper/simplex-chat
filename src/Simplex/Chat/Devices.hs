@@ -59,6 +59,7 @@ module Simplex.Chat.Devices
     switchDeviceLinks,
     DeviceLinkAction (..),
     mirrorCallInvitation,
+    mirrorCallOut,
     callChanged,
     keepCallConnection,
     takeGroupNow,
@@ -1900,7 +1901,13 @@ mirrorCallInvitation :: User -> Contact -> CallId -> CallInvitation -> Maybe Sha
 mirrorCallInvitation user ct callId inv msgId ts = do
   -- a call that the invitation replaced is not kept
   keepCallConnection ct False
-  sendDeviceCall user ct $ \connId -> DeviceCall {dcStep = "inv", dcConnId = connId, dcCallId = callId, dcInvitation = Just inv, dcMsgId = msgId, dcTime = ts, dcDuration = Nothing}
+  sendDeviceCall user ct $ \connId -> DeviceCall {dcStep = "inv", dcConnId = connId, dcCallId = callId, dcInvitation = Just inv, dcMsgId = msgId, dcTime = ts, dcDuration = Nothing, dcStatus = Nothing}
+
+-- | E9c2. The call that the user started on this device: the other devices of the user show the outgoing call too
+-- (nothing rings there), and how it ended when this device says "end" (callChanged). Nothing goes to the contact.
+mirrorCallOut :: User -> Contact -> CallId -> ChatItem 'CTDirect 'MDSnd -> CM ()
+mirrorCallOut user ct callId ChatItem {meta = CIMeta {itemSharedMsgId, itemTs}} =
+  sendDeviceCall user ct $ \connId -> DeviceCall {dcStep = "out", dcConnId = connId, dcCallId = callId, dcInvitation = Nothing, dcMsgId = itemSharedMsgId, dcTime = itemTs, dcDuration = Nothing, dcStatus = Nothing}
 
 sendDeviceCall :: User -> Contact -> (AgentConnId -> DeviceCall) -> CM ()
 sendDeviceCall user Contact {activeConn} call =
@@ -1929,7 +1936,12 @@ callChanged user ct byUser old new_ = unless (not devicesSupported) $ (`catchAll
             CIRcvCall CISCallEnded d -> Just d
             CISndCall CISCallEnded d -> Just d
             _ -> Nothing
-      sendDeviceCall user ct $ \connId -> DeviceCall {dcStep = s, dcConnId = connId, dcCallId = callId, dcInvitation = Nothing, dcMsgId = itemSharedMsgId, dcTime = ts, dcDuration = duration}
+          -- E9c2: how the call ended here, for the item of an outgoing call on the other devices
+          status = case content of
+            CIRcvCall st _ -> Just st
+            CISndCall st _ -> Just st
+            _ -> Nothing
+      sendDeviceCall user ct $ \connId -> DeviceCall {dcStep = s, dcConnId = connId, dcCallId = callId, dcInvitation = Nothing, dcMsgId = itemSharedMsgId, dcTime = ts, dcDuration = duration, dcStatus = status}
 
 -- | While this device has a call with the contact, it does not give the conversation to another device of the user.
 keepCallConnection :: Contact -> Bool -> CM ()
@@ -1939,10 +1951,13 @@ keepCallConnection Contact {activeConn} keep =
 
 -- The call of a contact from the device that received its invitation, and what the user did with it on another device.
 receiveDeviceCall :: User -> DeviceCall -> CM ()
-receiveDeviceCall user DeviceCall {dcStep, dcConnId, dcCallId, dcInvitation, dcMsgId, dcTime, dcDuration} = do
+receiveDeviceCall user DeviceCall {dcStep, dcConnId, dcCallId, dcInvitation, dcMsgId, dcTime, dcDuration, dcStatus} = do
   cxt <- asks storeCxt
   withStore (\db -> getConnectionEntity db cxt user dcConnId) >>= \case
-    RcvDirectMsgConnection _ (Just ct@Contact {contactId}) -> do
+    -- E9c2: with the lock of the call commands (withCurrentCall'): a device that answers here while another device
+    -- says that the user answered or rejected there either answers before the call stops ringing here, or finds
+    -- no call; the call does not stop ringing between the check of its state and the offer.
+    RcvDirectMsgConnection _ (Just ct@Contact {contactId}) -> withContactLock "currentCall" contactId $ do
       calls <- asks currentCalls
       current <- liftIO . atomically $ TM.lookup contactId calls
       let ringing = case current of
@@ -1954,6 +1969,7 @@ receiveDeviceCall user DeviceCall {dcStep, dcConnId, dcCallId, dcInvitation, dcM
             toView $ CEvtCallEnded user ct
             updateDirectChatItemView user ct chatItemId (ACIContent SMDRcv content) False False Nothing Nothing
           callItem status = createChatItem user (CDDirectRcv ct) False (CIRcvCall status 0) dcMsgId Nothing (Just dcTime)
+          itemOf smId = withStore' $ \db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId smId
       case (dcStep, dcInvitation) of
         ("inv", Just CallInvitation {callType, callDhPubKey, callVRange = peerCallVRange}) -> do
           exists <- maybe (pure False) (\smId -> isRight <$> withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId smId)) dcMsgId
@@ -1977,15 +1993,32 @@ receiveDeviceCall user DeviceCall {dcStep, dcConnId, dcCallId, dcInvitation, dcM
                     toView $ CEvtCallInvitation RcvCallInvitation {user, contact = ct, callType, sharedKey, callUUID, callTs = dcTime}
                     toView $ CEvtNewChatItems user [aci]
               Nothing -> pure ()
-        ("taken", _) -> forM_ ringing $ stopRinging (CIRcvCall CISCallAccepted 0)
+        ("taken", _) -> case ringing of
+          Just call -> stopRinging (CIRcvCall CISCallAccepted 0) call
+          -- E9c2: the call does not ring here (this device was offline for its invitation and shows it as missed, or
+          -- the user rejected it here while another device answered): it shows that the call was answered there
+          Nothing -> forM_ dcMsgId $ \smId ->
+            itemOf smId >>= \case
+              Right (CChatItem SMDRcv ChatItem {meta = CIMeta {itemId}, content = CIRcvCall st _})
+                | st `elem` [CISCallPending, CISCallMissed, CISCallRejected] ->
+                    updateDirectChatItemView user ct itemId (ACIContent SMDRcv $ CIRcvCall CISCallAccepted 0) False False Nothing Nothing
+              _ -> pure ()
+        -- E9c2: the call that the user started on another device
+        ("out", Nothing) -> forM_ dcMsgId $ \smId ->
+          whenM (isLeft <$> itemOf smId) $
+            createChatItem user (CDDirectSnd ct) False (CISndCall CISCallPending 0) (Just smId) Nothing (Just dcTime) >>= \aci -> toView $ CEvtNewChatItems user [aci]
         ("rejected", _) -> forM_ ringing $ stopRinging (CIRcvCall CISCallRejected 0)
         ("end", _) -> case ringing of
           Just call -> stopRinging (CIRcvCall CISCallMissed 0) call
           -- the call that the user answered on another device ended
-          Nothing -> forM_ dcDuration $ \d -> forM_ dcMsgId $ \smId ->
-            withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId smId) >>= \case
-              Right (CChatItem SMDRcv ChatItem {meta = CIMeta {itemId}, content = CIRcvCall CISCallAccepted _}) ->
+          Nothing -> forM_ dcMsgId $ \smId ->
+            itemOf smId >>= \case
+              Right (CChatItem SMDRcv ChatItem {meta = CIMeta {itemId}, content = CIRcvCall CISCallAccepted _}) -> forM_ dcDuration $ \d ->
                 updateDirectChatItemView user ct itemId (ACIContent SMDRcv $ CIRcvCall CISCallEnded d) False False Nothing Nothing
+              -- E9c2: the outgoing call of another device ended there: the same status here
+              Right (CChatItem SMDSnd ChatItem {meta = CIMeta {itemId}, content = CISndCall st _})
+                | not (callComplete st) ->
+                    updateDirectChatItemView user ct itemId (ACIContent SMDSnd $ CISndCall (fromMaybe CISCallEnded dcStatus) (fromMaybe 0 dcDuration)) False False Nothing Nothing
               _ -> pure ()
         _ -> pure ()
     _ -> pure ()

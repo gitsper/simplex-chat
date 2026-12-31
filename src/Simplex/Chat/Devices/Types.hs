@@ -28,6 +28,7 @@ import Data.Text.Encoding (decodeLatin1, encodeUtf8)
 import Data.Time.Clock (UTCTime)
 import Simplex.Chat.Badges (BadgeProof)
 import Simplex.Chat.Call (CallId, CallInvitation)
+import Simplex.Chat.Messages.CIContent (CICallStatus)
 import Simplex.Chat.Protocol (MsgContent, MsgReaction)
 import Simplex.FileTransfer.Description (FileDigest)
 import Simplex.Chat.Types (FileDescr, MemberId, AgentConnId, LocalAlias, Profile, SecurityCode, SharedMsgId, VersionChat, VersionRangeChat)
@@ -729,6 +730,8 @@ data DeviceIntro = DeviceIntro
 -- the call. The device where the user answers takes the conversation, sends the offer and says "taken"; the
 -- device where the user rejects says "rejected"; the device that learns that the call ended says "end" (with the
 -- duration of a call that was made). The other devices stop ringing and show the same in the conversation.
+-- E9c2: the device where the user calls says "out" with the invitation that it sent (no invitation in the message:
+-- nothing rings); the other devices show the outgoing call, and its status from the "end" of that device.
 data DeviceCall = DeviceCall
   { dcStep :: Text,
     dcConnId :: AgentConnId,
@@ -737,7 +740,9 @@ data DeviceCall = DeviceCall
     -- | the id of the message with the invitation: the item of the call on every device
     dcMsgId :: Maybe SharedMsgId,
     dcTime :: UTCTime,
-    dcDuration :: Maybe Int
+    dcDuration :: Maybe Int,
+    -- | E9c2: the status of the item of the call on the device that says "end" (an outgoing call: how it ended there)
+    dcStatus :: Maybe CICallStatus
   }
   deriving (Eq, Show)
 

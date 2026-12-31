@@ -1708,6 +1708,8 @@ processChatCommand_ cxt nm = \case
           -- this device keeps the conversation while it has the call
           keepCallConnection ct True
           toView $ CEvtNewChatItems user [AChatItem SCTDirect SMDSnd (DirectChat ct) ci]
+          -- E9c2: the other devices of the user show the outgoing call
+          mirrorCallOut user ct callId ci
           ok user
       else throwCmdError $ "feature not allowed " <> T.unpack (chatFeatureNameText CFCalls)
   SendCallInvitation cName callType -> withUser $ \user -> do
@@ -1733,7 +1735,11 @@ processChatCommand_ cxt nm = \case
             offer = CallOffer {callType, rtcSession, callDhPubKey, callVersion}
             callState' = CallOfferSent {localCallType = callType, peerCallType, localCallSession = rtcSession, sharedKey}
             aciContent = ACIContent SMDRcv $ CIRcvCall CISCallAccepted 0
-        (SndMessage {msgId}, _) <- sendDirectContactMessage user ct (XCallOffer callId offer)
+        -- E9c2: this device keeps the conversation from before its offer. Kept only after the offer (callChanged),
+        -- the conversation could go in between to another device of the user where the user answered at the same
+        -- moment, and that device would send a second offer: the answer of the contact would come to that device.
+        keepCallConnection ct True
+        (SndMessage {msgId}, _) <- sendDirectContactMessage user ct (XCallOffer callId offer) `catchAllErrors` \e -> keepCallConnection ct False >> throwError e
         withFastStore' $ \db -> setDirectChatItemRead db user contactId chatItemId
         updateDirectChatItemView user ct chatItemId aciContent False False Nothing $ Just msgId
         pure $ Just call {callState = callState'}
