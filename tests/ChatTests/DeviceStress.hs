@@ -36,7 +36,7 @@ import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Simplex.Chat.Controller (ChatConfig (deviceGaveWait, deviceLeavePause, deviceTakeWait), ChatResponse (CRDeviceChats, CRDevices))
 import Control.Exception (bracket_)
-import Simplex.Chat.Devices (setDeviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
+import Simplex.Chat.Devices (setDevicePendingShareDelay, setDeviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
 import Simplex.Chat.Devices (setDeviceCopyBundleAfter, setDeviceOutboxCap)
 import Simplex.Chat.Devices (setDeviceCapsOff, setDeviceDropResetOk, setDeviceResetHold, setDeviceStaleAck)
 import Simplex.Chat.Devices (getDeviceMsgWatch, setDeviceMsgWatch)
@@ -269,6 +269,8 @@ chatDeviceStressTests = do
     longIt 600 "should give a message that the user sent to every device when the copy to one device failed" testDeviceStopWhileCopyingSent
     -- E9p: the "done" of a message that waited, for a device that the stop left without it
     longIt 600 "should remove the copy of a waiting message on every device when the device that sent it stopped before the done for one device" testDevicePendingDoneStop
+    -- E9d4b: the "pending" of a waiting message is kept with its row, before a flush can send it and keep the "done"
+    longIt 600 "should show no copy of a waiting message that another thread sent before the copies of it were kept" testDevicePendingBeforeDone
     longIt 600 "should give the messages of a group to every device when the copy to one device failed" testDeviceStopWhileCopyingGroup
     longIt 600 "should give the file of a message of the contact to every device when the copy to one device failed" testDeviceStopWhileCopyingFile
     -- E9d5: a file that the user sends, to the contact and to a group
@@ -3652,6 +3654,48 @@ testDevicePendingDoneStop = withDevicesC shortWaitCfg 3 3 id [cathProfile] withC
   threadDelay 3000000
   forM_ [d1', d2', d3] $ \d -> labelled 12 (sent d t) [Only 1]
   labelled 13 (rcvd cath t) [Only 1]
+
+-- | E9d4b. The other order of the race of E9p: the thread that keeps a waiting message kept its row, and the
+-- "pending" for the other devices after it; the lease could come between the two, and the flush sent the message and
+-- kept the "done" before the "pending". A device then got the sent message, the "done" (no copy: nothing to remove)
+-- and the "pending", and showed the copy beside the message for ever. The hook (setDevicePendingShareDelay) makes the
+-- thread of the second device wait 60 seconds after it kept the message (before E9d4b: between the row and the
+-- "pending"); the first device, which has the conversation, comes back in that time and gives it, and the second
+-- device sends the message. When the wait ends, no device may show a copy of it.
+testDevicePendingBeforeDone :: HasCallStack => TestParams -> IO ()
+testDevicePendingBeforeDone = withDevicesC shortWaitCfg 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} os -> do
+  let cath = head os
+      t = "pr"
+      shareDelay = 60 :: Int
+      copies d = query_' d "SELECT COUNT(1) FROM device_pending_copies"
+  ds0 <- devs
+  forM_ ds0 $ \d -> do
+    labelled 1 (activeDevices d) [Only 2]
+    labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  labelled 3 (held d1) [Only 1]
+  historiesCopied ds0
+  stopDev 1
+  (`finally` setDevicePendingShareDelay (chatController d2) Nothing) $ do
+    setDevicePendingShareDelay (chatController d2) (Just shareDelay)
+    t0 <- getCurrentTime
+    void $ sendTimed d2 ("@cath " <> t) t
+    labelled 4 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 1]
+    startDev 1
+    d1' <- dev 1
+    labelledFor 90 5 (rcvd cath t) [Only 1] `onException` leaseDiag [d1', d2]
+    -- the order was forced: the message was sent while the thread that kept it waited
+    sentAt <- getCurrentTime
+    let elapsed = realToFrac (diffUTCTime sentAt t0) :: Double
+    when (elapsed >= fromIntegral shareDelay - 5) $ expectationFailure $ "check 6: the message was sent " <> show elapsed <> " s after it was kept, not in the wait of the hook: the order was not forced"
+    -- the wait of the hook ends, and what the thread keeps after it has come to the devices
+    threadDelay $ (shareDelay + 15) * 1000000 - round (elapsed * 1000000)
+    forM_ [d1', d3] $ \d -> labelled 7 (copies d) [Only 0]
+    forM_ [d1', d2, d3] $ \d -> labelled 8 (sent d t) [Only 1]
+    labelled 9 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+    labelled 10 (rcvd cath t) [Only 1]
 
 -- | E9d4. The same for a group: a message of a member (a message of a group that comes again is dropped before its
 -- item, at SEDuplicateGroupMessage) and a message that the user sends.
