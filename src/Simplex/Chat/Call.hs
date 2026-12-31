@@ -178,7 +178,7 @@ data CallType = CallType
   deriving (Eq, Show)
 
 defaultCallType :: CallType
-defaultCallType = CallType CMVideo $ CallCapabilities {encryption = True}
+defaultCallType = CallType CMVideo $ CallCapabilities {encryption = True, videoCodecs = Nothing}
 
 encryptedCall :: CallType -> Bool
 encryptedCall CallType {capabilities = CallCapabilities {encryption}} = encryption
@@ -195,7 +195,9 @@ data CallMedia = CMAudio | CMVideo
   deriving (Eq, Show)
 
 data CallCapabilities = CallCapabilities
-  { encryption :: Bool
+  { encryption :: Bool,
+    -- video codecs whose frames the client encrypts and decrypts, in the order of preference; absent means ["vp8"]
+    videoCodecs :: Maybe [Text]
   }
   deriving (Eq, Show)
 

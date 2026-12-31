@@ -219,17 +219,7 @@ def _setup_signatures(lib: ctypes.CDLL) -> None:
 
 def _hs_init(lib: ctypes.CDLL) -> None:
     """Initialize the Haskell runtime exactly once. Mirrors cpp/simplex.cc:13-32."""
-    if sys.platform == "win32":
-        argv_strs = [b"simplex", b"+RTS", b"-A64m", b"-H64m", b"--install-signal-handlers=no"]
-    else:
-        argv_strs = [
-            b"simplex",
-            b"+RTS",
-            b"-A64m",
-            b"-H64m",
-            b"-xn",
-            b"--install-signal-handlers=no",
-        ]
+    argv_strs = [b"simplex", b"+RTS", b"-kc4k", b"-I0", b"--install-signal-handlers=no"]
     argc = c_int(len(argv_strs))
     arr = (c_char_p * (len(argv_strs) + 1))(*argv_strs, None)
     arr_ptr = ctypes.byref(ctypes.cast(arr, POINTER(c_char_p)))

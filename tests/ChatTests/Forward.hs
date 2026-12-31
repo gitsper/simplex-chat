@@ -48,6 +48,7 @@ chatForwardTests = do
     it "from contact to contact" testForwardContactToContactMulti
     it "from group to group" testForwardGroupToGroupMulti
     it "with relative paths: multiple files from contact to contact" testMultiForwardFiles
+    it "forwarded album gets a new album ID" testMultiForwardAlbum
 
 testForwardChannelToContact :: HasCallStack => TestParams -> IO ()
 testForwardChannelToContact ps =
@@ -786,6 +787,57 @@ testForwardGroupToGroupMulti =
       cath <## "      hi"
       cath <# "#club alice> -> forwarded"
       cath <## "      hey"
+
+testMultiForwardAlbum :: HasCallStack => TestParams -> IO ()
+testMultiForwardAlbum =
+  testChat3 aliceProfile bobProfile cathProfile $
+    \alice bob cath -> withXFTPServer alice $ do
+      connectUsers alice bob
+      connectUsers alice cath
+      let cm1 = composedMediaJson "image" "./tests/fixtures/test.jpg" ""
+          cm2 = composedMediaJson "image" "./tests/fixtures/logo.jpg" ""
+      alice ##> ("/_send @2 json [" <> cm1 <> "," <> cm2 <> "]")
+      alice <# "/f @bob ./tests/fixtures/test.jpg"
+      alice <## "use /fc 1 to cancel sending"
+      alice <# "/f @bob ./tests/fixtures/logo.jpg"
+      alice <## "use /fc 2 to cancel sending"
+      bob <# "alice> sends file test.jpg (136.5 KiB / 139737 bytes)"
+      bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
+      bob <# "alice> sends file logo.jpg (31.3 KiB / 32080 bytes)"
+      bob <## "use /fr 2 [<dir>/ | <path>] to receive it"
+      alice
+        <### [ "completed uploading file 1 (test.jpg) for bob",
+               "completed uploading file 2 (logo.jpg) for bob"
+             ]
+      msgId2 <- lastItemId alice
+      let msgId1 = show ((read msgId2 :: Int) - 1)
+
+      alice ##> ("/_forward @3 @2 " <> msgId1 <> "," <> msgId2)
+      alice <# "@cath <- you @bob"
+      alice <## "      test.jpg"
+      alice <# "/f @cath ./tests/fixtures/test.jpg"
+      alice <## "use /fc 3 to cancel sending"
+      alice <# "@cath <- you @bob"
+      alice <## "      logo.jpg"
+      alice <# "/f @cath ./tests/fixtures/logo.jpg"
+      alice <## "use /fc 4 to cancel sending"
+      cath <# "alice> -> forwarded"
+      cath <## "      test.jpg"
+      cath <# "alice> sends file test.jpg (136.5 KiB / 139737 bytes)"
+      cath <## "use /fr 1 [<dir>/ | <path>] to receive it"
+      cath <# "alice> -> forwarded"
+      cath <## "      logo.jpg"
+      cath <# "alice> sends file logo.jpg (31.3 KiB / 32080 bytes)"
+      cath <## "use /fr 2 [<dir>/ | <path>] to receive it"
+      alice
+        <### [ "completed uploading file 3 (test.jpg) for cath",
+               "completed uploading file 4 (logo.jpg) for cath"
+             ]
+
+      srcAlbumId <- albumOf 2 =<< chatItemAlbums alice "/_get chat @2 count=2"
+      fwdAlbumId <- albumOf 2 =<< chatItemAlbums alice "/_get chat @3 count=2"
+      fwdAlbumId `shouldNotBe` srcAlbumId
+      (albumOf 2 =<< chatItemAlbums cath "/_get chat @2 count=2") `shouldReturn` fwdAlbumId
 
 testMultiForwardFiles :: HasCallStack => TestParams -> IO ()
 testMultiForwardFiles =

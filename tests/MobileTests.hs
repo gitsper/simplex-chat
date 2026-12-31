@@ -12,9 +12,6 @@ module MobileTests (mobileTests) where
 import ChatClient
 import ChatTests.DBUtils
 import ChatTests.Utils
-import Codec.Picture (PixelRGB8 (..), generateImage)
-import Codec.Picture.JPEGTurbo (encodeRGB)
-import Control.Concurrent (forkIO)
 import Control.Concurrent.STM
 import Control.Monad (when)
 import Control.Monad.Except
@@ -23,7 +20,6 @@ import qualified Data.Aeson as J
 import qualified Data.Aeson.TH as JQ
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
-import qualified Data.ByteString.Base64 as B64
 import qualified Data.ByteString.Char8 as BS
 import Data.ByteString.Internal (create)
 import qualified Data.ByteString.Lazy.Char8 as LB
@@ -38,14 +34,10 @@ import Foreign.Ptr
 import Foreign.StablePtr
 import Foreign.Storable (peek)
 import GHC.IO.Encoding (setLocaleEncoding, setFileSystemEncoding, setForeignEncoding)
-import qualified GHC.IO.FD as FD
-import GHC.IO.Handle.FD (fdToHandle)
-import ImageTests (pngShortImageData, pngSideAbove16384)
 import JSONFixtures
 import Simplex.Chat
 import Simplex.Chat.Badges (BadgeInfo (..), BadgeRequest (..), BadgeType (..), generateMasterKey, verifyCredential)
 import Simplex.Chat.Controller (ChatConfig (..), ChatController (..), ChatDatabase (..))
-import Simplex.Chat.Image (maxDecodeMemoryMB)
 import Simplex.Chat.Mobile hiding (error)
 import Simplex.Chat.Mobile.Badges hiding (error)
 import Simplex.Chat.Mobile.File
@@ -69,12 +61,23 @@ import Simplex.Messaging.Encoding.String
 import Simplex.Messaging.Parsers (dropPrefix, sumTypeJSON)
 import System.Directory (canonicalizePath, copyFile, doesFileExist, getSymbolicLinkTarget, listDirectory)
 import System.FilePath ((</>))
-import System.IO (IOMode (..), hClose, hSetFileSize, utf8, withBinaryFile)
+import System.IO (utf8)
 import System.IO.Error (tryIOError)
 import System.Info (os)
+import Test.Hspec hiding (it)
+#if !defined(noImage)
+import Codec.Picture (PixelRGB8 (..), generateImage)
+import Codec.Picture.JPEGTurbo (encodeRGB)
+import Control.Concurrent (forkIO)
+import qualified Data.ByteString.Base64 as B64
+import qualified GHC.IO.FD as FD
+import GHC.IO.Handle.FD (fdToHandle)
+import ImageTests (pngShortImageData, pngSideAbove16384)
+import Simplex.Chat.Image (maxDecodeMemoryMB)
+import System.IO (IOMode (..), hClose, hSetFileSize, withBinaryFile)
 import System.Posix.Internals (c_open, fdStat, o_RDONLY, withFilePath)
 import System.Process (createPipeFd)
-import Test.Hspec hiding (it)
+#endif
 
 mobileTests :: HasCallStack => SpecWith TestParams
 mobileTests = do
@@ -110,6 +113,7 @@ mobileTests = do
       it "should parse and sanitize URI" testChatParseUri
     describe "Badges" $ do
       it "should generate key and issue badge via C API, verify credential" testBadgeKeygenIssueCApi
+#if !defined(noImage)
     describe "Images" $ do
       it "should resize image to data URI via C API" testResizeImageUriCApi
       it "should resize image to data size via C API" testResizeImageCApi
@@ -118,6 +122,7 @@ mobileTests = do
       it "should resize image from a file path via C API" testResizeImageFileCApi
       it "should resize image from a file descriptor via C API" testResizeImageFdCApi
       it "should refuse malformed PNG via C API" testResizeMalformedPngCApi
+#endif
 
 noActiveUser :: LB.ByteString
 noActiveUser =
@@ -433,6 +438,7 @@ testBadgeKeygenIssueCApi _ = do
   cred <- ffiResult =<< (peekCString =<< cChatBadgeIssue =<< newCString (LB.unpack (J.encode req)))
   verifyCredential publicKey cred `shouldReturn` True
 
+#if !defined(noImage)
 testResizeImageUriCApi :: TestParams -> IO ()
 testResizeImageUriCApi _ = do
   (ptr, len) <- cBuffer =<< B.readFile "./tests/fixtures/test.jpg"
@@ -537,6 +543,7 @@ cBuffer s = do
   ptr <- mallocBytes $ B.length s
   putByteString ptr s
   pure (ptr, fromIntegral $ B.length s)
+#endif
 
 -- Decode an FFI `BadgeResult` envelope, returning the result or failing on error.
 ffiResult :: FromJSON r => String -> IO r

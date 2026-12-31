@@ -63,7 +63,15 @@ struct MergedItems: Hashable, Equatable {
             }
 
             let revealed = item.mergeCategory == nil || revealedItems.contains(item.id)
-            if recent != nil, case let .grouped(items, _, _, _, mergeCategory, unreadIds, _, _) = recent, mergeCategory == category, let first = items.boxedValue.first, !revealedItems.contains(first.item.id) && !itemIsSplit {
+            let albumId = item.albumId
+            if let albumId, case let .album(items, recentAlbumId, unreadIds, _, hash) = recent, recentAlbumId == albumId, items.boxedValue.count < maxAlbumSize, let last = items.boxedValue.last, sameSender(last.item, item), !itemIsSplit {
+                let listItem = ListItem(item: item, prevItem: newerShown, nextItem: olderShown, unreadBefore: unreadBefore)
+                items.boxedValue.append(listItem)
+                hash.boxedValue += " " + listItem.genHash(revealedItems.contains(prev?.id ?? -1), revealedItems.contains(next?.id ?? -1))
+                if item.isRcvNew {
+                    unreadIds.boxedValue.insert(item.id)
+                }
+            } else if recent != nil, case let .grouped(items, _, _, _, mergeCategory, unreadIds, _, _) = recent, mergeCategory == category, let first = items.boxedValue.first, !revealedItems.contains(first.item.id) && !itemIsSplit {
                 let listItem = ListItem(item: item, prevItem: newerShown, nextItem: olderShown, unreadBefore: unreadBefore)
                 items.boxedValue.append(listItem)
 
@@ -95,6 +103,15 @@ struct MergedItems: Hashable, Equatable {
                         unreadIds: BoxedValue(item.isRcvNew ? Set(arrayLiteral: item.id) : Set()),
                         startIndexInReversedItems: index,
                         hash: listItem.genHash(revealedItems.contains(prev?.id ?? -1), revealedItems.contains(next?.id ?? -1))
+                    )
+                } else if let albumId {
+                    lastRangeInReversedForMergedItems = nil
+                    recent = MergedItem.album(
+                        items: BoxedValue([listItem]),
+                        albumId: albumId,
+                        unreadIds: BoxedValue(item.isRcvNew ? Set(arrayLiteral: item.id) : Set()),
+                        startIndexInReversedItems: index,
+                        hash: BoxedValue(listItem.genHash(revealedItems.contains(prev?.id ?? -1), revealedItems.contains(next?.id ?? -1)))
                     )
                 } else {
                     lastRangeInReversedForMergedItems = nil
@@ -167,6 +184,7 @@ enum MergedItem: Identifiable, Hashable, Equatable {
         switch self {
         case .single(_, _, let hash): hash + " 1"
         case .grouped(let items, _, _, _, _, _, _, let hash): hash + " \(items.boxedValue.count)"
+        case .album(let items, _, _, _, let hash): hash.boxedValue + " a\(items.boxedValue.count)"
         }
     }
 
@@ -195,6 +213,25 @@ enum MergedItem: Identifiable, Hashable, Equatable {
         hash: String
     )
 
+    /// Images and videos sent together (the same album id from the same sender), shown as one bubble.
+    /// `items` are newest first, as in reversedChatItems; the newest one carries the caption.
+    case album(
+        items: BoxedValue<[ListItem]>,
+        albumId: String,
+        unreadIds: BoxedValue<Set<Int64>>,
+        startIndexInReversedItems: Int,
+        hash: BoxedValue<String>
+    )
+
+    /// The album's items in the order they were sent, when this row is an album of 2 or more items.
+    var albumItems: [ChatItem]? {
+        if case let .album(items, _, _, _, _) = self, items.boxedValue.count > 1 {
+            items.boxedValue.map { $0.item }.sorted { ($0.meta.album?.albumIdx ?? 0, $0.id) < ($1.meta.album?.albumIdx ?? 0, $1.id) }
+        } else {
+            nil
+        }
+    }
+
     func revealItems(_ reveal: Bool, _ revealedItems: Binding<Set<Int64>>) {
         if case .grouped(let items, _, let revealedIdsWithinGroup, _, _, _, _, _) = self {
             var newRevealed = revealedItems.wrappedValue
@@ -220,13 +257,14 @@ enum MergedItem: Identifiable, Hashable, Equatable {
             switch self {
             case let .single(_, startIndexInReversedItems, _): startIndexInReversedItems
             case let .grouped(_, _, _, _, _, _, startIndexInReversedItems, _): startIndexInReversedItems
+            case let .album(_, _, _, startIndexInReversedItems, _): startIndexInReversedItems
             }
         }
     }
 
     var revealed: Bool {
         switch self {
-        case .single: true
+        case .single, .album: true
         case let .grouped(_, revealed, _, _, _, _, _, _): revealed
         }
     }
@@ -235,6 +273,7 @@ enum MergedItem: Identifiable, Hashable, Equatable {
         switch self {
         case let .single(item, _, _): item.item.isRcvNew
         case let .grouped(_, _, _, _, _, unreadIds, _, _): !unreadIds.boxedValue.isEmpty
+        case let .album(_, _, unreadIds, _, _): !unreadIds.boxedValue.isEmpty
         }
     }
 
@@ -242,6 +281,7 @@ enum MergedItem: Identifiable, Hashable, Equatable {
         switch self {
         case let .single(item, _, _): item
         case let .grouped(items, _, _, _, _, _, _, _): items.boxedValue[0]
+        case let .album(items, _, _, _, _): items.boxedValue[0]
         }
     }
 
@@ -249,6 +289,7 @@ enum MergedItem: Identifiable, Hashable, Equatable {
         switch self {
         case let .single(item, _, _): item
         case let .grouped(items, _, _, _, _, _, _, _): items.boxedValue[items.boxedValue.count - 1]
+        case let .album(items, _, _, _, _): items.boxedValue[items.boxedValue.count - 1]
         }
     }
 
@@ -256,7 +297,18 @@ enum MergedItem: Identifiable, Hashable, Equatable {
         switch self {
         case .single: startIndexInReversedItems
         case let .grouped(items, _, _, _, _, _, _, _): startIndexInReversedItems + items.boxedValue.count - 1
+        case let .album(items, _, _, _, _): startIndexInReversedItems + items.boxedValue.count - 1
         }
+    }
+}
+
+let maxAlbumSize = 10
+
+private func sameSender(_ a: ChatItem, _ b: ChatItem) -> Bool {
+    switch (a.chatDir, b.chatDir) {
+    case let (.groupRcv(ma), .groupRcv(mb)): ma.groupMemberId == mb.groupMemberId
+    case (.directSnd, .directSnd), (.directRcv, .directRcv), (.groupSnd, .groupSnd), (.channelRcv, .channelRcv), (.localSnd, .localSnd), (.localRcv, .localRcv): true
+    default: false
     }
 }
 
