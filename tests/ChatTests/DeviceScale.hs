@@ -666,7 +666,7 @@ testScaleXftpInterrupted full n ps = do
       withXFTPServer ps $ do
         waitFiles 115 secs "device 3" j files
         rowsJ <- mediaRows (mediaFolder ps 3) j "x-"
-        sameList 115 rowsJ final
+        sameList 115 rowsJ final `onException` h3Diag [d1, d2, j]
         labelledFor 60 115 (query_' j "SELECT COUNT(1) FROM device_files") [Only 0]
         rows2 <- mediaRows (mediaFolder ps 2) d2 "x-"
         sameList 116 rows2 final
@@ -680,6 +680,14 @@ testScaleXftpInterrupted full n ps = do
       labelled 118 (length <$> scaleFiles j "device_history_files" "alice" "x-") 0
       rss <- peakRssKb
       putStrLn $ "E9h5 measure: xftp-interrupted files=" <> show (length files) <> " bytes=" <> show (sum $ map mfSize files) <> " largest=" <> show (maximum $ map mfSize files) <> " down_s=" <> fixed2 (realToFrac (diffUTCTime tUp tDown)) <> " resume_s=" <> fixed2 (realToFrac (diffUTCTime tDone tUp)) <> " vmhwm_kb=" <> rss
+
+-- the direction of each item of a file and its file records, and what media on demand (H3) did, on each device
+h3Diag :: [TestCC] -> IO ()
+h3Diag ccs = forM_ (zip [1 :: Int ..] ccs) $ \(i, cc) -> do
+  files <- withCCTransaction cc (\db -> DB.query_ db "SELECT i.item_text, i.item_sent, f.file_id, f.ci_file_status FROM chat_items i JOIN files f ON f.chat_item_id = i.chat_item_id WHERE i.item_text LIKE 'x-%' ORDER BY i.item_text") :: IO [(String, Int, Int, String)]
+  reqs <- withCCTransaction cc (\db -> DB.query_ db "SELECT chat_item_id, state, COALESCE(device_id, 0), tried FROM device_file_reqs") :: IO [(Int, String, Int, String)]
+  ups <- withCCTransaction cc (\db -> DB.query_ db "SELECT file_id, device_id, uploaded FROM device_file_uploads") :: IO [(Int, Int, Int)]
+  putStrLn $ "DIAG H3 client " <> show i <> ": files " <> show files <> ", requests " <> show reqs <> ", uploads " <> show ups
 
 -- | A file of the tests of the media: the message <tag>-<no>, who sends it (1, 2: the first or the second device,
 -- 0: the contact), its size, and whether it is an image (an image of the contact is downloaded by a device when
