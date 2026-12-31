@@ -15,7 +15,7 @@ import ChatTests.Direct (serialize, testCallType, testWebRTCCallOffer, testWebRT
 import ChatTests.Utils
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (concurrently, concurrently_, mapConcurrently_)
-import Control.Exception (SomeException, bracket, finally, handle, onException)
+import Control.Exception (ErrorCall (..), SomeException, bracket, finally, handle, onException)
 import Data.Time.Clock (UTCTime (..), addUTCTime, diffUTCTime, getCurrentTime)
 import Control.Monad
 import Control.Monad.Except (runExceptT)
@@ -24,7 +24,7 @@ import qualified Data.ByteString.Base64 as B64
 import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy as LB
 import Data.IORef
-import Data.Maybe (catMaybes, isNothing)
+import Data.Maybe (catMaybes, isJust, isNothing)
 import qualified Simplex.Messaging.Crypto as C
 import Simplex.Messaging.Crypto.File (CryptoFile (..), CryptoFileArgs (..))
 import qualified Simplex.Messaging.Crypto.File as CF
@@ -44,9 +44,20 @@ import Simplex.Chat.Devices (deviceChats, listDevices)
 import Simplex.Chat.Devices (decodeDeviceMsg, encodeDeviceMsg, setDeviceHistoryOff, setDeviceHistorySync, setDeviceHistorySyncPage, setDeviceHistoryWait)
 import Simplex.Chat.Devices.Types (DeviceChatMsg (..), DeviceHistoryEnd (..), DeviceHistoryPage (..), DeviceHistoryReq (..))
 import Simplex.Chat.Devices (setDeviceFenceShut)
+import Simplex.Chat.Devices (setDeviceFileReqOff, setDeviceFileReqWait)
+import Simplex.Chat.Devices.Types (DeviceFile (..), DeviceFileNone (..), DeviceFileReq (..))
+import Simplex.Chat.Types (FileDescr (..), SharedMsgId (..))
 import Simplex.Chat.Devices (setDeviceListResendHeld, setDeviceListResendHeldAfterMe, setDeviceLoseAsk, setDeviceUsersFail)
 import Simplex.Chat.Devices.Types (DeviceIntro (..))
 import Simplex.Chat.Devices.Types (Device (deviceStatus, routerQueueFull), DeviceStatus (..))
+import Simplex.Chat.Devices.Types (Device (deviceId, unreachable))
+import Simplex.Chat.Controller (ChatController (smpAgent))
+import Simplex.Chat.Controller (ChatController (currentCalls))
+import Control.Concurrent.STM (readTVarIO)
+import Simplex.Messaging.Agent (deleteConnection)
+import Simplex.Messaging.Client (NetworkRequestMode (..))
+import qualified Data.Aeson as J
+import Data.Int (Int64)
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Store.Profiles (getUsers)
@@ -86,9 +97,18 @@ chatDeviceStressTests = do
     longIt 300 "should show that the removal waits for the router of a device whose queue is full, until it accepts the notice" testDeviceRemovalQueueFull
     -- E9f3e: a forgotten device is in the list of the devices while its removal waits for its router
     longIt 300 "should list a forgotten device whose queue is full until its router accepts the notice of the removal" testDeviceForgetQueueFull
+    -- E9f3b: a device whose router refuses the notice of a forced takeover with AUTH
+    longIt 400 "should show a device whose router refuses the notice of a forced takeover with AUTH as unreachable, and end the takeover only after the user forgets it" testDeviceUnreachable
   describe "calls" $ do
     longIt 600 "should make a call from a device that does not have the conversation: 3 devices" $ testDeviceCalls 3
     longIt 600 "should ring on all devices and answer on any of them: 3 devices" $ testDeviceIncomingCalls 3
+    -- E9c2: calls on several devices, and under faults
+    longIt 600 "should set up one call when two devices answer at the same moment: 3 devices" testDeviceCallAnswerTogether
+    longIt 600 "should end the call of a device that stopped in the call, and give its conversation after its restart: 3 devices" testDeviceCallAnswererStops
+    longIt 600 "should ring when the device with the conversation is back, and answer on another device: 3 devices" testDeviceCallHolderOffline
+    longIt 600 "should end in the same state on all devices when one device rejects while another answers: 3 devices" testDeviceCallRejectWhileAnswering
+    longIt 600 "should show an outgoing call and how it ended on the other devices: 3 devices" testDeviceOutgoingCallItems
+    longIt 600 "should ring on all devices and answer on any of them: 4 devices" $ testDeviceIncomingCalls 4
   describe "devices added and removed" $ do
     it "should tell a device that was offline of a device that was added" testDeviceAddedWhileOffline
     it "should remove a device while another device, with the conversation, is offline" testDeviceRemovedWhileOtherOffline
@@ -200,6 +220,31 @@ chatDeviceStressTests = do
     longIt 300 "should copy the history of a group and of the private notes to a device that joined, without a command" testDeviceHistorySyncChats
     longIt 300 "should copy the history of the groups after the conversations with contacts and the private notes" testDeviceHistorySyncGroupsLast
     longIt 300 "should keep the other messages of a page of a group, without an error, when a member is not on the device" testDeviceHistoryGroupUnknown
+  -- E9h6 (H3): the file of a message from another device of the user
+  describe "media on demand" $ do
+    it "should read the messages of media on demand, and a later one as an unknown message" $ \_ -> do
+      decodeDeviceMsg "{\"event\":\"fileReq2\",\"params\":{\"freqId\":\"r\"}}" `shouldBe` Right (DCMUnknown "fileReq2")
+      let req = DCMFileReq DeviceFileReq {freqId = "r", freqConnId = Just (AgentConnId "c"), freqGroup = Nothing, freqMemberId = Nothing, freqMsgId = SharedMsgId "m", freqSent = True, freqDigest = Nothing}
+          none' = DCMFileNone DeviceFileNone {noneReqId = "r", noneReason = "notHere"}
+          got = DCMFileGot "r"
+          descr = FileDescr {fileDescrText = "d", fileDescrPartNo = 1, fileDescrComplete = True}
+          mirrored = DeviceFile {fileConnId = Just (AgentConnId "c"), fileGroup = Nothing, fileMemberId = Nothing, fileMsgId = SharedMsgId "m", fileSent = False, fileName = "f", fileSize = 1, fileDigest = Nothing, fileDescr = descr, fileReqId = Nothing}
+          answer = DCMFile mirrored {fileReqId = Just "r"}
+      -- check 1: each message reads back as it was written
+      forM_ [req, none', got, answer, DCMFile mirrored] $ \m -> decodeDeviceMsg (encodeDeviceMsg m) `shouldBe` Right m
+      -- check 2: a file without a request is written as before (an earlier version reads the same message)
+      B.isInfixOf "fileReqId" (encodeDeviceMsg $ DCMFile mirrored) `shouldBe` False
+    longIt 300 "should get the file of a message from the main device when the router of the contact does not have it any more" testDeviceFileFromMain
+    longIt 300 "should get the file from another device when the main device does not have it, and go on after a device that does not answer as an earlier version" testDeviceFileFromOther
+    longIt 300 "should show that a file that no device has is not available, and not ask for it again" testDeviceFileUnavailable
+    -- E9h7: E9h6's open questions 3 and 5
+    longIt 300 "should ask the other devices for a file only when the router does not have it" testDeviceFileAskOnlyGone
+    longIt 300 "should get the file of a group message from the main device when the router of the member does not have it any more" testDeviceFileGroupFromMain
+  -- E9h7 (H4): the main device as the archive of the files of the profile
+  describe "archive" $ do
+    longIt 300 "should download on the main device every file that it gets a description for, without asking, and only there" testDeviceArchiveFiles
+    longIt 300 "should not download on the main device a file over its limit until the user asks, and count it" testDeviceArchiveLimit
+    longIt 300 "should get on the main device a file that another device fetched while it was offline past the expiry, and record a file that no device fetched" testDeviceArchiveBackfill
   describe "idle" $ do
     longIt 300 "should give a conversation that a device did not use back to the main device, which sends when that device stops" testDeviceIdleGives
     longIt 300 "should keep a conversation on the device while the user sends in it" testDeviceIdleUsed
@@ -224,6 +269,13 @@ chatDeviceStressTests = do
     longIt 600 "should give a message that the user sent to every device when the copy to one device failed" testDeviceStopWhileCopyingSent
     longIt 600 "should give the messages of a group to every device when the copy to one device failed" testDeviceStopWhileCopyingGroup
     longIt 600 "should give the file of a message of the contact to every device when the copy to one device failed" testDeviceStopWhileCopyingFile
+    -- E9d5: a file that the user sends, to the contact and to a group
+    longIt 600 "should give a file that the user sent to the contact to every device when the device stopped before the copies of the item" $ testDeviceStopWhileCopyingSentFile False StopBeforeItem
+    longIt 600 "should give a file that the user sent to the contact to every device when the device stopped during the upload" $ testDeviceStopWhileCopyingSentFile False StopInUpload
+    longIt 600 "should give a file that the user sent to the contact to every device when the device stopped before the copies of the description" $ testDeviceStopWhileCopyingSentFile False StopBeforeDescr
+    longIt 600 "should give a file that the user sent to a group to every device when the device stopped before the copies of the item" $ testDeviceStopWhileCopyingSentFile True StopBeforeItem
+    longIt 600 "should give a file that the user sent to a group to every device when the device stopped during the upload" $ testDeviceStopWhileCopyingSentFile True StopInUpload
+    longIt 600 "should give a file that the user sent to a group to every device when the device stopped before the copies of the description" $ testDeviceStopWhileCopyingSentFile True StopBeforeDescr
   describe "stop after the agent took a message" $ do
     longIt 600 "should not send a waiting message twice when the device stops before it records that the agent took it" $ testDeviceStopAfterTaken False
     longIt 600 "should not send a waiting message twice when its receipt comes before the device starts again" $ testDeviceStopAfterTaken True
@@ -237,6 +289,428 @@ chatDeviceStressTests = do
     longIt 3600 "should keep all messages, once and in order: 5 devices, short rounds, about 500 messages" $ testDeviceTraffic 5 60 3
     longIt 3600 "should keep all messages, once and in order: 5 devices, about 2300 messages" $ testDeviceTraffic 5 100 10
     longIt 10800 "should keep all messages, once and in order: 9 devices, about 5200 messages" $ testDeviceTraffic 9 150 15
+
+-- E9h6 (H3): media on demand. Three devices of alice and cath, the file server of the test, a folder for the files
+-- of each client (the devices from 1, cath the fourth). The contact's file comes to the device that has the
+-- conversation, which downloads it when it is up to autoAccept bytes; the other devices get the file offered (a file
+-- that is not an image). The test removes the chunk files of the file server, as the server does when the file
+-- expires: a description of the router of the contact fails with AUTH.
+withH3Devices :: HasCallStack => Integer -> (HasCallStack => TestCC -> TestCC -> TestCC -> TestCC -> IO ()) -> TestParams -> IO ()
+withH3Devices autoAccept test ps = withXFTPServer ps $ flip (withDevicesX 3 (\o -> o {autoAcceptFileSize = autoAccept}) [cathProfile] withCath) ps $ \Devs {dev, devs} os -> do
+  let cath = head os
+  ds <- devs
+  forM_ ds $ \d -> do
+    labelledFor 60 0 (activeDevices d) [Only 2]
+    labelledFor 60 0 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+  forM_ (zip [1 :: Int ..] (ds <> [cath])) $ \(i, cc) -> do
+    createDirectoryIfMissing True (h3Folder ps i)
+    cc `send` ("/_files_folder " <> h3Folder ps i)
+  B.readFile "./tests/fixtures/test.pdf" >>= B.writeFile (h3Folder ps 4 </> "test.pdf")
+  historiesCopied ds
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  test d1 d2 d3 cath
+
+h3Folder :: TestParams -> Int -> FilePath
+h3Folder ps i = tmpFile ps ("e9h6_files_" <> show i)
+
+-- the contact sends the file (test.pdf) with the text
+h3SendFile :: HasCallStack => TestCC -> String -> IO ()
+h3SendFile cath t = do
+  [Only aliceId] <- query_' cath "SELECT contact_id FROM contacts WHERE local_display_name = 'alice'"
+  cath `send` ("/_send @" <> show aliceId <> " json [{\"filePath\": \"test.pdf\", \"msgContent\": {\"type\": \"file\", \"text\": \"" <> t <> "\"}}]")
+
+h3ReqIds :: TestCC -> IO [Only String]
+h3ReqIds cc = withCCTransaction cc (`DB.query_` "SELECT req_id FROM device_file_reqs")
+
+-- the device asks for the file of the message with the text (/_device file)
+h3AskFile :: HasCallStack => TestCC -> String -> IO ()
+h3AskFile cc t = do
+  [Only ctId] <- query_' cc "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
+  [Only iId] <- withCCTransaction cc (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only t)) :: IO [Only Int]
+  cc `send` ("/_device file @" <> show ctId <> " " <> show iId)
+
+-- the status of the file of the message (without the progress)
+h3FileState :: TestCC -> String -> IO [String]
+h3FileState cc t = map (takeWhile (/= ' ') . fromOnly) <$> withCCTransaction cc (\db -> DB.query db "SELECT f.ci_file_status FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = ?" (Only t))
+
+-- the content of the complete file of the message, in the folder of the client
+h3Content :: TestParams -> Int -> TestCC -> String -> IO (Maybe B.ByteString)
+h3Content ps k cc t = do
+  rows <- withCCTransaction cc (\db -> DB.query db "SELECT f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = ? AND f.ci_file_status = 'rcv_complete'" (Only t)) :: IO [(Maybe FilePath, Maybe C.SbKey, Maybe C.CbNonce)]
+  case rows of
+    [(Just path, key, nonce)] -> either (const Nothing) (Just . LB.toStrict) <$> runExceptT (CF.readFile $ CryptoFile (h3Folder ps k </> path) (CFArgs <$> key <*> nonce))
+    _ -> pure Nothing
+
+-- the request of the device for a file: its state, the device asked (0: none), the devices that said no
+h3Req :: TestCC -> IO [(String, Int, String)]
+h3Req cc = withCCTransaction cc (`DB.query_` "SELECT state, COALESCE(device_id, 0), tried FROM device_file_reqs")
+
+-- the id that the device has for the other device
+h3DeviceId :: HasCallStack => TestCC -> TestCC -> IO Int
+h3DeviceId cc other = do
+  [Only u] <- ownDeviceUid other
+  [Only i] <- deviceIdOf cc u
+  pure i
+
+h3RemoveChunks :: HasCallStack => TestParams -> IO ()
+h3RemoveChunks ps = do
+  chunkFiles <- listDirectory (xftpServerFiles ps)
+  forM_ chunkFiles $ \f -> removeFile (xftpServerFiles ps </> f)
+
+-- | The device that has the conversation downloaded the file of the contact (1); the others have it offered (2). The
+-- router does not have the file any more. The second device asks for it: it tries the router of the contact (the
+-- description is fresh), gets AUTH, and asks the main device, which uploads the file again to the file server of
+-- the user: the second device has the file with its content (3). It says that the download ended, and the first
+-- device deletes the upload (nothing of it is on the file server any more, long before the 15 minutes without an
+-- answer, 4). The contact got nothing (5), and the third device did not ask (5).
+testDeviceFileFromMain :: HasCallStack => TestParams -> IO ()
+testDeviceFileFromMain ps = withH3Devices 1000000 (\d1 d2 d3 cath -> do
+  src <- B.readFile "./tests/fixtures/test.pdf"
+  h3SendFile cath "f1"
+  labelledFor 60 1 (h3FileState d1 "f1") ["rcv_complete"]
+  forM_ [d2, d3] $ \d -> labelledFor 60 2 (h3FileState d "f1") ["rcv_invitation"]
+  h3RemoveChunks ps
+  cathItems <- query_' cath "SELECT COUNT(1) FROM chat_items"
+  h3AskFile d2 "f1"
+  labelledFor 90 3 (h3FileState d2 "f1") ["rcv_complete"]
+  labelled 3 (h3Content ps 2 d2 "f1") (Just src)
+  labelledFor 60 4 (h3Req d2) []
+  labelledFor 60 4 (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+  labelledFor 60 4 (listDirectory (xftpServerFiles ps)) []
+  labelled 5 (query_' cath "SELECT COUNT(1) FROM chat_items") cathItems
+  labelled 5 (h3FileState d3 "f1") ["rcv_invitation"]) ps
+
+-- | The second device has the conversation and the file (10); the main device and the third device have it offered.
+-- The router does not have the file any more. The second device does with a request for a file what a version before
+-- media on demand does (it does not answer). The third device asks: the main device does not have the file, and the
+-- second device is asked (11); it took the request as a message that it does not know (nothing waits for it, 12) and
+-- uploaded nothing (13), and the messages between the devices go on (14). Asked again after its time (3 seconds
+-- here), no device is left in this round (15). With the version of media on demand the second device gives the file
+-- when the user asks again (16), and nothing of the request is left (17).
+testDeviceFileFromOther :: HasCallStack => TestParams -> IO ()
+testDeviceFileFromOther ps = withH3Devices 1000000 (\d1 d2 d3 cath -> do
+  src <- B.readFile "./tests/fixtures/test.pdf"
+  -- E9h7: the main device keeps no file without asking here (it would download the file of the second device, H4)
+  h4NoArchive d1
+  d2 `send` "@cath take"
+  labelledFor 60 10 (rcvd cath "take") [Only 1]
+  labelledFor 60 10 (held d2) [Only 1]
+  h3SendFile cath "f2"
+  labelledFor 60 10 (h3FileState d2 "f2") ["rcv_complete"]
+  forM_ [d1, d3] $ \d -> labelledFor 60 10 (h3FileState d "f2") ["rcv_invitation"]
+  h3RemoveChunks ps
+  d1Id <- h3DeviceId d3 d1
+  d2Id <- h3DeviceId d3 d2
+  setDeviceFileReqOff (chatController d2) True
+  setDeviceFileReqWait (chatController d3) (Just 3)
+  (`finally` (setDeviceFileReqOff (chatController d2) False >> setDeviceFileReqWait (chatController d3) Nothing)) $ do
+    h3AskFile d3 "f2"
+    labelledFor 90 11 (h3Req d3) [("asking", d2Id, show d1Id <> ":notHere")]
+    forM_ [d1, d2, d3] $ \d -> labelledFor 60 12 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+    labelled 13 (query_' d2 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+    labelled 13 (h3FileState d3 "f2") ["rcv_error"]
+    d3 `send` "@cath after-1"
+    labelledFor 60 14 (rcvd cath "after-1") [Only 1]
+    labelledFor 60 14 (sent d2 "after-1") [Only 1]
+    threadDelay 3500000
+    h3AskFile d3 "f2"
+    labelledFor 30 15 (h3Req d3) [("failed", 0, show d1Id <> ":notHere," <> show d2Id <> ":noAnswer")]
+  h3AskFile d3 "f2"
+  labelledFor 90 16 (h3FileState d3 "f2") ["rcv_complete"]
+  labelled 16 (h3Content ps 3 d3 "f2") (Just src)
+  labelledFor 60 17 (h3Req d3) []
+  labelledFor 60 17 (query_' d2 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+  labelled 17 (h3FileState d1 "f2") ["rcv_invitation"]) ps
+
+-- | No device downloaded the file (no file is received without asking here): each has it offered (20). The router
+-- does not have it any more. The second device asks: the main device and the third device do not have it, and the
+-- file is not available (21). Asked again, the device says so at once and asks no device again (22); nothing
+-- was uploaded, and the file stays as it was (23).
+testDeviceFileUnavailable :: HasCallStack => TestParams -> IO ()
+testDeviceFileUnavailable ps = withH3Devices 0 (\d1 d2 d3 cath -> do
+  -- E9h7: the main device keeps no file without asking here (H4)
+  h4NoArchive d1
+  h3SendFile cath "f3"
+  forM_ [d1, d2, d3] $ \d -> labelledFor 60 20 (h3FileState d "f3") ["rcv_invitation"]
+  h3RemoveChunks ps
+  d1Id <- h3DeviceId d2 d1
+  d3Id <- h3DeviceId d2 d3
+  h3AskFile d2 "f3"
+  labelledFor 90 21 (h3Req d2) [("unavailable", 0, show d1Id <> ":notHere," <> show d3Id <> ":notHere")]
+  forM_ [d1, d2, d3] $ \d -> labelledFor 60 22 (query_' d "SELECT COUNT(1) FROM device_outbox") [Only 0]
+  reqIds <- h3ReqIds d2
+  h3AskFile d2 "f3"
+  threadDelay 3000000
+  -- a new round would be a new request (another id)
+  labelled 22 (h3ReqIds d2) reqIds
+  labelled 22 (map (\(st, _, _) -> st) <$> h3Req d2) ["unavailable"]
+  forM_ [d1, d3] $ \d -> labelled 23 (query_' d "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+  labelled 23 (h3FileState d2 "f3") ["rcv_error"]
+  forM_ [d1, d3] $ \d -> labelled 23 (h3FileState d "f3") ["rcv_invitation"]) ps
+
+-- | E9h7 (E9h6's open question 3): the other devices are asked for a file only when the router does not have it. The
+-- main device has the file of the contact (80), the second device has it offered. A download that failed in another
+-- way (the test writes an error of the network into the status) is not asked for: the device says so (80) and asks
+-- no device (81). When the router does not have the file (AUTH), the main device is asked and gives it: the second
+-- device has it with its content (82), and nothing of the request or the upload is left (83).
+testDeviceFileAskOnlyGone :: HasCallStack => TestParams -> IO ()
+testDeviceFileAskOnlyGone ps = withH3Devices 1000000 (\d1 d2 _d3 cath -> do
+  src <- B.readFile "./tests/fixtures/test.pdf"
+  h3SendFile cath "f5"
+  labelledFor 60 80 (h3FileState d1 "f5") ["rcv_complete"]
+  labelledFor 60 80 (h3FileState d2 "f5") ["rcv_invitation"]
+  [Only iId] <- withCCTransaction d2 (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only ("f5" :: String))) :: IO [Only Int]
+  h4SetFileStatus d2 "f5" "rcv_error other network"
+  void $ allLines d2
+  h3AskFile d2 "f5"
+  labelledClock 30 80 (filter ("file of item " `isPrefixOf`) <$> allLines d2) ["file of item " <> show iId <> ": error"]
+  labelled 81 (h3Req d2) []
+  labelled 81 (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+  labelled 81 (h3FileState d2 "f5") ["rcv_error"]
+  h3RemoveChunks ps
+  h4SetFileStatus d2 "f5" "rcv_error auth"
+  h3AskFile d2 "f5"
+  labelledFor 90 82 (h3FileState d2 "f5") ["rcv_complete"]
+  labelled 82 (h3Content ps 2 d2 "f5") (Just src)
+  labelledFor 60 83 (h3Req d2) []
+  labelledFor 60 83 (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]) ps
+
+-- | For a test of media on demand that failed: on each device the records of the files (id, item, status, the
+-- download of the agent), the requests, the uploads, the downloads and uploads of the agent, and the last lines.
+h3FileDiag :: [TestCC] -> IO ()
+h3FileDiag ds = forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> handle (\e -> putStrLn ("DIAG device " <> show i <> " not read: " <> show (e :: SomeException))) $ do
+  files <- withCCTransaction d (`DB.query_` "SELECT f.file_id, f.chat_item_id, f.ci_file_status, hex(r.agent_rcv_file_id) FROM files f LEFT JOIN rcv_files r ON r.file_id = f.file_id ORDER BY f.file_id") :: IO [(Int, Maybe Int, Maybe String, Maybe String)]
+  reqs <- withCCTransaction d (`DB.query_` "SELECT req_id, chat_item_id, state, device_id, tried, file_id FROM device_file_reqs") :: IO [(String, Int, String, Maybe Int, String, Maybe Int)]
+  uploads <- withCCTransaction d (`DB.query_` "SELECT file_id, device_id, req_id, uploaded, updated_at FROM device_file_uploads") :: IO [(Int, Int, String, Int, String)]
+  rcv <- withCCAgentTransaction d (`DB.query_` "SELECT rcv_file_id, status, deleted, error FROM rcv_files") :: IO [(Int, String, Int, Maybe String)]
+  snd' <- withCCAgentTransaction d (`DB.query_` "SELECT snd_file_id, status, deleted, error FROM snd_files") :: IO [(Int, String, Int, Maybe String)]
+  ls <- allLines d
+  putStrLn $ "DIAG device " <> show i <> " files (id, item, status, agent file) " <> show files <> ", requests " <> show reqs <> ", uploads " <> show uploads <> ", agent rcv_files " <> show rcv <> ", agent snd_files " <> show snd' <> ", last lines " <> show (map (take 160) $ drop (length ls - 15) ls)
+
+-- the status of the file of the message with the text, as the test writes it
+h4SetFileStatus :: TestCC -> String -> String -> IO ()
+h4SetFileStatus cc t st = withCCTransaction cc $ \db -> DB.execute db "UPDATE files SET ci_file_status = ? WHERE chat_item_id IN (SELECT chat_item_id FROM chat_items WHERE item_text = ?)" (st, t)
+
+-- | E9h7 (E9h6's open question 5): media on demand in a group. cath sends a file to the group: the main device, which
+-- has the connections of the group, downloads it (70); the second device has it offered (71). The router does not
+-- have the file any more. The second device asks for it (/_device file #<group>): it tries the router of the member,
+-- gets AUTH, and asks the main device, which finds the message by the group and the member and uploads the file again:
+-- the second device has it with its content (72); nothing of the request or the upload is left (73); the members got
+-- nothing new (74).
+testDeviceFileGroupFromMain :: HasCallStack => TestParams -> IO ()
+testDeviceFileGroupFromMain ps = withXFTPServer ps $ flip (withDevicesX 2 (\o -> o {autoAcceptFileSize = 1000000}) [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1))) ps $ \Devs {dev} os -> do
+  let cath = head os
+      dan = os !! 1
+      src = groupTestContent "g-doc" 40000
+  d1 <- dev 1
+  d2 <- dev 2
+  labelledFor 60 70 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+  folders <- groupFileFolders ps [d1, d2, cath, dan]
+  B.writeFile (folders !! 2 </> "g-doc.bin") src
+  -- as the contact tests of H3 (withH3Devices): the background copy of the history has ended
+  historiesCopied [d1, d2]
+  gc <- groupIdOf cath
+  cath `send` ("/_send #" <> gc <> " json [{\"filePath\": \"g-doc.bin\", \"msgContent\": {\"type\": \"file\", \"text\": \"g-doc\"}}]")
+  forM_ [d1, d2, dan] $ \c -> labelledFor 60 70 (rcvd c "g-doc") [Only 1]
+  labelledFor 90 70 (groupFileState (head folders) d1 "g-doc") [("rcv_complete", Just (digestB src))]
+  labelledFor 60 71 (map fst <$> groupFileState (folders !! 1) d2 "g-doc") ["rcv_invitation"]
+  h3RemoveChunks ps
+  counts <- forM [cath, dan] $ \c -> query_' c "SELECT COUNT(1) FROM chat_items"
+  g2 <- groupIdOf d2
+  [Only iId] <- withCCTransaction d2 (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only ("g-doc" :: String))) :: IO [Only Int]
+  d2 `send` ("/_device file #" <> g2 <> " " <> show iId)
+  labelledFor 90 72 (groupFileState (folders !! 1) d2 "g-doc") [("rcv_complete", Just (digestB src))] `onException` (h3FileDiag [d1, d2] >> leaseDiag [d1, d2])
+  labelledFor 60 73 (h3Req d2) []
+  labelledFor 60 73 (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+  labelledFor 60 73 (listDirectory (xftpServerFiles ps)) []
+  forM_ (zip [cath, dan] counts) $ \(c, n) -> labelled 74 (query_' c "SELECT COUNT(1) FROM chat_items") n
+
+-- E9h7 (H4): the main device as the archive. Two devices of alice and cath, the file server of the test, a folder for
+-- the files of each client in its options (the devices from 1, cath the third: a device that starts again has its
+-- folder before it gets a message). No client downloads without asking by the setting of the tests
+-- (autoAcceptFileSize 0): what the main device downloads, it downloads by its own rule.
+withH4Devices :: HasCallStack => (HasCallStack => Devs -> TestCC -> IO ()) -> TestParams -> IO ()
+withH4Devices test ps = do
+  forM_ [1 .. 3 :: Int] $ createDirectoryIfMissing True . h4Folder ps
+  withXFTPServer ps $
+    bracket
+      (mapM (\(p, i) -> createTestChat ps testCfg (optsOf i) (show i) False p) (zip (deviceProfiles 2 <> [cathProfile]) [1 :: Int ..]) >>= newIORef . map Just)
+      (\ref -> readIORef ref >>= mapConcurrently_ (mapM_ (stopTestChat ps)))
+      $ \ref -> do
+        ccs <- catMaybes <$> readIORef ref
+        let ds = take 2 ccs
+            cath = ccs !! 2
+            dev i = readIORef ref >>= maybe (error $ "device " <> show i <> " is stopped") pure . (!! (i - 1))
+            setAt i v = modifyIORef ref $ \l -> take (i - 1) l <> [v] <> drop i l
+            stopDev i = dev i >>= stopTestChat ps >> setAt i Nothing
+            startDev i = readIORef ref >>= \l -> when (isNothing (l !! (i - 1))) $ startTestChat ps testCfg (optsOf i) (show i) >>= setAt i . Just
+            devs = catMaybes . take 2 <$> readIORef ref
+        withCath (head ds) [cath]
+        pairDevices ds
+        forM_ ds $ \d -> labelledFor 60 0 (activeDevices d) [Only 1]
+        historiesCopied ds
+        test Devs {dev, stopDev, startDev, devs} cath
+        threadDelay 1000000
+        readIORef ref >>= mapConcurrently_ drain . catMaybes
+  where
+    optsOf i = testOpts {markRead = False, autoAcceptFileSize = 0, optFilesFolder = Just (h4Folder ps i)}
+
+h4Folder :: TestParams -> Int -> FilePath
+h4Folder ps i = tmpFile ps ("e9h7_files_" <> show i)
+
+-- the contact sends the file of its folder with the text
+h4SendFile :: HasCallStack => TestCC -> String -> String -> IO ()
+h4SendFile cath name t = do
+  [Only aliceId] <- query_' cath "SELECT contact_id FROM contacts WHERE local_display_name = 'alice'"
+  cath `send` ("/_send @" <> show aliceId <> " json [{\"filePath\": \"" <> name <> "\", \"msgContent\": {\"type\": \"file\", \"text\": \"" <> t <> "\"}}]")
+
+-- | The status of the file of the message with the text (its first word), and the digest of its content when it is
+-- complete (read from the folder of the client k).
+h4FileState :: TestParams -> Int -> TestCC -> String -> IO [(String, Maybe B.ByteString)]
+h4FileState ps k cc t = do
+  rows <- withCCTransaction cc (\db -> DB.query db "SELECT f.ci_file_status, f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = ?" (Only t)) :: IO [(String, Maybe FilePath, Maybe C.SbKey, Maybe C.CbNonce)]
+  forM rows $ \(st, path_, key, nonce) -> do
+    let s' = takeWhile (/= ' ') st
+    c <- case path_ of
+      Just path
+        | s' == "rcv_complete" -> either (const Nothing) (Just . digestB . LB.toStrict) <$> runExceptT (CF.readFile $ CryptoFile (h4Folder ps k </> path) (CFArgs <$> key <*> nonce))
+      _ -> pure Nothing
+    pure (s', c)
+
+-- the id of the file of the message with the text
+h4FileId :: HasCallStack => TestCC -> String -> IO Int
+h4FileId cc t =
+  withCCTransaction cc (\db -> DB.query db "SELECT f.file_id FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = ?" (Only t)) >>= \case
+    [Only fId] -> pure fId
+    r -> error $ "the file of " <> t <> ": " <> show (r :: [Only Int])
+
+-- | As labelledFor, with the time by the clock: an action that reads the lines of a client (allLines) takes a second
+-- or more, and labelledFor counts its tries of 100 ms (in c39c a failing check of lines ran into the time limit of
+-- the test instead of naming its check).
+labelledClock :: (HasCallStack, Eq a, Show a) => Int -> Int -> IO a -> a -> IO ()
+labelledClock secs k action expected = do
+  end <- addUTCTime (fromIntegral secs) <$> getCurrentTime
+  let go = do
+        r <- action
+        now <- getCurrentTime
+        if r == expected
+          then pure ()
+          else if now > end then expectationFailure ("check " <> show k <> ": expected " <> show expected <> ", got " <> show r) else threadDelay 100000 >> go
+  go
+
+-- what the device says of itself as the archive (/device archive)
+h4Archive :: TestCC -> IO [String]
+h4Archive cc = do
+  cc `send` "/device archive"
+  filter ("archive: " `isPrefixOf`) <$> allLines cc
+
+h4ArchiveLine :: Bool -> Int -> Int -> Int -> String
+h4ArchiveLine isMain limit notFetched expired =
+  "archive: "
+    <> (if isMain then "main device, files up to " <> show limit <> " bytes without asking" else "not the main device (limit " <> show limit <> " bytes on the main device)")
+    <> ", not fetched: " <> show notFetched <> ", expired before any device fetched them: " <> show expired
+
+-- the main device downloads no file without asking (a limit of 0 bytes), for the tests of media on demand (H3)
+h4NoArchive :: HasCallStack => TestCC -> IO ()
+h4NoArchive d1 = do
+  d1 `send` "/device archive limit=0"
+  labelledFor 30 0 (query_' d1 "SELECT archive_limit FROM device_archive") [Only 0]
+
+-- | The main device downloads every file that it gets a description for, without asking: a file of 5 MB that the
+-- contact sent to it (40), which the second device has offered as before (41); a file of 5 MB that the contact sent
+-- while the second device had the conversation, which the second device offers (42) and the main device downloads
+-- with the description that the second device gave it (43). The main device says that it is the archive and that it
+-- fetched everything (44); the second device says that it is not the main device, and that it did not fetch the two
+-- files (45).
+testDeviceArchiveFiles :: HasCallStack => TestParams -> IO ()
+testDeviceArchiveFiles ps = withH4Devices (\Devs {dev} cath -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  let a1 = groupTestContent "a1" 5242880
+      a2 = groupTestContent "a2" 5242880
+  B.writeFile (h4Folder ps 3 </> "a1.bin") a1
+  B.writeFile (h4Folder ps 3 </> "a2.bin") a2
+  h4SendFile cath "a1.bin" "a1"
+  labelledFor 120 40 (h4FileState ps 1 d1 "a1") [("rcv_complete", Just (digestB a1))]
+  labelledFor 60 41 (h3FileState d2 "a1") ["rcv_invitation"]
+  d2 `send` "@cath take"
+  labelledFor 60 42 (rcvd cath "take") [Only 1]
+  labelledFor 60 42 (held d2) [Only 1]
+  h4SendFile cath "a2.bin" "a2"
+  labelledFor 60 42 (h3FileState d2 "a2") ["rcv_invitation"]
+  labelledFor 120 43 (h4FileState ps 1 d1 "a2") [("rcv_complete", Just (digestB a2))]
+  -- after the main device downloaded both: the second device still offers them
+  labelled 42 (h3FileState d2 "a2") ["rcv_invitation"]
+  labelled 41 (h3FileState d2 "a1") ["rcv_invitation"]
+  labelledClock 30 44 (h4Archive d1) [h4ArchiveLine True 104857600 0 0]
+  labelledClock 30 45 (h4Archive d2) [h4ArchiveLine False 104857600 2 0]) ps
+
+-- | The limit of the main device, set by the command (1 MB here instead of the 100 MB of the apps, so that the test
+-- moves no 100 MB), is kept (50). A file of 1.5 MB (the case of a file of 150 MB) is not downloaded: it is offered
+-- (51); a file of 500 KB is downloaded (52); the main device counts the file that it did not fetch (53). The user asks
+-- for the large file: it is downloaded (54), and no file is left that the main device did not fetch (55).
+testDeviceArchiveLimit :: HasCallStack => TestParams -> IO ()
+testDeviceArchiveLimit ps = withH4Devices (\Devs {dev} cath -> do
+  d1 <- dev 1
+  let big = groupTestContent "b1" 1572864
+      small = groupTestContent "b2" 512000
+  B.writeFile (h4Folder ps 3 </> "b1.bin") big
+  B.writeFile (h4Folder ps 3 </> "b2.bin") small
+  d1 `send` "/device archive limit=1048576"
+  labelledFor 30 50 (query_' d1 "SELECT archive_limit FROM device_archive") [Only 1048576]
+  labelledClock 30 50 (h4Archive d1) [h4ArchiveLine True 1048576 0 0]
+  h4SendFile cath "b1.bin" "b1"
+  h4SendFile cath "b2.bin" "b2"
+  labelledFor 120 52 (h4FileState ps 1 d1 "b2") [("rcv_complete", Just (digestB small))]
+  labelled 51 (h4FileState ps 1 d1 "b1") [("rcv_invitation", Nothing)]
+  labelledClock 30 53 (h4Archive d1) [h4ArchiveLine True 1048576 1 0]
+  fId <- h4FileId d1 "b1"
+  d1 `send` ("/freceive " <> show fId)
+  labelledFor 120 54 (h4FileState ps 1 d1 "b1") [("rcv_complete", Just (digestB big))]
+  labelledClock 30 55 (h4Archive d1) [h4ArchiveLine True 1048576 0 0]) ps
+
+-- | The main device is offline past the time the router keeps a file, while the second device has the conversation:
+-- the contact sends two files; the user fetches the first one on the second device, nobody fetches the second one
+-- (60). The router does not have them any more (61: the test removes its chunk files). The main device is back: it
+-- gets the messages and the descriptions from the second device, its downloads fail with AUTH, and it asks the second
+-- device. The first file comes from it with its content (62); the second one is on no device, and it is recorded as
+-- expired before any device fetched it (63). The main device counts it (64); nothing of the request or the upload is
+-- left (65); the contact got nothing (66).
+testDeviceArchiveBackfill :: HasCallStack => TestParams -> IO ()
+testDeviceArchiveBackfill ps = withH4Devices (\Devs {dev, stopDev, startDev} cath -> do
+  d1 <- dev 1
+  d2 <- dev 2
+  let c1 = groupTestContent "c1" 300000
+      c2 = groupTestContent "c2" 200000
+  B.writeFile (h4Folder ps 3 </> "c1.bin") c1
+  B.writeFile (h4Folder ps 3 </> "c2.bin") c2
+  d2 `send` "@cath take"
+  labelledFor 60 60 (rcvd cath "take") [Only 1]
+  labelledFor 60 60 (held d2) [Only 1]
+  d2Id <- h3DeviceId d1 d2
+  stopDev 1
+  h4SendFile cath "c1.bin" "c1"
+  h4SendFile cath "c2.bin" "c2"
+  labelledFor 60 60 (h3FileState d2 "c1") ["rcv_invitation"]
+  labelledFor 60 60 (h3FileState d2 "c2") ["rcv_invitation"]
+  fId <- h4FileId d2 "c1"
+  d2 `send` ("/freceive " <> show fId)
+  labelledFor 120 60 (h4FileState ps 2 d2 "c1") [("rcv_complete", Just (digestB c1))]
+  labelled 60 (h3FileState d2 "c2") ["rcv_invitation"]
+  h3RemoveChunks ps
+  labelled 61 (listDirectory (xftpServerFiles ps)) []
+  cathItems <- query_' cath "SELECT COUNT(1) FROM chat_items"
+  startDev 1
+  d1' <- dev 1
+  labelledFor 120 62 (h4FileState ps 1 d1' "c1") [("rcv_complete", Just (digestB c1))]
+  labelledFor 120 63 (h3Req d1') [("unavailable", 0, show d2Id <> ":notHere")]
+  labelled 63 (h3FileState d1' "c2") ["rcv_error"]
+  labelledClock 30 64 (h4Archive d1') [h4ArchiveLine True 104857600 1 1]
+  labelledFor 60 65 (query_' d2 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+  labelledFor 60 65 (listDirectory (xftpServerFiles ps)) []
+  labelled 66 (query_' cath "SELECT COUNT(1) FROM chat_items") cathItems) ps
 
 -- a test with its own time limit, in seconds
 longIt :: HasCallStack => Int -> String -> (TestParams -> Expectation) -> SpecWith TestParams
@@ -3201,6 +3675,116 @@ testDeviceStopWhileCopyingFile ps = withXFTPServer ps $ flip (withDevicesX 3 id 
     labelled 11 (itemFiles d) [Only 1]
   labelledFor 30 12 (mirrorsPending d1') [Only 0]
 
+-- | E9d5: where the first device stops while it gives a file that the user sent to the other devices.
+data SentFileStop
+  = -- | after the item was kept and before its copies (so the copies of the description fail too): the triggers
+    StopBeforeItem
+  | -- | during the upload: a real stop, while the file server is away and the upload waits
+    StopInUpload
+  | -- | after the upload and before the copy of the description for the third device: the triggers
+    StopBeforeDescr
+  deriving (Eq, Show)
+
+-- | E9d5. The first device sends a file (s-file.bin, 20000 bytes) to cath (or to the group "team" of cath and dan),
+-- and stops while it gives it to the other devices: the item of the message (E9d4's record, device_mirror_pending),
+-- and after the upload one description of the file for each device (the agent gives them once: they are kept in
+-- device_snd_file_mirrors until the copy for the device is kept). The triggers stand for a stop between the copies
+-- (stopCopiesTo); the stop during the upload is a real one. After the start every device has the item once and the
+-- file (the devices download a sent file up to 32 MB), and no record is left.
+testDeviceStopWhileCopyingSentFile :: HasCallStack => Bool -> SentFileStop -> TestParams -> IO ()
+testDeviceStopWhileCopyingSentFile inGroup stop ps = withServer $ flip (withDevicesX 3 id profiles setup) ps $ \Devs {dev, stopDev, startDev, devs} os -> do
+  let t = "s-file"
+      src = groupTestContent t 20000
+      contacts = take (length profiles) os
+  ds0 <- devs
+  forM_ ds0 $ \d -> do
+    labelled 1 (activeDevices d) [Only 2]
+    labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+    when inGroup $ labelledFor 60 3 (query_' d "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  -- the first device has the conversation
+  labelled 4 (if inGroup then groupConnsNotHeld d1 else map (\(Only h) -> Only (1 - h)) <$> held d1) [Only 0]
+  historiesCopied ds0
+  folders <- groupFileFolders ps (ds0 <> contacts)
+  B.writeFile (head folders </> "s-file.bin") src
+  chatRef <-
+    if inGroup
+      then ("#" <>) <$> groupIdOf d1
+      else do
+        [Only ctId] <- query_' d1 "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
+        pure ("@" <> show ctId)
+  case stop of
+    StopBeforeItem -> stopCopiesTo d1 ""
+    StopBeforeDescr -> stopCopiesTo d1 " AND instr(CAST(NEW.body AS TEXT), '\"event\":\"file\"') > 0"
+    StopInUpload -> pure ()
+  d1 `send` ("/_send " <> chatRef <> " json [{\"filePath\": \"s-file.bin\", \"msgContent\": {\"type\": \"file\", \"text\": \"" <> t <> "\"}}]")
+  forM_ contacts $ \c -> labelledFor 60 5 (rcvd c t) [Only 1]
+  labelledFor 60 6 (sent d2 t) [Only 1]
+  let complete k i d = labelledFor 120 k (sentFileState (folders !! (i - 1)) d t) [("snd_complete", Just (digestB src))]
+      restart = do
+        stopDev 1
+        startDev 1
+        d1' <- dev 1
+        d1' `send` ("/_files_folder " <> head folders)
+        pure d1'
+  d1' <- case stop of
+    StopInUpload -> do
+      labelledFor 60 8 (sent d3 t) [Only 1]
+      threadDelay 3000000
+      -- the upload waits for the file server: no description yet, on any device
+      labelled 9 ((\st -> length st == 1 && notElem "snd_complete" (map fst st)) <$> sentFileState (head folders) d1 t) True
+      forM_ [(2, d2), (3, d3)] $ \(i, d) -> labelled 10 (sentFileState (folders !! (i - 1)) d t) []
+      labelledFor 30 11 ((,) <$> mirrorsPending d1 <*> sndFileMirrors d1) ([Only 0], [Only 0])
+      restart
+    _ -> do
+      complete 7 1 d1
+      complete 7 2 d2
+      threadDelay 3000000
+      -- the stop was made where it was meant: the third device has no copy of the description (and of the item when
+      -- the stop was before it), and the records stay
+      labelled 8 (sent d3 t) [Only (if stop == StopBeforeItem then 0 else 1)] `onException` copyDiag [d1, d2, d3] t
+      labelled 9 (sentFileState (folders !! 2) d3 t) []
+      labelled 10 (mirrorsPending d1) [Only 1]
+      labelled 11 (sndFileMirrors d1) [Only 1]
+      restart
+  (if stop == StopInUpload then withXFTPServer ps else id) $ do
+    labelledFor 60 12 (sent d3 t) [Only 1]
+    complete 13 1 d1'
+    complete 13 2 d2
+    complete 13 3 d3 `onException` copyDiag [d1', d2, d3] t
+    -- once on every device, with one file; the message was not sent again
+    threadDelay 3000000
+    forM_ (zip [1 ..] [d1', d2, d3]) $ \(i, d) -> do
+      labelled 14 (sent d t) [Only 1]
+      labelled 15 (sentFileState (folders !! (i - 1)) d t) [("snd_complete", Just (digestB src))]
+    forM_ contacts $ \c -> labelled 16 (rcvd c t) [Only 1]
+    labelledFor 30 17 ((,) <$> mirrorsPending d1' <*> sndFileMirrors d1') ([Only 0], [Only 0])
+  where
+    withServer = if stop == StopInUpload then id else withXFTPServer ps
+    profiles = if inGroup then [cathProfile, danProfile] else [cathProfile]
+    setup :: HasCallStack => TestCC -> [TestCC] -> IO ()
+    setup d1 os = if inGroup then createGroup3 "team" d1 (head os) (os !! 1) else withCath d1 os
+
+-- | E9d5: the status of the file of the message that the user sent with the text, and the digest of its content when
+-- it is complete (read from the folder of the client): one for each file of the message. A device has the file of a
+-- message that the user sent from another device when it downloaded it.
+sentFileState :: FilePath -> TestCC -> String -> IO [(String, Maybe B.ByteString)]
+sentFileState folder cc text = do
+  rows <- withCCTransaction cc (\db -> DB.query db "SELECT f.ci_file_status, f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = 1 AND i.item_text = ?" (Only text)) :: IO [(String, Maybe FilePath, Maybe C.SbKey, Maybe C.CbNonce)]
+  forM rows $ \(st, path_, key, nonce) -> do
+    let s = takeWhile (/= ' ') st
+    c <- case path_ of
+      Just path
+        | s == "snd_complete" ->
+            either (const Nothing) (Just . digestB . LB.toStrict) <$> runExceptT (CF.readFile $ CryptoFile (folder </> path) (CFArgs <$> key <*> nonce))
+      _ -> pure Nothing
+    pure (s, c)
+
+sndFileMirrors :: TestCC -> IO [Only Int]
+sndFileMirrors d = query_' d "SELECT COUNT(1) FROM device_snd_file_mirrors"
+
 -- | E9d4: on the device, the copies for the device with the largest id (the third device, added last) that match the
 -- condition fail, and so does the deletion of the records of the copies (device_mirror_pending), as when the chat stops
 -- between the copies. The triggers end with the connection: startTestChat opens new ones.
@@ -4087,6 +4671,101 @@ testDeviceForgetQueueFull = withDevicesX 2 id [cathProfile] withCath $ \Devs {de
   untilGone 1800
   labelledFor 90 11 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
 
+-- | E9f3b (E9vf4; E8, F29 (a)). The router of a device refuses the notice of a forced takeover with AUTH: here the
+-- second device deleted its connection to the first one, with its queue at the router, without telling. For the first
+-- device that is the same as a router that lost its store while the device lives. The user forgets the third device,
+-- which has the conversation and is lost: the takeover of the first device waits for its notice to the second device
+-- (the agent counts AUTH as read only when the device is gone), and the first device shows that the second one
+-- can't be reached: the line of the event (DEV_UNREACHABLE), the list of the devices, /devices. When the user forgets
+-- the second device too, the mark is gone and the takeover ends.
+testDeviceUnreachable :: HasCallStack => TestParams -> IO ()
+testDeviceUnreachable = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  d3 `send` "@cath on the third"
+  labelled 2 (rcvd cath "on the third") [Only 1]
+  forM_ [d1, d2] $ \d -> labelled 3 (held d) [Only 0]
+  -- the first device knows that the third one has it (it takes it when the user forgets the third one)
+  threadDelay 3000000
+  let ownUid d = withCCTransaction d (\db -> DB.query_ db "SELECT p.device_uid FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'") :: IO [Only String]
+      connOn d u = withCCTransaction d (\db -> DB.query db "SELECT device_id, agent_conn_id FROM devices WHERE device_uid = ?" (Only u)) :: IO [(Int64, AgentConnId)]
+      marked = map (\d -> (deviceId d, unreachable d == Just True)) <$> devicesOf d1
+      -- the deliveries that wait in the agent of the first device on its connection to the second device
+      waitingTo c = withCCAgentTransaction d1 (\db -> DB.query db "SELECT COUNT(1) FROM snd_message_deliveries WHERE conn_id = ? AND failed = 0" (Only c)) :: IO [Only Int]
+  [Only u1] <- ownUid d1
+  [Only u2] <- ownUid d2
+  [Only u3] <- ownUid d3
+  [(i2, c12)] <- connOn d1 u2
+  [(i3, _)] <- connOn d1 u3
+  [(_, AgentConnId c21)] <- connOn d2 u1
+  -- check 4: no device is marked, and the JSON of a device has no field for it
+  listed <- devicesOf d1
+  labelled 4 (pure $ map unreachable listed) [Nothing, Nothing]
+  labelled 4 (pure $ any (B.isInfixOf "\"unreachable\"" . LB.toStrict . J.encode) listed) False
+  -- the second device deletes its queue at the router without telling, and is off; the third one is lost
+  runExceptT (deleteConnection (smpAgent $ chatController d2) NRMBackground c21) >>= either (\e -> expectationFailure $ "the second device did not delete its connection: " <> show e) pure
+  stopDev 2
+  stopDev 3
+  -- the line of the answer can come after the line of the event: only the event is read (check 5)
+  t0 <- getCurrentTime
+  d1 `send` ("/device forget " <> show i3)
+  (do
+    -- check 5: the line of the event
+    seen5 <- seenLineWithin 60 d1 "can't be reached. Remove it only if it is off or wiped"
+    unless seen5 $ expectationFailure "check 5: no line that the second device can't be reached"
+    -- check 6: the list of the devices marks the second device
+    labelledFor 30 6 (lookup i2 <$> marked) (Just True)
+    -- check 7: in its JSON, which reads back the same
+    ds <- devicesOf d1
+    forM_ [d | d <- ds, deviceId d == i2] $ \d -> do
+      labelled 7 (pure $ B.isInfixOf "\"unreachable\":true" $ LB.toStrict $ J.encode d) True
+      labelled 7 (pure $ J.decode (J.encode d) == Just d) True
+    -- check 8: /devices says it
+    d1 `send` "/devices"
+    seen8 <- seenLineWithin 20 d1 "can't be reached: remove it only if it is off or wiped"
+    unless seen8 $ expectationFailure "check 8: /devices does not say that the second device can't be reached"
+    -- check 9: the takeover waits, past the time in which it ended when AUTH counted as read (the notices age in
+    -- 36 s: the fence interval of the agent, its grace, the tolerance of the clocks and the send deadline)
+    now <- getCurrentTime
+    threadDelay $ max 0 $ round ((50 - realToFrac (diffUTCTime now t0)) * 1000000 :: Double)
+    labelled 9 (held d1) [Only 0]
+    -- check 10: the notice to the second device still waits in the agent, and the mark stays
+    labelled 10 ((/= [Only 0]) <$> waitingTo c12) True
+    labelled 10 (lookup i2 <$> marked) (Just True)
+    -- the removal of the third device completes (its notice aged): then the user can forget the second one
+    labelledFor 120 11 (query_' d1 "SELECT COUNT(1) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice' AND p.pending_change IS NOT NULL") [Only 0]
+    d1 `send` ("/device forget " <> show i2)
+    -- check 12: the mark is gone (the device is not listed, or listed without it)
+    labelledFor 30 12 ((/= Just True) . lookup i2 <$> marked) True
+    -- check 13: the takeover ends, and the first device sends in the conversation
+    labelledFor 120 13 (held d1) [Only 1]
+    d1 `send` "@cath after the takeover"
+    labelledFor 60 14 (rcvd cath "after the takeover") [Only 1]
+    labelled 15 (query_' cath "SELECT COUNT(1) FROM chat_items WHERE item_content_tag = 'rcvDecryptionError'") [Only 0])
+    `onException` do
+      leaseDiag [d1]
+      forM_ [("device 1", d1), ("cath", cath)] $ \(name, c) -> allLines c >>= \ls -> putStrLn ("DIAG " <> name <> " lines: " <> show (drop (length ls - 16) ls))
+
+-- E9f3b: the devices in the list of the devices (listDevices)
+devicesOf :: TestCC -> IO [Device]
+devicesOf cc = withCCUser cc $ \u ->
+  runExceptT (listDevices u) `runReaderT` chatController cc >>= \case
+    Right (CRDevices _ ds _ _ _ _ _ _) -> pure ds
+    Right _ -> fail "not the list of the devices"
+    Left e -> fail $ "the list of the devices failed: " <> show e
+
+-- E9f3b: whether a line with the text comes within the seconds (the lines before it are read; a terminal that is
+-- quiet for more than the 20 s of getTermLine is no failure)
+seenLineWithin :: HasCallStack => Int -> TestCC -> String -> IO Bool
+seenLineWithin secs cc s = isJust <$> timeout (secs * 1000000) go
+  where
+    go = timeout 1000000 (getTermLine cc) >>= \case
+      Just l | s `isInfixOf` l -> pure ()
+      _ -> go
+
 -- E9f3e: the devices in the list of the devices (listDevices), with their state and whether the removal waits for
 -- the router of the device
 devicesInList :: HasCallStack => TestCC -> IO [(DeviceStatus, Bool)]
@@ -4301,6 +4980,300 @@ testDeviceIncomingCalls n = withDevices n $ \ds cath -> do
     d `send` ("@cath after calls " <> show i)
     rcvd cath ("after calls " <> show i) `shouldEventuallyReturn` [Only 1]
   (sum . map fromOnly . concat <$> mapM held ds) `shouldEventuallyReturn` 1
+
+-- E9c2: the contact id of a contact on a client, for the call commands
+callCtId :: TestCC -> String -> IO String
+callCtId cc name = do
+  [Only i] <- withCCTransaction cc (\db -> DB.query db "SELECT contact_id FROM contacts WHERE local_display_name = ?" (Only name)) :: IO [Only Int]
+  pure (show i)
+
+-- the items of calls (both directions) whose text is like the pattern
+callItemsLike :: String -> TestCC -> IO [Only Int]
+callItemsLike t cc = withCCTransaction cc (\db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text LIKE ?" (Only t))
+
+-- the sent items whose text is like the pattern (an outgoing call on this device or, mirrored, on another one)
+sentCallItems :: String -> TestCC -> IO [Only Int]
+sentCallItems t cc = withCCTransaction cc (\db -> DB.query db "SELECT COUNT(1) FROM chat_items WHERE item_text LIKE ? AND item_sent = 1" (Only t))
+
+-- the text of the last item of an incoming call
+lastCallItem :: TestCC -> IO [Only String]
+lastCallItem cc = withCCTransaction cc (`DB.query_` "SELECT item_text FROM chat_items WHERE item_text LIKE 'incoming call:%' ORDER BY chat_item_id DESC LIMIT 1")
+
+-- the calls that the client has now (0 or 1: the tests have one contact)
+currentCallsOf :: TestCC -> IO Int
+currentCallsOf cc = length <$> readTVarIO (currentCalls $ chatController cc)
+
+-- | E9c2 (a). Two devices answer the call at the same moment: one of them sends the offer and has the call, the
+-- other stops ringing and shows the call as answered (on the other device), and no second offer goes to the contact
+-- (the device that answers keeps the conversation from before its offer). Two rounds.
+testDeviceCallAnswerTogether :: HasCallStack => TestParams -> IO ()
+testDeviceCallAnswerTogether = withDevices 3 $ \ds cath -> do
+  forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only 2]
+  ca <- callCtId cath "alice"
+  let d2 = ds !! 1
+      d3 = ds !! 2
+  c2 <- callCtId d2 "cath"
+  c3 <- callCtId d3 "cath"
+  forM_ [1 :: Int, 2] $ \k -> do
+    cath `send` ("/_call invite @" <> ca <> " " <> serialize testCallType)
+    -- check 1: the call rings on all devices
+    forM_ ds $ \d -> labelled 1 (callItemsLike "incoming call: calling..." d) [Only 1]
+    concurrently_
+      (d2 `send` ("/_call offer @" <> c2 <> " " <> serialize testWebRTCCallOffer))
+      (d3 `send` ("/_call offer @" <> c3 <> " " <> serialize testWebRTCCallOffer))
+    -- check 2: the contact got the offer
+    labelled 2 (callItemsLike "outgoing call: accepted" cath) [Only 1]
+    -- check 3: one of the two devices has the call (the command of the other one waits for the conversation)
+    labelledFor 40 3 (sum <$> mapM currentCallsOf [d2, d3]) 1
+    n2 <- currentCallsOf d2
+    let (winner, rest) = if n2 == 1 then (d2, [head ds, d3]) else (d3, [head ds, d2])
+    -- check 4: it has the conversation
+    labelled 4 (held winner) [Only 1]
+    -- check 5: no device rings
+    forM_ ds $ \d -> labelled 5 (callItemsLike "incoming call: calling..." d) [Only 0]
+    forM_ rest $ \d -> do
+      -- check 6: the other devices have no call; check 7: they show the call as answered
+      labelled 6 (currentCallsOf d) 0
+      labelled 7 (callItemsLike "incoming call: accepted" d) [Only 1]
+    cath `send` ("/_call answer @" <> ca <> " " <> serialize testWebRTCSession)
+    -- check 8: the answer of the contact came to the device that has the call
+    labelled 8 (callItemsLike "incoming call: connecting..." winner) [Only 1]
+    cath `send` ("/_call end @" <> ca)
+    forM_ ds $ \d -> do
+      -- check 9: the call ended on all devices; check 10: no device has a call (none sent a second offer)
+      labelled 9 (callItemsLike "incoming call: ended%" d) [Only k]
+      labelled 10 (currentCallsOf d) 0
+    -- check 11: the contact has one call, ended
+    labelled 11 (callItemsLike "outgoing call: ended%" cath) [Only k]
+    -- the command of the other device ends (it waits for the conversation for deviceTakeWait)
+    threadDelay 16000000
+  -- check 12: the conversation works from every device after the calls
+  forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
+    d `send` ("@cath after calls " <> show i)
+    labelledFor 40 12 (rcvd cath ("after calls " <> show i)) [Only 1]
+
+-- | E9c2 (b). The device that answered stops in the call (the process stops). The contact ends the call (its app
+-- does it when the media stop: the chat core has no time limit of a call); the device that stopped had the
+-- conversation and kept it for the call. After its restart it keeps it no more: another device takes it.
+-- The same without the end of the contact: after the restart the conversation can be taken while the contact
+-- still has the call, and the call ends for the contact later. In both, the end of the contact comes to a device
+-- without the call, which ends the call item there and on the other devices (endLostCall).
+testDeviceCallAnswererStops :: HasCallStack => TestParams -> IO ()
+testDeviceCallAnswererStops = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} os -> do
+  let cath = head os
+  devs >>= mapM_ (\d -> activeDevices d `shouldEventuallyReturn` [Only 2])
+  ca <- callCtId cath "alice"
+  let answerOn k i = do
+        cath `send` ("/_call invite @" <> ca <> " " <> serialize testCallType)
+        -- check 1: the call rings on all devices
+        devs >>= mapM_ (\d -> labelled 1 (callItemsLike "incoming call: calling..." d) [Only 1])
+        d <- dev i
+        c <- callCtId d "cath"
+        d `send` ("/_call offer @" <> c <> " " <> serialize testWebRTCCallOffer)
+        -- check 2: the contact got the offer; check 3: the answer came to the device; check 4: it has the conversation
+        labelled 2 (callItemsLike "outgoing call: accepted" cath) [Only 1]
+        cath `send` ("/_call answer @" <> ca <> " " <> serialize testWebRTCSession)
+        labelled 3 (callItemsLike "incoming call: connecting..." d) [Only (k :: Int)]
+        labelled 4 (held d) [Only 1]
+  -- round 1: the second device answers and stops; the contact ends the call while it is stopped
+  answerOn 1 2
+  stopDev 2
+  cath `send` ("/_call end @" <> ca)
+  -- check 5: the call ended for the contact; check 6: the contact has no call
+  labelled 5 (callItemsLike "outgoing call: ended%" cath) [Only 1]
+  labelled 6 (currentCallsOf cath) 0
+  startDev 2
+  d1 <- dev 1
+  d1 `send` "@cath after the restart 1"
+  -- check 7: the first device took the conversation from the second device after its restart, and sent
+  labelledFor 40 7 (rcvd cath "after the restart 1") [Only 1]
+  labelled 8 (held d1) [Only 1]
+  d2 <- dev 2
+  labelled 9 (currentCallsOf d2) 0
+  -- check 16: the restarted device got the end of the contact for the call that it lost in the restart: the call
+  -- ended there and on the other devices
+  devs >>= mapM_ (\d -> labelled 16 (callItemsLike "incoming call: ended%" d) [Only 1])
+  threadDelay 1000000
+  -- round 2: the third device answers and stops, and is started again while the contact still has the call
+  answerOn 1 3
+  stopDev 3
+  startDev 3
+  d1 `send` "@cath after the restart 2"
+  -- check 10: the first device took the conversation from the third device after its restart
+  labelledFor 40 10 (rcvd cath "after the restart 2") [Only 1]
+  labelled 11 (held d1) [Only 1]
+  cath `send` ("/_call end @" <> ca)
+  -- check 12: the call ended for the contact
+  labelled 12 (callItemsLike "outgoing call: ended%" cath) [Only 2]
+  -- check 17: the first device got the end and has no call: it ended the call that did not end, and the other
+  -- devices did too, also the device that was restarted in the call
+  devs >>= mapM_ (\d -> labelled 17 (callItemsLike "incoming call: ended%" d) [Only 2])
+  labelled 13 (currentCallsOf cath) 0
+  -- check 14: the conversation works from the third device
+  d3 <- dev 3
+  d3 `send` "@cath from the third device"
+  labelledFor 40 14 (rcvd cath "from the third device") [Only 1]
+  labelled 15 (currentCallsOf d3) 0
+
+-- | E9c2 (c). The device that has the conversation is offline when the contact calls: no device rings (the
+-- invitation waits on the router for that device). When it is back within a minute, the call rings on all devices,
+-- and the user answers on another device, which takes the conversation. Then the device that has the conversation
+-- stops while the call rings, and the user answers on another device: it waits for the conversation until that
+-- device is back.
+testDeviceCallHolderOffline :: HasCallStack => TestParams -> IO ()
+testDeviceCallHolderOffline = withDevicesC (const testCfg {deviceTakeWait = 300}) 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} os -> do
+  let cath = head os
+      ringing d = callItemsLike "incoming call: calling..." d
+  devs >>= mapM_ (\d -> activeDevices d `shouldEventuallyReturn` [Only 2])
+  ca <- callCtId cath "alice"
+  d1 <- dev 1
+  labelled 1 (held d1) [Only 1]
+  stopDev 1
+  cath `send` ("/_call invite @" <> ca <> " " <> serialize testCallType)
+  threadDelay 3000000
+  -- check 2: nothing rings while the device with the conversation is offline
+  forM_ [2, 3] $ \i -> dev i >>= \d -> labelled 2 (ringing d) [Only 0]
+  startDev 1
+  -- check 3: it rings on all devices when the device is back
+  devs >>= mapM_ (\d -> labelledFor 40 3 (ringing d) [Only 1])
+  d2 <- dev 2
+  c2 <- callCtId d2 "cath"
+  d2 `send` ("/_call offer @" <> c2 <> " " <> serialize testWebRTCCallOffer)
+  -- check 4: the contact got the offer of the second device; check 5: it took the conversation
+  labelled 4 (callItemsLike "outgoing call: accepted" cath) [Only 1]
+  labelled 5 (held d2) [Only 1]
+  -- check 6: no device rings
+  devs >>= mapM_ (\d -> labelled 6 (ringing d) [Only 0])
+  cath `send` ("/_call answer @" <> ca <> " " <> serialize testWebRTCSession)
+  labelled 7 (callItemsLike "incoming call: connecting..." d2) [Only 1]
+  cath `send` ("/_call end @" <> ca)
+  -- check 8: the call ended on all devices
+  devs >>= mapM_ (\d -> labelled 8 (callItemsLike "incoming call: ended%" d) [Only 1])
+  threadDelay 1000000
+  -- the second device has the conversation, and stops while the next call rings
+  cath `send` ("/_call invite @" <> ca <> " " <> serialize testCallType)
+  devs >>= mapM_ (\d -> labelled 9 (ringing d) [Only 1])
+  stopDev 2
+  d3 <- dev 3
+  c3 <- callCtId d3 "cath"
+  d3 `send` ("/_call offer @" <> c3 <> " " <> serialize testWebRTCCallOffer)
+  threadDelay 2000000
+  startDev 2
+  -- check 10: the third device got the conversation when the second device was back, and sent its offer
+  labelledFor 40 10 (callItemsLike "outgoing call: accepted" cath) [Only 1]
+  labelled 11 (held d3) [Only 1]
+  -- check 12: no device rings (the second device rang again after its start, with the invitation it kept)
+  devs >>= mapM_ (\d -> labelled 12 (ringing d) [Only 0])
+  cath `send` ("/_call answer @" <> ca <> " " <> serialize testWebRTCSession)
+  labelled 13 (callItemsLike "incoming call: connecting..." d3) [Only 1]
+  cath `send` ("/_call end @" <> ca)
+  -- check 14: the second call ended on all devices
+  devs >>= mapM_ (\d -> labelled 14 (callItemsLike "incoming call: ended%" d) [Only 2])
+  devs >>= mapM_ (\d -> labelled 15 (currentCallsOf d) 0)
+
+-- | E9c2 (d). The user rejects the call on one device while answering it on another: the devices end in the same
+-- state, with one call or none. Round 1: the answering device has the conversation (its offer is sent at once, the
+-- answer comes first); round 2: it does not (it takes the conversation first, the rejection comes first).
+testDeviceCallRejectWhileAnswering :: HasCallStack => TestParams -> IO ()
+testDeviceCallRejectWhileAnswering = withDevices 3 $ \ds cath -> do
+  forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only 2]
+  ca <- callCtId cath "alice"
+  let d1 = head ds
+      d2 = ds !! 1
+      d3 = ds !! 2
+  c2 <- callCtId d2 "cath"
+  c3 <- callCtId d3 "cath"
+  let round_ k = do
+        cath `send` ("/_call invite @" <> ca <> " " <> serialize testCallType)
+        -- check 1: it rings on all devices
+        forM_ ds $ \d -> labelled 1 (callItemsLike "incoming call: calling..." d) [Only 1]
+        concurrently_
+          (d2 `send` ("/_call offer @" <> c2 <> " " <> serialize testWebRTCCallOffer))
+          (d3 `send` ("/_call reject @" <> c3))
+        -- check 2: no device rings
+        forM_ ds $ \d -> labelled 2 (callItemsLike "incoming call: calling..." d) [Only 0]
+        -- the command of the second device ends (with the call, or with no call: the rejection came first)
+        threadDelay 5000000
+        answered <- (== 1) <$> currentCallsOf d2
+        when answered $ do
+          -- check 4: the contact got the offer; the call is made and ended
+          labelled 4 (callItemsLike "outgoing call: accepted" cath) [Only 1]
+          cath `send` ("/_call answer @" <> ca <> " " <> serialize testWebRTCSession)
+          labelled 5 (callItemsLike "incoming call: connecting..." d2) [Only 1]
+        cath `send` ("/_call end @" <> ca)
+        -- check 6: the call ended for the contact
+        labelled 6 (currentCallsOf cath) 0
+        forM_ ds $ \d -> do
+          -- check 7: no device has a call; check 8: the last call is ended (answered) or rejected on every device
+          labelled 7 (currentCallsOf d) 0
+          labelled 8 (map (\(Only s) -> takeWhile (/= '(') s) <$> lastCallItem d) [if answered then "incoming call: ended " else "incoming call: rejected"]
+        -- check 9: the devices show the call in the same way
+        texts <- mapM lastCallItem ds
+        unless (all (== head texts) texts) $ expectationFailure $ "check 9 (round " <> show (k :: Int) <> "): the devices show the call differently: " <> show texts
+        threadDelay 1000000
+  -- round 1: the second device has the conversation
+  d2 `send` "@cath before the calls"
+  labelled 10 (rcvd cath "before the calls") [Only 1]
+  labelled 11 (held d2) [Only 1]
+  round_ 1
+  -- round 2: the first device has it
+  d1 `send` "@cath between the calls"
+  labelled 12 (rcvd cath "between the calls") [Only 1]
+  labelled 13 (held d1) [Only 1]
+  round_ 2
+  -- check 14: the conversation works from every device after the calls
+  forM_ (zip [1 :: Int ..] ds) $ \(i, d) -> do
+    d `send` ("@cath after calls " <> show i)
+    labelledFor 40 14 (rcvd cath ("after calls " <> show i)) [Only 1]
+
+-- | E9c2 (e). The call that the user starts on one device is shown on the other devices too, as an outgoing call
+-- (nothing rings there), with how it ended on the device of the call: ended with its duration, or missed.
+testDeviceOutgoingCallItems :: HasCallStack => TestParams -> IO ()
+testDeviceOutgoingCallItems = withDevices 3 $ \ds cath -> do
+  forM_ ds $ \d -> activeDevices d `shouldEventuallyReturn` [Only 2]
+  ca <- callCtId cath "alice"
+  let d1 = head ds
+      d2 = ds !! 1
+      d3 = ds !! 2
+  c1 <- callCtId d1 "cath"
+  c2 <- callCtId d2 "cath"
+  -- the second device calls (it takes the conversation), the call is made, the device ends it
+  d2 `send` ("/_call invite @" <> c2 <> " " <> serialize testCallType)
+  labelled 1 (callItemsLike "incoming call: calling..." cath) [Only 1]
+  forM_ [d1, d3] $ \d -> do
+    -- check 2: the other devices show the outgoing call; check 3: nothing rings there
+    labelled 2 (sentCallItems "outgoing call: calling..." d) [Only 1]
+    labelled 3 (currentCallsOf d) 0
+  cath `send` ("/_call offer @" <> ca <> " " <> serialize testWebRTCCallOffer)
+  labelled 4 (callItemsLike "outgoing call: accepted" d2) [Only 1]
+  d2 `send` ("/_call answer @" <> c2 <> " " <> serialize testWebRTCSession)
+  labelled 5 (callItemsLike "incoming call: connecting..." cath) [Only 1]
+  d2 `send` ("/_call end @" <> c2)
+  labelled 6 (sentCallItems "outgoing call: ended%" d2) [Only 1]
+  forM_ [d1, d3] $ \d -> do
+    -- check 7: the other devices show it ended; check 8: and not calling
+    labelled 7 (sentCallItems "outgoing call: ended%" d) [Only 1]
+    labelled 8 (sentCallItems "outgoing call: calling..." d) [Only 0]
+  threadDelay 1000000
+  -- the second device calls again and ends the call before the contact answers: missed
+  d2 `send` ("/_call invite @" <> c2 <> " " <> serialize testCallType)
+  forM_ [d1, d3] $ \d -> labelled 9 (sentCallItems "outgoing call: calling..." d) [Only 1]
+  d2 `send` ("/_call end @" <> c2)
+  labelled 10 (sentCallItems "outgoing call: missed" d2) [Only 1]
+  forM_ [d1, d3] $ \d -> labelled 11 (sentCallItems "outgoing call: missed" d) [Only 1]
+  threadDelay 1000000
+  -- the first device calls, and the contact ends the call before it answers
+  d1 `send` ("/_call invite @" <> c1 <> " " <> serialize testCallType)
+  labelled 12 (callItemsLike "incoming call: calling..." cath) [Only 1]
+  forM_ [d2, d3] $ \d -> labelled 13 (sentCallItems "outgoing call: calling..." d) [Only 1]
+  cath `send` ("/_call end @" <> ca)
+  forM_ ds $ \d -> do
+    -- check 14: missed on every device (its own or mirrored: two calls); check 15: one item for each call
+    labelled 14 (sentCallItems "outgoing call: missed" d) [Only 2]
+    labelled 15 (sentCallItems "outgoing call:%" d) [Only 3]
+    labelled 16 (currentCallsOf d) 0
+  -- check 17: the contact saw three calls, and no other item of a call
+  labelled 17 (callItemsLike "%call:%" cath) [Only 3]
 
 -- | The devices send to the contact in turns and at the same time, the contact sends all the time, so the
 -- conversation moves between the devices while messages are sent and received. `rounds` rounds; in a round one
@@ -5817,10 +6790,22 @@ lineWithGet :: HasCallStack => TestCC -> String -> IO String
 lineWithGet cc s = getTermLine cc >>= \l -> if s `isInfixOf` l then pure l else lineWithGet cc s
 
 linkOf :: HasCallStack => TestCC -> IO String
-linkOf d = getTermLine d >>= \l -> if "simplex:" `isInfixOf` l || "https://" `isInfixOf` l then pure l else linkOf d
+linkOf d = go []
+  where
+    -- the link after the line of the invitation: a link in an earlier line is not it (E9h7, c41e: the main device
+    -- printed "upload complete. download with:" and the link of a file before, and the device that joined used it)
+    go acc = skippedLine acc d >>= \l -> if "open this invitation link on your other device:" `isInfixOf` l then link (l : acc) else go (l : acc)
+    link acc = skippedLine acc d >>= \l -> if "simplex:" `isInfixOf` l || "https://" `isInfixOf` l then pure l else link (l : acc)
 
 codeOf :: HasCallStack => TestCC -> IO String
-codeOf d = do
-  line <- getTermLine d
-  if "compare this code with the code on the other device:" `isInfixOf` line then getTermLine d else codeOf d
+codeOf d = go []
+  where
+    go acc = do
+      line <- skippedLine acc d
+      if "compare this code with the code on the other device:" `isInfixOf` line then getTermLine d else go (line : acc)
+
+-- the next line of the terminal; when there is none, the error says which lines were skipped before (E9h7, c41d: a
+-- device that joined printed two lines and no code, and the lines were lost)
+skippedLine :: HasCallStack => [String] -> TestCC -> IO String
+skippedLine acc d = handle (\(ErrorCall e) -> error $ e <> ", after the lines " <> show (map (take 300) $ reverse acc)) (getTermLine d)
 #endif
