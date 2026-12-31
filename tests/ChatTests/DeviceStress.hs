@@ -53,6 +53,9 @@ import Simplex.Chat.Devices.Types (Device (deviceStatus, routerQueueFull), Devic
 import Simplex.Chat.Devices.Types (Device (deviceId, unreachable))
 import Simplex.Chat.Controller (ChatController (smpAgent))
 import Simplex.Chat.Controller (ChatController (currentCalls))
+import Simplex.Chat.Controller (ChatController (currentUser))
+import Simplex.Chat.Messages (CChatItem (..))
+import Simplex.Chat.Store.Messages (getDirectChatItem)
 import Control.Concurrent.STM (readTVarIO)
 import Simplex.Messaging.Agent (deleteConnection)
 import Simplex.Messaging.Client (NetworkRequestMode (..))
@@ -240,6 +243,8 @@ chatDeviceStressTests = do
     -- E9h7: E9h6's open questions 3 and 5
     longIt 300 "should ask the other devices for a file only when the router does not have it" testDeviceFileAskOnlyGone
     longIt 300 "should get the file of a group message from the main device when the router of the member does not have it any more" testDeviceFileGroupFromMain
+    -- E9h8: E9h6's open question 4
+    longIt 300 "should offer a received file that the device knows only from the history, and get it from another device when the user taps it" testDeviceFileFromHistory
     -- E9h5h: the download of a file that the user sent from another device ends as the file of its message
     longIt 300 "should make a file that the user sent from another device the file of its message when its download ends, never a received file" testDeviceSentFileAttached
     longIt 300 "should show no received file when the download of a file that the user sent from another device fails, and get it from that device" testDeviceSentFileFails
@@ -537,6 +542,69 @@ testDeviceFileGroupFromMain ps = withXFTPServer ps $ flip (withDevicesX 2 (\o ->
   labelledFor 60 73 (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
   labelledFor 60 73 (listDirectory (xftpServerFiles ps)) []
   forM_ (zip [cath, dan] counts) $ \(c, n) -> labelled 74 (query_' c "SELECT COUNT(1) FROM chat_items") n
+
+-- | E9h8 (E9h6's open question 4): a received file that a device knows only from the history of another device is
+-- offered, and the tap on it (/freceive, what the apps send) gets it from the device that has it. The first device
+-- is alone in the profile and downloads two files of cath (350): fA, then 35 messages, then fB. The second device
+-- joins: fB comes with the copy of the profile (its last 30 messages), fA with a page of the history. On the second
+-- device each has a record of its file that the apps show as a file to download: offered (rcv_invitation), and the
+-- item as the apps get it has the file with the name and the size that the history gave, by XFTP (351 for fB, 352
+-- for fA); nothing was asked for yet (353). /freceive of fA asks the first device (354: the answer is that of
+-- /_device file), which uploads the file again: the second device has it with its content (355), and nothing of the
+-- request or the upload is left (356). The same for fB (357-359). cath got nothing new (360).
+testDeviceFileFromHistory :: HasCallStack => TestParams -> IO ()
+testDeviceFileFromHistory ps = withXFTPServer ps $ flip (withDevicesK 1 2 (\o -> o {autoAcceptFileSize = 1000000}) [cathProfile] withCath) ps $ \Devs {dev} os -> do
+  let cath = head os
+  src <- B.readFile "./tests/fixtures/test.pdf"
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ (zip [1 :: Int ..] [d1, d2, cath]) $ \(i, cc) -> do
+    createDirectoryIfMissing True (h3Folder ps i)
+    cc `send` ("/_files_folder " <> h3Folder ps i)
+  B.writeFile (h3Folder ps 3 </> "test.pdf") src
+  withoutHistorySync d2 $ do
+    h3SendFile cath "fA"
+    labelledFor 60 350 (h3FileState d1 "fA") ["rcv_complete"]
+    forM_ [1 .. 35 :: Int] $ \i -> d1 `send` ("@cath h8-" <> show i)
+    labelledFor 120 350 (rcvd cath "h8-35") [Only 1]
+    h3SendFile cath "fB"
+    labelledFor 60 350 (h3FileState d1 "fB") ["rcv_complete"]
+    pairDevice d1 1 d2
+    forM_ [d1, d2] $ \d -> labelledFor 30 350 (activeDevices d) [Only 1]
+    -- the copy of the profile has fB, not fA
+    labelledFor 60 351 (rcvd d2 "fB") [Only 1]
+    labelled 351 (rcvd d2 "fA") [Only 0]
+    labelled 351 (h3FileState d2 "fB") ["rcv_invitation"]
+    labelled 351 (h8NotOffered d2 "fB" (B.length src)) []
+    d2 `send` "/device history @cath"
+    labelledFor 60 352 (rcvd d2 "fA") [Only 1]
+    labelledFor 30 352 (h3FileState d2 "fA") ["rcv_invitation"]
+    labelled 352 (h8NotOffered d2 "fA" (B.length src)) []
+    labelled 353 (h3Req d2) []
+    cathItems <- query_' cath "SELECT COUNT(1) FROM chat_items"
+    forM_ [(354, "fA"), (357, "fB")] $ \(k, t) -> do
+      [Only iId] <- withCCTransaction d2 (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only t)) :: IO [Only Int]
+      fId <- h4FileId d2 t
+      void $ allLines d2
+      d2 `send` ("/freceive " <> show fId)
+      labelledClock 30 k (map (takeWhile (/= ',')) . filter (("file of item " <> show iId <> ":") `isPrefixOf`) <$> allLines d2) ["file of item " <> show iId <> ": asking"]
+      labelledFor 90 (k + 1) (h3FileState d2 t) ["rcv_complete"] `onException` h3FileDiag [d1, d2]
+      labelled (k + 1) (h3Content ps 2 d2 t) (Just src)
+      labelledFor 60 (k + 2) (h3Req d2) []
+      labelledFor 60 (k + 2) (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+    labelled 360 (query_' cath "SELECT COUNT(1) FROM chat_items") cathItems
+
+-- | E9h8: what the item of the received message with the text lacks, as the apps get it (its JSON), to be shown as a
+-- file to download: the file with its name and size, offered (rcvInvitation), by XFTP. [] when it has all of it.
+h8NotOffered :: TestCC -> String -> Int -> IO [B.ByteString]
+h8NotOffered cc t size = do
+  user <- readTVarIO (currentUser $ chatController cc) >>= maybe (error "no current user") pure
+  [(ctId, iId)] <- withCCTransaction cc (\db -> DB.query db "SELECT contact_id, chat_item_id FROM chat_items WHERE item_text = ?" (Only t)) :: IO [(Int64, Int64)]
+  withCCTransaction cc (\db -> runExceptT $ getDirectChatItem db user ctId iId) >>= \case
+    Right (CChatItem _ ci) -> do
+      let j = LB.toStrict $ J.encode ci
+      pure $ filter (not . (`B.isInfixOf` j)) ["\"fileName\":\"test.pdf\"", "\"fileSize\":" <> B.pack (show size), "\"type\":\"rcvInvitation\"", "\"fileProtocol\":\"xftp\""]
+    Left e -> error $ "the item " <> t <> ": " <> show e
 
 -- | E9h5h: the second device downloads the file that the user sent from the first device (it is linked to its message
 -- only through device_files while it downloads). The download ends in one transaction with the file as the file of

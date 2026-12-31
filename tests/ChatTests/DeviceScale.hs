@@ -593,7 +593,10 @@ testScaleMedia full ps = do
     labelled 105 (pure $ length srcF) (length files)
     jF <- scaleFiles d3 "device_history_files" "alice" "m-"
     sameList 105 jF srcF
-    labelled 105 (length <$> scaleFiles d3 "files" "alice" "m-") 0
+    -- E9h8: a received file that the history told of is offered (a record in rcv_invitation, to ask the devices for
+    -- it when the user taps it); a file that the user sent has no record
+    labelled 105 (scaleFiles d3 "files" "alice" "m-") [r | r@(t, _, _) <- srcF, t `elem` cathTexts]
+    labelled 105 (map fromOnly <$> withCCTransaction d3 (\db -> DB.query db "SELECT DISTINCT f.ci_file_status FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text LIKE ?" (Only ("m-%" :: String)))) ["rcv_invitation" :: String]
     labelled 106 (historyFileTexts d3 "m-" True True) (sort userTexts)
     labelled 106 (historyFileTexts d3 "m-" False False) (sort cathTexts)
     jTexts <- scaleTexts d3 "alice" "m-"
