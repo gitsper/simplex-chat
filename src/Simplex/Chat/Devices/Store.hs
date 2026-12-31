@@ -144,6 +144,11 @@ module Simplex.Chat.Devices.Store
     takeGroupFwdDescrs,
     getWaitingGroupFileDescrs,
     getWaitingGroupFileDescrGroupIds,
+    createGroupFwds,
+    getGroupFwdConns,
+    getGroupFwds,
+    deleteGroupFwd,
+    getGroupFwdGroupIds,
     getItemRcvFileNoDescr,
     setHistoryRcvFile,
     getHistoryRcvFile,
@@ -479,7 +484,14 @@ deviceMigrations_ =
     -- and does not have the message: the part (message_id: its record in messages) waits until the device that has
     -- the message says in which scope the host forwards it (E9h5g2, see forwardRelayedGroupFileDescr in
     -- Simplex.Chat.Library.Subscriber). Deleted then; a row that no device answered is deleted after 7 days.
-    Migration {name = "d20270118_e9h5g2_device_group_fwd_descrs", up = "CREATE TABLE device_group_fwd_descrs(message_id INTEGER NOT NULL PRIMARY KEY, user_id INTEGER NOT NULL, group_id INTEGER NOT NULL, group_member_id INTEGER NOT NULL, shared_msg_id BLOB NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now')));\nCREATE INDEX idx_device_group_fwd_descrs_msg ON device_group_fwd_descrs(user_id, group_id, group_member_id, shared_msg_id);", down = Just "DROP INDEX idx_device_group_fwd_descrs_msg;\nDROP TABLE device_group_fwd_descrs;"}
+    Migration {name = "d20270118_e9h5g2_device_group_fwd_descrs", up = "CREATE TABLE device_group_fwd_descrs(message_id INTEGER NOT NULL PRIMARY KEY, user_id INTEGER NOT NULL, group_id INTEGER NOT NULL, group_member_id INTEGER NOT NULL, shared_msg_id BLOB NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now')));\nCREATE INDEX idx_device_group_fwd_descrs_msg ON device_group_fwd_descrs(user_id, group_id, group_member_id, shared_msg_id);", down = Just "DROP INDEX idx_device_group_fwd_descrs_msg;\nDROP TABLE device_group_fwd_descrs;"},
+    -- device_group_fwds: a message of a member that this device forwards to another member of the group (the host
+    -- forwards it, x.grp.msg.forward or a batch of them, as the delivery job made it: msg_body), on the connection of
+    -- that member (agent_conn_id), which another device of the user had when the job sent (the agent refused it,
+    -- CONN NOT_HELD), or a forward on a connection that had such a row (so the order stays). Sent in the order of
+    -- group_fwd_id when this device has the connection again and deleted then (E9h5g3, see groupFwdsWait in
+    -- Simplex.Chat.Devices). A row of a connection that is deleted, or that waited for 21 days, is deleted.
+    Migration {name = "d20270118_e9h5g3_device_group_fwds", up = "CREATE TABLE device_group_fwds(group_fwd_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, group_id INTEGER NOT NULL, agent_conn_id BLOB NOT NULL, notification INTEGER NOT NULL, msg_body BLOB NOT NULL, created_at TEXT NOT NULL DEFAULT(datetime('now')));\nCREATE INDEX idx_device_group_fwds_group ON device_group_fwds(user_id, group_id);", down = Just "DROP INDEX idx_device_group_fwds_group;\nDROP TABLE device_group_fwds;"}
   ]
 
 -- device_file_reqs: the request of this device for the file of a message (chat_item_id) that it does not have (H3):
@@ -1885,6 +1897,44 @@ takeGroupFwdDescrs db User {userId} groupId gmId sharedMsgId = do
         (userId, groupId, gmId, sharedMsgId)
   forM_ msgIds $ deleteGroupFwdDescr db
   pure msgIds
+
+-- | E9h5g3. Forwards of the group that wait for connections of members (device_group_fwds), in the order given:
+-- the connection, the notification flag, the body.
+createGroupFwds :: DB.Connection -> User -> Int64 -> [(AgentConnId, Bool, ByteString)] -> IO ()
+createGroupFwds db User {userId} groupId fwds =
+  forM_ fwds $ \(acId, ntf, body) ->
+    DB.execute
+      db
+      "INSERT INTO device_group_fwds (user_id, group_id, agent_conn_id, notification, msg_body) VALUES (?,?,?,?,?)"
+      (userId, groupId, acId, BI ntf, DB.Binary body)
+
+-- | E9h5g3. The connections of members of the group with forwards that wait (createGroupFwds).
+getGroupFwdConns :: DB.Connection -> User -> Int64 -> IO [AgentConnId]
+getGroupFwdConns db User {userId} groupId =
+  map fromOnly <$> DB.query db "SELECT DISTINCT agent_conn_id FROM device_group_fwds WHERE user_id = ? AND group_id = ?" (userId, groupId)
+
+-- | E9h5g3. The forwards that wait in the group, oldest first: the row, the connection, the notification flag, the
+-- body. The rows of connections that are deleted, and those that waited for 21 days, are deleted first.
+getGroupFwds :: DB.Connection -> User -> Int64 -> IO [(Int64, AgentConnId, Bool, ByteString)]
+getGroupFwds db User {userId} groupId = do
+  DB.execute
+    db
+    "DELETE FROM device_group_fwds WHERE user_id = ? AND group_id = ? AND (created_at < datetime('now', '-21 days') OR agent_conn_id NOT IN (SELECT agent_conn_id FROM connections WHERE conn_status != 'deleted'))"
+    (userId, groupId)
+  map (\(fwdId, acId, BI ntf, DB.Binary body) -> (fwdId, acId, ntf, body))
+    <$> DB.query
+      db
+      "SELECT group_fwd_id, agent_conn_id, notification, msg_body FROM device_group_fwds WHERE user_id = ? AND group_id = ? ORDER BY group_fwd_id"
+      (userId, groupId)
+
+-- | E9h5g3. The forward was sent (or it is not to be sent any more).
+deleteGroupFwd :: DB.Connection -> Int64 -> IO ()
+deleteGroupFwd db fwdId = DB.execute db "DELETE FROM device_group_fwds WHERE group_fwd_id = ?" (Only fwdId)
+
+-- | E9h5g3. The groups with forwards that wait.
+getGroupFwdGroupIds :: DB.Connection -> User -> IO [Int64]
+getGroupFwdGroupIds db User {userId} =
+  map fromOnly <$> DB.query db "SELECT DISTINCT group_id FROM device_group_fwds WHERE user_id = ?" (Only userId)
 
 -- | The description was sent on the connection (or it is not to be sent any more).
 deleteWaitingGroupFileDescr :: DB.Connection -> Int64 -> Int64 -> IO ()

@@ -60,6 +60,7 @@ import Simplex.Chat.Messages (CChatItem (..))
 import Simplex.Chat.Store.Messages (getDirectChatItem)
 import Control.Concurrent.STM (readTVarIO)
 import Simplex.Messaging.Agent (deleteConnection)
+import Simplex.Messaging.Agent (requestConnection)
 import Simplex.Messaging.Client (NetworkRequestMode (..))
 import qualified Data.Aeson as J
 import Data.Int (Int64)
@@ -278,6 +279,9 @@ chatDeviceStressTests = do
     longIt 600 "should forward a relayed description of a file of a member to a member that depends on the host, when the message is on the device" $ testDeviceGroupFileDescrForwarded False
     longIt 600 "should forward a relayed description of a file of a member to a member that depends on the host, when the message is not on the device" $ testDeviceGroupFileDescrForwarded True
     longIt 600 "should give and forward a relayed description of a file of a message that an owner sent as the group" testDeviceGroupChannelFileDescrForwarded
+  -- E9h5g3: the host forwards to a member whose connection another device of the user has
+  describe "group forwards" $
+    longIt 600 "should forward every message of a member once and in order to a member that depends on the host, when another device of the user has the connection of that member" testDeviceGroupFwdNotHeld
   -- E9h7b: the upload of the file of a message that was not sent (the agent refused it: another device had the
   -- conversation) is not a standalone upload
   describe "unsent files" $
@@ -4454,6 +4458,85 @@ testDeviceGroupChannelFileDescrForwarded ps = flip (withDevicesX 2 (\o -> o {aut
     labelledFor 120 8 (groupFileState (folders !! 3) dan "f-ch") [("rcv_complete", Just (digestB src))]
     labelledFor 60 9 (query_' d2 "SELECT COUNT(1) FROM device_group_fwd_descrs") [Only 0]
   noErrors [d1, d2, dan]
+
+-- | E9h5g3. Cath and dan are not connected, and the user (the host) forwards the messages of each to the other
+-- (hostForwards, 2). The connections of the group are split between the devices: the second device takes them all
+-- (3), then the first device asks for the connection of cath only (4), so the first device has cath's connection and
+-- the second one dan's (5). Cath sends six messages: they come to the first device (6), whose delivery job forwards
+-- them to dan on a connection that the second device has, and the agent refuses them (CONN NOT_HELD). Before, the
+-- job ignored the refusals and dan never got them (a host with one device forwards them). Now they wait on the first
+-- device for dan's connection, which it asks for and gets, and dan gets each message once, forwarded (7), in the
+-- order cath sent them (8); nothing waits (9), the first device has dan's connection now (10), and the refusals are
+-- not shown (11). A message after that comes to dan once too (12), and nothing came twice meanwhile (13).
+testDeviceGroupFwdNotHeld :: HasCallStack => TestParams -> IO ()
+testDeviceGroupFwdNotHeld ps = flip (withDevicesX 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1))) ps $ \Devs {dev} os -> do
+  let cath = head os
+      dan = os !! 1
+      msgs = ["g3-fwd-" <> show i | i <- [1 :: Int .. 6]]
+      danFwds = map fromOnly <$> withCCTransaction dan (\db -> DB.query_ db "SELECT item_text FROM chat_items WHERE item_text LIKE 'g3-fwd-%' AND item_sent = 0 AND forwarded_by_group_member_id IS NOT NULL ORDER BY chat_item_id") :: IO [String]
+      fwdRows d = query_' d "SELECT COUNT(1) FROM device_group_fwds"
+  d1 <- dev 1
+  d2 <- dev 2
+  -- check 1: the second device has the group with both members
+  labelled 1 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+  -- check 2: the members got a message of the host, then they depend on it for each other's messages
+  d1 `send` "#team before"
+  forM_ [cath, dan] $ \c -> labelledFor 60 2 (rcvd c "before") [Only 1]
+  hostForwards [d1, d2] cath dan
+  cath `send` "#team g3-first"
+  labelledFor 60 2 (forwardedRcvd dan "g3-first") [Only 1]
+  cathConn <- memberConnOn d1 "cath"
+  danConn <- memberConnOn d1 "dan"
+  -- check 3: the second device takes the connections of the group
+  d2 `send` "#team taken"
+  forM_ [cath, dan] $ \c -> labelledFor 60 3 (rcvd c "taken") [Only 1]
+  labelledFor 60 3 (groupConnsNotHeld d1) [Only 2]
+  -- check 4: the first device asks for the connection of cath only
+  [Only auId] <- withCCTransaction d1 (\db -> DB.query_ db "SELECT agent_user_id FROM users WHERE local_display_name = 'alice'") :: IO [Only Int64]
+  runExceptT (requestConnection (smpAgent $ chatController d1) auId cathConn) >>= either (\e -> expectationFailure $ "check 4: the first device could not ask for the connection of cath: " <> show e) pure
+  labelledFor 120 4 (agentHolds d1 cathConn) True `onException` leaseDiag [d1, d2]
+  -- check 5: the first device has cath's connection and not dan's, the second device dan's and not cath's
+  labelledFor 60 5 (mapM (agentHolds d1) [cathConn, danConn]) [True, False]
+  labelledFor 60 5 (mapM (agentHolds d2) [cathConn, danConn]) [False, True]
+  labelledFor 60 5 (groupConnsNotHeld d1) [Only 1]
+  -- check 6: cath's messages come to the first device
+  forM_ msgs $ \m -> cath `send` ("#team " <> m)
+  forM_ msgs $ \m -> labelledFor 60 6 (rcvd d1 m) [Only 1]
+  -- check 7: dan gets each one, forwarded, once
+  forM_ msgs $ \m -> labelledFor 120 7 (forwardedRcvd dan m) [Only 1] `onException` leaseDiag [d1, d2]
+  -- check 8: in the order cath sent them
+  labelled 8 danFwds msgs
+  -- check 9: nothing waits on the first device
+  labelledFor 60 9 (fwdRows d1) [Only 0]
+  labelled 9 (fwdRows d2) [Only 0]
+  -- check 10: the first device took dan's connection to forward them
+  labelledFor 60 10 (agentHolds d1 danConn) True
+  -- check 11: the refusals of the agent are not shown
+  labelled 11 (filter ("NOT_HELD" `isInfixOf`) <$> allLines d1) []
+  -- check 12: a message after that comes to dan once
+  cath `send` "#team g3-after"
+  labelledFor 60 12 (forwardedRcvd dan "g3-after") [Only 1]
+  -- check 13: nothing came twice meanwhile
+  threadDelay 3000000
+  labelled 13 danFwds msgs
+  labelled 13 (forwardedRcvd dan "g3-after") [Only 1]
+  noErrors [d1, d2, dan]
+
+-- | E9h5g3. The agent connection of the user with the member on the device.
+memberConnOn :: TestCC -> String -> IO B.ByteString
+memberConnOn d name = do
+  rs <- withCCTransaction d (\db -> DB.query db "SELECT c.agent_conn_id FROM connections c JOIN group_members m ON m.group_member_id = c.group_member_id WHERE m.local_display_name = ? AND c.conn_status != 'deleted' ORDER BY c.connection_id DESC" (Only name)) :: IO [Only AgentConnId]
+  case rs of
+    Only (AgentConnId c) : _ -> pure c
+    [] -> error $ "no connection with " <> name
+
+-- | E9h5g3. The agent of the device has the connection (no lease row: it has it).
+agentHolds :: TestCC -> B.ByteString -> IO Bool
+agentHolds d c = do
+  rs <- withCCAgentTransaction d (\db -> DB.query db "SELECT holds FROM conn_leases WHERE conn_id = ?" (Only c)) :: IO [Only Int]
+  pure $ case rs of
+    Only h : _ -> h /= 0
+    [] -> True
 
 -- | E9h5g2. Cath and dan are not connected (as setupGroupForwarding in the group tests): each device of the user, the
 -- host, forwards the messages of one to the other (the relations of the members on that device).

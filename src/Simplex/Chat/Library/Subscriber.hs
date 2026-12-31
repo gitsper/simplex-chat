@@ -32,6 +32,7 @@ import Data.Int (Int64)
 import Data.List (find, foldl')
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as L
+import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as M
@@ -76,6 +77,8 @@ import Simplex.Chat.Devices.Store (MirrorKey (..), getUserDevice)
 import Simplex.Chat.Devices.Store (attachDeviceSndFile, isDeviceSndFile)
 import Simplex.Chat.Devices (itemUpdate)
 import Simplex.Chat.Devices (groupFileDescrsNotHeld)
+import Simplex.Chat.Devices (groupFwdsWait)
+import Simplex.Chat.Devices.Store (getGroupFwdConns)
 import Simplex.Chat.Devices (relayGroupChannelFileDescr, relayGroupFileDescrFwd)
 import Simplex.Chat.Devices.Store (devicesSupported, createGroupFwdDescr, deleteGroupFwdDescr, takeGroupFwdDescrs)
 import Simplex.Chat.Devices.Types (DeviceGroupFileDescrFwd (..))
@@ -4782,7 +4785,7 @@ runDeliveryJobWorker a deliveryKey Worker {doWork} = do
                                 DJModerators -> filter currentModerator mems
                                 _ -> mems
                               msgReqs = buildMsgReqs recipients
-                          unless (null msgReqs) $ void $ withAgent (`sendMessages` msgReqs)
+                          unless (null msgReqs) $ sendGroupFwds user gInfo msgReqs
                           -- Mark only (sender, recipient) pairs where the bit was MRNew —
                           -- skip recipients already MRIntroduced (steady-case savings).
                           let readyMems = [m | m <- recipients, isJust (readyMemberConn m)]
@@ -4869,7 +4872,7 @@ runDeliveryJobWorker a deliveryKey Worker {doWork} = do
                 deliver msgBody mems =
                   let mConns = mapMaybe (fmap snd . readyMemberConn) mems
                       msgReqs = foldMemConns mConns
-                   in void $ withAgent (`sendMessages` msgReqs)
+                   in sendGroupFwds user gInfo msgReqs
                   where
                     foldMemConns :: [Connection] -> [MsgReq]
                     foldMemConns mConns = snd $ foldr' addReq (lastMemIdx_, []) mConns
@@ -4884,6 +4887,61 @@ runDeliveryJobWorker a deliveryKey Worker {doWork} = do
                               Nothing -> VRValue Nothing msgBody -- sending to one member, do not reference body
                               Just 1 -> VRValue (Just 1) msgBody
                               Just _ -> VRRef 1
+
+-- | E9h5g3. Sends the forwards of a delivery job, the requests as the job makes them (the first request for a
+-- connection has its ID, the next ones for that connection an empty one; a body is given once, VRValue (Just i), and
+-- referenced by the next requests, VRRef i). With other devices of the user, the agent refuses a forward on a
+-- connection that another device has (CONN NOT_HELD), and a forward on a connection with forwards that wait would
+-- come before them: these forwards wait for their connection (groupFwdsWait, which takes it back to send them), so
+-- that a member gets every forward once and in order, as from a host with one device. Before, the job ignored the
+-- results of the agent, and the refused forwards were lost. Other errors are ignored as before.
+sendGroupFwds :: User -> GroupInfo -> [MsgReq] -> CM ()
+sendGroupFwds user GroupInfo {groupId} msgReqs
+  | not devicesSupported = void $ withAgent (`sendMessages` msgReqs)
+  | otherwise = do
+      waitingConns <- S.fromList <$> withStore' (\db -> getGroupFwdConns db user groupId)
+      let byConn = fwdReqsByConn msgReqs
+          queuedConns = filter (\(cId, _) -> S.member (AgentConnId cId) waitingConns) byConn
+          directConns = filter (\(cId, _) -> not $ S.member (AgentConnId cId) waitingConns) byConn
+          directReqs = fwdConnReqs directConns
+      results <- if null directReqs then pure [] else withAgent (`sendMessages` directReqs)
+      let sentPieces = zip [(cId, piece) | (cId, pieces) <- directConns, piece <- pieces] results
+          refusedPieces = [(cId, piece) | ((cId, piece), Left (CONN NOT_HELD _)) <- sentPieces]
+          refused = S.toList $ S.fromList [AgentConnId cId | (cId, _) <- refusedPieces]
+          waitFwd (cId, (_, MsgFlags {notification}, _, body)) = (AgentConnId cId, notification, body)
+          fwds = map waitFwd $ [(cId, piece) | (cId, pieces) <- queuedConns, piece <- pieces] <> refusedPieces
+      groupFwdsWait user groupId fwds refused
+
+-- | E9h5g3. The requests of a job by connection, in their order, with the body of each request (and the index of a
+-- body that more requests share).
+fwdReqsByConn :: [MsgReq] -> [(ConnId, [(PQEncryption, MsgFlags, Maybe Int, ByteString)])]
+fwdReqsByConn = reverse . map (fmap reverse) . snd . foldl' add (IM.empty, [])
+  where
+    add (bodies, acc) (cId, pqEnc, flags, vr) = case vr of
+      VRValue i_ body -> (maybe id (`IM.insert` body) i_ bodies, piece (pqEnc, flags, i_, body))
+      VRRef i -> (bodies, maybe acc (\body -> piece (pqEnc, flags, Just i, body)) (IM.lookup i bodies))
+      where
+        piece p
+          | B.null cId = case acc of
+              (prevId, ps) : rest -> (prevId, p : ps) : rest
+              [] -> acc
+          | otherwise = (cId, [p]) : acc
+
+-- | E9h5g3. The requests for these connections, as fwdReqsByConn had them: a shared body is given with the first
+-- request that has it, and referenced by the next ones.
+fwdConnReqs :: [(ConnId, [(PQEncryption, MsgFlags, Maybe Int, ByteString)])] -> [MsgReq]
+fwdConnReqs = reverse . snd . foldl' addConn (IS.empty, [])
+  where
+    addConn (issued, reqs) (cId, pieces) = foldl' addPiece (issued, reqs) (zip [0 :: Int ..] pieces)
+      where
+        addPiece (issued', reqs') (k, (pqEnc, flags, i_, body)) =
+          let reqConnId = if k == 0 then cId else B.empty
+              (issued'', vr) = case i_ of
+                Nothing -> (issued', VRValue Nothing body)
+                Just i
+                  | IS.member i issued' -> (issued', VRRef i)
+                  | otherwise -> (IS.insert i issued', VRValue (Just i) body)
+           in (issued'', (reqConnId, pqEnc, flags, vr) : reqs')
 
 -- Single worker processes all relay requests (XGrpRelayInv).
 -- We use map with a single key 1 to fit into existing worker management framework.

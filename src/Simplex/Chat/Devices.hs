@@ -71,6 +71,7 @@ module Simplex.Chat.Devices
     pendingGroupSendMode,
     sendPendingGroupWhenHeld,
     groupFileDescrsNotHeld,
+    groupFwdsWait,
     relayGroupFileDescr,
     relayGroupFileDescrFwd,
     relayGroupChannelFileDescr,
@@ -251,7 +252,7 @@ import Simplex.Messaging.Crypto.Ratchet (pattern PQEncOn)
 import Simplex.Messaging.Protocol (MsgFlags (..), unsafeMsgId)
 import qualified Simplex.Messaging.Protocol as SMP
 import Simplex.Messaging.Encoding.String (strDecode, strEncode)
-import Simplex.Messaging.Util (tryAllErrors, allFinally, safeDecodeUtf8, catchAllErrors, ifM, unlessM, whenM)
+import Simplex.Messaging.Util (tryAllErrors, allFinally, safeDecodeUtf8, catchAllErrors, ifM, tshow, unlessM, whenM)
 import Control.Applicative ((<|>))
 import Simplex.Chat.Library.Internal (cryptoFileDigest, toFSFilePath)
 import Simplex.Chat.Store.Messages (lookupChatItemByFileId)
@@ -1148,6 +1149,9 @@ sendUserPendingMessages user = do
   -- E9h5g: the descriptions of files sent to a group, on the connections of members that this device has
   descrGroupIds <- withStore' (`getWaitingGroupFileDescrGroupIds` user)
   forM_ descrGroupIds $ \groupId -> void (sendWaitingGroupFileDescrs user groupId) `catchAllErrors` eToView
+  -- E9h5g3: the forwards to members, on the connections that this device has
+  fwdGroupIds <- withStore' (`getGroupFwdGroupIds` user)
+  forM_ fwdGroupIds $ \groupId -> void (sendWaitingGroupFwds user groupId) `catchAllErrors` eToView
 
 -- | The messages that wait for a conversation are asked for again when another device of the user shows that it is
 -- online (it acknowledges, or says what it has), and when the chat starts: the device that has the conversation
@@ -1202,6 +1206,8 @@ requestWaiting user = when devicesSupported . void . forkIO $ (`catchAllErrors` 
           Nothing -> pure ()
   -- E9h5g: the descriptions of files sent to a group that wait for connections of members
   requestWaitingGroupFileDescrs user self
+  -- E9h5g3: the forwards of the host that wait for connections of members
+  requestWaitingGroupFwds user self
 
 -- | Asks the other devices of the user for these connections of members of a group.
 requestGroupConnections :: User -> [AgentConnId] -> CM ()
@@ -1260,6 +1266,88 @@ requestWaitingGroupFileDescrs user self = do
   groupIds <- withStore' (`getWaitingGroupFileDescrGroupIds` user)
   forM_ groupIds $ \groupId -> (`catchAllErrors` \_ -> pure ()) $
     sendWaitingGroupFileDescrs user groupId >>= \case
+      [] -> pure ()
+      conns@(c : _) -> do
+        let key = (c, self)
+        now <- liftIO getCurrentTime
+        ask <- liftIO $ atomically $ stateTVar deviceWaitingAsked $ \m -> case M.lookup key m of
+          Just (t, later) | diffUTCTime now t < 8 -> (if later then Nothing else Just (8 - diffUTCTime now t), M.insert key (t, True) m)
+          _ -> (Just 0, M.insert key (now, False) m)
+        case ask of
+          Just 0 -> requestGroupConnections user conns
+          Just wait -> void . forkIO $ do
+            liftIO $ threadDelay $ ceiling (wait * 1000000) + 200000
+            requestWaiting user
+          Nothing -> pure ()
+
+-- | E9h5g3. The delivery job of a group (the host forwards the messages of members to the members that depend on
+-- it, runDeliveryJobWorker in Simplex.Chat.Library.Subscriber) gives the agent the forwards for the connections of
+-- the members, and the agent refuses those on a connection that another device of the user has (CONN NOT_HELD):
+-- before, the job ignored the results and these forwards were lost. As for the messages and the file descriptions
+-- that the user sends (queueGroupSends, groupFileDescrsNotHeld; Kacper 2026-12-30: the device takes the
+-- conversation back to send), each forward waits for its connection (device_group_fwds), this device asks for these
+-- connections (requestWaiting), and the forwards are sent on each one, in order, when this device has it
+-- (sendWaitingGroupFwds). The lease is per connection: a forward waits for the connection of its member only.
+-- fwds: the forwards that were not sent, in the order of the job (connection, notification, body), on the
+-- connections that the agent refused (refused) and on those that had forwards waiting already (they are not given
+-- to the agent before the forwards that wait, so that a member gets them in order).
+groupFwdsWait :: User -> GroupId -> [(AgentConnId, Bool, B.ByteString)] -> [AgentConnId] -> CM ()
+groupFwdsWait user groupId fwds refused = when (devicesSupported && not (null fwds)) $ do
+  withStore' $ \db -> do
+    createGroupFwds db user groupId fwds
+    forM_ refused $ \acId -> setConnHeld db acId False
+  if null refused
+    then -- the connections had forwards waiting: sent now if this device has them by now (a send that ended before
+    -- these rows were made would leave them)
+      void . forkIO $ void (sendWaitingGroupFwds user groupId) `catchAllErrors` eToView
+    else do
+      logWarn "device: forwards of a group wait for connections of members, which another device of the user has"
+      requestWaiting user
+
+-- | E9h5g3. Sends the forwards that wait in the group (groupFwdsWait) on the connections that this device has now,
+-- oldest first, the forwards of a connection in one call of the agent, and deletes each one that the agent took. A
+-- refusal (another device has the connection again) leaves the forwards of that connection for the next time;
+-- another error of a forward drops it, as the job drops it. Done again while a pass sent something: a delivery job
+-- can add forwards while this runs. The result: the connections whose forwards still wait, as this device does not
+-- have them.
+sendWaitingGroupFwds :: User -> GroupId -> CM [AgentConnId]
+sendWaitingGroupFwds user groupId = withGroupLock "deviceGroupFwds" groupId $ go S.empty S.empty
+  where
+    -- skip: the connections not sent on again in this call (not held, or the agent failed); notHeld: those not held
+    go :: S.Set AgentConnId -> S.Set AgentConnId -> CM [AgentConnId]
+    go skip notHeld = do
+      fwds <- withStore' $ \db -> getGroupFwds db user groupId
+      let byConn = M.toList $ M.fromListWith (flip (<>)) [(acId, [(fwdId, ntf, body)]) | (fwdId, acId, ntf, body) <- fwds, not (S.member acId skip)]
+      -- for each connection: still waiting as not held, not to be sent on again in this call, something was sent
+      rs <- forM byConn $ \(acId@(AgentConnId cId), rows) ->
+        ifM (not <$> withStore' (`getConnHeld` acId)) (pure (acId, True, True, False)) $ do
+          let reqs = zipWith (\k (_, ntf, body) -> (if k == (0 :: Int) then cId else B.empty, PQEncOff, MsgFlags {notification = ntf}, VRValue Nothing body)) [0 ..] rows
+          tryAllErrors (withAgent (`sendMessages` reqs)) >>= \case
+            Left e -> (acId, False, True, False) <$ eToView e
+            Right results -> do
+              let refused = length [() | Left (CONN NOT_HELD _) <- results]
+              withStore' $ \db -> do
+                forM_ (zip rows results) $ \((fwdId, _, _), r) -> case r of
+                  Left (CONN NOT_HELD _) -> pure ()
+                  _ -> deleteGroupFwd db fwdId
+                when (refused > 0) $ setConnHeld db acId False
+              forM_ [e | Left e <- results, not (isNotHeld e)] $ \e -> logWarn $ "device: a waiting forward of a group failed: " <> tshow e
+              pure (acId, refused > 0, refused > 0, refused < length rows)
+      let skip' = S.union skip $ S.fromList [acId | (acId, _, True, _) <- rs]
+          notHeld' = S.union notHeld $ S.fromList [acId | (acId, True, _, _) <- rs]
+      if or [sentAny | (_, _, _, sentAny) <- rs] then go skip' notHeld' else pure $ S.toList notHeld'
+    isNotHeld = \case
+      CONN NOT_HELD _ -> True
+      _ -> False
+
+-- | E9h5g3. requestWaiting for the forwards that wait for connections of members (groupFwdsWait): what can be sent
+-- is sent, and the connections that this device does not have are asked for, as for the descriptions that wait
+-- (requestWaitingGroupFileDescrs: the first connection stands for the group, not more often than once in 8 seconds).
+requestWaitingGroupFwds :: User -> [AgentConnId] -> CM ()
+requestWaitingGroupFwds user self = do
+  groupIds <- withStore' (`getGroupFwdGroupIds` user)
+  forM_ groupIds $ \groupId -> (`catchAllErrors` \_ -> pure ()) $
+    sendWaitingGroupFwds user groupId >>= \case
       [] -> pure ()
       conns@(c : _) -> do
         let key = (c, self)
@@ -1410,7 +1498,8 @@ repeatWaiting user = do
           contactIds <- withStore' (`getPendingSendContactIds` user)
           groupIds <- withStore' (`getPendingSendGroupIds` user)
           descrGroupIds <- withStore' (`getWaitingGroupFileDescrGroupIds` user)
-          unless (null contactIds && null groupIds && null descrGroupIds) $ requestWaiting user >> again ds
+          fwdGroupIds <- withStore' (`getGroupFwdGroupIds` user)
+          unless (null contactIds && null groupIds && null descrGroupIds && null fwdGroupIds) $ requestWaiting user >> again ds
   void . forkIO $ again [30, 60, 120, 300, 600, 900, 900, 900, 1800, 1800, 3600, 3600] `catchAllErrors` \_ -> pure ()
 
 -- when this device asked for the conversation last, and that a request after it is to be made
@@ -1812,6 +1901,11 @@ memberLeaseChanged user gInfo@GroupInfo {groupId} Connection {agentConnId} held 
   when held $ do
     waiting <- withStore' $ \db -> elem groupId <$> getWaitingGroupFileDescrGroupIds db user
     when waiting $ void . forkIO $ (waitForcedSync agentConnId >> void (sendWaitingGroupFileDescrs user groupId)) `catchAllErrors` eToView
+  -- E9h5g3: the forwards to the member that waited for this connection (groupFwdsWait), before the forwards that
+  -- come after this (a delivery job gives a forward for a connection with waiting forwards to them)
+  when held $ do
+    fwdConns <- withStore' $ \db -> getGroupFwdConns db user groupId
+    when (agentConnId `elem` fwdConns) $ void . forkIO $ (waitForcedSync agentConnId >> void (sendWaitingGroupFwds user groupId)) `catchAllErrors` eToView
   when (held && n == 0) $ do
     toView $ CEvtGroupLease user gInfo True
     -- not in the thread that processes the messages from the agent: sending takes the lock of the group
