@@ -140,6 +140,7 @@ module Simplex.Chat.Devices.Store
     deleteWaitingGroupFileDescr,
     getWaitingGroupFileDescrs,
     getWaitingGroupFileDescrGroupIds,
+    getItemRcvFileNoDescr,
     getDeviceActions,
     deleteDeviceAction,
     getItemSharedMsgIds,
@@ -2275,6 +2276,17 @@ deleteDeviceFile db User {userId} fileId = DB.execute db "DELETE FROM device_fil
 itemHasFile :: DB.Connection -> User -> Int64 -> IO Bool
 itemHasFile db User {userId} itemId =
   not . null <$> (DB.query db "SELECT 1 FROM files WHERE user_id = ? AND chat_item_id = ? LIMIT 1" (userId, itemId) :: IO [Only Int64])
+
+-- | E9h5g. The received file of the item (an XFTP file, not cancelled) that has no part of its description yet (the
+-- invitation keeps an empty description of part 0, see dummyFileDescr).
+getItemRcvFileNoDescr :: DB.Connection -> User -> Int64 -> IO (Maybe Int64)
+getItemRcvFileNoDescr db User {userId} itemId =
+  maybeFirstRow fromOnly $
+    DB.query
+      db
+      "SELECT f.file_id FROM files f JOIN rcv_files r ON r.file_id = f.file_id LEFT JOIN xftp_file_descriptions d ON d.file_descr_id = r.file_descr_id WHERE f.user_id = ? AND f.chat_item_id = ? AND f.protocol = 'xftp' AND COALESCE(f.cancelled, 0) = 0"
+        <> " AND (r.file_descr_id IS NULL OR (d.file_descr_part_no = 0 AND d.file_descr_text = ''))"
+      (userId, itemId)
 
 -- | Makes the file the file of the item.
 setFileItem :: DB.Connection -> User -> Int64 -> Int64 -> IO ()

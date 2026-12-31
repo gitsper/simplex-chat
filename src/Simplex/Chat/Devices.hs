@@ -194,6 +194,7 @@ import Simplex.Chat.Store.Direct (getContact, getUserContacts)
 import Simplex.Chat.Store.Groups (getGroupMember, getGroupMemberByMemberId)
 import Simplex.Chat.Store.Groups (getGroupMembers, getGroupRelayMembers)
 import Simplex.Chat.Library.Internal (readyMemberConn, sendDirectMemberMessage, withGroupLock)
+import Simplex.Chat.Library.Internal (receiveViaCompleteFD)
 import Simplex.Chat.Store.Shared (StoreError (SEGroupMemberNotFoundByMemberId), getGroupInfo, getProfileById, getUserChatTags)
 import Control.Monad.Except (ExceptT (..), catchError, throwError)
 import qualified UnliftIO.Exception as UE
@@ -3278,6 +3279,15 @@ receiveDeviceFile user@User {userId} DeviceFile {fileConnId, fileGroup, fileMemb
             createDeviceFile db user itemId fileId
             unless fileSent $ setFileItem db user fileId itemId
           when fileDescrComplete $ ready cxt fileId auto
+        -- E9h5g: this device has its own file of the received message, without a description: the message came to
+        -- this device and to the other one (the lease moved while it was delivered), and the description came to
+        -- the other device only. That file takes the description that the other device gives (in the scale test of
+        -- the media of a group, g-40 of cath stayed "accepted" on device 2, which got the description from no one).
+        Nothing | fileDescrPartNo == 1 && hasFile && not fileSent ->
+          withStore' (\db -> getItemRcvFileNoDescr db user itemId) >>= mapM_ (\fileId -> do
+            void $ withStore $ \db -> appendRcvFD db userId fileId fileDescr
+            withStore' $ \db -> createDeviceFile db user itemId fileId
+            when fileDescrComplete $ ready cxt fileId auto)
         _ -> pure ()
     sentItem :: SMsgDirection d -> Bool
     sentItem = \case SMDSnd -> True; SMDRcv -> False
@@ -3303,9 +3313,14 @@ receiveDeviceFile user@User {userId} DeviceFile {fileConnId, fileGroup, fileMemb
           withStore' $ \db -> deleteDeviceFile db user fileId
           aci <- withStore $ \db -> getChatItemByFileId db cxt user fileId
           toView $ CEvtChatItemUpdated user (itemUpdate aci)
-          when (fileSize <= deviceRcvFileAutoSize && auto) $ do
-            ft <- setFileToEncrypt =<< withStore (\db -> getRcvFileTransfer db user fileId)
-            receiveFileEvt' user ft False Nothing Nothing >>= toView
+          RcvFileTransfer {fileStatus = rcvStatus, xftpRcvFile = rcvXftp, cryptoArgs = rcvCrypto} <- withStore $ \db -> getRcvFileTransfer db user fileId
+          case (rcvStatus, rcvXftp) of
+            -- the own file of the message that the user (or the size) accepted before the description came (E9h5g)
+            (RFSAccepted _, Just XFTPRcvFile {rcvFileDescription, userApprovedRelays}) ->
+              receiveViaCompleteFD user fileId rcvFileDescription fileSize userApprovedRelays rcvCrypto
+            _ -> when (fileSize <= deviceRcvFileAutoSize && auto) $ do
+              ft <- setFileToEncrypt =<< withStore (\db -> getRcvFileTransfer db user fileId)
+              receiveFileEvt' user ft False Nothing Nothing >>= toView
     autoRcv :: CIContent d -> Bool
     autoRcv = \case
       CIRcvMsgContent MCImage {} -> True
