@@ -36,7 +36,7 @@ import Database.SQLite.Simple (Only (..), Query)
 import qualified Simplex.Messaging.Agent.Store.DB as DB
 import Simplex.Chat.Controller (ChatConfig (deviceGaveWait, deviceLeavePause, deviceTakeWait), ChatResponse (CRDeviceChats, CRDevices))
 import Control.Exception (bracket_)
-import Simplex.Chat.Devices (setDeviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
+import Simplex.Chat.Devices (setDevicePendingShareDelay, setDeviceWindow, setDeviceAging, setDeviceAskFails, setDeviceBundleLimit, setDeviceBundleUploadWait, setDeviceBundleWait)
 import Simplex.Chat.Devices (setDeviceCopyBundleAfter, setDeviceOutboxCap)
 import Simplex.Chat.Devices (setDeviceCapsOff, setDeviceDropResetOk, setDeviceResetHold, setDeviceStaleAck)
 import Simplex.Chat.Devices (getDeviceMsgWatch, setDeviceMsgWatch)
@@ -267,9 +267,17 @@ chatDeviceStressTests = do
   describe "group file descriptions" $ do
     longIt 600 "should send the description of a file sent to a group when the upload ends after the other device took the group" testDeviceGroupFileDescrWaits
     longIt 600 "should give the description of a file of a member that comes to the device without the file to the device that has it" testDeviceGroupFileDescrRelayed
+  -- E9h7b: the upload of the file of a message that was not sent (the agent refused it: another device had the
+  -- conversation) is not a standalone upload
+  describe "unsent files" $
+    longIt 300 "should show no standalone upload for the file of a message that was not sent, and still show a standalone upload" testDeviceUnsentFileNotShown
   describe "stop while copying" $ do
     longIt 600 "should give a message of the contact to every device when the copy to one device failed" testDeviceStopWhileCopying
     longIt 600 "should give a message that the user sent to every device when the copy to one device failed" testDeviceStopWhileCopyingSent
+    -- E9p: the "done" of a message that waited, for a device that the stop left without it
+    longIt 600 "should remove the copy of a waiting message on every device when the device that sent it stopped before the done for one device" testDevicePendingDoneStop
+    -- E9d4b: the "pending" of a waiting message is kept with its row, before a flush can send it and keep the "done"
+    longIt 600 "should show no copy of a waiting message that another thread sent before the copies of it were kept" testDevicePendingBeforeDone
     longIt 600 "should give the messages of a group to every device when the copy to one device failed" testDeviceStopWhileCopyingGroup
     longIt 600 "should give the file of a message of the contact to every device when the copy to one device failed" testDeviceStopWhileCopyingFile
     -- E9d5: a file that the user sends, to the contact and to a group
@@ -3683,6 +3691,98 @@ testDeviceStopWhileCopyingSent = withDevicesX 3 id [cathProfile] withCath $ \Dev
   labelled 10 (rcvd cath "y") [Only 1]
   labelledFor 30 11 (mirrorsPending d1') [Only 0]
 
+-- | E9p (random schedules, seed 12 of 4 devices, check 5, chat-c41e: m2-14 twice on devices 3 and 4, the sent
+-- message beside the copy of it, which was still in device_pending_copies). The second device keeps a message while
+-- the first device, which has the conversation, is offline; the third device shows the copy of it. When the first
+-- device is back, the second device sends the message, and the chat stops after the "done" was kept for one device
+-- and before it was kept for the other (the trigger stands for the stop: it refuses the "done" for the device with
+-- the largest id on the second device, as stopCopiesTo). Before E9p the row of the waiting message was gone by then,
+-- and that device kept its copy for ever. Now the row and the "done" for every device are kept together: the row
+-- stays, and after the start the "done" goes to every device. Each device has the message once, and no copy.
+testDevicePendingDoneStop :: HasCallStack => TestParams -> IO ()
+testDevicePendingDoneStop = withDevicesC shortWaitCfg 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} os -> do
+  let cath = head os
+      t = "pc"
+      copies d = query_' d "SELECT COUNT(1) FROM device_pending_copies"
+      waiting d = query_' d "SELECT COUNT(1) FROM device_pending_sends"
+  ds0 <- devs
+  forM_ ds0 $ \d -> do
+    labelled 1 (activeDevices d) [Only 2]
+    labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  labelled 3 (held d1) [Only 1]
+  historiesCopied ds0
+  stopDev 1
+  void $ sendTimed d2 ("@cath " <> t) t
+  labelled 4 (waiting d2) [Only 1]
+  -- the third device shows the copy
+  labelledFor 30 5 (copies d3) [Only 1]
+  labelled 6 (sent d3 t) [Only 1]
+  withCCTransaction d2 (`DB.execute_` "CREATE TEMP TRIGGER e9p_done BEFORE INSERT ON device_outbox WHEN NEW.device_id = (SELECT MAX(device_id) FROM devices) AND instr(CAST(NEW.body AS TEXT), '\"event\":\"pendingDone\"') > 0 BEGIN SELECT RAISE(ABORT, 'E9p: the chat stops here'); END")
+  startDev 1
+  d1' <- dev 1
+  labelledFor 90 7 (rcvd cath t) [Only 1] `onException` leaseDiag [d1', d2]
+  labelledFor 60 8 (sent d2 t) [Only 1]
+  threadDelay 5000000
+  -- the stop was made where it was meant: a device still has its copy
+  c1 <- copies d1'
+  c3 <- copies d3
+  when (sum (map fromOnly (c1 <> c3)) < 1) $ expectationFailure $ "check 9: no device kept its copy, the trigger did not stop the done: " <> show (c1, c3)
+  stopDev 2
+  startDev 2
+  d2' <- dev 2
+  -- the copies are removed on every device
+  forM_ [d1', d3] $ \d -> labelledFor 60 10 (copies d) [Only 0]
+  labelledFor 60 11 (waiting d2') [Only 0]
+  -- once on every device, and once at the contact
+  threadDelay 3000000
+  forM_ [d1', d2', d3] $ \d -> labelled 12 (sent d t) [Only 1]
+  labelled 13 (rcvd cath t) [Only 1]
+
+-- | E9d4b. The other order of the race of E9p: the thread that keeps a waiting message kept its row, and the
+-- "pending" for the other devices after it; the lease could come between the two, and the flush sent the message and
+-- kept the "done" before the "pending". A device then got the sent message, the "done" (no copy: nothing to remove)
+-- and the "pending", and showed the copy beside the message for ever. The hook (setDevicePendingShareDelay) makes the
+-- thread of the second device wait 60 seconds after it kept the message (before E9d4b: between the row and the
+-- "pending"); the first device, which has the conversation, comes back in that time and gives it, and the second
+-- device sends the message. When the wait ends, no device may show a copy of it.
+testDevicePendingBeforeDone :: HasCallStack => TestParams -> IO ()
+testDevicePendingBeforeDone = withDevicesC shortWaitCfg 3 3 id [cathProfile] withCath $ \Devs {dev, stopDev, startDev, devs} os -> do
+  let cath = head os
+      t = "pr"
+      shareDelay = 60 :: Int
+      copies d = query_' d "SELECT COUNT(1) FROM device_pending_copies"
+  ds0 <- devs
+  forM_ ds0 $ \d -> do
+    labelled 1 (activeDevices d) [Only 2]
+    labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  labelled 3 (held d1) [Only 1]
+  historiesCopied ds0
+  stopDev 1
+  (`finally` setDevicePendingShareDelay (chatController d2) Nothing) $ do
+    setDevicePendingShareDelay (chatController d2) (Just shareDelay)
+    t0 <- getCurrentTime
+    void $ sendTimed d2 ("@cath " <> t) t
+    labelled 4 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 1]
+    startDev 1
+    d1' <- dev 1
+    labelledFor 90 5 (rcvd cath t) [Only 1] `onException` leaseDiag [d1', d2]
+    -- the order was forced: the message was sent while the thread that kept it waited
+    sentAt <- getCurrentTime
+    let elapsed = realToFrac (diffUTCTime sentAt t0) :: Double
+    when (elapsed >= fromIntegral shareDelay - 5) $ expectationFailure $ "check 6: the message was sent " <> show elapsed <> " s after it was kept, not in the wait of the hook: the order was not forced"
+    -- the wait of the hook ends, and what the thread keeps after it has come to the devices
+    threadDelay $ (shareDelay + 15) * 1000000 - round (elapsed * 1000000)
+    forM_ [d1', d3] $ \d -> labelled 7 (copies d) [Only 0]
+    forM_ [d1', d2, d3] $ \d -> labelled 8 (sent d t) [Only 1]
+    labelled 9 (query_' d2 "SELECT COUNT(1) FROM device_pending_sends") [Only 0]
+    labelled 10 (rcvd cath t) [Only 1]
+
 -- | E9d4. The same for a group: a message of a member (a message of a group that comes again is dropped before its
 -- item, at SEDuplicateGroupMessage) and a message that the user sends.
 testDeviceStopWhileCopyingGroup :: HasCallStack => TestParams -> IO ()
@@ -4115,6 +4215,60 @@ testDeviceGroupFileDescrRelayed ps = flip (withDevicesX 2 (\o -> o {autoAcceptFi
     labelledFor 120 10 (groupFileState (folders !! 3) dan "g-img") [("rcv_complete", Just (digestB src))]
     forM_ [d1, d2] $ \d -> labelledFor 60 11 (query_' d "SELECT COUNT(1) FROM device_files") [Only 0]
   noErrors [d1, d2, dan]
+
+-- | E9h7b. The first device sends a file of several chunks to the contact while the file server is away: the message
+-- goes, the upload waits (1, 2). The file is then taken from its item (3), which is what the first upload of a message
+-- that the agent refused looks like (CONN NOT_HELD: the second device had the conversation; the message is sent again
+-- with a new upload, or it waits). When the upload ends the device shows no standalone upload: no "upload complete"
+-- with a link, no redirect file (4; before, it uploaded a redirect file and showed its link, which the pairing in the
+-- media scale test took for the invitation, c41e), and the record of the file is deleted (5). A standalone upload
+-- (/_upload) still shows its link (6), and the contact downloads the file with it (7). No errors on the device (8).
+testDeviceUnsentFileNotShown :: HasCallStack => TestParams -> IO ()
+testDeviceUnsentFileNotShown ps = flip (withDevicesX 2 id [cathProfile] withCath) ps $ \Devs {dev} os -> do
+  let cath = head os
+      src = groupTestContent "u-file" 600000
+      srcS = groupTestContent "s-file" 600000
+      standaloneLine l = "upload complete" `isInfixOf` l || "preparing redirect file" `isInfixOf` l || "standalone" `isInfixOf` l
+      checked k = handle (\(ErrorCall e) -> error $ "check " <> show k <> ": " <> e)
+  d1 <- dev 1
+  folders <- groupFileFolders ps [d1, cath]
+  let folder1 = head folders
+      folderC = folders !! 1
+      unsentRows = query_' d1 "SELECT COUNT(1) FROM files WHERE file_name = 'u-file.bin' AND contact_id IS NOT NULL AND chat_item_id IS NULL"
+  B.writeFile (folder1 </> "u-file.bin") src
+  B.writeFile (folder1 </> "s-file.bin") srcS
+  d1 `send` "@cath before"
+  labelledFor 60 1 (rcvd cath "before") [Only 1]
+  [Only c1] <- query_' d1 "SELECT contact_id FROM contacts WHERE local_display_name = 'cath' AND is_user = 0"
+  -- the file server is away: the message of the file goes, its upload waits
+  d1 `send` ("/_send @" <> show c1 <> " json [{\"filePath\": \"u-file.bin\", \"msgContent\": {\"type\": \"file\", \"text\": \"u-file\"}}]")
+  labelledFor 60 2 (rcvd cath "u-file") [Only 1]
+  -- the file has no item now: the first upload of a message that the agent refused
+  withCCTransaction d1 (`DB.execute_` "UPDATE files SET chat_item_id = NULL WHERE file_name = 'u-file.bin'")
+  labelled 3 unsentRows [Only 1]
+  _ <- allLines d1
+  withXFTPServer ps $ do
+    -- the upload ends: the lines of the device until its record is gone (or a standalone upload shows), and after
+    let untilEnded :: Int -> [String] -> IO [String]
+        untilEnded left acc = do
+          l_ <- timeout 100000 (getTermLine d1)
+          let acc' = maybe acc (: acc) l_
+          ended <- (== [Only 0]) <$> unsentRows
+          if ended || left <= 0 || any standaloneLine acc' then (reverse acc' <>) <$> allLines d1 else untilEnded (left - 1) acc'
+    ls <- untilEnded 1200 []
+    labelledFor 0 4 (pure $ filter standaloneLine ls) []
+    labelled 5 (query_' d1 "SELECT COUNT(1) FROM files WHERE file_name = 'u-file.bin'") [Only 0]
+    -- a standalone upload shows its link, and the contact downloads the file with it
+    [Only u1] <- query_' d1 "SELECT user_id FROM users WHERE local_display_name = 'alice'"
+    d1 `send` ("/_upload " <> show u1 <> " s-file.bin")
+    doneLine <- checked (6 :: Int) $ lineWithGet d1 "upload complete. download with:"
+    labelledFor 0 6 (pure $ "s-file.bin" `isInfixOf` doneLine) True
+    uri <- checked (6 :: Int) $ getTermLine d1
+    [Only u3] <- query_' cath "SELECT user_id FROM users WHERE local_display_name = 'cath'"
+    cath `send` ("/_download " <> show u3 <> " " <> uri <> " s-file.out")
+    checked (7 :: Int) $ lineWith cath "completed standalone receiving file"
+    labelled 7 (digestB <$> B.readFile (folderC </> "s-file.out")) (digestB srcS)
+  labelledFor 0 8 (filter ("error" `isInfixOf`) <$> allLines d1) []
 
 -- the content of a file of the tests of the descriptions in a group
 groupTestContent :: String -> Int -> B.ByteString

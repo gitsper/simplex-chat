@@ -35,6 +35,7 @@ module Simplex.Chat.Devices
     setDeviceFileDescr,
     setDeviceCommand,
     setDeviceTakeWait,
+    setDevicePendingShareDelay,
     setDeviceWindow,
     helloDevices,
     initListWait,
@@ -146,6 +147,7 @@ module Simplex.Chat.Devices
     deviceArchive,
     archiveRcvFile,
     fileGoneFromRouter,
+    unsentFileSndEvent,
   )
 where
 
@@ -246,6 +248,7 @@ import Simplex.Messaging.Encoding.String (strDecode, strEncode)
 import Simplex.Messaging.Util (tryAllErrors, allFinally, safeDecodeUtf8, catchAllErrors, ifM, unlessM, whenM)
 import Control.Applicative ((<|>))
 import Simplex.Chat.Library.Internal (cryptoFileDigest, toFSFilePath)
+import Simplex.Chat.Store.Messages (lookupChatItemByFileId)
 import qualified Simplex.FileTransfer.Transport as XFTP
 
 #if defined(dbPostgres)
@@ -615,8 +618,7 @@ queueContactSends cxt user contactId = \case
       aci@(AChatItem _ _ _ ci) <- createChatItem user (CDDirectSnd ct) False (CISndMsgContent mc) Nothing Nothing Nothing
       uid <- liftIO $ UUID.toText <$> V4.nextRandom
       let composed = safeDecodeUtf8 $ LB.toStrict $ J.encode cm
-      withStore' $ \db -> createPendingSend db user contactId (chatItemId' ci) (msgContentText mc) composed uid
-      sharePending user (Left contactId) uid composed (msgContentText mc) False False
+      recordPending user (Left contactId) uid composed (msgContentText mc) False False $ \db -> createPendingSend db user contactId (chatItemId' ci) (msgContentText mc) composed uid
       pure aci
     void . forkIO $ repeatRequest ct [30, 60, 120, 300, 600, 900, 900, 900, 1800, 1800, 3600, 3600]
     pure $ CRNewChatItems user cis
@@ -886,8 +888,7 @@ queueGroupSends cxt user groupId asGroup sign = \case
       aci@(AChatItem _ _ _ ci) <- createChatItem user (CDGroupSnd gInfo Nothing) asGroup (CISndMsgContent mc) Nothing Nothing Nothing
       uid <- liftIO $ UUID.toText <$> V4.nextRandom
       let composed = safeDecodeUtf8 $ LB.toStrict $ J.encode cm
-      withStore' $ \db -> createPendingGroupSend db user groupId (chatItemId' ci) (msgContentText mc) composed asGroup sign uid
-      sharePending user (Right groupId) uid composed (msgContentText mc) asGroup sign
+      recordPending user (Right groupId) uid composed (msgContentText mc) asGroup sign $ \db -> createPendingGroupSend db user groupId (chatItemId' ci) (msgContentText mc) composed asGroup sign uid
       pure aci
     void . forkIO $ repeatRequest [30, 60, 120, 300, 600, 900, 900, 900, 1800, 1800, 3600, 3600]
     pure $ CRNewChatItems user cis
@@ -963,10 +964,31 @@ sendPendingGroupMessages user@User {userId = pendingUserId} gInfo@GroupInfo {gro
       pure True
     activeProfile = maybe False (\User {userId} -> userId == pendingUserId) <$> chatReadVar currentUser
 
--- | The other devices of the profile show the message that waits here (see DevicePending).
-sharePending :: User -> Either Int64 Int64 -> Text -> Text -> Text -> Bool -> Bool -> CM ()
-sharePending user chat uid composed text asGroup sign =
-  (`catchAllErrors` eToView) $ devicePendingOf user chat uid composed text asGroup sign >>= mapM_ (toAllDevices user . DCMPending)
+-- | E9d4b. The row of a message that waits here and its copy for the other devices are kept in one transaction
+-- (toAllDevicesWith). When the row was kept first and the copies after it, a flush on another thread (the lease came)
+-- could read the row, send the message and keep its "done" for a device before the "pending": that device got the
+-- sent message, the "done" (no copy yet: nothing to remove) and then the "pending", and kept the copy for ever.
+-- Now the "pending" is in the outbox of every device before any thread can see the row, so the "done" comes after it.
+-- An error of the transaction is the error of the command (the message is not kept).
+recordPending :: User -> Either Int64 Int64 -> Text -> Text -> Text -> Bool -> Bool -> (DB.Connection -> IO ()) -> CM ()
+recordPending user chat uid composed text asGroup sign create = do
+  p_ <- devicePendingOf user chat uid composed text asGroup sign `catchAllErrors` \e -> eToView e $> Nothing
+  case p_ of
+    Just p -> toAllDevicesWith user (DCMPending p) create
+    Nothing -> withStore' create
+  pendingShareHook
+
+-- | For the tests (E9d4b): the seconds that the thread that keeps a waiting message waits after it kept it (before
+-- E9d4b: between the row and the copies for the other devices). 0 without a setting.
+devicePendingShareDelay :: TVar (M.Map String Int)
+devicePendingShareDelay = unsafePerformIO $ newTVarIO M.empty
+{-# NOINLINE devicePendingShareDelay #-}
+
+pendingShareHook :: CM ()
+pendingShareHook = bundleSetting devicePendingShareDelay 0 >>= \secs -> when (secs > 0) $ liftIO $ threadDelay $ secs * 1000000
+
+setDevicePendingShareDelay :: ChatController -> Maybe Int -> IO ()
+setDevicePendingShareDelay = setBundleSetting devicePendingShareDelay
 
 devicePendingOf :: User -> Either Int64 Int64 -> Text -> Text -> Text -> Bool -> Bool -> CM (Maybe DevicePending)
 devicePendingOf user chat uid composed text asGroup sign = do
@@ -985,11 +1007,39 @@ toAllDevices user msg = do
   forM_ devices $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId msg `catchAllErrors` eToView
 
 -- | The waiting message was sent (or its item deleted): its row goes, and the other devices remove their copies.
+-- E9p: the row goes in the transaction that keeps the "done" for every device (toAllDevicesWith). When the row went
+-- first and the "done" was kept for each device after it, a chat that stopped between them left some devices without
+-- the "done": their copy of the message stayed beside the sent message for ever, and nothing gave the "done" again
+-- (the random schedules, seed 12 of 4 devices, check 5: m2-14 twice on devices 3 and 4, chat-c41e). Now the row
+-- stays when the chat stops before the transaction: the next try finds it, and the "done" is given then.
 pendingSent :: User -> Bool -> Int64 -> CM ()
 pendingSent user isGroup pendingId = do
   uid_ <- withStore' $ \db -> getPendingUid db isGroup pendingId
-  withStore' $ \db -> if isGroup then deletePendingGroupSend db pendingId else deletePendingSend db pendingId
-  forM_ uid_ $ toAllDevices user . DCMPendingDone
+  let deleteRow db = if isGroup then deletePendingGroupSend db pendingId else deletePendingSend db pendingId
+  case uid_ of
+    Nothing -> withStore' deleteRow
+    Just uid -> toAllDevicesWith user (DCMPendingDone uid) deleteRow
+
+-- | E9p. As toAllDevices, and the change of the database is made in the transaction that keeps the message for every
+-- device that numbers (see sendDeviceChatMsg): a chat that stops keeps both or neither. The messages are given to the
+-- agent after it; a device that does not number (an earlier version) gets it from the agent after the transaction.
+toAllDevicesWith :: User -> DeviceChatMsg -> (DB.Connection -> IO ()) -> CM ()
+toAllDevicesWith user msg change = do
+  let body = encodeDeviceMsg msg
+  rs <- withStore' $ \db -> do
+    devices <- getActiveUserDevices db user
+    kept <- forM devices $ \d@Device {agentConnId = acId} ->
+      getDeviceFlow db acId >>= \case
+        Just (dId, True) ->
+          -- nothing is kept for a device that is to be rebuilt (as sendDeviceChatMsg)
+          ifM (deviceToRebuild db dId) (pure Nothing) (outboxAdd db dId body $> Just (Left (dId, acId)))
+        _ -> pure $ Just (Right d)
+    change db
+    pure $ catMaybes kept
+  forM_ (lefts rs) $ \(dId, AgentConnId acId) -> do
+    capped <- capOutbox dId `catchAllErrors` \_ -> pure False
+    unless capped $ void . forkIO $ withOutboxLock acId (giveOutbox dId acId) `catchAllErrors` \_ -> pure ()
+  forM_ (rights rs) $ \Device {agentConnId = AgentConnId acId} -> sendDeviceChatMsg acId msg `catchAllErrors` eToView
 
 -- | A message that waits on another device: it is shown here; with pendingTake this device sends it.
 receivePending :: User -> Device -> DevicePending -> CM ()
@@ -1050,10 +1100,9 @@ deletePlaceholder user chat itemId = (`catchAllErrors` \_ -> pure ()) $ do
 adoptCopy :: User -> PendingCopy -> CM ()
 adoptCopy user (uid, chat, itemId, text, composed, asGroup, sign) = do
   let composed' = maybe composed (\ComposedMessage {quotedItemId, msgContent, mentions, priority} -> safeDecodeUtf8 $ LB.toStrict $ J.encode ComposedMessage {fileSource = Nothing, quotedItemId, msgContent, mentions, priority}) (J.decodeStrict' $ encodeUtf8 composed)
-  withStore' $ \db -> case chat of
+  recordPending user chat uid composed' text asGroup sign $ \db -> case chat of
     Left ctId -> createPendingSend db user ctId itemId text composed' uid
     Right gId -> createPendingGroupSend db user gId itemId text composed' asGroup sign uid
-  sharePending user chat uid composed' text asGroup sign
 
 -- | A device is not in the profile any more: the copies of its waiting messages are taken by this device when it
 -- removed the device (adopt), and removed otherwise (the device that removed it sends them).
@@ -4047,6 +4096,32 @@ deviceFileUploadSndEvent user FileTransferMeta {fileId} sndEvent =
           SFERR _ -> none >> endDeviceFileUpload user fileId
           _ -> pure ()
       pure True
+
+-- | E9h7b: the event of the agent for the file of a message that was not sent; False for any other file. The upload of
+-- the file of a message starts before the message is sent (sendContactContentMessages, sendGroupContentMessages_):
+-- when the agent refuses the message because another device of the user has the conversation (CONN NOT_HELD), the
+-- message is sent again with a new upload of its file, or it waits and gets a new upload when it is sent. The first
+-- upload has no item then. It is not a standalone upload (/_upload has no conversation): nothing of it is shown (no
+-- "upload complete" with a link, no redirect file), its file is deleted from the file servers when the upload ends,
+-- and its record is deleted (not the file on the disk: the message that is sent again uses it).
+-- With the lock of the conversation (processAgentMsgSndFile), which the send holds: the item of a message that was
+-- sent is there by then.
+unsentFileSndEvent :: User -> Maybe ChatRef -> FileTransferMeta -> AEvent 'AESndFile -> CM Bool
+unsentFileSndEvent user cRef_ FileTransferMeta {fileId, xftpRedirectFor, xftpSndFile} sndEvent
+  | isNothing cRef_ || isJust xftpRedirectFor = pure False
+  | otherwise = do
+      cxt <- asks storeCxt
+      withStore (\db -> lookupChatItemByFileId db cxt user fileId) >>= \case
+        Just _ -> pure False
+        Nothing -> do
+          (`catchAllErrors` eToView) $ case sndEvent of
+            SFDONE sndDescr _ _ -> do
+              forM_ xftpSndFile $ \XFTPSndFile {agentSndFileId = AgentSndFileId aFileId} ->
+                withAgent $ \a -> liftIO $ xftpDeleteSndFileRemote a (aUserId user) aFileId sndDescr
+              withStore' (`deleteBundleFileRow` fileId)
+            SFERR _ -> withStore' (`deleteBundleFileRow` fileId)
+            _ -> pure ()
+          pure True
 
 -- | The device that asked says that its download of the file ended: the upload is deleted from the file servers.
 receiveDeviceFileGot :: User -> Device -> Text -> CM ()
