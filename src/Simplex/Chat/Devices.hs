@@ -139,6 +139,7 @@ module Simplex.Chat.Devices
     syncDeviceContact,
     processDeviceMessage,
     requestDeviceFile,
+    receiveHistoryFileOr,
     deviceFileRcvEvent,
     deviceFileUploadSndEvent,
     setDeviceFileReqWait,
@@ -3790,6 +3791,37 @@ requestDeviceFile user chatRef itemId = do
           receiveFileEvt' user ft False Nothing Nothing >>= toView
       pure $ CRDeviceFile user itemId "downloading" Nothing
 
+-- | E9h8. /freceive (the tap on a file in the apps) of a file that this device knows only from the history of
+-- another device (createHistoryRcvFile): this device has no description of it, so the other devices are asked for it,
+-- as by /_device file, and the answer is that of /_device file (deviceFile). Any other file is received as before.
+receiveHistoryFileOr :: Int64 -> CM ChatResponse -> CM ChatResponse
+receiveHistoryFileOr fileId receive
+  | not devicesSupported = receive
+  | otherwise =
+      withStore' (`getHistoryRcvFile` fileId) >>= \case
+        Just (uId, itemId, ctId_, gId_)
+          | Just chatRef <- historyFileChat ctId_ gId_ -> do
+              user <- withStore (`getUser` uId)
+              requestDeviceFile user chatRef itemId
+        _ -> receive
+  where
+    historyFileChat (Just ctId) _ = Just $ ChatRef CTDirect ctId Nothing
+    historyFileChat _ (Just gId) = Just $ ChatRef CTGroup gId Nothing
+    historyFileChat _ _ = Nothing
+
+-- | E9h8. A received message that this device knows only from the history of another device (a page, or the copy of
+-- the profile) gets a record of its file as an offered file without a description (as the invitation of a contact
+-- before its description comes): the apps show it with its name and size, and the tap on it asks the other devices
+-- for it (receiveHistoryFileOr). Upstream's states only: the file is "rcv_invitation" until a device gives it
+-- (clearItemFileForAnswer then replaces the record). Not for a file that the user sent: a sent item has no state
+-- that offers a download. Not when the item has a file record. An error leaves the item without one (as before).
+createHistoryRcvFile :: DB.Connection -> User -> Int64 -> (UserId -> FileInvitation -> ExceptT StoreError IO RcvFileTransfer) -> DeviceHistoryFile -> IO ()
+createHistoryRcvFile db user@User {userId} itemId createFT DeviceHistoryFile {hfName, hfSize, hfDigest} =
+  unlessM (itemHasFile db user itemId) $
+    void $ runExceptT $ do
+      RcvFileTransfer {fileId} <- createFT userId FileInvitation {fileName = hfName, fileSize = hfSize, fileDigest = hfDigest, fileConnReq = Nothing, fileInline = Nothing, fileDescr = Just dummyFileDescr, fileBadge = Nothing}
+      liftIO $ setHistoryRcvFile db user fileId itemId hfDigest
+
 -- | What this device does for the file of the message (with the lock): Left - the state (a device was asked, or
 -- nothing is to be done); Right - the file (its record and name) is downloaded with the description that this
 -- device has (not when the description failed: fromPeer is False).
@@ -4534,6 +4566,7 @@ receiveDeviceHistoryItem user DeviceHistoryItem {histItem = DeviceItem {itemConn
       cleared <- clearedAt user ("@" <> safeDecodeUtf8 (let AgentConnId acId = itemConnId in acId)) itemTime
       unless cleared $ do
         let sortTs = fromMaybe itemTime histSortTs
+        chSize <- asks $ fileChunkSize . config
         -- in one transaction: this device can get the same message from a device or from the contact at this moment
         itemId_ <- withStore $ \db ->
           liftIO (runExceptT $ getDirectChatItemBySharedMsgId db user contactId smId) >>= \case
@@ -4558,6 +4591,8 @@ receiveDeviceHistoryItem user DeviceHistoryItem {histItem = DeviceItem {itemConn
                 forM_ moreDeleted $ \DeviceHistoryDeleted {delTime} -> setItemMarkedDeleted db itemId delTime Nothing
                 forM_ (fromMaybe [] moreReactions) $ \DeviceHistoryReaction {hrReaction, hrSent, hrTime} -> addDeviceReaction db contactId smId hrSent hrReaction hrTime
                 forM_ moreFile $ createHistoryFile db user itemId itemSent
+              -- E9h8: a received file that the history tells of is offered (to ask the other devices for it)
+              liftIO $ unless itemSent $ forM_ (histMore >>= moreFile) $ createHistoryRcvFile db user itemId (\uId fInv -> createRcvFileTransfer db uId ct fInv Nothing Nothing chSize)
               pure $ Just itemId
         forM_ itemId_ $ \itemId -> do
           forM_ (itemTtl >> itemDeleteAt) $ startProximateTimedItemThread user (ChatRef CTDirect contactId Nothing, itemId)
@@ -4591,6 +4626,7 @@ receiveDeviceGroupHistoryItem user DeviceGroupHistoryItem {ghItem = DeviceGroupI
         byGmId_ <- case ghMore >>= moreDeleted >>= delByMemberId of
           Just mId -> (Just . groupMemberId' <$> withStore (\db -> getGroupMemberByMemberId db cxt user gInfo mId)) `catchAllErrors` \_ -> pure Nothing
           Nothing -> pure Nothing
+        chSize <- asks $ fileChunkSize . config
         -- in one transaction, as for a contact
         itemId_ <- withStore $ \db ->
           liftIO (runExceptT $ getGroupChatItemBySharedMsgId db user gInfo gmId_ smId) >>= \case
@@ -4613,6 +4649,8 @@ receiveDeviceGroupHistoryItem user DeviceGroupHistoryItem {ghItem = DeviceGroupI
                 when (moreEdited == Just True) $ setItemEdited db itemId
                 forM_ moreDeleted $ \DeviceHistoryDeleted {delTime} -> setItemMarkedDeleted db itemId delTime byGmId_
                 forM_ moreFile $ createHistoryFile db user itemId (isNothing m_)
+              -- E9h8: as for a contact
+              liftIO $ forM_ m_ $ \m -> forM_ (ghMore >>= moreFile) $ createHistoryRcvFile db user itemId (\uId fInv -> createRcvGroupFileTransfer db uId gInfo (Just m) FTNormal Nothing fInv Nothing Nothing chSize)
               pure $ Just itemId
         forM_ itemId_ $ \itemId -> do
           -- the reactions: of the user, and of the members that this device has in the group
@@ -4840,6 +4878,7 @@ historySyncAsk user hChat =
 receiveDeviceItem :: User -> DeviceItem -> CM ()
 receiveDeviceItem user DeviceItem {itemConnId, itemSent, itemMsgId, itemContent, itemTime, itemQuote, itemTtl, itemDeleteAt, itemSortTs, itemFile} = do
   cxt <- asks storeCxt
+  chSize <- asks $ fileChunkSize . config
   withStore (\db -> getConnectionEntity db cxt user itemConnId) >>= \case
     RcvDirectMsgConnection _ (Just ct@Contact {contactId}) -> do
       let itemExists = maybe (pure False) (\smId -> isRight <$> withStore' (\db -> runExceptT $ getDirectChatItemBySharedMsgId db user contactId smId)) itemMsgId
@@ -4872,6 +4911,8 @@ receiveDeviceItem user DeviceItem {itemConnId, itemSent, itemMsgId, itemContent,
             liftIO $ forM_ itemTtl $ \ttl -> setItemTimed db (aChatItemId ci) ttl itemDeleteAt
             -- a message of the copy of the profile: what is known of its file, as for a message of a page
             liftIO $ forM_ itemFile $ createHistoryFile db user (aChatItemId ci) itemSent
+            -- E9h8: a received file is offered, as for a message of a page
+            liftIO $ unless itemSent $ forM_ itemFile $ createHistoryRcvFile db user (aChatItemId ci) (\uId fInv -> createRcvFileTransfer db uId ct fInv Nothing Nothing chSize)
             getDirectChatItem db user contactId (aChatItemId ci)
           pure $ AChatItem SCTDirect md (DirectChat ct) qci
         forM_ (itemTtl >> itemDeleteAt) $ startProximateTimedItemThread user (ChatRef CTDirect contactId Nothing, aChatItemId ci)
