@@ -53,6 +53,16 @@ SimpleX Chat shows an incoming call on your device's lock screen by default. How
 
 **Please note**: some Android systems/devices prohibit full screen views on lock screen - in this case the call will show as a usual notification.
 
+### Phone calls, headsets, cars and watches on Android
+
+Android knows about SimpleX Chat calls, as it does about phone calls:
+- when you answer a phone call during a SimpleX Chat call, the SimpleX Chat call ends;
+- you can answer and end calls with the buttons of a Bluetooth headset, a car or a watch. On a locked device a call is accepted this way only when **Calls on lock screen** is set to **Accept**.
+
+When you answer this way with the phone locked or SimpleX Chat in background, the call starts without the call screen and with your camera off, also for a video call, so the phone can stay in your pocket. To see the video or turn on your camera, open the call from SimpleX Chat.
+
+The name of the contact shown by the device follows the notification preview setting, and the calls are not added to the phone's call history.
+
 ### Calls on lock screen on iOS
 
 By default, SimpleX Chat uses native iOS call interface, where allowed, to show incoming calls on the lock screen. You can disable it:
@@ -70,8 +80,19 @@ camera on and off, switch the speaker, flip the camera and end the call. To use
 the app during a call, tap the back button on the call screen. Tap the green bar
 at the top of the app to return to the call.
 
+On Android, the screen turns off when you hold the phone to your ear in audio
+calls. In video calls it stays on.
+
 On desktop, the call opens in a tab of your default web browser. Closing the tab
-ends the call.
+ends the call. The video of your contact is shown whole; click it to fill the
+window with it, cutting off its edges, and click it again to show it whole.
+
+With [Developer tools](./app-settings.md#developer-tools) enabled, Android and
+desktop apps show the technical statistics of the call: the network path
+(direct, or via a relay server, and its protocol) with the round-trip time, then
+the sent (↑) and received (↓) audio and video with codec, resolution, frame rate,
+bitrate and packet loss. On Android, tap the call status to show or hide them; on
+desktop, they are shown under the call status, and clicking it hides or shows them.
 
 ## Advanced call settings
 
@@ -85,6 +106,11 @@ SimpleX Chat uses a preset relay server to hide your IP address from your contac
 4. Toggle the **Configure ICE servers** switch on.
 5. Enter your ICE server addresses (one per line).
 6. Tap **Save**.
+
+To check the servers, tap **Test servers** (Android and desktop apps). The app contacts each server from your
+device, and for TURN servers it creates a relay with your user name and password, then frees it. Each server shows
+whether it works, or why it does not: wrong password, no response (the port is wrong or your network blocks this
+transport), TLS error or server error. Nothing is sent to your contacts.
 
 **Please note**: the configuration of WebRTC ICE servers is saved with the other
 app settings in the exported chat database, and it is restored when you import

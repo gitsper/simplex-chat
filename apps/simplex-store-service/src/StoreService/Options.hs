@@ -17,7 +17,8 @@ import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import Options.Applicative
 import Simplex.Chat.Controller (updateStr, versionNumber, versionString)
-import Simplex.Chat.Options (ChatCmdLog (..), ChatOpts (..), CoreChatOpts, CreateBotOpts (..), coreChatOptsP)
+import Simplex.Chat.Options (ChatCmdLog (..), ChatOpts (..), CoreChatOpts, CreateBotOpts (..))
+import Simplex.Chat.Options.CLI (coreChatOptsP)
 import Simplex.Messaging.Encoding.String (strDecode)
 
 data StoreServiceOpts = StoreServiceOpts

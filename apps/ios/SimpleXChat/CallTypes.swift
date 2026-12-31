@@ -103,9 +103,11 @@ public enum VideoCamera: String, Codable, Equatable {
 
 public struct CallCapabilities: Codable, Equatable {
     public var encryption: Bool
+    public var videoCodecs: [String]?
 
-    public init(encryption: Bool) {
+    public init(encryption: Bool, videoCodecs: [String]? = nil) {
         self.encryption = encryption
+        self.videoCodecs = videoCodecs
     }
 }
 

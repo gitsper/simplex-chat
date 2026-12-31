@@ -11,6 +11,8 @@ import androidx.compose.ui.platform.ClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.*
+import chat.simplex.common.simplexWindowState
+import chat.simplex.common.DialogParams
 import chat.simplex.common.model.*
 import chat.simplex.common.platform.*
 import chat.simplex.common.ui.theme.EmojiFont
@@ -69,3 +71,21 @@ actual fun copyItemToClipboard(cItem: ChatItem, clipboard: ClipboardManager) = w
   }
   showToast(MR.strings.copied.localized())
 }.run {}
+
+@Composable
+actual fun SaveAllAlbumAction(items: List<ChatItem>, showMenu: MutableState<Boolean>) {
+  ItemAction(stringResource(MR.strings.save_all), painterResource(MR.images.ic_download), onClick = {
+    showMenu.value = false
+    withLongRunningApi {
+      // a save dialog without a file name chooses a folder
+      val dir = simplexWindowState.saveDialog.awaitResult(DialogParams(filename = null))
+      if (dir != null && dir.isDirectory) {
+        val saved = items.count { ci ->
+          val f = ci.file
+          f != null && java.io.File(dir, uniqueCombine(saveDialogFileName(f.fileName), dir)).outputStream().use { writeLoadedFile(f, it) }
+        }
+        showToast(String.format(generalGetString(MR.strings.album_items_saved), saved, items.size))
+      }
+    }
+  })
+}

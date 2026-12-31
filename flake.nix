@@ -365,7 +365,10 @@
                 # template haskell cross compilation. Thus we just pass them as linker options (-optl).
                 # 32-bit ARM only: processAgentMessageConn is too large for ARM's PC-relative constant-pool
                 # range at -O2; -O1 is appended after the cabal -O2 here, so it wins (aarch64 stays -O2).
-                setupBuildFlags = map (x: "--ghc-option=${x}") [ "-shared" "-o" "libsimplex.so" "-optl-lHSrts_thr" "-optl-lffi" "-j1" "-O1"];
+                setupBuildFlags = map (x: "--ghc-option=${x}") [ "-shared" "-o" "libsimplex.so" "-optl-lHSrts_thr" "-optl-lffi" "-j1" "-O1"
+                  # export only what the app's libraries use (see the file)
+                  "-optl-Wl,--version-script=${./scripts/nix/android-libsimplex.map}"
+                ];
                 postInstall = ''
                   set -x
                   ${pkgs8107.tree}/bin/tree $out
@@ -388,7 +391,12 @@
                   # doesn't play nice with them.
                   for lib in $out/_pkg/*.so; do
                     for dep in $(${pkgs8107.patchelf}/bin/patchelf --print-needed "$lib"); do
-                      if [[ "''${dep##*.so}" ]]; then
+                      if [[ "$dep" == libunwind.so* ]]; then
+                        # removed before the renames: a renamed entry grows .dynstr, and patchelf then moves it
+                        # to the end of the file and leaves its old place as a hole (33 MB in libsimplex.so)
+                        chmod +w "$lib"
+                        ${pkgs8107.patchelf}/bin/patchelf --remove-needed "$dep" "$lib"
+                      elif [[ "''${dep##*.so}" ]]; then
                         echo "$lib : $dep -> ''${dep%%.so*}.so"
                         chmod +w "$lib"
                         ${pkgs8107.patchelf}/bin/patchelf --replace-needed "$dep" "''${dep%%.so*}.so" "$lib"
@@ -398,7 +406,6 @@
 
                   for lib in $out/_pkg/*.so; do
                     chmod +w "$lib"
-                    ${pkgs8107.patchelf}/bin/patchelf --remove-needed libunwind.so "$lib"
                     [[ "$lib" != *libsimplex.so ]] && ${pkgs8107.patchelf}/bin/patchelf --set-soname "$(basename -a $lib)" "$lib"
                   done
 
@@ -458,6 +465,8 @@
                   # "-debug"
                   "-optl-lffi"
                   "-optl-Wl,-z,max-page-size=16384"
+                  # export only what the app's libraries use (see the file)
+                  "-optl-Wl,--version-script=${./scripts/nix/android-libsimplex.map}"
                   "-j1"
                 ]
                 # This is fairly idiotic. LLD will strip out foreign exported
@@ -519,7 +528,12 @@
                   # doesn't play nice with them.
                   for lib in $out/_pkg/*.so; do
                     for dep in $(${pkgs.patchelf}/bin/patchelf --print-needed "$lib"); do
-                      if [[ "''${dep##*.so}" ]]; then
+                      if [[ "$dep" == libunwind.so* ]]; then
+                        # removed before the renames: a renamed entry grows .dynstr, and patchelf then moves it
+                        # to the end of the file and leaves its old place as a hole (33 MB in libsimplex.so)
+                        chmod +w "$lib"
+                        ${pkgs.patchelf}/bin/patchelf --remove-needed "$dep" "$lib"
+                      elif [[ "''${dep##*.so}" ]]; then
                         echo "$lib : $dep -> ''${dep%%.so*}.so"
                         chmod +w "$lib"
                         ${pkgs.patchelf}/bin/patchelf --replace-needed "$dep" "''${dep%%.so*}.so" "$lib"
@@ -529,7 +543,6 @@
 
                   for lib in $out/_pkg/*.so; do
                     chmod +w "$lib"
-                    ${pkgs.patchelf}/bin/patchelf --remove-needed libunwind.so "$lib"
                     [[ "$lib" != *libsimplex.so ]] && ${pkgs.patchelf}/bin/patchelf --set-soname "$(basename -a $lib)" "$lib"
                   done
 

@@ -26,6 +26,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import chat.simplex.common.model.*
 import chat.simplex.common.model.ChatModel.controller
 import chat.simplex.common.model.ChatModel.currentUser
@@ -65,8 +68,14 @@ data class ChatItemReactionMenuItem (
   val icon: ImageResource = MR.images.ic_account_circle_filled
 )
 
-private val REACTION_SPACING = 5.dp
-private val REACTION_PADDING = 2.dp
+// the space between reactions is mostly inside the pills (REACTION_PADDING), so that they are easier to hit
+private val REACTION_SPACING = 2.dp
+private val REACTION_PADDING = 6.dp
+private val REACTION_FONT_SIZE = 16.sp
+// the row in the message menu is as tall as before (36dp), so the menu covers no more of the message
+private val REACTION_MENU_CELL_WIDTH = 36.dp
+private val REACTION_MENU_CELL_HEIGHT = 36.dp
+private val REACTION_MENU_FONT_SIZE = 18.sp
 
 // Spec: spec/client/chat-view.md#ChatItemView
 @Composable
@@ -125,9 +134,12 @@ fun ChatItemView(
   val alignEnd = sent && layout != ChatLayoutMode.Terminal
   val alignment = if (alignEnd) Alignment.CenterEnd else Alignment.CenterStart
   val showMenu = remember { mutableStateOf(false) }
+  // a tap on the message shows only the reactions, next to the message (the long press shows the whole menu)
+  val showQuickReactions = remember { mutableStateOf(false) }
   val fullDeleteAllowed = remember(cInfo) { cInfo.featureEnabled(ChatFeature.FullDelete) }
   val onLinkLongClick = { _: String -> showMenu.value = true }
   val live = remember { derivedStateOf { composeState.value.liveMessage != null } }.value
+  val album = albumOf(cItem)
 
   Box(
     modifier = (if (fillMaxWidth) Modifier.fillMaxWidth() else Modifier),
@@ -143,9 +155,13 @@ fun ChatItemView(
       }
     } else { {} }
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     fun ChatItemReactions() {
-      Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.chatItemOffset(cItem, itemSeparation.largeGap, inverted = true, revealed = true).padding(start = if (layout == ChatLayoutMode.Terminal) CHAT_ITEM_TEXT_PADDING - REACTION_SPACING - REACTION_PADDING else 0.dp)) {
+      FlowRow(
+        modifier = Modifier.chatItemOffset(cItem, itemSeparation.largeGap, inverted = true, revealed = true).padding(start = if (layout == ChatLayoutMode.Terminal) CHAT_ITEM_TEXT_PADDING - REACTION_SPACING - REACTION_PADDING else 0.dp),
+        horizontalArrangement = if (alignEnd) Arrangement.End else Arrangement.Start
+      ) {
         cItem.reactions.forEach { r ->
           val showReactionMenu = remember { mutableStateOf(false) }
           val reactionMenuItems = remember { mutableStateOf(emptyList<ChatItemReactionMenuItem>()) }
@@ -159,7 +175,13 @@ fun ChatItemView(
             }
           }
 
-          var modifier = Modifier.padding(horizontal = REACTION_SPACING, vertical = 2.dp).clip(RoundedCornerShape(8.dp))
+          var modifier = Modifier
+            .padding(horizontal = REACTION_SPACING, vertical = 2.dp)
+            .clip(CircleShape)
+            .background(reactionPillColor(r.userReacted), CircleShape)
+          if (r.userReacted) {
+            modifier = modifier.border(1.dp, MaterialTheme.colors.primary.copy(alpha = 0.5f), CircleShape)
+          }
           if (cInfo.featureEnabled(ChatFeature.Reactions)) {
             fun showReactionsMenu() {
               when (cInfo) {
@@ -212,8 +234,8 @@ fun ChatItemView(
               )
               .onRightClick { showReactionsMenu() }
           }
-          Row(modifier.padding(REACTION_PADDING), verticalAlignment = Alignment.CenterVertically) {
-            ReactionIcon(r.reaction.text, fontSize = 12.sp)
+          Row(modifier.padding(horizontal = REACTION_PADDING, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            ReactionIcon(r.reaction.text, fontSize = REACTION_FONT_SIZE)
             DefaultDropdownMenu(showMenu = showReactionMenu) {
               reactionMenuItems.value.forEach { m ->
                 ItemAction(
@@ -235,7 +257,7 @@ fun ChatItemView(
               Spacer(Modifier.width(4.dp))
               Text(
                 "${r.totalReacted}",
-                fontSize = 11.5.sp,
+                fontSize = 14.sp,
                 fontWeight = if (r.userReacted) FontWeight.Bold else FontWeight.Normal,
                 color = if (r.userReacted) MaterialTheme.colors.primary else MaterialTheme.colors.secondary,
               )
@@ -335,6 +357,8 @@ fun ChatItemView(
                 onClick = {
                   if (appPlatform.isAndroid && (searchIsNotBlank.value || cItem.meta.itemForwarded?.chatTypeApiIdMsgId != null)) {
                     hoveredItemId.value = if (hoveredItemId.value == cItem.id) null else cItem.id
+                  } else if (info == null && selectedChatItems.value == null && canAddReaction(cInfo, cItem)) {
+                    showQuickReactions.value = true
                   }
                   onClick()
                 }, interactionSource = bubbleInteractionSource, indication = if (layout == ChatLayoutMode.Terminal) null else LocalIndication.current)
@@ -343,7 +367,17 @@ fun ChatItemView(
             @Composable
             fun framedItemView() {
               val voice = cItem.content.msgContent as? MsgContent.MCVoice
-              FramedItemView(chatsCtx, chat, cItem, uriHandler, imageProvider, linkMode = linkMode, showViaProxy = showViaProxy, showMenu, showTimestamp = showTimestamp, tailVisible = itemSeparation.largeGap, receiveFile, onLinkLongClick, scrollToItem, scrollToItemId, scrollToQuotedItemFromItem, endButton = if (layout == ChatLayoutMode.Terminal && !searchIsNotBlank.value && cItem.meta.itemForwarded?.chatTypeApiIdMsgId != null) { { GoToItemButton(false, bubbleHovered) } } else null, voicePlayback = voice?.let { rememberVoicePlayback(cItem.file, it.duration) })
+              @Composable
+              fun framed() {
+                FramedItemView(chatsCtx, chat, cItem, uriHandler, imageProvider, linkMode = linkMode, showViaProxy = showViaProxy, showMenu, showTimestamp = showTimestamp, tailVisible = itemSeparation.largeGap, receiveFile, onLinkLongClick, scrollToItem, scrollToItemId, scrollToQuotedItemFromItem, endButton = if (layout == ChatLayoutMode.Terminal && !searchIsNotBlank.value && cItem.meta.itemForwarded?.chatTypeApiIdMsgId != null) { { GoToItemButton(false, bubbleHovered) } } else null, voicePlayback = voice?.let { rememberVoicePlayback(cItem.file, it.duration) })
+              }
+              if (album != null) {
+                CompositionLocalProvider(LocalAlbum provides album.withTileMenu { tileItem, tileMenu ->
+                  AlbumTileMenu(rhId, cInfo, tileItem, tileMenu, composeState, useLinkPreviews, live, preview, fullDeleteAllowed, deleteMessage, forwardItem, cancelFile)
+                }) { framed() }
+              } else {
+                framed()
+              }
             }
 
             fun deleteMessageQuestionText(): String {
@@ -355,7 +389,7 @@ fun ChatItemView(
             }
 
             @Composable
-            fun MsgReactionsMenu() {
+            fun MsgReactionsMenu(close: MutableState<Boolean> = showMenu, inPopup: Boolean = false) {
               val rs = MsgReaction.supported.mapNotNull { r ->
                 if (null == cItem.reactions.find { it.userReacted && it.reaction.text == r.text }) {
                   r
@@ -364,20 +398,41 @@ fun ChatItemView(
                 }
               }
               if (rs.isNotEmpty()) {
-                Row(modifier = Modifier.padding(horizontal = DEFAULT_PADDING).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                Row(modifier = (if (inPopup) Modifier else Modifier.fillMaxWidth()).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                   rs.forEach() { r ->
                     Box(
+                      Modifier
+                        .then(if (inPopup) Modifier else Modifier.weight(1f))
+                        .sizeIn(minWidth = REACTION_MENU_CELL_WIDTH, minHeight = REACTION_MENU_CELL_HEIGHT)
+                        .clickable(
+                          interactionSource = remember { MutableInteractionSource() },
+                          indication = ripple(bounded = false, radius = REACTION_MENU_CELL_HEIGHT / 2)
+                        ) {
+                          setReaction(cInfo, cItem, true, r)
+                          close.value = false
+                        },
+                      contentAlignment = Alignment.Center
+                    ) {
+                      ReactionIcon(r.text, REACTION_MENU_FONT_SIZE)
+                    }
+                  }
+                  if (cInfo is ChatInfo.Direct || (cInfo is ChatInfo.Group && cInfo.groupInfo.groupFeatureEnabled(GroupFeature.AnyEmojiReactions))) {
+                    Box(
                       Modifier.size(36.dp).clip(CircleShape).clickable {
-                        setReaction(cInfo, cItem, true, r)
-                        showMenu.value = false
+                        close.value = false
+                        showReactionEmojiPicker { emoji -> setReaction(cInfo, cItem, true, MsgReaction.Emoji(emoji)) }
                       },
                       contentAlignment = Alignment.Center
                     ) {
-                      ReactionIcon(r.text, 12.sp)
+                      Icon(painterResource(MR.images.ic_add), stringResource(MR.strings.icon_descr_more_reactions), Modifier.size(20.dp), tint = MaterialTheme.colors.secondary)
                     }
                   }
                 }
               }
+            }
+
+            if (showQuickReactions.value) {
+              QuickReactionsPopup(showQuickReactions, alignEnd) { MsgReactionsMenu(close = showQuickReactions, inPopup = true) }
             }
 
             @Composable
@@ -425,13 +480,15 @@ fun ChatItemView(
                     val cachedRemoteReqs = remember { CIFile.cachedRemoteFileRequests }
                     val copyAndShareAllowed = when {
                       cItem.content.text.isNotEmpty() -> true
+                      album != null -> false
                       cItem.file?.forwardingAllowed() == true -> true
                       else -> false
                     }
 
                     if (copyAndShareAllowed) {
                       ItemAction(stringResource(MR.strings.share_verb), painterResource(MR.images.ic_share), onClick = {
-                        var fileSource = getLoadedFileSource(cItem.file)
+                        // an album's files are shared from each photo's menu
+                        var fileSource = if (album != null) null else getLoadedFileSource(cItem.file)
                         val shareIfExists = {
                           when (val f = fileSource) {
                             null -> clipboard.shareText(cItem.content.text)
@@ -454,7 +511,9 @@ fun ChatItemView(
                         showMenu.value = false
                       })
                     }
-                    if (cItem.file != null && (getLoadedFilePath(cItem.file) != null || (chatModel.connectedToRemote() && cachedRemoteReqs[cItem.file.fileSource] != false && cItem.file.loaded))) {
+                    if (album != null) {
+                      AlbumSaveAndDownloadActions(rhId, album.items, showMenu)
+                    } else if (cItem.file != null && (getLoadedFilePath(cItem.file) != null || (chatModel.connectedToRemote() && cachedRemoteReqs[cItem.file.fileSource] != false && cItem.file.loaded))) {
                       SaveContentItemAction(cItem, saveFileLauncher, showMenu)
                     } else if (cItem.file != null && cItem.file.fileStatus is CIFileStatus.RcvInvitation && fileSizeValid(cItem.file)) {
                       ItemAction(stringResource(MR.strings.download_file), painterResource(MR.images.ic_arrow_downward), onClick = {
@@ -474,7 +533,16 @@ fun ChatItemView(
                         showMenu.value = false
                       })
                     }
-                    if (cItem.meta.itemDeleted == null &&
+                    if (album != null) {
+                      val forwardable = album.items.filter { it.file?.forwardingAllowed() == true }
+                      if (forwardable.isNotEmpty() && !live) {
+                        ItemAction(stringResource(MR.strings.forward_all), painterResource(MR.images.ic_forward), onClick = {
+                          chatModel.chatId.value = null
+                          chatModel.sharedContent.value = SharedContent.Forward(forwardable, cInfo)
+                          showMenu.value = false
+                        })
+                      }
+                    } else if (cItem.meta.itemDeleted == null &&
                       (cItem.file == null || cItem.file.forwardingAllowed()) &&
                       !cItem.isLiveDummy && !live
                     ) {
@@ -487,15 +555,24 @@ fun ChatItemView(
                     if (revealed.value) {
                       HideItemAction(revealed, showMenu, reveal)
                     }
-                    if (cItem.meta.itemDeleted == null && cItem.file != null && cItem.file.cancelAction != null && !cItem.localNote) {
+                    if (album == null && cItem.meta.itemDeleted == null && cItem.file != null && cItem.file.cancelAction != null && !cItem.localNote) {
                       CancelFileItemAction(cItem.file.fileId, showMenu, cancelFile = cancelFile, cancelAction = cItem.file.cancelAction)
                     }
-                    if (!(live && cItem.meta.isLive) && !preview) {
+                    if (album != null && !preview) {
+                      DeleteAlbumAction(cInfo, album.items, showMenu, deleteMessage, deleteMessages)
+                    } else if (!(live && cItem.meta.isLive) && !preview) {
                       DeleteItemAction(chatsCtx, cInfo, cItem, revealed, showMenu, questionText = deleteMessageQuestionText(), deleteMessage, deleteMessages)
                     }
                     if (cItem.chatDir !is CIDirection.GroupSnd) {
                       val groupInfo = cItem.memberToModerate(cInfo)?.first
-                      if (groupInfo != null) {
+                      if (groupInfo != null && album != null) {
+                        ItemAction(stringResource(MR.strings.moderate_verb), painterResource(MR.images.ic_flag), onClick = {
+                          showMenu.value = false
+                          moderateMessagesAlertDialog(album.ids, moderateMessageQuestionText(cInfo.featureEnabled(ChatFeature.FullDelete), album.ids.size), deleteMessages = { ids ->
+                            ids.forEach { deleteMessage(it, CIDeleteMode.cidmBroadcast) }
+                          })
+                        }, color = Color.Red)
+                      } else if (groupInfo != null) {
                         ModerateItemAction(cItem, questionText = moderateMessageQuestionText(cInfo.featureEnabled(ChatFeature.FullDelete), 1), showMenu, deleteMessage)
                       } else if (cItem.meta.itemDeleted == null && cInfo is ChatInfo.Group && cInfo.groupInfo.groupFeatureEnabled(GroupFeature.Reports) && cInfo.groupInfo.membership.memberRole == GroupMemberRole.Member && !live) {
                         ReportItemAction(cItem, composeState, showMenu)
@@ -840,8 +917,19 @@ fun ChatItem.hasQuoteOrHeader(layout: ChatLayoutMode): Boolean =
 @Composable
 expect fun ReactionIcon(text: String, fontSize: TextUnit = TextUnit.Unspecified)
 
+// Opaque, so that the pill reads the same on a wallpaper, and based on the received bubble colour, so that it follows the theme.
+// Own reactions get the accent tint: tapping them removes them.
+@Composable
+private fun reactionPillColor(userReacted: Boolean): Color =
+  (if (userReacted) MaterialTheme.colors.primary.copy(alpha = 0.16f) else MaterialTheme.colors.secondary.copy(alpha = 0.12f))
+    .compositeOver(MaterialTheme.appColors.receivedMessage)
+
 @Composable
 expect fun SaveContentItemAction(cItem: ChatItem, saveFileLauncher: FileChooserLauncher, showMenu: MutableState<Boolean>)
+
+/** Saves the loaded photos and videos of an album: to the gallery on Android, to one chosen folder on desktop. */
+@Composable
+expect fun SaveAllAlbumAction(items: List<ChatItem>, showMenu: MutableState<Boolean>)
 
 @Composable
 fun CancelFileItemAction(
@@ -1683,5 +1771,47 @@ fun PreviewChatItemViewDeletedContent() = BubblePreview {
       showTimestamp = true,
       itemSeparation = ItemSeparation(timestamp = true, largeGap = true, null)
     )
+  }
+}
+
+// the reactions a tap on a message offers: the same as the reaction row of its menu
+private fun canAddReaction(cInfo: ChatInfo, cItem: ChatItem): Boolean =
+  cInfo.featureEnabled(ChatFeature.Reactions) && cItem.allowAddReaction && cItem.content.msgContent != null && cItem.id >= 0 && !cItem.isReport &&
+      MsgReaction.supported.any { r -> cItem.reactions.none { it.userReacted && it.reaction.text == r.text } }
+
+@Composable
+private fun QuickReactionsPopup(show: MutableState<Boolean>, alignEnd: Boolean, content: @Composable () -> Unit) {
+  val density = LocalDensity.current
+  val gap = with(density) { QUICK_REACTIONS_GAP.roundToPx() }
+  val bottomInset = WindowInsets.navigationBars.getBottom(density)
+  Popup(
+    popupPositionProvider = remember(alignEnd, gap, bottomInset) { BelowElseAbovePositionProvider(alignEnd, gap, bottomInset) },
+    onDismissRequest = { show.value = false },
+    properties = PopupProperties(focusable = true)
+  ) {
+    Surface(shape = RoundedCornerShape(24.dp), elevation = 4.dp, color = MaterialTheme.colors.surface) {
+      Box(Modifier.padding(vertical = 4.dp)) { content() }
+    }
+  }
+}
+
+private val QUICK_REACTIONS_GAP = 4.dp
+
+// below the message, at its start (received) or end (sent) edge; above it when there is no room below;
+// over the bottom of the window when there is room on neither side (a message taller than the window)
+internal class BelowElseAbovePositionProvider(private val alignEnd: Boolean, private val gap: Int, private val bottomInset: Int) : PopupPositionProvider {
+  override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize): IntOffset {
+    val rightEdge = alignEnd != (layoutDirection == LayoutDirection.Rtl)
+    val start = if (rightEdge) anchorBounds.right - popupContentSize.width else anchorBounds.left
+    val x = start.coerceIn(0, max(0, windowSize.width - popupContentSize.width))
+    val bottom = windowSize.height - bottomInset
+    val below = anchorBounds.bottom + gap
+    val above = anchorBounds.top - gap - popupContentSize.height
+    val y = when {
+      below + popupContentSize.height <= bottom -> below
+      above >= 0 -> above
+      else -> max(0, bottom - popupContentSize.height)
+    }
+    return IntOffset(x, y)
   }
 }

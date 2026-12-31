@@ -1,0 +1,53 @@
+/* Dynamic symbols of the Android libsimplex.so (aarch64 and armv7a): the linker version script of flake.nix.
+   Everything else stays local, so the export tables (.dynsym, .dynstr, the hash tables) hold a few thousand
+   symbols instead of all of the core's 355k (aarch64) and 491k (armv7a). */
+{
+  global:
+    /* the app's libapp-lib.so: the foreign exports of Simplex.Chat.Mobile and the RTS start */
+    chat_*;
+    hs_init;
+    hs_init_ghc;
+    hs_init_with_rtsopts;
+    hs_exit;
+    hs_thread_done;
+
+    /* libsupport.so (simplex-chat/android-support) has its own base but no RTS: these resolve from libsimplex.so,
+       which libapp-lib.so loads beside it. Remove this part with libsupport.so. scripts/ci/android/check-imports.py
+       (android-emu) fails when one of its imports is missing. */
+    stg_*;
+    rts_*;
+    __hscore_*;
+    getOrSet*;
+    _assertFail;
+    cmp_thread;
+    debugBelch;
+    dirty_MUT_VAR;
+    enabled_capabilities;
+    eq_thread;
+    errorBelch;
+    getMonotonicNSec;
+    getNumberOfProcessors;
+    getProcessElapsedTime;
+    hs_free_stable_ptr;
+    __int_encodeDouble;
+    __word_encodeDouble;
+    lockFile;
+    unlockFile;
+    newCAF;
+    newSpark;
+    nonmoving_write_barrier_enabled;
+    registerForeignExports;
+    reportHeapOverflow;
+    reportStackOverflow;
+    resumeThread;
+    suspendThread;
+    rtsSupportsBoundThreads;
+    setIOManagerControlFd;
+    setIOManagerWakeupFd;
+    setNumCapabilities;
+    setTimerManagerControlFd;
+    shutdownHaskellAndExit;
+    shutdownHaskellAndSignal;
+    updateRemembSetPushClosure_;
+  local: *;
+};

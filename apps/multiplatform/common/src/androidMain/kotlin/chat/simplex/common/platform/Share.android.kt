@@ -20,6 +20,7 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.net.URI
 import kotlin.math.min
+import chat.simplex.common.views.chat.item.writeLoadedFile
 
 data class OpenDefaultApp(
   val name: String,
@@ -140,6 +141,34 @@ fun imageMimeType(fileName: String): String {
     lowercaseName.endsWith(".avif") -> "image/avif"
     lowercaseName.endsWith(".svg") -> "image/svg+xml"
     else -> "image/jpeg"
+  }
+}
+
+/** Saves a loaded image or video to the gallery without a toast; returns whether it was saved.
+ * Before calling, make sure the user allows to write to external storage [Manifest.permission.WRITE_EXTERNAL_STORAGE] */
+fun saveMediaToGallery(ciFile: CIFile, video: Boolean): Boolean {
+  if (getLoadedFilePath(ciFile) == null) return false
+  val fileName = ciFile.fileName
+  val values = ContentValues()
+  values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+  values.put(MediaStore.MediaColumns.TITLE, fileName)
+  values.put(MediaStore.MediaColumns.MIME_TYPE, if (video) videoMimeType(fileName) else imageMimeType(fileName))
+  val collection = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+  val resolver = androidAppContext.contentResolver
+  val uri = resolver.insert(collection, values) ?: return false
+  val saved = resolver.openOutputStream(uri)?.use { BufferedOutputStream(it).use { out -> writeLoadedFile(ciFile, out) } } ?: false
+  if (!saved) resolver.delete(uri, null, null)
+  return saved
+}
+
+private fun videoMimeType(fileName: String): String {
+  val lowercaseName = fileName.lowercase()
+  return when {
+    lowercaseName.endsWith(".webm") -> "video/webm"
+    lowercaseName.endsWith(".mov") -> "video/quicktime"
+    lowercaseName.endsWith(".3gp") -> "video/3gpp"
+    lowercaseName.endsWith(".mkv") -> "video/x-matroska"
+    else -> "video/mp4"
   }
 }
 
