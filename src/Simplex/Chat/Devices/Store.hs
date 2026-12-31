@@ -145,6 +145,8 @@ module Simplex.Chat.Devices.Store
     getWaitingGroupFileDescrs,
     getWaitingGroupFileDescrGroupIds,
     getItemRcvFileNoDescr,
+    setHistoryRcvFile,
+    getHistoryRcvFile,
     getDeviceActions,
     deleteDeviceAction,
     getItemSharedMsgIds,
@@ -2421,6 +2423,28 @@ getItemRcvFileNoDescr db User {userId} itemId =
       (userId, itemId)
 
 -- | Makes the file the file of the item.
+-- | E9h8. The record of the received file of a message that this device knows only from the history of another
+-- device (a page, or the copy of the profile) is the file of the item, with the digest that the page gave (a file of
+-- a contact keeps no digest in its record otherwise).
+setHistoryRcvFile :: DB.Connection -> User -> Int64 -> Int64 -> Maybe FileDigest -> IO ()
+setHistoryRcvFile db User {userId} fileId itemId digest =
+  DB.execute db "UPDATE files SET chat_item_id = ?, file_digest = COALESCE(file_digest, ?) WHERE user_id = ? AND file_id = ?" (itemId, digest, userId, fileId)
+
+-- | E9h8. The file is the record that this device made for a received file that it knows only from the history (see
+-- setHistoryRcvFile): it is offered, has no part of its description, and the item has what a page said of the file
+-- (device_history_files). The user, the item, and the contact or the group of the item.
+getHistoryRcvFile :: DB.Connection -> Int64 -> IO (Maybe (UserId, Int64, Maybe Int64, Maybe Int64))
+getHistoryRcvFile db fileId =
+  maybeFirstRow id $
+    DB.query
+      db
+      ( "SELECT f.user_id, f.chat_item_id, i.contact_id, i.group_id FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id JOIN device_history_files h ON h.chat_item_id = f.chat_item_id"
+          <> " JOIN rcv_files r ON r.file_id = f.file_id LEFT JOIN xftp_file_descriptions d ON d.file_descr_id = r.file_descr_id"
+          <> " WHERE f.file_id = ? AND f.ci_file_status = 'rcv_invitation' AND COALESCE(f.cancelled, 0) = 0"
+          <> " AND (r.file_descr_id IS NULL OR (d.file_descr_part_no = 0 AND d.file_descr_text = ''))"
+      )
+      (Only fileId)
+
 setFileItem :: DB.Connection -> User -> Int64 -> Int64 -> IO ()
 setFileItem db User {userId} fileId itemId =
   DB.execute db "UPDATE files SET chat_item_id = ? WHERE user_id = ? AND file_id = ?" (itemId, userId, fileId)

@@ -299,6 +299,8 @@ startChatController mainApp enableSndFiles serviceRequests = do
       if mainApp
         then do
           startXFTP xftpStartWorkers
+          -- the descriptions of the uploads that ended while the chat did not keep them (E9d5b)
+          void $ forkIO redoSndFilesDone
           void $ forkIO $ startFilesToReceive users
           void $ forkIO $ void $ runExceptT $ forM_ users helloDevices
           void $ forkIO $ void $ runExceptT deviceIdleWorker
@@ -3772,7 +3774,8 @@ processChatCommand_ cxt nm = \case
   SendFileDescription _chatName _f -> throwCmdError "TODO"
   -- TODO to use priority transactions we need a parameter that differentiates manual and automatic acceptance
   ReceiveFile fileId userApprovedRelays encrypted_ rcvInline_ filePath_ -> withUser $ \_ ->
-    withFileLock "receiveFile" fileId $ do
+    -- E9h8: a file known only from the history of another device of the user is asked for from the devices
+    receiveHistoryFileOr fileId $ withFileLock "receiveFile" fileId $ do
       (user, ft@RcvFileTransfer {fileStatus}) <- withStore (`getRcvFileTransferById` fileId)
       encrypt <- (`fromMaybe` encrypted_) <$> chatReadVar encryptLocalFiles
       ft' <- (if encrypt && fileStatus == RFSNew then setFileToEncrypt else pure) ft

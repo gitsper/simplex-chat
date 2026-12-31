@@ -240,19 +240,45 @@ processAgentMessageNoConn = \case
     errsEvent :: [(ConnId, AgentErrorType)] -> CM ()
     errsEvent = toView . CEvtChatErrors . map (\(cId, e) -> ChatErrorAgent e (AgentConnId cId) Nothing)
 
+-- | E9d5b: SFDONE again for the uploads that ended while the chat did not keep their descriptions: it stopped while it
+-- processed SFDONE, or before it read SFDONE from the queue of the agent. The agent keeps such an upload until the
+-- chat deletes it (processAgentMsgSndFile_), so the descriptions are given to the contact, the members and the other
+-- devices of the user as they would have been. When the chat starts.
+redoSndFilesDone :: CM' ()
+redoSndFilesDone =
+  runExceptT (withAgent xftpGetCompleteSndFiles) >>= \case
+    Left e -> eToView' e
+    Right aFileIds -> forM_ aFileIds $ \aFileId ->
+      runExceptT (withAgent (`xftpGetSndFileDone` aFileId) >>= mapM_ (processAgentMsgSndFile_ True "" aFileId)) >>= either eToView' pure
+
 processAgentMsgSndFile :: ACorrId -> SndFileId -> AEvent 'AESndFile -> CM ()
-processAgentMsgSndFile _ "" (SFERR e) =
+processAgentMsgSndFile = processAgentMsgSndFile_ False
+
+-- | E9d5b: the agent keeps a complete upload until the chat deletes it, and gives its SFDONE again
+-- (xftpGetSndFileDone). The upload is deleted only when SFDONE was processed: after an error, or when the chat stops
+-- while it processes SFDONE (or before it reads it from the queue), the upload is kept, and the chat processes its
+-- SFDONE again when it starts (redoSndFilesDone, with again).
+processAgentMsgSndFile_ :: Bool -> ACorrId -> SndFileId -> AEvent 'AESndFile -> CM ()
+processAgentMsgSndFile_ _ _ "" (SFERR e) =
   eToView $ chatErrorAgent e
-processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded deleteAgentFile) $
+processAgentMsgSndFile_ again _corrId aFileId msg = newTVarIO False >>= \keepAgentFile ->
+  let keepDone = when sndFileDone $ atomically $ writeTVar keepAgentFile True
+   in flip allFinally (unlessM (readTVarIO keepAgentFile) $ when sndFileEnded deleteAgentFile) . (`catchAllErrors` \e -> keepDone >> throwError e) $
   withStore' (\db -> runExceptT $ getXFTPSndFileDBIds db $ AgentSndFileId aFileId) >>= \case
     Left SESndFileNotFoundXFTP {} -> unless sndFileEnded deleteAgentFile
     Left e -> throwError $ ChatErrorStore e
     Right (cRef_, fileId) ->
       withEntityLock_ cRef_ . withFileLock "processAgentMsgSndFile" fileId $
         withStore' (`getUserByASndFileId` AgentSndFileId aFileId) >>= \case
-          Just user -> process cRef_ user fileId `catchAllErrors` eToView
+          Just user ->
+            doneBefore user fileId >>= \case
+              -- processed already: SFDONE again found the upload deleted, or SFDONE came from the queue after the
+              -- chat processed it again (the upload is deleted then, or kept for the next start after an error)
+              True -> keepDone
+              False -> process cRef_ user fileId `catchAllErrors` \e -> keepDone >> eToView e
           _ -> do
-            unless sndFileEnded deleteAgentFile
+            -- the upload is deleted after SFDONE too: nothing can keep its descriptions (the error then stops a second delete)
+            when (sndFileDone || not sndFileEnded) deleteAgentFile
             throwChatError $ CENoSndFileUser $ AgentSndFileId aFileId
   where
     sndFileEnded :: Bool
@@ -260,6 +286,19 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
       SFDONE {} -> True
       SFERR _ -> True
       _ -> False
+    sndFileDone :: Bool
+    sndFileDone = case msg of
+      SFDONE {} -> True
+      _ -> False
+    doneBefore :: User -> FileTransferId -> CM Bool
+    doneBefore user fileId
+      | not sndFileDone = pure False
+      | again = isNothing <$> withAgent (`xftpGetSndFileDone` aFileId)
+      | otherwise = do
+          FileTransferMeta {xftpSndFile} <- withStore $ \db -> getFileTransferMeta db user fileId
+          pure $ case xftpSndFile of
+            Just XFTPSndFile {privateSndFileDescr = Just _} -> True
+            _ -> False
     deleteAgentFile :: CM ()
     deleteAgentFile = lift $ withAgent' (`xftpDeleteSndFileInternal` aFileId)
     withEntityLock_ :: Maybe ChatRef -> CM a -> CM a

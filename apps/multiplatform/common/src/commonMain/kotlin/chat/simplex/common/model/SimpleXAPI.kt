@@ -2354,6 +2354,10 @@ object ChatController {
       )
       if (r is API.Result && r.res is CR.RcvFileAccepted) {
         chatItemSimpleUpdate(rhId, user, r.res.chatItem)
+      } else if (rhId == null && r is API.Result && r.res is CR.Response && r.res.type == "deviceFile") {
+        // E9h8: a file that this device knows only from the history of another device: the core asked the other
+        // devices for it (as /_device file); the item shows "Getting from <device>…" and then the file
+        DeviceState.onEvent(r.res)
       } else {
         val maybeChatError = apiChatErrorType(r)
         if (maybeChatError is ChatErrorType.FileNotApproved) {
