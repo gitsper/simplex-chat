@@ -115,7 +115,13 @@ data Device = Device
     -- | Just True: the device is being removed, and its notice (kind 'lm-removed') waits for the router of the
     -- device, which refused the last message with QUOTA (its queue is full: the device is offline for long).
     -- Only in the list of the devices (listDevices); Nothing otherwise, and in the JSON of a core before it (E9f3d).
-    routerQueueFull :: Maybe Bool
+    routerQueueFull :: Maybe Bool,
+    -- | Just True: the router of the device refused a notice of the leases (a forced takeover, a removal) with AUTH,
+    -- and the device was not removed or forgotten here: what waits for the notice does not end until the router
+    -- accepts it or the user removes the device (only if it is off or wiped). The agent says it with DEV_UNREACHABLE
+    -- (E9f3b, E9vf4). Only in the list of the devices (listDevices); Nothing otherwise, and in the JSON of a core
+    -- before it.
+    unreachable :: Maybe Bool
   }
   deriving (Eq, Show)
 

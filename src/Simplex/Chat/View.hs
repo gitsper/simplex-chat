@@ -548,6 +548,7 @@ chatEventToView hu ChatConfig {logLevel, showReactions, showReceipts, testView} 
   CEvtDeviceActive u d -> ttyUser u [viewDeviceName d <> ": confirmed on both devices"]
   CEvtDeviceMain u mainId -> ttyUser u [viewMainDevice mainId]
   CEvtDeviceSwitch u d (SwitchProgress qd phase _) -> ttyUser u [viewDeviceName d <> ": " <> (case qd of QDRcv -> "this device "; QDSnd -> "the other device ") <> viewSwitchPhase phase | phase == SPStarted || phase == SPCompleted]
+  CEvtDeviceUnreachable u d@Device {deviceId = dId} -> ttyUser u [viewDeviceName d <> ": can't be reached. Remove it only if it is off or wiped: " <> highlight' ("/device forget " <> show dId)]
   CEvtDeviceRemoved u d -> ttyUser u [viewDeviceName d <> ": the other device removed this device from the profile. The conversations are on the other device: this device cannot send or receive in this profile"]
   CEvtContactLease u ct held ->
     ttyUser u [ttyContact' ct <> (if held then ": this device has the conversation now" else ": another device of yours has the conversation now")]
@@ -1140,8 +1141,11 @@ viewMainDevice = \case
     | otherwise -> "this device does not know which device is the main device of the profile"
 
 viewDevice :: Device -> StyledString
-viewDevice d@Device {deviceStatus, localVerified, peerVerified, routerQueueFull} = viewDeviceName d <> ": " <> plain (textEncode deviceStatus <> verified <> routerWait)
+viewDevice d@Device {deviceStatus, localVerified, peerVerified, routerQueueFull, unreachable} = viewDeviceName d <> ": " <> plain (textEncode deviceStatus <> verified <> routerWait <> unreachableWait)
   where
+    -- E9f3b: the router of the device refuses a notice with AUTH
+    unreachableWait :: Text
+    unreachableWait = if unreachable == Just True then ", can't be reached: remove it only if it is off or wiped" else ""
     -- E9f3d: the notice of the removal waits for the router of the device
     routerWait :: Text
     routerWait = if routerQueueFull == Just True then ", waiting for the device's router (its queue is full)" else ""

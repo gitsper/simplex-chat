@@ -24,7 +24,7 @@ import qualified Data.ByteString.Base64 as B64
 import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy as LB
 import Data.IORef
-import Data.Maybe (catMaybes, isNothing)
+import Data.Maybe (catMaybes, isJust, isNothing)
 import qualified Simplex.Messaging.Crypto as C
 import Simplex.Messaging.Crypto.File (CryptoFile (..), CryptoFileArgs (..))
 import qualified Simplex.Messaging.Crypto.File as CF
@@ -47,6 +47,12 @@ import Simplex.Chat.Devices (setDeviceFenceShut)
 import Simplex.Chat.Devices (setDeviceListResendHeld, setDeviceListResendHeldAfterMe, setDeviceLoseAsk, setDeviceUsersFail)
 import Simplex.Chat.Devices.Types (DeviceIntro (..))
 import Simplex.Chat.Devices.Types (Device (deviceStatus, routerQueueFull), DeviceStatus (..))
+import Simplex.Chat.Devices.Types (Device (deviceId, unreachable))
+import Simplex.Chat.Controller (ChatController (smpAgent))
+import Simplex.Messaging.Agent (deleteConnection)
+import Simplex.Messaging.Client (NetworkRequestMode (..))
+import qualified Data.Aeson as J
+import Data.Int (Int64)
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
 import Simplex.Chat.Options (ChatOpts (..))
 import Simplex.Chat.Store.Profiles (getUsers)
@@ -86,6 +92,8 @@ chatDeviceStressTests = do
     longIt 300 "should show that the removal waits for the router of a device whose queue is full, until it accepts the notice" testDeviceRemovalQueueFull
     -- E9f3e: a forgotten device is in the list of the devices while its removal waits for its router
     longIt 300 "should list a forgotten device whose queue is full until its router accepts the notice of the removal" testDeviceForgetQueueFull
+    -- E9f3b: a device whose router refuses the notice of a forced takeover with AUTH
+    longIt 400 "should show a device whose router refuses the notice of a forced takeover with AUTH as unreachable, and end the takeover only after the user forgets it" testDeviceUnreachable
   describe "calls" $ do
     longIt 600 "should make a call from a device that does not have the conversation: 3 devices" $ testDeviceCalls 3
     longIt 600 "should ring on all devices and answer on any of them: 3 devices" $ testDeviceIncomingCalls 3
@@ -3968,6 +3976,101 @@ testDeviceForgetQueueFull = withDevicesX 2 id [cathProfile] withCath $ \Devs {de
             else threadDelay 50000 >> untilGone (left - 1)
   untilGone 1800
   labelledFor 90 11 (query_' d1 "SELECT COUNT(1) FROM devices") [Only 0]
+
+-- | E9f3b (E9vf4; E8, F29 (a)). The router of a device refuses the notice of a forced takeover with AUTH: here the
+-- second device deleted its connection to the first one, with its queue at the router, without telling. For the first
+-- device that is the same as a router that lost its store while the device lives. The user forgets the third device,
+-- which has the conversation and is lost: the takeover of the first device waits for its notice to the second device
+-- (the agent counts AUTH as read only when the device is gone), and the first device shows that the second one
+-- can't be reached: the line of the event (DEV_UNREACHABLE), the list of the devices, /devices. When the user forgets
+-- the second device too, the mark is gone and the takeover ends.
+testDeviceUnreachable :: HasCallStack => TestParams -> IO ()
+testDeviceUnreachable = withDevicesX 3 id [cathProfile] withCath $ \Devs {dev, stopDev} os -> do
+  let cath = head os
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  forM_ [d1, d2, d3] $ \d -> labelled 1 (activeDevices d) [Only 2]
+  d3 `send` "@cath on the third"
+  labelled 2 (rcvd cath "on the third") [Only 1]
+  forM_ [d1, d2] $ \d -> labelled 3 (held d) [Only 0]
+  -- the first device knows that the third one has it (it takes it when the user forgets the third one)
+  threadDelay 3000000
+  let ownUid d = withCCTransaction d (\db -> DB.query_ db "SELECT p.device_uid FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'") :: IO [Only String]
+      connOn d u = withCCTransaction d (\db -> DB.query db "SELECT device_id, agent_conn_id FROM devices WHERE device_uid = ?" (Only u)) :: IO [(Int64, AgentConnId)]
+      marked = map (\d -> (deviceId d, unreachable d == Just True)) <$> devicesOf d1
+      -- the deliveries that wait in the agent of the first device on its connection to the second device
+      waitingTo c = withCCAgentTransaction d1 (\db -> DB.query db "SELECT COUNT(1) FROM snd_message_deliveries WHERE conn_id = ? AND failed = 0" (Only c)) :: IO [Only Int]
+  [Only u1] <- ownUid d1
+  [Only u2] <- ownUid d2
+  [Only u3] <- ownUid d3
+  [(i2, c12)] <- connOn d1 u2
+  [(i3, _)] <- connOn d1 u3
+  [(_, AgentConnId c21)] <- connOn d2 u1
+  -- check 4: no device is marked, and the JSON of a device has no field for it
+  before <- devicesOf d1
+  labelled 4 (pure $ map unreachable before) [Nothing, Nothing]
+  labelled 4 (pure $ any (B.isInfixOf "\"unreachable\"" . LB.toStrict . J.encode) before) False
+  -- the second device deletes its queue at the router without telling, and is off; the third one is lost
+  runExceptT (deleteConnection (smpAgent $ chatController d2) NRMBackground c21) >>= either (\e -> expectationFailure $ "the second device did not delete its connection: " <> show e) pure
+  stopDev 2
+  stopDev 3
+  -- the line of the answer can come after the line of the event: only the event is read (check 5)
+  t0 <- getCurrentTime
+  d1 `send` ("/device forget " <> show i3)
+  (do
+    -- check 5: the line of the event
+    seen5 <- seenLineWithin 60 d1 "can't be reached. Remove it only if it is off or wiped"
+    unless seen5 $ expectationFailure "check 5: no line that the second device can't be reached"
+    -- check 6: the list of the devices marks the second device
+    labelledFor 30 6 (lookup i2 <$> marked) (Just True)
+    -- check 7: in its JSON, which reads back the same
+    ds <- devicesOf d1
+    forM_ [d | d <- ds, deviceId d == i2] $ \d -> do
+      labelled 7 (pure $ B.isInfixOf "\"unreachable\":true" $ LB.toStrict $ J.encode d) True
+      labelled 7 (pure $ J.decode (J.encode d) == Just d) True
+    -- check 8: /devices says it
+    d1 `send` "/devices"
+    seen8 <- seenLineWithin 20 d1 "can't be reached: remove it only if it is off or wiped"
+    unless seen8 $ expectationFailure "check 8: /devices does not say that the second device can't be reached"
+    -- check 9: the takeover waits, past the time in which it ended when AUTH counted as read (the notices age in
+    -- 34 s: the fence interval of the agent, its grace and the tolerance of the clocks)
+    now <- getCurrentTime
+    threadDelay $ max 0 $ round ((50 - realToFrac (diffUTCTime now t0)) * 1000000 :: Double)
+    labelled 9 (held d1) [Only 0]
+    -- check 10: the notice to the second device still waits in the agent, and the mark stays
+    labelled 10 ((/= [Only 0]) <$> waitingTo c12) True
+    labelled 10 (lookup i2 <$> marked) (Just True)
+    -- the removal of the third device completes (its notice aged): then the user can forget the second one
+    labelledFor 120 11 (query_' d1 "SELECT COUNT(1) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice' AND p.pending_change IS NOT NULL") [Only 0]
+    d1 `send` ("/device forget " <> show i2)
+    -- check 12: the mark is gone (the device is not listed, or listed without it)
+    labelledFor 30 12 ((/= Just True) . lookup i2 <$> marked) True
+    -- check 13: the takeover ends, and the first device sends in the conversation
+    labelledFor 120 13 (held d1) [Only 1]
+    d1 `send` "@cath after the takeover"
+    labelledFor 60 14 (rcvd cath "after the takeover") [Only 1]
+    labelled 15 (query_' cath "SELECT COUNT(1) FROM chat_items WHERE item_content_tag = 'rcvDecryptionError'") [Only 0])
+    `onException` do
+      leaseDiag [d1]
+      forM_ [("device 1", d1), ("cath", cath)] $ \(name, c) -> allLines c >>= \ls -> putStrLn ("DIAG " <> name <> " lines: " <> show (drop (length ls - 16) ls))
+
+-- E9f3b: the devices in the list of the devices (listDevices)
+devicesOf :: HasCallStack => TestCC -> IO [Device]
+devicesOf cc = withCCUser cc $ \u ->
+  runExceptT (listDevices u) `runReaderT` chatController cc >>= \case
+    Right (CRDevices _ ds _ _ _ _ _ _) -> pure ds
+    Right _ -> fail "not the list of the devices"
+    Left e -> fail $ "the list of the devices failed: " <> show e
+
+-- E9f3b: whether a line with the text comes within the seconds (the lines before it are read; a terminal that is
+-- quiet for more than the 20 s of getTermLine is no failure)
+seenLineWithin :: HasCallStack => Int -> TestCC -> String -> IO Bool
+seenLineWithin secs cc s = isJust <$> timeout (secs * 1000000) go
+  where
+    go = timeout 1000000 (getTermLine cc) >>= \case
+      Just l | s `isInfixOf` l -> pure ()
+      _ -> go
 
 -- E9f3e: the devices in the list of the devices (listDevices), with their state and whether the removal waits for
 -- the router of the device

@@ -4420,6 +4420,7 @@ forgetDevice_ dId = do
   sendNotice user dId acId "lm-removed" Nothing Nothing `catchAllErrors` \_ -> pure ()
   -- it gets no connections and is not asked for them; its connection stays until it says that it left
   withAgent (`forgetDeviceConnection` acId)
+  clearUnreachable acId
   wasMain <- (== Just dId) <$> withStore' (`getMainDevice` user)
   goneDevicePendings user dId True
   device' <- withStore' $ \db -> updateDeviceStatus db device DSForgotten
@@ -4547,10 +4548,13 @@ listDevices user = do
     -- E9f3d: the notice of the removal (kind 'lm-removed') is not accepted, and the router of the device refused
     -- the last message with QUOTA (see deviceQueueFull)
     routerWait :: Device -> CM Device
-    routerWait d@Device {deviceId = dId, agentConnId = AgentConnId acId} = do
+    routerWait d@Device {deviceId = dId, agentConnId = AgentConnId acId, deviceStatus = st} = do
       full <- S.member acId <$> liftIO (readTVarIO deviceQueueFull)
       waits <- if full then (== Just False) <$> withStore' (\db -> getNoticeSent db dId "lm-removed" Nothing) else pure False
-      pure d {routerQueueFull = if waits then Just True else Nothing}
+      -- E9f3b: the router of the device refuses a notice with AUTH (see deviceUnreachable), and the user did not
+      -- remove the device without it
+      unreachable_ <- (&& st `notElem` [DSForgotten, DSRemoved]) . S.member acId <$> liftIO (readTVarIO deviceUnreachable)
+      pure d {routerQueueFull = if waits then Just True else Nothing, unreachable = if unreachable_ then Just True else Nothing}
 
 -- | The conversations of the profile that another device has, and those with messages that wait: for the marks in
 -- the list of chats. The names are the names of chats in the commands ("@1", "#2").
@@ -5560,6 +5564,19 @@ deviceQueueFull :: TVar (S.Set ConnId)
 deviceQueueFull = unsafePerformIO $ newTVarIO S.empty
 {-# NOINLINE deviceQueueFull #-}
 
+-- The connections to devices whose router refused a notice of the leases with AUTH while the device was not removed
+-- or forgotten here (DEV_UNREACHABLE of the agent; E9f3b, E9vf4), in this run of the app: a forced takeover or a
+-- removal waits for that notice. A message that the router accepted (SENT: the notice is first in the queue, so it
+-- went) or the removal of the device by the user ends it. Not kept: after a start the agent tries the notice again
+-- at once and says it again at the first refusal. For the line "can't be reached" (unreachable, see listDevices).
+deviceUnreachable :: TVar (S.Set ConnId)
+deviceUnreachable = unsafePerformIO $ newTVarIO S.empty
+{-# NOINLINE deviceUnreachable #-}
+
+-- | The user removed the device here (forgetDeviceConnection): it is not shown as unreachable any more (E9f3b).
+clearUnreachable :: ConnId -> CM ()
+clearUnreachable acId = liftIO $ atomically $ modifyTVar' deviceUnreachable $ S.delete acId
+
 -- The connections that this device gives to the main device at one time.
 deviceIdleBatch :: Int
 deviceIdleBatch = 8
@@ -5963,6 +5980,7 @@ receiveDeviceIntro user Device {deviceId = fromId, agentConnId = AgentConnId fro
         if st == DSActive || st == DSRemoving
           then do
             withAgent (`forgetDeviceConnection` acId)
+            clearUnreachable acId
             void $ withStore' $ \db -> updateDeviceStatus db d DSRemoved
             endDeviceBundles user i
           else do
@@ -6382,7 +6400,16 @@ processDeviceEvent fromAgent user device@Device {deviceId = dId, agentConnId = A
   -- the router of the device accepted a message: a notice ages from now (E9m, F2; see sendNotice, waitNoticeAged)
   SENT mId _ -> do
     liftIO $ atomically $ modifyTVar' deviceQueueFull $ S.delete acId
+    clearUnreachable acId
     withNoticeLock acId $ withStore' $ \db -> noticeMsgSent db dId mId
+  -- E9f3b (E9vf4): the router of the device refused a notice of the leases with AUTH, and the device was not removed
+  -- here: the notice waits (see deviceUnreachable). Not for a device that the user removed already: the event can
+  -- come after the removal, and the agent gives the notice up at its next try then.
+  DEV_UNREACHABLE _ -> case device of
+    Device {deviceStatus = st} | st `notElem` [DSForgotten, DSRemoved] -> do
+      new <- liftIO $ atomically $ stateTVar deviceUnreachable $ \s -> (S.notMember acId s, S.insert acId s)
+      when new $ toView $ CEvtDeviceUnreachable user device
+    _ -> pure ()
   -- the agent tries a message again: QUOTA, the queue of the device is full (E9f3d, see deviceQueueFull)
   MWARN _ e -> liftIO $ atomically $ modifyTVar' deviceQueueFull $ case e of
     SMP _ SMP.QUOTA -> S.insert acId

@@ -1167,6 +1167,10 @@ data ChatEvent
   | -- | another device of the user removed this device from the profile
     CEvtDeviceRemoved {user :: User, device :: Device}
   | CEvtDeviceSwitch {user :: User, device :: Device, switchProgress :: SwitchProgress}
+  | -- | the router of the device refused a notice of the leases with AUTH (E9f3b): a forced takeover or a removal
+    -- waits until the router accepts it or the user removes the device, only if it is off or wiped (unreachable in
+    -- the list of the devices)
+    CEvtDeviceUnreachable {user :: User, device :: Device}
   | CEvtContactLease {user :: User, contact :: Contact, held :: Bool}
   | CEvtGroupLease {user :: User, groupInfo :: GroupInfo, held :: Bool}
   | -- | a contact that another device of the user gave: it is shown, and there is nothing to notify about
