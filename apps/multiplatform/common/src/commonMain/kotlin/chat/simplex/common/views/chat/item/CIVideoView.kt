@@ -119,7 +119,8 @@ fun CIVideoView(
               CIFileStatus.RcvTransfer(rcvProgress = 7, rcvTotal = 10) -> {} // ?
               CIFileStatus.RcvComplete -> {} // ?
               CIFileStatus.RcvCancelled -> {} // TODO
-              else -> {}
+              // E9h8b: a video that the user sent from another device: the other devices are asked for it
+              else -> if (fileOnOtherDevice(file)) receiveFile(file.fileId) else {}
             }
           }
         },
@@ -568,7 +569,9 @@ private fun fileStatusIcon(file: CIFile?, smallView: Boolean) {
               showFileErrorAlert(file.fileStatus.rcvFileError, temporary = true)
             }
           )
-        is CIFileStatus.Invalid -> fileIcon(painterResource(MR.images.ic_question_mark), MR.strings.icon_descr_file)
+        is CIFileStatus.Invalid ->
+          if (fileOnOtherDevice(file)) fileIcon(painterResource(MR.images.ic_arrow_downward), MR.strings.icon_descr_video_asked_to_receive)
+          else fileIcon(painterResource(MR.images.ic_question_mark), MR.strings.icon_descr_file)
       }
     }
   }

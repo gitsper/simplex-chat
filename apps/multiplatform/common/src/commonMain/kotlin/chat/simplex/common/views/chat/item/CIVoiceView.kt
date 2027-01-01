@@ -96,6 +96,12 @@ fun CIVoiceView(
         }
       }
       OpenWhenReceivedEffect(file, smallView, play)
+      // E9h8b: the line of the other devices ("Getting from <device>…", H3), as the file view shows it
+      if (!smallView && !file.loaded) {
+        DeviceState.fileLine(ci.meta.itemId)?.let {
+          Text(it, Modifier.align(Alignment.CenterVertically).padding(start = 6.dp), color = MaterialTheme.colors.secondary, fontSize = 12.sp, maxLines = 2)
+        }
+      }
     } else if (smallView) {
       VoiceMsgIndicator(null, false, sent, hasText, null, null, false, sizeMultiplier, {}, {}, longClick, receiveFile)
     } else {
@@ -624,6 +630,9 @@ private fun VoiceMsgIndicator(
           showFileErrorAlert(file.fileStatus.rcvFileError, temporary = true)
         }
       )
+    // E9h8b: a voice message that the user sent from another device: the other devices are asked for it
+    file != null && fileOnOtherDevice(file) ->
+      PlayPauseButton(audioPlaying, sent, 0f, strokeWidth, strokeColor, true, error, sizeMultiplier, { receiveFile(file.fileId) }, {}, longClick = longClick, icon = MR.images.ic_arrow_downward)
     file != null && file.loaded && progress != null && duration != null ->
       PlayablePlayPauseButton(audioPlaying, sent, hasText, progress, duration, strokeWidth, strokeColor, error, sizeMultiplier, play, pause, longClick = longClick)
     else ->
