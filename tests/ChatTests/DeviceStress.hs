@@ -250,6 +250,8 @@ chatDeviceStressTests = do
     longIt 300 "should offer a received file that the device knows only from the history, and get it from another device when the user taps it" testDeviceFileFromHistory
     -- E9h8b: follow-up 1 of E9h8
     longIt 300 "should show a file that the user sent from another device that the device knows only from the history, and get it from another device when the user taps it" testDeviceSentFileFromHistory
+    -- E9h8c: old media on the desktop (items of the history of an earlier build have no file record)
+    longIt 300 "should get the file of a message that has no file record on the device from another device when the user taps it" testDeviceFileNoRecord
     -- E9h5h: the download of a file that the user sent from another device ends as the file of its message
     longIt 300 "should make a file that the user sent from another device the file of its message when its download ends, never a received file" testDeviceSentFileAttached
     longIt 300 "should show no received file when the download of a file that the user sent from another device fails, and get it from that device" testDeviceSentFileFails
@@ -690,6 +692,86 @@ testDeviceSentFileFromHistory ps = withXFTPServer ps $ flip (withDevicesK 1 2 (\
       labelledFor 60 (k + 2) (h3Req d2) []
       labelledFor 60 (k + 2) (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
     labelled 380 (query_' cath "SELECT COUNT(1) FROM chat_items") cathItems
+
+-- | E9h8c: the media of a message that a device has without any record of its file is got from another device when the
+-- user taps it (the apps send /_device file for it). Earlier builds gave no files with the copy of the profile and the
+-- pages of the history (E9h8 and E9h8b make the records only for what comes now), and a download of a file that the
+-- user sent from another device that never ended leaves the item without a record too; the desktop of Kacper had such
+-- items and a tap did nothing. The first device is alone: cath sends fA (downloaded), the first device sends sA (390).
+-- The second device joins with the sync of the history off, and the copy of the profile gives both; their records
+-- (E9h8, E9h8b) and device_history_files are deleted, the state that an earlier build left (390). Each item then has
+-- no file, also as the apps get it (no file name in its JSON; 391). /_device file for fA asks the first device (392:
+-- "asking, device <id>"); the file is the received file of the item, complete with its content (393), and nothing of
+-- the request or the upload is left (394). For sA: asking (395), the sent file of its message, complete with its
+-- content, with device_files empty (396), nothing left (397). cath got nothing new (398).
+testDeviceFileNoRecord :: HasCallStack => TestParams -> IO ()
+testDeviceFileNoRecord ps = withXFTPServer ps $ flip (withDevicesK 1 2 (\o -> o {autoAcceptFileSize = 1000000}) [cathProfile] withCath) ps $ \Devs {dev} os -> do
+  let cath = head os
+  src <- B.readFile "./tests/fixtures/test.pdf"
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ (zip [1 :: Int ..] [d1, d2, cath]) $ \(i, cc) -> do
+    createDirectoryIfMissing True (h3Folder ps i)
+    cc `send` ("/_files_folder " <> h3Folder ps i)
+  B.writeFile (h3Folder ps 1 </> "test.pdf") src
+  B.writeFile (h3Folder ps 3 </> "test.pdf") src
+  [Only ctId1] <- query_' d1 "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
+  withoutHistorySync d2 $ do
+    h3SendFile cath "fA"
+    labelledFor 60 390 (h3FileState d1 "fA") ["rcv_complete"]
+    d1 `send` ("/_send @" <> show ctId1 <> " json [{\"filePath\": \"test.pdf\", \"msgContent\": {\"type\": \"file\", \"text\": \"sA\"}}]")
+    labelledFor 60 390 (deviceSentFileState (h3Folder ps 1) d1 "sA") [("snd_complete", Just (digestB src))]
+    labelledFor 60 390 (rcvd cath "sA") [Only 1]
+    pairDevice d1 1 d2
+    forM_ [d1, d2] $ \d -> labelledFor 30 390 (activeDevices d) [Only 1]
+    labelledFor 60 390 (rcvd d2 "fA") [Only 1]
+    labelledFor 60 390 (sent d2 "sA") [Only 1]
+    labelledFor 30 390 (h3FileState d2 "fA") ["rcv_invitation"]
+    labelledFor 30 390 (h3FileState d2 "sA") ["snd_other_device"]
+    -- the state of an earlier build: the items without a record of their files
+    withCCTransaction d2 $ \db -> do
+      let items = "(SELECT chat_item_id FROM chat_items WHERE item_text IN ('fA', 'sA'))"
+      DB.execute_ db $ "DELETE FROM rcv_files WHERE file_id IN (SELECT file_id FROM files WHERE chat_item_id IN " <> items <> ")"
+      DB.execute_ db $ "DELETE FROM files WHERE chat_item_id IN " <> items
+      DB.execute_ db $ "DELETE FROM device_history_files WHERE chat_item_id IN " <> items
+    [Only ctId2] <- query_' d2 "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
+    forM_ ["fA", "sA"] $ \t -> do
+      labelled 391 (h3FileState d2 t) []
+      labelled 391 (h8cItemHasFile d2 t) False
+    labelled 391 (h3Req d2) []
+    cathItems <- query_' cath "SELECT COUNT(1) FROM chat_items"
+    d1Id <- h3DeviceId d2 d1
+    forM_ [(392, "fA"), (395, "sA")] $ \(k, t) -> do
+      [Only iId] <- withCCTransaction d2 (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only t)) :: IO [Only Int]
+      void $ allLines d2
+      -- what the apps send for a tap on the media of such an item (E9h8c)
+      d2 `send` ("/_device file @" <> show ctId2 <> " " <> show iId)
+      seen <- newIORef []
+      let linesSeen = allLines d2 >>= \ls -> modifyIORef seen (<> ls) >> readIORef seen
+          itemLine st = "file of item " <> show iId <> ": " <> st <> ", device " <> show d1Id
+          fileLines = filter (("file of item " <> show iId <> ": ") `isPrefixOf`) <$> linesSeen
+      labelledClock 30 k (take 1 <$> fileLines) [itemLine "asking"] `onException` h3FileDiag [d1, d2]
+      if t == "fA"
+        then do
+          labelledFor 90 (k + 1) (h3FileState d2 t) ["rcv_complete"] `onException` h3FileDiag [d1, d2]
+          labelled (k + 1) (h3Content ps 2 d2 t) (Just src)
+        else do
+          labelledFor 90 (k + 1) (deviceSentFileState (h3Folder ps 2) d2 t) [("snd_complete", Just (digestB src))] `onException` h3FileDiag [d1, d2]
+          labelledFor 30 (k + 1) (query_' d2 "SELECT COUNT(1) FROM device_files") [Only 0]
+      labelledFor 60 (k + 2) (h3Req d2) []
+      labelledFor 60 (k + 2) (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+    labelled 398 (query_' cath "SELECT COUNT(1) FROM chat_items") cathItems
+
+-- | E9h8c: whether the item with the text has a file as the apps get it (its JSON has a file name).
+h8cItemHasFile :: TestCC -> String -> IO Bool
+h8cItemHasFile cc t = do
+  rows <- withCCTransaction cc (\db -> DB.query db "SELECT user_id, contact_id, chat_item_id FROM chat_items WHERE item_text = ?" (Only t)) :: IO [(Int64, Int64, Int64)]
+  case rows of
+    [(uId, ctId, iId)] ->
+      withCCTransaction cc (\db -> runExceptT $ getUser db uId >>= \user -> getDirectChatItem db user ctId iId) >>= \case
+        Right (CChatItem _ ci) -> pure $ "\"fileName\"" `B.isInfixOf` LB.toStrict (J.encode ci)
+        Left e -> error $ "the item " <> t <> ": " <> show e
+    _ -> error $ "items with the text " <> t <> ": " <> show rows
 
 -- | E9h8b: what the item of the sent message with the text lacks, as the apps get it (its JSON), to be shown as a file
 -- on another device: the file with its name and size, in the status snd_other_device (read as "invalid" with that
