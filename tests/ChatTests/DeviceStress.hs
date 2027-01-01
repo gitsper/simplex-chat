@@ -4647,9 +4647,11 @@ testDeviceUnsentFileNotShown ps = flip (withDevicesX 2 id [cathProfile] withCath
 -- starts, the agent refuses the message (CONN NOT_HELD), and the device takes the conversation again and sends the
 -- message with a new upload (or the message waits and gets one when it is sent). The contact has the message once (3);
 -- the conversation came back to the first device (4: it asks for it only after the refusal; that the refusal
--- happened is shown by the must-fail edits, the agent does not log it). The first upload was stopped at once: no
--- record of the file without its item (5; before, the record stayed until the upload ended, E9h7b), and the agent
--- has one upload of the file, not two (6). When the
+-- happened is shown by the must-fail edits, the agent does not log it). The first upload was stopped at once: the
+-- agent has one upload of the file, not two (6), and no record of the file without its item is left (5; before, the
+-- record stayed until the upload ended, E9h7b). Check 5 sees the stop, not who deletes the record: when the send
+-- keeps it, the stopped upload fails at its next try (FILE NO_FILE, within 50 ms in the tests), and E9h7b deletes it
+-- at that SFERR, too soon for the test to tell the two apart. When the
 -- server is back: the file of the first device is complete (7), the contact has the file with its content (8), the
 -- message and its file once (9); the first device showed one "completed uploading" line of the file and no line of a
 -- standalone upload (10); no errors (11).
