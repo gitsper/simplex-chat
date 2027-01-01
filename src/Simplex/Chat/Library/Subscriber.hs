@@ -266,7 +266,8 @@ processAgentMsgSndFile_ _ _ "" (SFERR e) =
   eToView $ chatErrorAgent e
 processAgentMsgSndFile_ again _corrId aFileId msg = newTVarIO False >>= \keepAgentFile ->
   let keepDone = when sndFileDone $ atomically $ writeTVar keepAgentFile True
-   in flip allFinally (unlessM (readTVarIO keepAgentFile) $ when sndFileEnded deleteAgentFile) . (`catchAllErrors` \e -> keepDone >> throwError e) $
+      keepDoneOn e = when (restartMayFix e) keepDone
+   in flip allFinally (unlessM (readTVarIO keepAgentFile) $ when sndFileEnded deleteAgentFile) . (`catchAllErrors` \e -> keepDoneOn e >> throwError e) $
   withStore' (\db -> runExceptT $ getXFTPSndFileDBIds db $ AgentSndFileId aFileId) >>= \case
     Left SESndFileNotFoundXFTP {} -> unless sndFileEnded deleteAgentFile
     Left e -> throwError $ ChatErrorStore e
@@ -278,7 +279,7 @@ processAgentMsgSndFile_ again _corrId aFileId msg = newTVarIO False >>= \keepAge
               -- processed already: SFDONE again found the upload deleted, or SFDONE came from the queue after the
               -- chat processed it again (the upload is deleted then, or kept for the next start after an error)
               True -> keepDone
-              False -> process cRef_ user fileId `catchAllErrors` \e -> keepDone >> eToView e
+              False -> process cRef_ user fileId `catchAllErrors` \e -> keepDoneOn e >> eToView e
           _ -> do
             -- the upload is deleted after SFDONE too: nothing can keep its descriptions (the error then stops a second delete)
             when (sndFileDone || not sndFileEnded) deleteAgentFile
@@ -292,6 +293,16 @@ processAgentMsgSndFile_ again _corrId aFileId msg = newTVarIO False >>= \keepAge
     sndFileDone :: Bool
     sndFileDone = case msg of
       SFDONE {} -> True
+      _ -> False
+    -- E9t: an error keeps the upload for SFDONE again only when the chat stopped (an exception) or its database
+    -- failed while it processed SFDONE: a start can give the descriptions then. When the chat could not give them
+    -- for another reason (the contact was deleted or is not ready, too few descriptions), SFDONE again fails the same
+    -- way at every start, so the upload is deleted, as before E9d5b (testXFTPContactDeletedDuringUpload).
+    restartMayFix :: ChatError -> Bool
+    restartMayFix = \case
+      ChatErrorStore SEDBException {} -> True
+      ChatErrorStore SEDBBusyError {} -> True
+      ChatError CEException {} -> True
       _ -> False
     doneBefore :: User -> FileTransferId -> CM Bool
     doneBefore user fileId

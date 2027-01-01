@@ -100,7 +100,9 @@ fun CIImageView(
           is CIFileStatus.RcvCancelled -> fileIcon(painterResource(MR.images.ic_close), MR.strings.icon_descr_file)
           is CIFileStatus.RcvError -> fileIcon(painterResource(MR.images.ic_close), MR.strings.icon_descr_file)
           is CIFileStatus.RcvWarning -> fileIcon(painterResource(MR.images.ic_warning_filled), MR.strings.icon_descr_file)
-          is CIFileStatus.Invalid -> fileIcon(painterResource(MR.images.ic_question_mark), MR.strings.icon_descr_file)
+          is CIFileStatus.Invalid ->
+            if (fileOnOtherDevice(file)) fileIcon(painterResource(MR.images.ic_arrow_downward), MR.strings.icon_descr_asked_to_receive)
+            else fileIcon(painterResource(MR.images.ic_question_mark), MR.strings.icon_descr_file)
         }
       }
     }
@@ -264,6 +266,8 @@ fun CIImageView(
               showFileErrorAlert(file.fileStatus.sndFileError)
             file.fileStatus is CIFileStatus.SndWarning ->
               showFileErrorAlert(file.fileStatus.sndFileError, temporary = true)
+            // E9h8b: an image that the user sent from another device: the other devices are asked for it
+            fileOnOtherDevice(file) -> receiveFile(file.fileId)
             file.fileStatus is CIFileStatus.RcvTransfer -> {} // ?
             file.fileStatus is CIFileStatus.RcvComplete -> {} // ?
             file.fileStatus is CIFileStatus.RcvCancelled -> {} // TODO

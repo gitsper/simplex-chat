@@ -153,6 +153,9 @@ module Simplex.Chat.Devices.Store
     getItemRcvFileNoDescr,
     setHistoryRcvFile,
     getHistoryRcvFile,
+    historySndFileStatus,
+    createHistorySndFile,
+    getHistorySndFile,
     getDeviceActions,
     deleteDeviceAction,
     getItemSharedMsgIds,
@@ -2468,7 +2471,8 @@ deleteDeviceFile db User {userId} fileId = DB.execute db "DELETE FROM device_fil
 
 itemHasFile :: DB.Connection -> User -> Int64 -> IO Bool
 itemHasFile db User {userId} itemId =
-  not . null <$> (DB.query db "SELECT 1 FROM files WHERE user_id = ? AND chat_item_id = ? LIMIT 1" (userId, itemId) :: IO [Only Int64])
+  -- E9h8b: the record that shows a file that the user sent from another device (historySndFileStatus) is not a file here
+  not . null <$> (DB.query db "SELECT 1 FROM files WHERE user_id = ? AND chat_item_id = ? AND COALESCE(ci_file_status, '') != ? LIMIT 1" (userId, itemId, historySndFileStatus) :: IO [Only Int64])
 
 -- | E9h5g. The received file of the item (an XFTP file, not cancelled) that has no part of its description yet (the
 -- invitation keeps an empty description of part 0, see dummyFileDescr).
@@ -2505,6 +2509,38 @@ getHistoryRcvFile db fileId =
       )
       (Only fileId)
 
+-- | E9h8b. The status of the record of a file that the user sent from another device and that this device knows only
+-- from the history of another device (a page, or the copy of the profile): the item shows the file (its name and
+-- size) and the tap on it asks the other devices for it. Not a status of upstream: it is read as CIFSInvalid (JSON
+-- {"type":"invalid","text":"snd_other_device"}), the only status of a sent file that no upstream code acts on. The
+-- record has no snd_files or rcv_files row; it is deleted when the file of the message comes (attachDeviceSndFile).
+historySndFileStatus :: Text
+historySndFileStatus = "snd_other_device"
+
+-- | E9h8b. The record of the file of a sent message that this device knows only from the history (see
+-- historySndFileStatus), with the name, the size and the digest that the page gave. Not when the item has a record
+-- of a file.
+createHistorySndFile :: DB.Connection -> User -> Int64 -> Maybe Int64 -> Maybe Int64 -> Integer -> String -> Integer -> Maybe FileDigest -> IO ()
+createHistorySndFile db User {userId} itemId contactId_ groupId_ chunkSize fileName fileSize digest = do
+  ts <- getCurrentTime
+  DB.execute
+    db
+    ( "INSERT INTO files (user_id, contact_id, group_id, chat_item_id, file_name, file_size, chunk_size, file_digest, ci_file_status, protocol, created_at, updated_at)"
+        <> " SELECT ?,?,?,?,?,?,?,?,?,'xftp',?,? WHERE NOT EXISTS (SELECT 1 FROM files WHERE user_id = ? AND chat_item_id = ?)"
+    )
+    ((userId, contactId_, groupId_, itemId, fileName, fromIntegral fileSize :: Int64, fromIntegral chunkSize :: Int64, digest) :. (historySndFileStatus, ts, ts, userId, itemId))
+
+-- | E9h8b. The file is the record of a file that the user sent from another device that this device knows only from
+-- the history (createHistorySndFile): the user, the item, and the contact or the group of the item (as
+-- getHistoryRcvFile).
+getHistorySndFile :: DB.Connection -> Int64 -> IO (Maybe (UserId, Int64, Maybe Int64, Maybe Int64))
+getHistorySndFile db fileId =
+  maybeFirstRow id $
+    DB.query
+      db
+      "SELECT f.user_id, f.chat_item_id, i.contact_id, i.group_id FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE f.file_id = ? AND f.ci_file_status = ?"
+      (fileId, historySndFileStatus)
+
 setFileItem :: DB.Connection -> User -> Int64 -> Int64 -> IO ()
 setFileItem db User {userId} fileId itemId =
   DB.execute db "UPDATE files SET chat_item_id = ? WHERE user_id = ? AND file_id = ?" (itemId, userId, fileId)
@@ -2527,10 +2563,12 @@ setDeviceSndFile db User {userId} fileId itemId = do
 -- is never a received file that is complete (rcv_complete without a message). False for any other file: it is
 -- received as before.
 attachDeviceSndFile :: DB.Connection -> User -> Int64 -> IO Bool
-attachDeviceSndFile db user fileId =
+attachDeviceSndFile db user@User {userId} fileId =
   getDeviceSndFileItem db user fileId >>= \case
     Nothing -> pure False
     Just itemId -> do
+      -- E9h8b: the record that showed the file while this device knew it only from the history
+      DB.execute db "DELETE FROM files WHERE user_id = ? AND chat_item_id = ? AND ci_file_status = ?" (userId, itemId, historySndFileStatus)
       setDeviceSndFile db user fileId itemId
       deleteDeviceFile db user fileId
       pure True
@@ -2646,12 +2684,18 @@ getItemFileId db user@User {userId} itemId =
 -- records of a file of the message that is not complete and not on its way (an offer whose description expired, a
 -- download that failed) are deleted, and so is a download of a file that the user sent from another device that did
 -- not end (device_files), so that the new file is the file of the message.
+-- E9h8b: two records stay. An offered file without any part of its description (a file known only from the history,
+-- E9h8; or an invitation whose description came to another device, E9h5g) takes the description of the answer
+-- (receiveDeviceFile), so the file keeps its id: the apps open the file that the user tapped when it arrives (they wait
+-- for that id). And the record that shows a file that the user sent from another device (historySndFileStatus) stays
+-- until the downloaded file replaces it (attachDeviceSndFile), so the message shows its file meanwhile.
 clearItemFileForAnswer :: DB.Connection -> User -> Int64 -> IO ()
-clearItemFileForAnswer db User {userId} itemId = do
+clearItemFileForAnswer db user@User {userId} itemId = do
+  keep_ <- getItemRcvFileNoDescr db user itemId
   oldIds <- map fromOnly <$> DB.query db "SELECT file_id FROM device_files WHERE user_id = ? AND chat_item_id = ?" (userId, itemId)
   DB.execute db "DELETE FROM device_files WHERE user_id = ? AND chat_item_id = ?" (userId, itemId)
   forM_ (oldIds :: [Int64]) $ \fileId -> DB.execute db "DELETE FROM files WHERE user_id = ? AND file_id = ? AND chat_item_id IS NULL" (userId, fileId)
-  DB.execute db "DELETE FROM files WHERE user_id = ? AND chat_item_id = ? AND (ci_file_status IS NULL OR ci_file_status NOT IN ('rcv_complete', 'rcv_accepted', 'rcv_transfer', 'snd_stored', 'snd_transfer', 'snd_complete'))" (userId, itemId)
+  DB.execute db "DELETE FROM files WHERE user_id = ? AND chat_item_id = ? AND file_id != ? AND (ci_file_status IS NULL OR ci_file_status NOT IN ('rcv_complete', 'rcv_accepted', 'rcv_transfer', 'snd_stored', 'snd_transfer', 'snd_complete', ?))" (userId, itemId, fromMaybe 0 keep_, historySndFileStatus)
 
 createDeviceFileUpload :: DB.Connection -> User -> Int64 -> Int64 -> Text -> Text -> String -> Integer -> Maybe FileDigest -> IO ()
 createDeviceFileUpload db User {userId} fileId dId reqId reqJson fileName fileSize fileDigest = do

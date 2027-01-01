@@ -594,9 +594,11 @@ testScaleMedia full ps = do
     jF <- scaleFiles d3 "device_history_files" "alice" "m-"
     sameList 105 jF srcF
     -- E9h8: a received file that the history told of is offered (a record in rcv_invitation, to ask the devices for
-    -- it when the user taps it); a file that the user sent has no record
-    labelled 105 (scaleFiles d3 "files" "alice" "m-") [r | r@(t, _, _) <- srcF, t `elem` cathTexts]
-    labelled 105 (map fromOnly <$> withCCTransaction d3 (\db -> DB.query db "SELECT DISTINCT f.ci_file_status FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text LIKE ?" (Only ("m-%" :: String)))) ["rcv_invitation" :: String]
+    -- it when the user taps it); E9h8b: a file that the user sent is shown as on another device (a record in
+    -- snd_other_device, to ask the devices for it too)
+    labelled 105 (scaleFiles d3 "files" "alice" "m-") srcF
+    labelled 105 (scaleFileStates d3 "alice" "m-" False) ["rcv_invitation"]
+    labelled 105 (scaleFileStates d3 "alice" "m-" True) ["snd_other_device"]
     labelled 106 (historyFileTexts d3 "m-" True True) (sort userTexts)
     labelled 106 (historyFileTexts d3 "m-" False False) (sort cathTexts)
     jTexts <- scaleTexts d3 "alice" "m-"
@@ -1465,6 +1467,10 @@ scaleReactions cc userName prefix = withCCTransaction cc $ \db -> DB.query db "S
 
 -- the files of these messages: on the device that has them (files), and what a page of the history said of them
 -- (device_history_files)
+-- | E9h8b: the states of the files of the messages of the prefix that the user sent (or received), each once
+scaleFileStates :: TestCC -> String -> String -> Bool -> IO [String]
+scaleFileStates cc userName prefix fileSent = map fromOnly <$> withCCTransaction cc (\db -> DB.query db "SELECT DISTINCT f.ci_file_status FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id JOIN users u ON u.user_id = i.user_id WHERE u.local_display_name = ? AND i.item_text LIKE ? AND i.item_sent = ? ORDER BY f.ci_file_status" (userName, prefix <> "%", fromEnum fileSent))
+
 scaleFiles :: TestCC -> Query -> String -> String -> IO [(String, String, Int)]
 scaleFiles cc table userName prefix = withCCTransaction cc $ \db -> DB.query db ("SELECT i.item_text, f.file_name, f.file_size FROM " <> table <> " f JOIN chat_items i ON i.chat_item_id = f.chat_item_id JOIN users u ON u.user_id = i.user_id WHERE u.local_display_name = ? AND i.item_text LIKE ? ORDER BY i.item_text") (userName, prefix <> "%")
 
@@ -1580,7 +1586,11 @@ directChecksWith statesOf src j userName prefix n = do
   labelled 16 (pure $ length srcF) (length [i | i <- [1 .. oldN], i `mod` 3 /= 0, i `mod` 13 == 0])
   jF <- scaleFiles j "device_history_files" userName prefix
   sameList 16 jF srcF
-  labelled 16 (length <$> scaleFiles j "files" userName prefix) 0
+  -- E9h8b: each of these files (the user sent them) is shown as on another device: a record of its own status, not a
+  -- file here
+  jFiles <- scaleFiles j "files" userName prefix
+  sameList 16 jFiles srcF
+  labelled 16 (scaleFileStates j userName prefix True) (["snd_other_device" | not (null srcF)])
 
 -- the lists are the same; else the check fails with where they differ first
 sameList :: (HasCallStack, Eq a, Show a) => Int -> [a] -> [a] -> IO ()

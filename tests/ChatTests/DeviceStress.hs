@@ -66,7 +66,7 @@ import qualified Data.Aeson as J
 import Data.Int (Int64)
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
 import Simplex.Chat.Options (ChatOpts (..))
-import Simplex.Chat.Store.Profiles (getUsers)
+import Simplex.Chat.Store.Profiles (getUser, getUsers)
 import Simplex.Chat.Types (AgentConnId (..), Profile)
 import System.Timeout (timeout)
 import Test.Hspec hiding (it)
@@ -248,6 +248,8 @@ chatDeviceStressTests = do
     longIt 300 "should get the file of a group message from the main device when the router of the member does not have it any more" testDeviceFileGroupFromMain
     -- E9h8: E9h6's open question 4
     longIt 300 "should offer a received file that the device knows only from the history, and get it from another device when the user taps it" testDeviceFileFromHistory
+    -- E9h8b: follow-up 1 of E9h8
+    longIt 300 "should show a file that the user sent from another device that the device knows only from the history, and get it from another device when the user taps it" testDeviceSentFileFromHistory
     -- E9h5h: the download of a file that the user sent from another device ends as the file of its message
     longIt 300 "should make a file that the user sent from another device the file of its message when its download ends, never a received file" testDeviceSentFileAttached
     longIt 300 "should show no received file when the download of a file that the user sent from another device fails, and get it from that device" testDeviceSentFileFails
@@ -567,8 +569,10 @@ testDeviceFileGroupFromMain ps = withXFTPServer ps $ flip (withDevicesX 2 (\o ->
 -- item as the apps get it has the file with the name and the size that the history gave, by XFTP (351 for fB, 352
 -- for fA); nothing was asked for yet (353). /freceive of fA asks the first device (354: the answer is that of
 -- /_device file, "asking, device <id>"), which uploads the file again: the second device has it with its content,
--- from that device ("downloading, device <id>", then "completed receiving file" of the new record; 355), and nothing
--- of the request or the upload is left (356). The same for fB (357-359). cath got nothing new (360).
+-- from that device ("downloading, device <id>", then "completed receiving file"; 355), and nothing of the request or
+-- the upload is left (356). The same for fB (357-359). cath got nothing new (360). E9h8b: the file that came is the
+-- record that the user tapped, with its id (the apps wait for that id to open the file when it arrives): 361 for fA,
+-- 362 for fB.
 testDeviceFileFromHistory :: HasCallStack => TestParams -> IO ()
 testDeviceFileFromHistory ps = withXFTPServer ps $ flip (withDevicesK 1 2 (\o -> o {autoAcceptFileSize = 1000000}) [cathProfile] withCath) ps $ \Devs {dev} os -> do
   let cath = head os
@@ -615,12 +619,94 @@ testDeviceFileFromHistory ps = withXFTPServer ps $ flip (withDevicesK 1 2 (\o ->
         `onException` (readIORef seen >>= \ls -> h8Diag d2 fId ls >> h3FileDiag [d1, d2])
       labelledFor 90 (k + 1) (h3FileState d2 t) ["rcv_complete"] `onException` h3FileDiag [d1, d2]
       labelled (k + 1) (h3Content ps 2 d2 t) (Just src)
-      -- the file comes from the first device (its record is new: the answer replaced the offer)
+      -- the file comes from the first device, as the record that the user tapped (E9h8b)
       fId' <- h4FileId d2 t
-      labelledClock 30 (k + 1) fileLines [itemLine "asking", itemLine "downloading", "completed receiving file " <> show fId' <> " (test.pdf) from cath"]
+      labelled (if k == 354 then 361 else 362) (pure fId') fId
+      labelledClock 30 (k + 1) fileLines [itemLine "asking", itemLine "downloading", "completed receiving file " <> show fId <> " (test.pdf) from cath"]
       labelledFor 60 (k + 2) (h3Req d2) []
       labelledFor 60 (k + 2) (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
     labelled 360 (query_' cath "SELECT COUNT(1) FROM chat_items") cathItems
+
+-- | E9h8b (follow-up 1 of E9h8): a file that the user sent from another device, of a message that a device knows only
+-- from the history, is shown as a file on another device, and the tap on it (/freceive) gets it from the device that
+-- has it. The first device is alone in the profile and sends two files to cath (370): sA, then 35 messages, then sB.
+-- The second device joins with the sync of the history off: sB comes with the copy of the profile (371), sA with a page
+-- of the history (372). On the second device each sent message has one record of its file, in the status
+-- snd_other_device, and the item as the apps get it (its JSON) has the file with the name and the size that the history
+-- gave, in that status (read as "invalid" with its text, the status that the apps show as on another device); nothing
+-- was asked for yet (373). /freceive of sA asks the first device (374: "asking, device <id>"); the second device has the
+-- file as the sent file of its message, complete with its content, in one record (375: the record of the history was
+-- replaced), with nothing in device_files (375); the lines were those of the request (375), and nothing of the request
+-- or the upload is left (376). The same for sB (377-379). cath got nothing new (380).
+testDeviceSentFileFromHistory :: HasCallStack => TestParams -> IO ()
+testDeviceSentFileFromHistory ps = withXFTPServer ps $ flip (withDevicesK 1 2 (\o -> o {autoAcceptFileSize = 1000000}) [cathProfile] withCath) ps $ \Devs {dev} os -> do
+  let cath = head os
+  src <- B.readFile "./tests/fixtures/test.pdf"
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ (zip [1 :: Int ..] [d1, d2, cath]) $ \(i, cc) -> do
+    createDirectoryIfMissing True (h3Folder ps i)
+    cc `send` ("/_files_folder " <> h3Folder ps i)
+  B.writeFile (h3Folder ps 1 </> "test.pdf") src
+  [Only ctId] <- query_' d1 "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
+  let sendFile t = d1 `send` ("/_send @" <> show ctId <> " json [{\"filePath\": \"test.pdf\", \"msgContent\": {\"type\": \"file\", \"text\": \"" <> t <> "\"}}]")
+  withoutHistorySync d2 $ do
+    sendFile "sA"
+    labelledFor 60 370 (deviceSentFileState (h3Folder ps 1) d1 "sA") [("snd_complete", Just (digestB src))]
+    labelledFor 60 370 (rcvd cath "sA") [Only 1]
+    forM_ [1 .. 35 :: Int] $ \i -> d1 `send` ("@cath h8b-" <> show i)
+    labelledFor 120 370 (rcvd cath "h8b-35") [Only 1]
+    sendFile "sB"
+    labelledFor 60 370 (deviceSentFileState (h3Folder ps 1) d1 "sB") [("snd_complete", Just (digestB src))]
+    pairDevice d1 1 d2
+    forM_ [d1, d2] $ \d -> labelledFor 30 370 (activeDevices d) [Only 1]
+    -- the copy of the profile has sB, not sA
+    labelledFor 60 371 (sent d2 "sB") [Only 1]
+    labelled 371 (sent d2 "sA") [Only 0]
+    labelled 371 (h3FileState d2 "sB") ["snd_other_device"]
+    labelled 371 (h8bNotShown d2 "sB" (B.length src)) []
+    d2 `send` "/device history @cath"
+    labelledFor 60 372 (sent d2 "sA") [Only 1]
+    labelledFor 30 372 (h3FileState d2 "sA") ["snd_other_device"]
+    labelled 372 (h8bNotShown d2 "sA" (B.length src)) []
+    labelled 373 (h3Req d2) []
+    cathItems <- query_' cath "SELECT COUNT(1) FROM chat_items"
+    d1Id <- h3DeviceId d2 d1
+    forM_ [(374, "sA"), (377, "sB")] $ \(k, t) -> do
+      [Only iId] <- withCCTransaction d2 (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only t)) :: IO [Only Int]
+      fId <- h4FileId d2 t
+      void $ allLines d2
+      d2 `send` ("/freceive " <> show fId)
+      seen <- newIORef []
+      let linesSeen = allLines d2 >>= \ls -> modifyIORef seen (<> ls) >> readIORef seen
+          itemLine st = "file of item " <> show iId <> ": " <> st <> ", device " <> show d1Id
+          fileLines = filter (\l -> ("file of item " <> show iId <> ": ") `isPrefixOf` l || "receiving" `isInfixOf` l) <$> linesSeen
+      labelledClock 30 k (take 1 <$> fileLines) [itemLine "asking"]
+        `onException` (readIORef seen >>= \ls -> h8Diag d2 fId ls >> h3FileDiag [d1, d2])
+      -- the one record of the file of the message is the sent file, complete with its content
+      labelledFor 90 (k + 1) (deviceSentFileState (h3Folder ps 2) d2 t) [("snd_complete", Just (digestB src))] `onException` h3FileDiag [d1, d2]
+      labelledFor 30 (k + 1) (query_' d2 "SELECT COUNT(1) FROM device_files") [Only 0]
+      labelledClock 30 (k + 1) fileLines [itemLine "asking", itemLine "downloading"]
+      labelledFor 60 (k + 2) (h3Req d2) []
+      labelledFor 60 (k + 2) (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+    labelled 380 (query_' cath "SELECT COUNT(1) FROM chat_items") cathItems
+
+-- | E9h8b: what the item of the sent message with the text lacks, as the apps get it (its JSON), to be shown as a file
+-- on another device: the file with its name and size, in the status snd_other_device (read as "invalid" with that
+-- text), by XFTP. [] when it has all of it.
+-- The user is the one of the item, as the database has it (the current user of the client can be a record from before
+-- the copy of the profile). An item that cannot be read is a failed check (its error is in the list), not an exception.
+h8bNotShown :: TestCC -> String -> Int -> IO [B.ByteString]
+h8bNotShown cc t size = do
+  rows <- withCCTransaction cc (\db -> DB.query db "SELECT user_id, contact_id, chat_item_id FROM chat_items WHERE item_text = ?" (Only t)) :: IO [(Int64, Int64, Int64)]
+  case rows of
+    [(uId, ctId, iId)] -> do
+      withCCTransaction cc (\db -> runExceptT $ getUser db uId >>= \user -> getDirectChatItem db user ctId iId) >>= \case
+        Right (CChatItem _ ci) -> do
+          let j = LB.toStrict $ J.encode ci
+          pure $ filter (not . (`B.isInfixOf` j)) ["\"fileName\":\"test.pdf\"", "\"fileSize\":" <> B.pack (show size), "\"type\":\"invalid\"", "\"text\":\"snd_other_device\"", "\"fileProtocol\":\"xftp\""]
+        Left e -> pure ["the item is not read: " <> B.pack (show e)]
+    _ -> pure ["items with the text: " <> B.pack (show rows)]
 
 -- | E9h8, for check 354/357: the lines that the device showed after /freceive, what the record of the file, its
 -- description and device_history_files say (the conditions of getHistoryRcvFile), and the users with their flags.

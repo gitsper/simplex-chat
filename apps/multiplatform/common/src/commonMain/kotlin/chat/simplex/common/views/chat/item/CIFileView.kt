@@ -1,6 +1,7 @@
 package chat.simplex.common.views.chat.item
 
 import SectionItemView
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CornerSize
@@ -111,6 +112,8 @@ fun CIFileView(
           showFileErrorAlert(file.fileStatus.rcvFileError, file)
         file.fileStatus is CIFileStatus.RcvWarning ->
           showFileErrorAlert(file.fileStatus.rcvFileError, temporary = true)
+        // E9h8b: a file that the user sent from another device: the other devices are asked for it
+        fileOnOtherDevice(file) -> receiveFile(file.fileId)
         file.fileStatus is CIFileStatus.SndError ->
           showFileErrorAlert(file.fileStatus.sndFileError)
         file.fileStatus is CIFileStatus.SndWarning ->
@@ -185,7 +188,11 @@ fun CIFileView(
           is CIFileStatus.RcvCancelled -> fileIcon(innerIcon = painterResource(MR.images.ic_close))
           is CIFileStatus.RcvError -> fileIcon(innerIcon = painterResource(MR.images.ic_close))
           is CIFileStatus.RcvWarning -> fileIcon(innerIcon = painterResource(MR.images.ic_warning_filled))
-          is CIFileStatus.Invalid -> fileIcon(innerIcon = painterResource(MR.images.ic_question_mark))
+          is CIFileStatus.Invalid ->
+            if (fileOnOtherDevice(file))
+              fileIcon(innerIcon = painterResource(MR.images.ic_arrow_downward), color = MaterialTheme.colors.primary, topPadding = 10.sp.toDp())
+            else
+              fileIcon(innerIcon = painterResource(MR.images.ic_question_mark))
         }
       } else {
         fileIcon()
@@ -272,6 +279,29 @@ fun RowScope.fileIconOnBaseline(iconSize: TextUnit): Modifier {
 
 // the core decides whether a received file is above the size the sender's badge allows
 fun fileSizeValid(file: CIFile): Boolean = file.fileProhibited == null
+
+// E9h8b: a file that the user sent from another device that this device knows only from the history. The core gives it
+// a status of its own, which the app reads as Invalid; the tap on it (/freceive) asks the other devices for it.
+fun fileOnOtherDevice(file: CIFile?): Boolean = (file?.fileStatus as? CIFileStatus.Invalid)?.text == "snd_other_device"
+
+// E9h8b: the line of the other devices ("Getting from <device>…", H3) over an image or a video, as the file view shows it,
+// until the file is here
+@Composable
+fun BoxScope.DeviceFileLineOverlay(itemId: Long, file: CIFile?) {
+  if (file == null || file.loaded) return
+  val line = DeviceState.fileLine(itemId) ?: return
+  Text(
+    line,
+    Modifier
+      .align(Alignment.BottomStart)
+      .padding(6.dp)
+      .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+      .padding(horizontal = 6.dp, vertical = 2.dp),
+    color = Color.White,
+    fontSize = 12.sp,
+    maxLines = 2
+  )
+}
 
 @Composable
 fun OpenWhenReceivedEffect(file: CIFile, inChatList: Boolean, open: () -> Unit) {
