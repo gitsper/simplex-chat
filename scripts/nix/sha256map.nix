@@ -14,4 +14,5 @@
   "https://github.com/simplex-chat/wide-word.git"."ea975840f57f44d6bd376ce32aa4de2bd1b2ec31" = "13mjsisznv1daxx0xs91wx2xkkzqhxizxhn23k8k5xwcqkdzybmz";
   "https://github.com/gitsper/simplexmq.git"."d067b4c3e87737fd21f46e0bf624f28f552032cf" = "12qbsqxq03pbhqkcr134p2xadwzx0nm5s8yqi83blxl03ir4cj3a";
   "https://github.com/gitsper/simplexmq.git"."7fa4fb179e723181ed957597cf09efebf29953bb" = "0r2vr8y8qynav1a4fg8jxwvgddlwb7m2wczqvy7ynz7cax22npvh";
+  "https://github.com/gitsper/simplexmq.git"."79f503433694e6ac9ddaaabcf6bee1a7cb1e27d6" = "13dhkpjp0brl4qnjpgflz7afpqhihq7ad7dg4mg7q823a0ckxrjb";
 }
