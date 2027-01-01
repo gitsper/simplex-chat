@@ -550,8 +550,9 @@ testDeviceFileGroupFromMain ps = withXFTPServer ps $ flip (withDevicesX 2 (\o ->
 -- device each has a record of its file that the apps show as a file to download: offered (rcv_invitation), and the
 -- item as the apps get it has the file with the name and the size that the history gave, by XFTP (351 for fB, 352
 -- for fA); nothing was asked for yet (353). /freceive of fA asks the first device (354: the answer is that of
--- /_device file), which uploads the file again: the second device has it with its content (355), and nothing of the
--- request or the upload is left (356). The same for fB (357-359). cath got nothing new (360).
+-- /_device file, "asking, device <id>"), which uploads the file again: the second device has it with its content,
+-- from that device ("downloading, device <id>", then "completed receiving file" of the new record; 355), and nothing
+-- of the request or the upload is left (356). The same for fB (357-359). cath got nothing new (360).
 testDeviceFileFromHistory :: HasCallStack => TestParams -> IO ()
 testDeviceFileFromHistory ps = withXFTPServer ps $ flip (withDevicesK 1 2 (\o -> o {autoAcceptFileSize = 1000000}) [cathProfile] withCath) ps $ \Devs {dev} os -> do
   let cath = head os
@@ -582,17 +583,25 @@ testDeviceFileFromHistory ps = withXFTPServer ps $ flip (withDevicesK 1 2 (\o ->
     labelled 352 (h8NotOffered d2 "fA" (B.length src)) []
     labelled 353 (h3Req d2) []
     cathItems <- query_' cath "SELECT COUNT(1) FROM chat_items"
+    d1Id <- h3DeviceId d2 d1
     forM_ [(354, "fA"), (357, "fB")] $ \(k, t) -> do
       [Only iId] <- withCCTransaction d2 (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only t)) :: IO [Only Int]
       fId <- h4FileId d2 t
       void $ allLines d2
       d2 `send` ("/freceive " <> show fId)
+      -- all lines since the command (one read can hold several of them)
       seen <- newIORef []
-      let linesSeen = allLines d2 >>= \ls -> modifyIORef seen (<> ls) >> pure ls
-      labelledClock 30 k (map (takeWhile (/= ',')) . filter (("file of item " <> show iId <> ":") `isPrefixOf`) <$> linesSeen) ["file of item " <> show iId <> ": asking"]
+      let linesSeen = allLines d2 >>= \ls -> modifyIORef seen (<> ls) >> readIORef seen
+          itemLine st = "file of item " <> show iId <> ": " <> st <> ", device " <> show d1Id
+          fileLines = filter (\l -> ("file of item " <> show iId <> ": ") `isPrefixOf` l || "completed receiving file " `isPrefixOf` l) <$> linesSeen
+      -- the answer of /freceive is that of /_device file: the first device is asked
+      labelledClock 30 k (take 1 <$> fileLines) [itemLine "asking"]
         `onException` (readIORef seen >>= \ls -> h8Diag d2 fId ls >> h3FileDiag [d1, d2])
       labelledFor 90 (k + 1) (h3FileState d2 t) ["rcv_complete"] `onException` h3FileDiag [d1, d2]
       labelled (k + 1) (h3Content ps 2 d2 t) (Just src)
+      -- the file comes from the first device (its record is new: the answer replaced the offer)
+      fId' <- h4FileId d2 t
+      labelledClock 30 (k + 1) fileLines [itemLine "asking", itemLine "downloading", "completed receiving file " <> show fId' <> " (test.pdf) from cath"]
       labelledFor 60 (k + 2) (h3Req d2) []
       labelledFor 60 (k + 2) (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
     labelled 360 (query_' cath "SELECT COUNT(1) FROM chat_items") cathItems
