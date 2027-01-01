@@ -153,6 +153,7 @@ module Simplex.Chat.Devices
     archiveRcvFile,
     fileGoneFromRouter,
     unsentFileSndEvent,
+    withUnsentUploadsCancelled,
   )
 where
 
@@ -4328,6 +4329,32 @@ unsentFileSndEvent user cRef_ FileTransferMeta {fileId, xftpRedirectFor, xftpSnd
             SFERR _ -> withStore' (`deleteBundleFileRow` fileId)
             _ -> pure ()
           pure True
+
+-- | E9h7c: the send of messages to the contact (with the lock of the contact), where the agent refuses the messages
+-- because another device of the user took the conversation (CONN NOT_HELD). The uploads of their files started
+-- before the messages went to the agent (sendContactContentMessages), and no item has them. Before, they ran to their
+-- end and were deleted then (unsentFileSndEvent, E9h7b); now they are stopped at once: the message that is sent
+-- again (sendHeld), or that waits and is sent later, gets a new upload. Only the uploads that this send started are
+-- stopped: the files of the contact without an item that were not there before it (under the lock of the contact,
+-- which every send of a message to the contact holds, no other send starts one). The error is given on as it was.
+withUnsentUploadsCancelled :: User -> ContactId -> CM a -> CM a
+withUnsentUploadsCancelled user contactId action = do
+  unsentBefore <- map fst <$> withStore' (\db -> getUnsentSndFiles db user contactId)
+  action `catchError` \e -> do
+    case e of
+      ChatErrorAgent {agentError = CONN NOT_HELD _} -> (`catchAllErrors` eToView) $ do
+        unsent <- withStore' $ \db -> getUnsentSndFiles db user contactId
+        forM_ [f | f@(fId, _) <- unsent, fId `notElem` unsentBefore] cancelUpload
+      _ -> pure ()
+    throwError e
+  where
+    -- an upload that ended already (a small file) is deleted from the file servers; one that did not is stopped
+    cancelUpload (fileId, AgentSndFileId aFileId) = do
+      done_ <- withAgent (`xftpGetSndFileDone` aFileId) `catchAllErrors` \_ -> pure Nothing
+      withAgent $ \a -> liftIO $ case done_ of
+        Just (SFDONE sndDescr _ _) -> xftpDeleteSndFileRemote a (aUserId user) aFileId sndDescr
+        _ -> xftpDeleteSndFileInternal a aFileId
+      withStore' (`deleteBundleFileRow` fileId)
 
 -- | The device that asked says that its download of the file ended: the upload is deleted from the file servers.
 receiveDeviceFileGot :: User -> Device -> Text -> CM ()

@@ -124,6 +124,7 @@ module Simplex.Chat.Devices.Store
     setSndBundleHold,
     clearSndBundleHolds,
     deleteBundleFileRow,
+    getUnsentSndFiles,
     createRcvBundle,
     getRcvBundle,
     setRcvBundleApplied,
@@ -328,7 +329,7 @@ import Simplex.Chat.Protocol (MsgReaction)
 import Simplex.FileTransfer.Description (FileDigest (..))
 import qualified Simplex.Messaging.Crypto as C
 import Simplex.Messaging.Crypto.File (CryptoFileArgs (..))
-import Simplex.Chat.Types (MemberId, AgentConnId (..), AgentRcvFileId, ConnStatus (..), ConnType (..), Connection (..), Contact (..), SecurityCode (..), SharedMsgId, StoreCxt, User (..))
+import Simplex.Chat.Types (MemberId, AgentConnId (..), AgentRcvFileId, AgentSndFileId, ConnStatus (..), ConnType (..), Connection (..), Contact (..), SecurityCode (..), SharedMsgId, StoreCxt, User (..))
 import Simplex.Messaging.Protocol (SubscriptionMode (..))
 import Simplex.Messaging.Agent.Protocol (UserId)
 import Simplex.Messaging.Agent.Store.AgentStore (firstRow, maybeFirstRow)
@@ -1339,6 +1340,15 @@ clearSndBundleHolds db userId =
 -- are not used again (AUTOINCREMENT), so a row of a bundle that stays without its file names no other file.
 deleteBundleFileRow :: DB.Connection -> Int64 -> IO ()
 deleteBundleFileRow db fileId = DB.execute db "DELETE FROM files WHERE file_id = ?" (Only fileId)
+
+-- | E9h7c: the uploads of files of the contact that have no item (the file of a message that was not sent, see
+-- withUnsentUploadsCancelled): the file and the file of the agent.
+getUnsentSndFiles :: DB.Connection -> User -> Int64 -> IO [(Int64, AgentSndFileId)]
+getUnsentSndFiles db User {userId} contactId =
+  DB.query
+    db
+    "SELECT file_id, agent_snd_file_id FROM files WHERE user_id = ? AND contact_id = ? AND chat_item_id IS NULL AND redirect_file_id IS NULL AND agent_snd_file_id IS NOT NULL"
+    (userId, contactId)
 
 -- | A bundle that this device downloads from the device. The rows of the bundles that were processed are kept for
 -- two days (the number of their messages is what shows that a bundle carried messages), without their files. A

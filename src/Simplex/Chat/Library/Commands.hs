@@ -832,6 +832,7 @@ processChatCommand_ cxt nm = \case
       -- Another device can take the conversation after this device got it and before the message is with the agent
       -- (two devices send at the same time): the agent refuses the message then, and this device takes the
       -- conversation again. After three times the message waits as when the other device did not give the conversation.
+      -- The uploads of the files of a message that the agent refused are stopped at once (withUnsentUploadsCancelled, E9h7c).
       -- A message that can wait waits a short time only for the conversation (E9o, takeContactForMessage: the app
       -- blocks the compose field while this command runs), then it is kept. The conversation can come between the
       -- end of that wait and the record of the message, when nothing waited yet for the event of the lease to
@@ -845,7 +846,7 @@ processChatCommand_ cxt nm = \case
             held <- takeContact cxt user chatId
             if held
               then
-                withContactLock "sendMessage" chatId (sendContactContentMessages user chatId live itemTTL (L.map composedMessageReq cms))
+                withContactLock "sendMessage" chatId (withUnsentUploadsCancelled user chatId $ sendContactContentMessages user chatId live itemTTL (L.map composedMessageReq cms))
                   `catchError` \e -> case e of
                     ChatErrorAgent {agentError = CONN NOT_HELD _}
                       | n > 0 -> contactNotHeld cxt user chatId >> sendHeld (n - 1)

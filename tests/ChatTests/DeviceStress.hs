@@ -286,6 +286,9 @@ chatDeviceStressTests = do
   -- conversation) is not a standalone upload
   describe "unsent files" $
     longIt 300 "should show no standalone upload for the file of a message that was not sent, and still show a standalone upload" testDeviceUnsentFileNotShown
+  -- E9h7c: the upload of the file of a message that the agent refused is stopped at once
+  describe "refused file uploads" $
+    longIt 300 "should stop the upload of the file of a message that the agent refused because another device took the conversation, and send the file once" testDeviceRefusedFileUploadCancelled
   describe "stop while copying" $ do
     longIt 600 "should give a message of the contact to every device when the copy to one device failed" testDeviceStopWhileCopying
     longIt 600 "should give a message that the user sent to every device when the copy to one device failed" testDeviceStopWhileCopyingSent
@@ -4637,6 +4640,70 @@ testDeviceUnsentFileNotShown ps = flip (withDevicesX 2 id [cathProfile] withCath
     checked (7 :: Int) $ lineWith cath "completed standalone receiving file"
     labelled 7 (digestB <$> B.readFile (folderC </> "s-file.out")) (digestB srcS)
   labelledFor 0 8 (filter ("error" `isInfixOf`) <$> allLines d1) []
+
+-- | E9h7c. The second device takes the conversation (1). The first device still thinks that it has it (2: its record
+-- says so; that is the state when the other device takes the conversation after this device looked and before the
+-- message is with the agent). It sends a file of several chunks while the file server is away: the upload of the file
+-- starts, the agent refuses the message (CONN NOT_HELD), and the device takes the conversation again and sends the
+-- message with a new upload (or the message waits and gets one when it is sent). The contact has the message once (3);
+-- the conversation came back to the first device (4: it asks for it only after the refusal; that the refusal
+-- happened is shown by the must-fail edits, the agent does not log it). The first upload was stopped at once: no
+-- record of the file without its item (5; before, the record stayed until the upload ended, E9h7b), and the agent
+-- has one upload of the file, not two (6). When the
+-- server is back: the file of the first device is complete (7), the contact has the file with its content (8), the
+-- message and its file once (9); the first device showed one "completed uploading" line of the file and no line of a
+-- standalone upload (10); no errors (11).
+testDeviceRefusedFileUploadCancelled :: HasCallStack => TestParams -> IO ()
+testDeviceRefusedFileUploadCancelled ps = flip (withDevicesX 2 (\o -> o {autoAcceptFileSize = 1000000}) [cathProfile] withCath) ps $ \Devs {dev} os -> do
+  let cath = head os
+      src = groupTestContent "r-file" 600000
+      standaloneLine l = "upload complete" `isInfixOf` l || "preparing redirect file" `isInfixOf` l || "standalone" `isInfixOf` l
+  d1 <- dev 1
+  d2 <- dev 2
+  folders <- groupFileFolders ps [d1, d2, cath]
+  let folder1 = head folders
+      folderC = folders !! 2
+      unsentRows = query_' d1 "SELECT COUNT(1) FROM files WHERE file_name = 'r-file.bin' AND contact_id IS NOT NULL AND chat_item_id IS NULL"
+      agentUploads = withCCAgentTransaction d1 (\db -> DB.query_ db "SELECT COUNT(1) FROM snd_files WHERE path LIKE '%r-file.bin' AND deleted = 0") :: IO [Only Int]
+      cathFile = do
+        rows <- withCCTransaction cath (\db -> DB.query db "SELECT f.ci_file_status, f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = 0 AND i.item_text = ?" (Only ("r-file" :: String))) :: IO [(String, Maybe FilePath, Maybe C.SbKey, Maybe C.CbNonce)]
+        forM rows $ \(st, path_, key, nonce) -> do
+          let s' = takeWhile (/= ' ') st
+          c <- case path_ of
+            Just path
+              | s' == "rcv_complete" -> either (const Nothing) (Just . digestB . LB.toStrict) <$> runExceptT (CF.readFile $ CryptoFile (folderC </> path) (CFArgs <$> key <*> nonce))
+            _ -> pure Nothing
+          pure (s', c)
+  B.writeFile (folder1 </> "r-file.bin") src
+  historiesCopied [d1, d2]
+  -- the second device takes the conversation
+  d2 `send` "@cath take"
+  labelledFor 60 1 (held d2) [Only 1]
+  labelledFor 60 1 (held d1) [Only 0]
+  labelledFor 60 1 (rcvd cath "take") [Only 1]
+  [Only c1] <- query_' d1 "SELECT contact_id FROM contacts WHERE local_display_name = 'cath' AND is_user = 0"
+  -- the record of the first device says that it has the conversation (right before the send)
+  withCCTransaction d1 (`DB.execute_` "UPDATE device_leases SET held = 1 WHERE agent_conn_id IN (SELECT c.agent_conn_id FROM connections c JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath')")
+  labelledFor 0 2 (held d1) [Only 1]
+  -- the file server is away: the uploads wait
+  d1 `send` ("/_send @" <> show c1 <> " json [{\"filePath\": \"r-file.bin\", \"msgContent\": {\"type\": \"file\", \"text\": \"r-file\"}}]")
+  labelledFor 60 3 (rcvd cath "r-file") [Only 1]
+  labelledFor 60 4 (held d2) [Only 0]
+  labelled 4 (held d1) [Only 1]
+  labelled 5 unsentRows [Only 0]
+  labelled 5 (query_' d1 "SELECT COUNT(1) FROM files WHERE file_name = 'r-file.bin'") [Only 1]
+  labelled 6 agentUploads [Only 1]
+  withXFTPServer ps $ do
+    labelledFor 120 7 (deviceSentFileState folder1 d1 "r-file") [("snd_complete", Just (digestB src))]
+    labelledFor 120 8 cathFile [("rcv_complete", Just (digestB src))]
+    threadDelay 3000000
+    labelled 9 (rcvd cath "r-file") [Only 1]
+    labelled 9 (length <$> cathFile) 1
+    ls <- allLines d1
+    labelledFor 0 10 (pure $ length $ filter (\l -> "completed uploading" `isInfixOf` l && "r-file" `isInfixOf` l) ls) 1
+    labelledFor 0 10 (pure $ filter standaloneLine ls) []
+    labelledFor 0 11 (pure $ filter ("error" `isInfixOf`) ls) []
+    labelledFor 0 11 (filter ("error" `isInfixOf`) <$> allLines cath) []
 
 -- the content of a file of the tests of the descriptions in a group
 groupTestContent :: String -> Int -> B.ByteString
