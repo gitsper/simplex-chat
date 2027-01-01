@@ -3769,9 +3769,9 @@ processChatCommand_ cxt nm = \case
   ForwardImage chatName fileId -> forwardFile chatName fileId SendImage
   SendFileDescription _chatName _f -> throwCmdError "TODO"
   -- TODO to use priority transactions we need a parameter that differentiates manual and automatic acceptance
-  ReceiveFile fileId userApprovedRelays encrypted_ rcvInline_ filePath_ -> withUser $ \_ ->
+  ReceiveFile fileId userApprovedRelays encrypted_ rcvInline_ filePath_ -> withUser $ \cmdUser ->
     -- E9h8: a file known only from the history of another device of the user is asked for from the devices
-    receiveHistoryFileOr fileId $ withFileLock "receiveFile" fileId $ do
+    receiveHistoryFileOr cmdUser fileId $ withFileLock "receiveFile" fileId $ do
       (user, ft@RcvFileTransfer {fileStatus}) <- withStore (`getRcvFileTransferById` fileId)
       encrypt <- (`fromMaybe` encrypted_) <$> chatReadVar encryptLocalFiles
       ft' <- (if encrypt && fileStatus == RFSNew then setFileToEncrypt else pure) ft

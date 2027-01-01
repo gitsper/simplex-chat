@@ -587,12 +587,23 @@ testDeviceFileFromHistory ps = withXFTPServer ps $ flip (withDevicesK 1 2 (\o ->
       fId <- h4FileId d2 t
       void $ allLines d2
       d2 `send` ("/freceive " <> show fId)
-      labelledClock 30 k (map (takeWhile (/= ',')) . filter (("file of item " <> show iId <> ":") `isPrefixOf`) <$> allLines d2) ["file of item " <> show iId <> ": asking"]
+      seen <- newIORef []
+      let linesSeen = allLines d2 >>= \ls -> modifyIORef seen (<> ls) >> pure ls
+      labelledClock 30 k (map (takeWhile (/= ',')) . filter (("file of item " <> show iId <> ":") `isPrefixOf`) <$> linesSeen) ["file of item " <> show iId <> ": asking"]
+        `onException` (readIORef seen >>= \ls -> h8Diag d2 fId ls >> h3FileDiag [d1, d2])
       labelledFor 90 (k + 1) (h3FileState d2 t) ["rcv_complete"] `onException` h3FileDiag [d1, d2]
       labelled (k + 1) (h3Content ps 2 d2 t) (Just src)
       labelledFor 60 (k + 2) (h3Req d2) []
       labelledFor 60 (k + 2) (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
     labelled 360 (query_' cath "SELECT COUNT(1) FROM chat_items") cathItems
+
+-- | E9h8, for check 354/357: the lines that the device showed after /freceive, what the record of the file, its
+-- description and device_history_files say (the conditions of getHistoryRcvFile), and the users with their flags.
+h8Diag :: TestCC -> Int -> [String] -> IO ()
+h8Diag cc fId ls = handle (\e -> putStrLn ("DIAG e9h8 not read: " <> show (e :: SomeException))) $ do
+  rows <- withCCTransaction cc (\db -> DB.query db "SELECT f.user_id, f.chat_item_id, f.ci_file_status, COALESCE(f.cancelled, 0), r.file_descr_id, d.file_descr_part_no, length(d.file_descr_text), (SELECT COUNT(1) FROM device_history_files h WHERE h.chat_item_id = f.chat_item_id) FROM files f LEFT JOIN rcv_files r ON r.file_id = f.file_id LEFT JOIN xftp_file_descriptions d ON d.file_descr_id = r.file_descr_id WHERE f.file_id = ?" (Only fId)) :: IO [(Int, Maybe Int, Maybe String, Int, Maybe Int, Maybe Int, Maybe Int, Int)]
+  users <- withCCTransaction cc (`DB.query_` "SELECT user_id, local_display_name, active_user, show_ntfs, view_pwd_hash IS NOT NULL FROM users") :: IO [(Int, String, Int, Int, Int)]
+  putStrLn $ "DIAG e9h8 file " <> show fId <> " (user, item, status, cancelled, descr id, part, text length, history rows) " <> show rows <> ", users (id, name, active, ntfs, hidden) " <> show users <> ", lines " <> show (map (take 200) ls)
 
 -- | E9h8: what the item of the received message with the text lacks, as the apps get it (its JSON), to be shown as a
 -- file to download: the file with its name and size, offered (rcvInvitation), by XFTP. [] when it has all of it.

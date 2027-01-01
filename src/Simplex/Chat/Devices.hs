@@ -3794,14 +3794,16 @@ requestDeviceFile user chatRef itemId = do
 -- | E9h8. /freceive (the tap on a file in the apps) of a file that this device knows only from the history of
 -- another device (createHistoryRcvFile): this device has no description of it, so the other devices are asked for it,
 -- as by /_device file, and the answer is that of /_device file (deviceFile). Any other file is received as before.
-receiveHistoryFileOr :: Int64 -> CM ChatResponse -> CM ChatResponse
-receiveHistoryFileOr fileId receive
+receiveHistoryFileOr :: User -> Int64 -> CM ChatResponse -> CM ChatResponse
+receiveHistoryFileOr cmdUser@User {userId = cmdUserId} fileId receive
   | not devicesSupported = receive
   | otherwise =
       withStore' (`getHistoryRcvFile` fileId) >>= \case
         Just (uId, itemId, ctId_, gId_)
           | Just chatRef <- historyFileChat ctId_ gId_ -> do
-              user <- withStore (`getUser` uId)
+              -- the user of the command, as /_device file has it: a user read again from the database can differ
+              -- in what the terminal shows of it (the flags of the active user)
+              user <- if uId == cmdUserId then pure cmdUser else withStore (`getUser` uId)
               requestDeviceFile user chatRef itemId
         _ -> receive
   where
