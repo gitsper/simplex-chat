@@ -3970,7 +3970,8 @@ receiveHistoryFileOr :: User -> Int64 -> CM ChatResponse -> CM ChatResponse
 receiveHistoryFileOr cmdUser@User {userId = cmdUserId} fileId receive
   | not devicesSupported = receive
   | otherwise =
-      withStore' (`getHistoryRcvFile` fileId) >>= \case
+      -- E9h8b: also the record of a file that the user sent from another device (getHistorySndFile)
+      withStore' (\db -> getHistoryRcvFile db fileId >>= maybe (getHistorySndFile db fileId) (pure . Just)) >>= \case
         Just (uId, itemId, ctId_, gId_)
           | Just chatRef <- historyFileChat ctId_ gId_ -> do
               -- the user of the command, as /_device file has it: a user read again from the database can differ
@@ -3995,6 +3996,14 @@ createHistoryRcvFile db user@User {userId} itemId createFT DeviceHistoryFile {hf
     void $ runExceptT $ do
       RcvFileTransfer {fileId} <- createFT userId FileInvitation {fileName = hfName, fileSize = hfSize, fileDigest = hfDigest, fileConnReq = Nothing, fileInline = Nothing, fileDescr = Just dummyFileDescr, fileBadge = Nothing}
       liftIO $ setHistoryRcvFile db user fileId itemId hfDigest
+
+-- | E9h8b. A file that the user sent (from another device) of a message that this device knows only from the history:
+-- the item shows it as a file on another device (historySndFileStatus), and the tap on it asks the other devices for
+-- it (receiveHistoryFileOr), as for a received file (createHistoryRcvFile). When a device gives it, the downloaded
+-- file replaces that record (attachDeviceSndFile). Not when the item has a record of a file.
+createHistorySndFileOf :: DB.Connection -> User -> Int64 -> Maybe Int64 -> Maybe Int64 -> Integer -> DeviceHistoryFile -> IO ()
+createHistorySndFileOf db user itemId ctId_ gId_ chSize DeviceHistoryFile {hfName, hfSize, hfDigest} =
+  createHistorySndFile db user itemId ctId_ gId_ chSize hfName hfSize hfDigest
 
 -- | What this device does for the file of the message (with the lock): Left - the state (a device was asked, or
 -- nothing is to be done); Right - the file (its record and name) is downloaded with the description that this
@@ -4767,6 +4776,8 @@ receiveDeviceHistoryItem user DeviceHistoryItem {histItem = DeviceItem {itemConn
                 forM_ moreFile $ createHistoryFile db user itemId itemSent
               -- E9h8: a received file that the history tells of is offered (to ask the other devices for it)
               liftIO $ unless itemSent $ forM_ (histMore >>= moreFile) $ createHistoryRcvFile db user itemId (\uId fInv -> createRcvFileTransfer db uId ct fInv Nothing Nothing chSize)
+              -- E9h8b: a file that the user sent is shown as on another device (to ask the devices for it)
+              liftIO $ when itemSent $ forM_ (histMore >>= moreFile) $ createHistorySndFileOf db user itemId (Just contactId) Nothing chSize
               pure $ Just itemId
         forM_ itemId_ $ \itemId -> do
           forM_ (itemTtl >> itemDeleteAt) $ startProximateTimedItemThread user (ChatRef CTDirect contactId Nothing, itemId)
@@ -4825,6 +4836,8 @@ receiveDeviceGroupHistoryItem user DeviceGroupHistoryItem {ghItem = DeviceGroupI
                 forM_ moreFile $ createHistoryFile db user itemId (isNothing m_)
               -- E9h8: as for a contact
               liftIO $ forM_ m_ $ \m -> forM_ (ghMore >>= moreFile) $ createHistoryRcvFile db user itemId (\uId fInv -> createRcvGroupFileTransfer db uId gInfo (Just m) FTNormal Nothing fInv Nothing Nothing chSize)
+              -- E9h8b: as for a contact
+              liftIO $ when (isNothing m_) $ forM_ (ghMore >>= moreFile) $ createHistorySndFileOf db user itemId Nothing (Just gId) chSize
               pure $ Just itemId
         forM_ itemId_ $ \itemId -> do
           -- the reactions: of the user, and of the members that this device has in the group
@@ -5087,6 +5100,8 @@ receiveDeviceItem user DeviceItem {itemConnId, itemSent, itemMsgId, itemContent,
             liftIO $ forM_ itemFile $ createHistoryFile db user (aChatItemId ci) itemSent
             -- E9h8: a received file is offered, as for a message of a page
             liftIO $ unless itemSent $ forM_ itemFile $ createHistoryRcvFile db user (aChatItemId ci) (\uId fInv -> createRcvFileTransfer db uId ct fInv Nothing Nothing chSize)
+            -- E9h8b: a file that the user sent, as for a message of a page
+            liftIO $ when itemSent $ forM_ itemFile $ createHistorySndFileOf db user (aChatItemId ci) (Just contactId) Nothing chSize
             getDirectChatItem db user contactId (aChatItemId ci)
           pure $ AChatItem SCTDirect md (DirectChat ct) qci
         forM_ (itemTtl >> itemDeleteAt) $ startProximateTimedItemThread user (ChatRef CTDirect contactId Nothing, aChatItemId ci)
