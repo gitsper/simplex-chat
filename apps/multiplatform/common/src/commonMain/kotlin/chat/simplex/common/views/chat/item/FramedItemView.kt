@@ -418,7 +418,7 @@ fun FramedItemView(
                 is MsgContent.MCImage -> {
                   val provider = imageProvider ?: return@PriorityLayout
                   Box(Modifier.layoutId(CHAT_IMAGE_LAYOUT_ID).then(mediaModifier)) {
-                    CIImageView(image = mc.image, file = ci.file, provider, showMenu, false, receiveFile)
+                    CIImageView(image = mc.image, file = ci.file, provider, showMenu, false, itemId = ci.meta.itemId, receiveFile = receiveFile)
                     DeviceFileLineOverlay(ci.meta.itemId, ci.file)
                   }
                   if (mc.text == "" && !ci.meta.isLive) {
@@ -430,7 +430,7 @@ fun FramedItemView(
                 is MsgContent.MCVideo -> {
                   val provider = imageProvider ?: return@PriorityLayout
                   Box(Modifier.layoutId(CHAT_IMAGE_LAYOUT_ID).then(mediaModifier)) {
-                    CIVideoView(image = mc.image, mc.duration, file = ci.file, provider, showMenu, smallView = false, receiveFile = receiveFile)
+                    CIVideoView(image = mc.image, mc.duration, file = ci.file, provider, showMenu, smallView = false, itemId = ci.meta.itemId, receiveFile = receiveFile)
                     DeviceFileLineOverlay(ci.meta.itemId, ci.file)
                   }
                   if (mc.text == "" && !ci.meta.isLive) {
