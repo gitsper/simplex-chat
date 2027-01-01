@@ -1796,13 +1796,21 @@ testMaintenanceMode ps = do
       doesFileExist archive `shouldReturn` True
       alice ##> ("/_db import {\"archivePath\": \"" <> archive <> "\"}")
       alice <## "ok"
+      -- check 1 (E9vf10, R-RESTORE): the import marked the agent database, for the agent to drop its leases at the start
+      marked1 <- doesFileExist importMark
+      ("check 1: the import mark", marked1) `shouldBe` ("check 1: the import mark", True)
       -- cannot start chat after import
       alice ##> "/_start"
       alice <## "error: chat store changed, please restart chat"
-    -- works after full restart
-    withTestChat ps "alice" $ \alice -> testChatWorking alice bob
+    -- works after full restart: a profile without other devices keeps its connections after an import (check 2)
+    withTestChat ps "alice" $ \alice -> do
+      testChatWorking alice bob
+      -- check 3: the agent removed the mark when it started
+      marked3 <- doesFileExist importMark
+      ("check 3: the import mark after the start", marked3) `shouldBe` ("check 3: the import mark after the start", False)
   where
     archive = tmpFile ps "alice-chat.zip"
+    importMark = tmpFile ps "alice_agent.db.lease-restored"
 
 testChatWorking :: HasCallStack => TestCC -> TestCC -> IO ()
 testChatWorking alice bob = do

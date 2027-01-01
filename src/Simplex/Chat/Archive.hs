@@ -29,6 +29,7 @@ import Simplex.Chat.Util ()
 import Simplex.Messaging.Agent.Client (agentClientStore)
 import Simplex.Messaging.Agent.Store.SQLite (closeDBStore, keyString, sqlString, storeKey)
 import Simplex.Messaging.Agent.Store.SQLite.Common (DBStore (..))
+import Simplex.Messaging.Agent.Store.SQLite.Lease (markLeaseStoreRestored)
 import Simplex.Messaging.Util
 import System.FilePath
 import UnliftIO.Directory
@@ -76,6 +77,9 @@ importArchive cfg@ArchiveConfig {archivePath} =
     fs@StorageFiles {chatStore, agentStore, filesPath, assetsPath} <- storageFiles
     liftIO $ closeDBStore `withStores` fs
     backup `withDBs` fs
+    -- R-RESTORE (E9vf10): the agent drops the leases of the imported database when it starts. Marked before the copy,
+    -- so that a crash in between leaves the mark (a mark on the old database only costs its leases).
+    liftIO $ markLeaseStoreRestored $ dbFilePath agentStore
     copyFile (dir </> archiveChatDbFile) $ dbFilePath chatStore
     copyFile (dir </> archiveAgentDbFile) $ dbFilePath agentStore
     errs <- copyFiles (dir </> archiveFilesFolder) filesPath
