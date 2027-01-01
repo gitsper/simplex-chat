@@ -35,6 +35,8 @@ fun CIVideoView(
   imageProvider: () -> ImageGalleryProvider,
   showMenu: MutableState<Boolean>,
   smallView: Boolean = false,
+  // E9h8c: the item, for a tap that asks the other devices for the file (null in the chat list)
+  itemId: Long? = null,
   receiveFile: (Long) -> Unit
 ) {
   val blurred = remember { mutableStateOf(appPrefs.privacyMediaBlurRadius.get() > 0) }
@@ -98,6 +100,8 @@ fun CIVideoView(
     } else {
       Box {
         VideoPreviewImageView(preview, blurred = blurred, onClick = {
+          // E9h8c: a message without a record of its file: the other devices are asked for it
+          if (file == null && itemId != null && canAskOtherDevices(null, itemId)) askOtherDevices(itemId)
           if (file != null) {
             when (file.fileStatus) {
               CIFileStatus.RcvInvitation, CIFileStatus.RcvAborted ->
@@ -120,7 +124,8 @@ fun CIVideoView(
               CIFileStatus.RcvComplete -> {} // ?
               CIFileStatus.RcvCancelled -> {} // TODO
               // E9h8b: a video that the user sent from another device: the other devices are asked for it
-              else -> if (fileOnOtherDevice(file)) receiveFile(file.fileId) else {}
+              // E9h8c: and a file that the file servers no longer have (RcvError) is asked for from the other devices
+              else -> if (fileOnOtherDevice(file)) receiveFile(file.fileId) else if (itemId != null && canAskOtherDevices(file, itemId)) askOtherDevices(itemId) else {}
             }
           }
         },

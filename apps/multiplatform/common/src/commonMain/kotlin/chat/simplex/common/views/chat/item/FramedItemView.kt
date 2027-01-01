@@ -422,7 +422,7 @@ fun FramedItemView(
                     if (album != null) {
                       CIAlbumView(album, receiveFile)
                     } else {
-                      CIImageView(image = mc.image, file = ci.file, provider, showMenu, false, receiveFile)
+                      CIImageView(image = mc.image, file = ci.file, provider, showMenu, false, itemId = ci.meta.itemId, receiveFile = receiveFile)
                       DeviceFileLineOverlay(ci.meta.itemId, ci.file)
                     }
                   }
@@ -438,7 +438,7 @@ fun FramedItemView(
                     if (album != null) {
                       CIAlbumView(album, receiveFile)
                     } else {
-                      CIVideoView(image = mc.image, mc.duration, file = ci.file, provider, showMenu, smallView = false, receiveFile = receiveFile)
+                      CIVideoView(image = mc.image, mc.duration, file = ci.file, provider, showMenu, smallView = false, itemId = ci.meta.itemId, receiveFile = receiveFile)
                       DeviceFileLineOverlay(ci.meta.itemId, ci.file)
                     }
                   }
