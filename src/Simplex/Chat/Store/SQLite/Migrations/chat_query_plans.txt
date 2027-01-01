@@ -7594,8 +7594,47 @@ Query:  SELECT chat_item_id FROM chat_items WHERE  user_id = ? AND note_folder_i
 Plan:
 SEARCH chat_items USING COVERING INDEX idx_chat_items_notes_created_at (user_id=? AND note_folder_id=?)
 
+Query: CREATE TABLE e9h5h_seen (file_id INTEGER, status TEXT, attached INTEGER, device_row INTEGER)
+Plan:
+
 Query: CREATE TABLE temp_delete_members (contact_profile_id INTEGER, member_profile_id INTEGER, local_display_name TEXT)
 Error: SQLite3 returned ErrorError while attempting to perform prepare "explain query plan CREATE TABLE temp_delete_members (contact_profile_id INTEGER, member_profile_id INTEGER, local_display_name TEXT)": table temp_delete_members already exists
+
+Query: CREATE TABLE test_e9x5b_dan (ts TEXT, op TEXT, contact_id INTEGER)
+Plan:
+
+Query: CREATE TEMP TRIGGER e9d2_stop BEFORE INSERT ON msg_deliveries WHEN (SELECT chat_msg_event FROM messages WHERE message_id = NEW.message_id) = 'x.msg.new' BEGIN SELECT RAISE(ABORT, 'E9d2: the chat stops here'); END
+Plan:
+
+Query: CREATE TEMP TRIGGER e9d3_copy BEFORE INSERT ON device_outbox WHEN NEW.device_id = (SELECT MAX(device_id) FROM devices) BEGIN SELECT RAISE(ABORT, 'E9d3: the chat stops here'); END
+Plan:
+
+Query: CREATE TEMP TRIGGER e9d4_copy BEFORE INSERT ON device_outbox WHEN NEW.device_id = (SELECT MAX(device_id) FROM devices) AND instr(CAST(NEW.body AS TEXT), '"event":"file"') > 0 BEGIN SELECT RAISE(ABORT, 'E9d4: the chat stops here'); END
+Plan:
+
+Query: CREATE TEMP TRIGGER e9d4_copy BEFORE INSERT ON device_outbox WHEN NEW.device_id = (SELECT MAX(device_id) FROM devices) BEGIN SELECT RAISE(ABORT, 'E9d4: the chat stops here'); END
+Plan:
+
+Query: CREATE TEMP TRIGGER e9d4_unmark BEFORE DELETE ON device_mirror_pending BEGIN SELECT RAISE(ABORT, 'E9d4: the chat stops here'); END
+Plan:
+
+Query: CREATE TEMP TRIGGER e9d5b_done BEFORE UPDATE OF private_snd_file_descr ON files WHEN NEW.private_snd_file_descr IS NOT NULL AND OLD.file_name = 's-file.bin' BEGIN SELECT RAISE(ABORT, 'E9d5b: the chat stops here'); END
+Plan:
+
+Query: CREATE TEMP TRIGGER e9p_done BEFORE INSERT ON device_outbox WHEN NEW.device_id = (SELECT MAX(device_id) FROM devices) AND instr(CAST(NEW.body AS TEXT), '"event":"pendingDone"') > 0 BEGIN SELECT RAISE(ABORT, 'E9p: the chat stops here'); END
+Plan:
+
+Query: CREATE TRIGGER e9h5h_seen_insert AFTER INSERT ON files BEGIN INSERT INTO e9h5h_seen VALUES (NEW.file_id, NEW.ci_file_status, NEW.chat_item_id IS NOT NULL, EXISTS (SELECT 1 FROM device_files df WHERE df.file_id = NEW.file_id)); END
+Plan:
+
+Query: CREATE TRIGGER e9h5h_seen_update AFTER UPDATE OF ci_file_status, chat_item_id ON files BEGIN INSERT INTO e9h5h_seen VALUES (NEW.file_id, NEW.ci_file_status, NEW.chat_item_id IS NOT NULL, EXISTS (SELECT 1 FROM device_files df WHERE df.file_id = NEW.file_id)); END
+Plan:
+
+Query: CREATE TRIGGER test_e9x5b_dan_ins AFTER INSERT ON contacts WHEN NEW.local_display_name = 'dan' BEGIN INSERT INTO test_e9x5b_dan VALUES (strftime('%Y-%m-%d %H:%M:%f', 'now'), 'insert', NEW.contact_id); END
+Plan:
+
+Query: CREATE TRIGGER test_e9x5b_dan_upd AFTER UPDATE OF deleted, local_display_name ON contacts WHEN NEW.local_display_name = 'dan' BEGIN INSERT INTO test_e9x5b_dan VALUES (strftime('%Y-%m-%d %H:%M:%f', 'now'), 'deleted ' || OLD.deleted || ' -> ' || NEW.deleted, NEW.contact_id); END
+Plan:
 
 Query: DELETE FROM app_settings
 Plan:
@@ -7628,9 +7667,17 @@ Query: DELETE FROM chat_item_reactions WHERE contact_id = ? AND shared_msg_id = 
 Plan:
 SEARCH chat_item_reactions USING COVERING INDEX idx_chat_item_reactions_contact (contact_id=? AND shared_msg_id=?)
 
+Query: DELETE FROM chat_item_reactions WHERE contact_id = ? AND shared_msg_id = ? AND reaction_sent = ? AND reaction = ?
+Plan:
+SEARCH chat_item_reactions USING INDEX idx_chat_item_reactions_contact (contact_id=? AND shared_msg_id=?)
+
 Query: DELETE FROM chat_item_reactions WHERE group_id = ?
 Plan:
 SEARCH chat_item_reactions USING COVERING INDEX idx_chat_item_reactions_group_id (group_id=?)
+
+Query: DELETE FROM chat_item_reactions WHERE group_id = ? AND group_member_id = ? AND shared_msg_id = ? AND item_member_id IS NOT DISTINCT FROM ? AND reaction_sent = ? AND reaction = ?
+Plan:
+SEARCH chat_item_reactions USING INDEX idx_chat_item_reactions_group (group_id=? AND shared_msg_id=?)
 
 Query: DELETE FROM chat_item_reactions WHERE group_id = ? AND shared_msg_id = ? AND item_member_id IS NOT DISTINCT FROM ?
 Plan:
@@ -7639,6 +7686,18 @@ SEARCH chat_item_reactions USING INDEX idx_chat_item_reactions_group (group_id=?
 Query: DELETE FROM chat_item_versions WHERE chat_item_id = ?
 Plan:
 SEARCH chat_item_versions USING COVERING INDEX idx_chat_item_versions_chat_item_id (chat_item_id=?)
+
+Query: DELETE FROM chat_items WHERE item_text = 'f-img'
+Plan:
+SCAN chat_items
+SEARCH chat_item_mentions USING COVERING INDEX idx_chat_item_mentions_chat_item_id (chat_item_id=?)
+SEARCH group_snd_item_statuses USING COVERING INDEX idx_group_snd_item_statuses_chat_item_id (chat_item_id=?)
+SEARCH chat_item_versions USING COVERING INDEX idx_chat_item_versions_chat_item_id (chat_item_id=?)
+SEARCH calls USING COVERING INDEX idx_calls_chat_item_id (chat_item_id=?)
+SEARCH chat_item_messages USING COVERING INDEX sqlite_autoindex_chat_item_messages_2 (chat_item_id=?)
+SEARCH chat_items USING COVERING INDEX idx_chat_items_fwd_from_chat_item_id (fwd_from_chat_item_id=?)
+SEARCH files USING COVERING INDEX idx_files_chat_item_id (chat_item_id=?)
+SEARCH groups USING COVERING INDEX idx_groups_chat_item_id (chat_item_id=?)
 
 Query: DELETE FROM chat_items WHERE user_id = ? AND contact_id = ?
 Plan:
@@ -7741,6 +7800,17 @@ Plan:
 SEARCH chat_relays USING INTEGER PRIMARY KEY (rowid=?)
 SEARCH group_relays USING COVERING INDEX idx_group_relays_chat_relay_id (chat_relay_id=?)
 
+Query: DELETE FROM chat_tags WHERE user_id = ?
+Plan:
+SEARCH chat_tags USING COVERING INDEX idx_chat_tags_user_id (user_id=?)
+SEARCH chat_tags_chats USING COVERING INDEX idx_chat_tags_chats_chat_tag_id (chat_tag_id=?)
+
+Query: DELETE FROM chat_tags_chats WHERE chat_tag_id IN (SELECT chat_tag_id FROM chat_tags WHERE user_id = ?)
+Plan:
+SEARCH chat_tags_chats USING COVERING INDEX idx_chat_tags_chats_chat_tag_id (chat_tag_id=?)
+LIST SUBQUERY 1
+SEARCH chat_tags USING COVERING INDEX idx_chat_tags_user_id (user_id=?)
+
 Query: DELETE FROM commands WHERE user_id = ? AND command_id = ?
 Plan:
 SEARCH commands USING INTEGER PRIMARY KEY (rowid=?)
@@ -7815,6 +7885,248 @@ Query: DELETE FROM delivery_tasks WHERE group_id = ?
 Plan:
 SEARCH delivery_tasks USING COVERING INDEX idx_delivery_tasks_group_id (group_id=?)
 
+Query: DELETE FROM device_actions WHERE device_action_id = ?
+Plan:
+SEARCH device_actions USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: DELETE FROM device_file_reqs WHERE user_id = ? AND (chat_item_id = ? OR req_id = ?)
+Plan:
+SEARCH device_file_reqs USING INDEX idx_device_file_reqs_item (user_id=?)
+
+Query: DELETE FROM device_file_reqs WHERE user_id = ? AND req_id = ?
+Plan:
+SEARCH device_file_reqs USING INDEX sqlite_autoindex_device_file_reqs_1 (req_id=?)
+
+Query: DELETE FROM device_file_uploads WHERE file_id = ?
+Plan:
+SEARCH device_file_uploads USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: DELETE FROM device_files WHERE user_id = ? AND chat_item_id = ?
+Plan:
+SEARCH device_files USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: DELETE FROM device_files WHERE user_id = ? AND file_id = ?
+Plan:
+SEARCH device_files USING INDEX idx_device_files_file (user_id=? AND file_id=?)
+
+Query: DELETE FROM device_gaps WHERE device_id = ?
+Plan:
+SCAN device_gaps
+
+Query: DELETE FROM device_gaps WHERE user_id = ?
+Plan:
+SEARCH device_gaps USING INDEX sqlite_autoindex_device_gaps_1 (user_id=?)
+
+Query: DELETE FROM device_gaps WHERE user_id = ? AND chat_kind = ? AND chat_id = ?
+Plan:
+SEARCH device_gaps USING INDEX sqlite_autoindex_device_gaps_1 (user_id=? AND chat_kind=? AND chat_id=?)
+
+Query: DELETE FROM device_gave_waiting WHERE agent_conn_id = ?
+Plan:
+SEARCH device_gave_waiting USING INDEX sqlite_autoindex_device_gave_waiting_1 (agent_conn_id=?)
+
+Query: DELETE FROM device_gave_waiting WHERE user_id = ?
+Plan:
+SCAN device_gave_waiting
+
+Query: DELETE FROM device_group_file_descrs WHERE file_id = ? AND connection_id = ?
+Plan:
+SEARCH device_group_file_descrs USING INDEX sqlite_autoindex_device_group_file_descrs_1 (file_id=? AND connection_id=?)
+
+Query: DELETE FROM device_group_fwd_descrs WHERE created_at < datetime('now', '-7 days')
+Plan:
+SCAN device_group_fwd_descrs
+
+Query: DELETE FROM device_group_fwd_descrs WHERE message_id = ?
+Plan:
+SEARCH device_group_fwd_descrs USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: DELETE FROM device_group_fwds WHERE group_fwd_id = ?
+Plan:
+SEARCH device_group_fwds USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: DELETE FROM device_group_fwds WHERE user_id = ? AND group_id = ? AND (created_at < datetime('now', '-21 days') OR agent_conn_id NOT IN (SELECT agent_conn_id FROM connections WHERE conn_status != 'deleted'))
+Plan:
+SEARCH device_group_fwds USING INDEX idx_device_group_fwds_group (user_id=? AND group_id=?)
+LIST SUBQUERY 1
+SCAN connections
+
+Query: DELETE FROM device_history WHERE user_id = ?
+Plan:
+SEARCH device_history USING INDEX sqlite_autoindex_device_history_1 (user_id=?)
+
+Query: DELETE FROM device_history_chats WHERE user_id = ?
+Plan:
+SEARCH device_history_chats USING INDEX sqlite_autoindex_device_history_chats_1 (user_id=?)
+
+Query: DELETE FROM device_history_files WHERE chat_item_id = ?
+Plan:
+SEARCH device_history_files USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: DELETE FROM device_history_files WHERE user_id = ?
+Plan:
+SCAN device_history_files
+
+Query: DELETE FROM device_intro_removed WHERE user_id = ?
+Plan:
+SEARCH device_intro_removed USING INDEX sqlite_autoindex_device_intro_removed_1 (user_id=?)
+
+Query: DELETE FROM device_join_uids WHERE user_id = ?
+Plan:
+SEARCH device_join_uids USING INDEX sqlite_autoindex_device_join_uids_1 (user_id=?)
+
+Query: DELETE FROM device_leases WHERE agent_conn_id IN (SELECT agent_conn_id FROM connections WHERE user_id = ?)
+Plan:
+SEARCH device_leases USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?)
+LIST SUBQUERY 1
+SEARCH connections USING INDEX idx_connections_to_subscribe (user_id=?)
+
+Query: DELETE FROM device_list_uids WHERE user_id = ?
+Plan:
+SEARCH device_list_uids USING INDEX sqlite_autoindex_device_list_uids_1 (user_id=?)
+
+Query: DELETE FROM device_mirror_pending WHERE mirror_pending_id = ?
+Plan:
+SEARCH device_mirror_pending USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: DELETE FROM device_mirror_pending WHERE user_id = ?
+Plan:
+SEARCH device_mirror_pending USING INDEX idx_device_mirror_pending_user (user_id=?)
+
+Query: DELETE FROM device_notices WHERE device_id = ?
+Plan:
+SEARCH device_notices USING INDEX idx_device_notices_device (device_id=?)
+
+Query: DELETE FROM device_notices WHERE device_id = ? AND agent_msg_id = ? AND kind NOT IN ('ask','lm-removed')
+Plan:
+SEARCH device_notices USING INDEX idx_device_notices_device (device_id=? AND agent_msg_id=?)
+
+Query: DELETE FROM device_notices WHERE device_id = ? AND kind = ? AND COALESCE(ref_id, 0) = ?
+Plan:
+SEARCH device_notices USING INDEX idx_device_notices_device (device_id=?)
+
+Query: DELETE FROM device_notices WHERE user_id = ?
+Plan:
+SCAN device_notices
+
+Query: DELETE FROM device_notices WHERE user_id = ? AND kind = 'handover' AND agent_msg_id IS NULL
+Plan:
+SCAN device_notices
+
+Query: DELETE FROM device_outbox WHERE device_id = ?
+Plan:
+SEARCH device_outbox USING PRIMARY KEY (device_id=?)
+
+Query: DELETE FROM device_outbox WHERE device_id = ? AND seq <= ?
+Plan:
+SEARCH device_outbox USING PRIMARY KEY (device_id=? AND seq<?)
+
+Query: DELETE FROM device_outbox WHERE device_id IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)
+Plan:
+SEARCH device_outbox USING PRIMARY KEY (device_id=?)
+LIST SUBQUERY 1
+SCAN device_profiles
+
+Query: DELETE FROM device_pending_changes WHERE user_id = ? AND created_at < ?
+Plan:
+SEARCH device_pending_changes USING INDEX idx_device_pending_changes_msg (user_id=?)
+
+Query: DELETE FROM device_pending_changes WHERE user_id = ? AND shared_msg_id = ?
+Plan:
+SEARCH device_pending_changes USING COVERING INDEX idx_device_pending_changes_msg (user_id=? AND shared_msg_id=?)
+
+Query: DELETE FROM device_pending_copies WHERE device_id = ?
+Plan:
+SEARCH device_pending_copies USING INDEX idx_device_pending_copies_device (device_id=?)
+
+Query: DELETE FROM device_pending_copies WHERE pending_uid = ?
+Plan:
+SEARCH device_pending_copies USING INDEX sqlite_autoindex_device_pending_copies_1 (pending_uid=?)
+
+Query: DELETE FROM device_pending_copies WHERE user_id = ?
+Plan:
+SCAN device_pending_copies
+
+Query: DELETE FROM device_pending_group_sends WHERE pending_id = ?
+Plan:
+SEARCH device_pending_group_sends USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: DELETE FROM device_pending_group_sends WHERE user_id = ?
+Plan:
+SEARCH device_pending_group_sends USING INDEX idx_device_pending_group_sends_group (user_id=?)
+
+Query: DELETE FROM device_pending_group_sends WHERE user_id = ? AND pending_uid IS NOT NULL
+Plan:
+SEARCH device_pending_group_sends USING INDEX idx_device_pending_group_sends_group (user_id=?)
+
+Query: DELETE FROM device_pending_sends WHERE pending_id = ?
+Plan:
+SEARCH device_pending_sends USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: DELETE FROM device_pending_sends WHERE user_id = ?
+Plan:
+SEARCH device_pending_sends USING INDEX idx_device_pending_sends_contact (user_id=?)
+
+Query: DELETE FROM device_pending_sends WHERE user_id = ? AND pending_uid IS NOT NULL AND composed_msg IS NOT NULL
+Plan:
+SEARCH device_pending_sends USING INDEX idx_device_pending_sends_contact (user_id=?)
+
+Query: DELETE FROM device_profiles WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: DELETE FROM device_rcv_bundles WHERE created_at < ?
+Plan:
+SCAN device_rcv_bundles
+
+Query: DELETE FROM device_rcv_bundles WHERE device_id = ?
+Plan:
+SCAN device_rcv_bundles
+
+Query: DELETE FROM device_rcv_bundles WHERE file_id = ?
+Plan:
+SEARCH device_rcv_bundles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: DELETE FROM device_removed_uids WHERE user_id = ?
+Plan:
+SEARCH device_removed_uids USING INDEX sqlite_autoindex_device_removed_uids_1 (user_id=?)
+
+Query: DELETE FROM device_snd_bundles WHERE device_id = ?
+Plan:
+SEARCH device_snd_bundles USING INDEX idx_device_snd_bundles_device (device_id=?)
+
+Query: DELETE FROM device_snd_bundles WHERE file_id = ?
+Plan:
+SEARCH device_snd_bundles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: DELETE FROM device_snd_file_mirrors WHERE snd_file_mirror_id = ?
+Plan:
+SEARCH device_snd_file_mirrors USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: DELETE FROM device_snd_file_mirrors WHERE user_id = ?
+Plan:
+SEARCH device_snd_file_mirrors USING INDEX idx_device_snd_file_mirrors_user (user_id=?)
+
+Query: DELETE FROM device_tombstones WHERE user_id = ? AND agent_conn_id = ?
+Plan:
+SEARCH device_tombstones USING INDEX idx_device_tombstones_conn (user_id=? AND agent_conn_id=?)
+
+Query: DELETE FROM device_tombstones WHERE user_id = ? AND deleted_at < ?
+Plan:
+SEARCH device_tombstones USING INDEX idx_device_tombstones_group (user_id=?)
+
+Query: DELETE FROM device_tombstones WHERE user_id = ? AND group_key = ?
+Plan:
+SEARCH device_tombstones USING INDEX idx_device_tombstones_group (user_id=? AND group_key=?)
+
+Query: DELETE FROM devices WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: DELETE FROM devices WHERE user_id = ?
+Plan:
+SEARCH devices USING INDEX idx_devices_user_id (user_id=?)
+
 Query: DELETE FROM display_names WHERE user_id = ? AND local_display_name = ?
 Plan:
 SEARCH display_names USING PRIMARY KEY (user_id=? AND local_display_name=?)
@@ -7823,6 +8135,26 @@ SEARCH group_members USING COVERING INDEX idx_group_members_user_id_local_displa
 SEARCH groups USING COVERING INDEX sqlite_autoindex_groups_1 (user_id=? AND local_display_name=?)
 SEARCH contacts USING COVERING INDEX sqlite_autoindex_contacts_1 (user_id=? AND local_display_name=?)
 SEARCH users USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: DELETE FROM files WHERE file_id = ?
+Plan:
+SEARCH files USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH file_badge_proofs USING COVERING INDEX idx_file_badge_proofs_file_id_kind (file_id=?)
+SEARCH extra_xftp_file_descriptions USING COVERING INDEX idx_extra_xftp_file_descriptions_file_id (file_id=?)
+SEARCH rcv_files USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH snd_files USING COVERING INDEX idx_snd_files_file_id (file_id=?)
+SEARCH files USING COVERING INDEX idx_files_redirect_file_id (redirect_file_id=?)
+
+Query: DELETE FROM files WHERE file_id IN (SELECT file_id FROM device_rcv_bundles WHERE applied IS NULL AND created_at < ?)
+Plan:
+SEARCH files USING INTEGER PRIMARY KEY (rowid=?)
+LIST SUBQUERY 1
+SCAN device_rcv_bundles
+SEARCH file_badge_proofs USING COVERING INDEX idx_file_badge_proofs_file_id_kind (file_id=?)
+SEARCH extra_xftp_file_descriptions USING COVERING INDEX idx_extra_xftp_file_descriptions_file_id (file_id=?)
+SEARCH rcv_files USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH snd_files USING COVERING INDEX idx_snd_files_file_id (file_id=?)
+SEARCH files USING COVERING INDEX idx_files_redirect_file_id (redirect_file_id=?)
 
 Query: DELETE FROM files WHERE roster_transfer_id = ?
 Plan:
@@ -7833,9 +8165,36 @@ SEARCH rcv_files USING INTEGER PRIMARY KEY (rowid=?)
 SEARCH snd_files USING COVERING INDEX idx_snd_files_file_id (file_id=?)
 SEARCH files USING COVERING INDEX idx_files_redirect_file_id (redirect_file_id=?)
 
+Query: DELETE FROM files WHERE user_id = ? AND chat_item_id = ? AND ci_file_status = ?
+Plan:
+SEARCH files USING INDEX idx_files_user_id (user_id=?)
+SEARCH file_badge_proofs USING COVERING INDEX idx_file_badge_proofs_file_id_kind (file_id=?)
+SEARCH extra_xftp_file_descriptions USING COVERING INDEX idx_extra_xftp_file_descriptions_file_id (file_id=?)
+SEARCH rcv_files USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH snd_files USING COVERING INDEX idx_snd_files_file_id (file_id=?)
+SEARCH files USING COVERING INDEX idx_files_redirect_file_id (redirect_file_id=?)
+
+Query: DELETE FROM files WHERE user_id = ? AND chat_item_id = ? AND file_id != ? AND (ci_file_status IS NULL OR ci_file_status NOT IN ('rcv_complete', 'rcv_accepted', 'rcv_transfer', 'snd_stored', 'snd_transfer', 'snd_complete', ?))
+Plan:
+SEARCH files USING INDEX idx_files_user_id (user_id=?)
+SEARCH file_badge_proofs USING COVERING INDEX idx_file_badge_proofs_file_id_kind (file_id=?)
+SEARCH extra_xftp_file_descriptions USING COVERING INDEX idx_extra_xftp_file_descriptions_file_id (file_id=?)
+SEARCH rcv_files USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH snd_files USING COVERING INDEX idx_snd_files_file_id (file_id=?)
+SEARCH files USING COVERING INDEX idx_files_redirect_file_id (redirect_file_id=?)
+
 Query: DELETE FROM files WHERE user_id = ? AND contact_id = ?
 Plan:
 SEARCH files USING INDEX idx_files_contact_id (contact_id=?)
+SEARCH file_badge_proofs USING COVERING INDEX idx_file_badge_proofs_file_id_kind (file_id=?)
+SEARCH extra_xftp_file_descriptions USING COVERING INDEX idx_extra_xftp_file_descriptions_file_id (file_id=?)
+SEARCH rcv_files USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH snd_files USING COVERING INDEX idx_snd_files_file_id (file_id=?)
+SEARCH files USING COVERING INDEX idx_files_redirect_file_id (redirect_file_id=?)
+
+Query: DELETE FROM files WHERE user_id = ? AND file_id = ? AND chat_item_id IS NULL
+Plan:
+SEARCH files USING INTEGER PRIMARY KEY (rowid=?)
 SEARCH file_badge_proofs USING COVERING INDEX idx_file_badge_proofs_file_id_kind (file_id=?)
 SEARCH extra_xftp_file_descriptions USING COVERING INDEX idx_extra_xftp_file_descriptions_file_id (file_id=?)
 SEARCH rcv_files USING INTEGER PRIMARY KEY (rowid=?)
@@ -8095,6 +8454,9 @@ SEARCH connections USING COVERING INDEX idx_connections_user_contact_link_id (us
 Query: DELETE FROM users WHERE user_id = ?
 Plan:
 SEARCH users USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH device_pending_changes USING COVERING INDEX idx_device_pending_changes_msg (user_id=?)
+SEARCH device_action_times USING COVERING INDEX sqlite_autoindex_device_action_times_1 (user_id=?)
+SEARCH device_actions USING COVERING INDEX idx_device_actions_user_id (user_id=?)
 SEARCH badge_store_receipts USING COVERING INDEX idx_badge_store_receipts_user (user_id=?)
 SEARCH badge_code_redemptions USING COVERING INDEX idx_badge_code_redemptions_user (user_id=?)
 SEARCH badge_purchases USING COVERING INDEX idx_badge_purchases_user (user_id=?)
@@ -8129,6 +8491,9 @@ Plan:
 Query: DROP TABLE temp_delete_members
 Plan:
 
+Query: DROP TRIGGER e9d2_stop
+Error: SQLite3 returned ErrorError while attempting to perform prepare "explain query plan DROP TRIGGER e9d2_stop": no such trigger: e9d2_stop
+
 Query: INSERT INTO app_settings (app_settings) VALUES (?)
 Plan:
 
@@ -8140,8 +8505,32 @@ SEARCH badge_issuances USING COVERING INDEX idx_badge_issuances_entry (entry_id=
 Query: INSERT INTO chat_item_mentions (chat_item_id, group_id, member_id, display_name) VALUES (?, ?, ?, ?)
 Plan:
 
+Query: INSERT INTO chat_item_messages (chat_item_id, message_id) VALUES (?,?)
+Plan:
+
 Query: INSERT INTO chat_item_messages (chat_item_id, message_id, created_at, updated_at) VALUES (?,?,?,?)
 Plan:
+
+Query: INSERT INTO chat_item_reactions (contact_id, shared_msg_id, reaction_sent, reaction, reaction_ts) VALUES (?,?,?,?,?)
+Plan:
+
+Query: INSERT INTO chat_item_reactions (group_id, group_member_id, item_member_id, shared_msg_id, reaction_sent, reaction, reaction_ts) VALUES (?,?,?,?,?,?,?)
+Plan:
+
+Query: INSERT INTO chat_tags (user_id, chat_tag_emoji, chat_tag_text, tag_order) VALUES (?,?,?, COALESCE((SELECT MAX(tag_order) + 1 FROM chat_tags WHERE user_id = ?), 1))
+Plan:
+SCALAR SUBQUERY 1
+SEARCH chat_tags USING INDEX idx_chat_tags_user_id (user_id=?)
+
+Query: INSERT INTO chat_tags_chats (contact_id, chat_tag_id) VALUES (?,?)
+Plan:
+
+Query: INSERT INTO connections (agent_conn_id, conn_level, via_contact, conn_status, conn_type, user_contact_link_id, contact_id, group_member_id, snd_file_id, rcv_file_id, created_at, user_id, updated_at, via_contact_uri_hash, xcontact_id, via_user_contact_link, custom_user_profile_id, conn_req_inv, local_alias, via_group_link, group_link_id, security_code, security_code_verified_at, auth_err_counter, peer_chat_min_version, peer_chat_max_version, to_subscribe, contact_conn_initiated, conn_chat_version, pq_support, pq_encryption, pq_snd_enabled, pq_rcv_enabled, quota_err_counter, short_link_inv, via_short_link_contact, via_contact_uri, relay_test, pres_header) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+Plan:
+
+Query: INSERT INTO contact_profiles (display_name, full_name, properties, created_at, updated_at, image, user_id, incognito, local_alias, preferences, contact_link, short_descr, chat_peer_type, badge_proof, badge_pres_header, badge_expiry, badge_type, badge_verified, badge_extra, badge_master_key, badge_signature, badge_key_idx, contact_domain, contact_domain_proof, contact_domain_verified, description, preferences_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+Plan:
+SEARCH contact_requests USING COVERING INDEX idx_contact_requests_contact_profile_id (contact_profile_id=?)
 
 Query: INSERT INTO contact_profiles (display_name, full_name, short_descr, description, image, chat_peer_type, user_id, preferences, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)
 Plan:
@@ -8171,6 +8560,146 @@ Query: INSERT INTO contacts (contact_profile_id, user_preferences, local_display
 Plan:
 SEARCH users USING COVERING INDEX sqlite_autoindex_users_1 (contact_id=?)
 
+Query: INSERT INTO device_action_times (user_id, chat_key, kind, action_ts) VALUES (?,?,?,?) ON CONFLICT (user_id, chat_key, kind) DO UPDATE SET action_ts = EXCLUDED.action_ts
+Plan:
+
+Query: INSERT INTO device_actions (user_id, action) VALUES (?,?)
+Plan:
+
+Query: INSERT INTO device_archive (user_id, archive_limit) VALUES (?,?) ON CONFLICT (user_id) DO UPDATE SET archive_limit = EXCLUDED.archive_limit
+Plan:
+
+Query: INSERT INTO device_file_reqs (req_id, user_id, chat_item_id, state, device_id, tried, file_id, req_json, asked_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+Plan:
+
+Query: INSERT INTO device_file_uploads (file_id, user_id, device_id, req_id, req_json, file_name, file_size, file_digest, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)
+Plan:
+
+Query: INSERT INTO device_files (chat_item_id, user_id, file_id) VALUES (?,?,?)
+Plan:
+
+Query: INSERT INTO device_gaps (user_id, chat_kind, chat_id, device_id, before_msg_id, before_ts, item_floor) VALUES (?,?,?,?,?,?,?) ON CONFLICT (user_id, chat_kind, chat_id) DO UPDATE SET before_msg_id = excluded.before_msg_id, before_ts = excluded.before_ts, device_id = excluded.device_id WHERE device_gaps.before_ts IS NULL OR excluded.before_ts < device_gaps.before_ts
+Plan:
+
+Query: INSERT INTO device_gaps (user_id, chat_kind, chat_id, device_id, item_floor) VALUES (?,?,?,?,?) ON CONFLICT (user_id, chat_kind, chat_id) DO NOTHING
+Plan:
+
+Query: INSERT INTO device_gave_waiting (agent_conn_id, user_id, to_device_id, created_at) VALUES (?,?,?,?) ON CONFLICT (agent_conn_id) DO UPDATE SET to_device_id = EXCLUDED.to_device_id, created_at = EXCLUDED.created_at
+Plan:
+
+Query: INSERT INTO device_group_fwds (user_id, group_id, agent_conn_id, notification, msg_body) VALUES (?,?,?,?,?)
+Plan:
+
+Query: INSERT INTO device_history (user_id, contact_id, before_msg_id, before_ts, complete, req_id, req_device_id, req_count, req_at, tried, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (user_id, contact_id) DO UPDATE SET before_msg_id = EXCLUDED.before_msg_id, before_ts = EXCLUDED.before_ts, complete = EXCLUDED.complete, req_id = EXCLUDED.req_id, req_device_id = EXCLUDED.req_device_id, req_count = EXCLUDED.req_count, req_at = EXCLUDED.req_at, tried = EXCLUDED.tried, updated_at = EXCLUDED.updated_at
+Plan:
+
+Query: INSERT INTO device_history (user_id, contact_id, complete, tried, updated_at) SELECT c.user_id, c.contact_id, 0, '', ? FROM contacts c WHERE c.user_id = ? AND c.deleted = 0 AND c.is_user = 0 AND EXISTS (SELECT 1 FROM connections n WHERE n.user_id = c.user_id AND n.contact_id = c.contact_id AND n.conn_status IN ('ready', 'snd-ready')) AND NOT EXISTS (SELECT 1 FROM device_history h WHERE h.user_id = c.user_id AND h.contact_id = c.contact_id)
+Plan:
+SEARCH c USING INDEX idx_contacts_chat_ts (user_id=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH n USING INDEX idx_connections_contact_id (contact_id=?)
+CORRELATED SCALAR SUBQUERY 2
+SEARCH h USING COVERING INDEX sqlite_autoindex_device_history_1 (user_id=? AND contact_id=?)
+
+Query: INSERT INTO device_history_chats (user_id, chat_type, chat_id, before_msg_id, before_ts, complete, req_id, req_device_id, req_count, req_at, tried, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (user_id, chat_type, chat_id) DO UPDATE SET before_msg_id = EXCLUDED.before_msg_id, before_ts = EXCLUDED.before_ts, complete = EXCLUDED.complete, req_id = EXCLUDED.req_id, req_device_id = EXCLUDED.req_device_id, req_count = EXCLUDED.req_count, req_at = EXCLUDED.req_at, tried = EXCLUDED.tried, updated_at = EXCLUDED.updated_at
+Plan:
+
+Query: INSERT INTO device_history_chats (user_id, chat_type, chat_id, complete, tried, updated_at) SELECT g.user_id, 'group', g.group_id, 0, '', ? FROM groups g WHERE g.user_id = ? AND NOT EXISTS (SELECT 1 FROM device_history_chats h WHERE h.user_id = g.user_id AND h.chat_type = 'group' AND h.chat_id = g.group_id)
+Plan:
+SEARCH g USING COVERING INDEX sqlite_autoindex_groups_2 (user_id=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH h USING COVERING INDEX sqlite_autoindex_device_history_chats_1 (user_id=? AND chat_type=? AND chat_id=?)
+
+Query: INSERT INTO device_history_chats (user_id, chat_type, chat_id, complete, tried, updated_at) SELECT n.user_id, 'local', n.note_folder_id, 0, '', ? FROM note_folders n WHERE n.user_id = ? AND NOT EXISTS (SELECT 1 FROM device_history_chats h WHERE h.user_id = n.user_id AND h.chat_type = 'local' AND h.chat_id = n.note_folder_id)
+Plan:
+SEARCH n USING COVERING INDEX note_folders_user_id (user_id=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH h USING COVERING INDEX sqlite_autoindex_device_history_chats_1 (user_id=? AND chat_type=? AND chat_id=?)
+
+Query: INSERT INTO device_history_files (user_id, chat_item_id, file_name, file_size, file_digest, file_sent, source_has, created_at) VALUES (?,?,?,?,?,?,?,?)
+Plan:
+
+Query: INSERT INTO device_intro_removed (user_id, from_device_id, intro_id, created_at) VALUES (?,?,?,?) ON CONFLICT (user_id, from_device_id, intro_id) DO NOTHING
+Plan:
+
+Query: INSERT INTO device_join_uids (user_id, device_uid) VALUES (?,?) ON CONFLICT (user_id, device_uid) DO NOTHING
+Plan:
+
+Query: INSERT INTO device_join_uids (user_id, device_uid, aged) VALUES (?,?,1) ON CONFLICT (user_id, device_uid) DO UPDATE SET aged = 1
+Plan:
+
+Query: INSERT INTO device_leases (agent_conn_id, held) VALUES (?,?) ON CONFLICT (agent_conn_id) DO UPDATE SET held = EXCLUDED.held, holder_device_id = CASE WHEN EXCLUDED.held = 1 THEN NULL ELSE holder_device_id END
+Plan:
+
+Query: INSERT INTO device_list_uids (user_id, device_uid) VALUES (?,?) ON CONFLICT (user_id, device_uid) DO NOTHING
+Plan:
+
+Query: INSERT INTO device_mirror_pending (user_id, contact_id, group_id, group_member_id, file_id, shared_msg_id, created_at) VALUES (?,?,?,?,?,?,?)
+Plan:
+
+Query: INSERT INTO device_notices (user_id, device_id, kind, body, agent_msg_id, created_at) SELECT user_id, ?, 'main', ?, ?, ? FROM users WHERE local_display_name = 'alice'
+Plan:
+SEARCH users USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+
+Query: INSERT INTO device_notices (user_id, device_id, kind, ref_id, body, created_at) SELECT user_id, ?, ?, ?, ?, ? FROM users WHERE local_display_name = 'alice'
+Plan:
+SEARCH users USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+
+Query: INSERT INTO device_notices (user_id, device_id, kind, ref_id, body, created_at) VALUES (?,?,?,?,?,?)
+Plan:
+
+Query: INSERT INTO device_outbox (device_id, seq, body, created_at) VALUES (?,?,?,?)
+Plan:
+
+Query: INSERT INTO device_pending_changes (user_id, shared_msg_id, change, created_at) VALUES (?,?,?,?)
+Plan:
+
+Query: INSERT INTO device_pending_group_sends (user_id, group_id, chat_item_id, msg_text, composed_msg, as_group, sign, pending_uid) VALUES (?,?,?,?,?,?,?,?)
+Plan:
+
+Query: INSERT INTO device_pending_sends (user_id, contact_id, chat_item_id, msg_text, composed_msg, pending_uid) VALUES (?,?,?,?,?,?)
+Plan:
+
+Query: INSERT INTO device_profiles (user_id, enabled) VALUES (?,0) ON CONFLICT (user_id) DO NOTHING
+Plan:
+
+Query: INSERT INTO device_profiles (user_id, enabled) VALUES (?,?) ON CONFLICT (user_id) DO UPDATE SET enabled = EXCLUDED.enabled
+Plan:
+
+Query: INSERT INTO device_profiles (user_id, enabled, device_uid) VALUES (?,0,?) ON CONFLICT (user_id) DO UPDATE SET device_uid = COALESCE(device_profiles.device_uid, EXCLUDED.device_uid)
+Plan:
+
+Query: INSERT INTO device_profiles (user_id, enabled, main_device_id) VALUES (?,0,?) ON CONFLICT (user_id) DO UPDATE SET main_device_id = EXCLUDED.main_device_id
+Plan:
+
+Query: INSERT INTO device_profiles (user_id, enabled, removed_at) VALUES (?,0,?) ON CONFLICT (user_id) DO UPDATE SET removed_at = EXCLUDED.removed_at
+Plan:
+
+Query: INSERT INTO device_rcv_bundles (file_id, device_id, to_seq, created_at) VALUES (?,?,?,?)
+Plan:
+
+Query: INSERT INTO device_removed_uids (user_id, device_uid, created_at) SELECT user_id, ?, datetime('now') FROM users WHERE local_display_name = 'alice'
+Plan:
+SEARCH users USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+
+Query: INSERT INTO device_removed_uids (user_id, device_uid, created_at) VALUES (?,?,?) ON CONFLICT (user_id, device_uid) DO NOTHING
+Plan:
+
+Query: INSERT INTO device_snd_bundles (file_id, device_id, from_seq, to_seq, hold_until, created_at) VALUES (?,?,?,?,?,?)
+Plan:
+
+Query: INSERT INTO device_snd_file_mirrors (user_id, file_id, device_id, file_descr_text, created_at) VALUES (?,?,?,?,?)
+Plan:
+
+Query: INSERT INTO device_tombstones(user_id, agent_conn_id, deleted_at) VALUES (?,?,?)
+Plan:
+
+Query: INSERT INTO device_tombstones(user_id, group_key, deleted_at) VALUES (?,?,?)
+Plan:
+
+Query: INSERT INTO devices (user_id, agent_conn_id, device_status, initiator, created_at, updated_at) VALUES (?,?,?,?,?,?)
+Plan:
+
 Query: INSERT INTO display_names (local_display_name, ldn_base, user_id, created_at, updated_at) VALUES (?,?,?,?,?)
 Plan:
 SEARCH contact_requests USING COVERING INDEX sqlite_autoindex_contact_requests_1 (user_id=? AND local_display_name=?)
@@ -8182,8 +8711,28 @@ Plan:
 Query: INSERT INTO files (contact_id, group_id, user_id, file_name, file_path, file_crypto_key, file_crypto_nonce, file_size, chunk_size, redirect_file_id, agent_snd_file_id, ci_file_status, protocol, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 Plan:
 
+Query: INSERT INTO files (user_id, contact_id, file_name, file_path, file_size, chunk_size, chat_item_id, ci_file_status, protocol, created_at, updated_at) SELECT user_id, contact_id, 'photo.jpg', 'photo.jpg', 12345, 65536, chat_item_id, 'snd_complete', 'xftp', created_at, created_at FROM chat_items WHERE chat_item_id = ?
+Plan:
+SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH file_badge_proofs USING COVERING INDEX idx_file_badge_proofs_file_id_kind (file_id=?)
+SEARCH extra_xftp_file_descriptions USING COVERING INDEX idx_extra_xftp_file_descriptions_file_id (file_id=?)
+SEARCH rcv_files USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH snd_files USING COVERING INDEX idx_snd_files_file_id (file_id=?)
+SEARCH files USING COVERING INDEX idx_files_redirect_file_id (redirect_file_id=?)
+
 Query: INSERT INTO files (user_id, contact_id, file_name, file_size, chunk_size, file_inline, ci_file_status, protocol, file_max_size, file_badge_status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
 Plan:
+
+Query: INSERT INTO files (user_id, contact_id, group_id, chat_item_id, file_name, file_size, chunk_size, file_digest, ci_file_status, protocol, created_at, updated_at) SELECT ?,?,?,?,?,?,?,?,?,'xftp',?,? WHERE NOT EXISTS (SELECT 1 FROM files WHERE user_id = ? AND chat_item_id = ?)
+Plan:
+SCAN CONSTANT ROW
+SCALAR SUBQUERY 1
+SEARCH files USING INDEX idx_files_user_id (user_id=?)
+SEARCH file_badge_proofs USING COVERING INDEX idx_file_badge_proofs_file_id_kind (file_id=?)
+SEARCH extra_xftp_file_descriptions USING COVERING INDEX idx_extra_xftp_file_descriptions_file_id (file_id=?)
+SEARCH rcv_files USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH snd_files USING COVERING INDEX idx_snd_files_file_id (file_id=?)
+SEARCH files USING COVERING INDEX idx_files_redirect_file_id (redirect_file_id=?)
 
 Query: INSERT INTO files (user_id, file_name, file_path, file_size, chunk_size, ci_file_status, protocol, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)
 Plan:
@@ -8194,6 +8743,41 @@ Plan:
 Query: INSERT INTO files (user_id, group_id, file_name, file_size, chunk_size, file_inline, ci_file_status, protocol, file_type, shared_msg_id, roster_transfer_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
 Plan:
 
+Query: INSERT INTO group_members (group_id, member_id, member_role, member_category, member_status, invited_by, sent_inv_queue_info, group_queue_info, direct_queue_info, user_id, local_display_name, contact_profile_id, contact_id, created_at, updated_at, member_profile_id, show_messages, xgrplinkmem_received, invited_by_group_member_id, peer_chat_min_version, peer_chat_max_version, member_restriction, support_chat_ts, support_chat_items_unread, support_chat_items_member_attention, support_chat_items_mentions, support_chat_last_msg_from_member_ts, member_xcontact_id, member_welcome_shared_msg_id, index_in_group, member_relations_vector, relay_link, member_pub_key, removed_at, roster_served_version, member_security_code, member_security_code_verified_at, invited_via_group_member_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+Plan:
+SEARCH group_member_badge_proofs USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH rcv_roster_transfers USING COVERING INDEX idx_rcv_roster_transfers_from_member_id (from_member_id=?)
+SEARCH group_relays USING COVERING INDEX idx_group_relays_group_member_id (group_member_id=?)
+SEARCH delivery_jobs USING COVERING INDEX idx_delivery_jobs_job_scope_support_gm_id (job_scope_support_gm_id=?)
+SEARCH delivery_tasks USING COVERING INDEX idx_delivery_tasks_sender_group_member_id (sender_group_member_id=?)
+SEARCH delivery_tasks USING COVERING INDEX idx_delivery_tasks_job_scope_support_gm_id (job_scope_support_gm_id=?)
+SEARCH received_probes USING COVERING INDEX idx_received_probes_group_member_id (group_member_id=?)
+SEARCH sent_probe_hashes USING COVERING INDEX idx_sent_probe_hashes_group_member_id (group_member_id=?)
+SEARCH sent_probes USING COVERING INDEX idx_sent_probes_group_member_id (group_member_id=?)
+SEARCH group_snd_item_statuses USING COVERING INDEX idx_group_snd_item_statuses_group_member_id (group_member_id=?)
+SEARCH chat_item_moderations USING COVERING INDEX idx_chat_item_moderations_moderator_member_id (moderator_member_id=?)
+SEARCH chat_item_reactions USING COVERING INDEX idx_chat_item_reactions_group_member_id (group_member_id=?)
+SEARCH chat_items USING COVERING INDEX idx_chat_items_item_signed_by_group_member_id (item_signed_by_group_member_id=?)
+SEARCH chat_items USING COVERING INDEX idx_chat_items_group_scope_group_member_id (group_scope_group_member_id=?)
+SEARCH chat_items USING COVERING INDEX idx_chat_items_forwarded_by_group_member_id (forwarded_by_group_member_id=?)
+SEARCH chat_items USING COVERING INDEX idx_chat_items_item_deleted_by_group_member_id (item_deleted_by_group_member_id=?)
+SEARCH chat_items USING COVERING INDEX idx_chat_items_group_member_id (group_member_id=?)
+SEARCH pending_group_messages USING COVERING INDEX idx_pending_group_messages_group_member_id (group_member_id=?)
+SEARCH messages USING COVERING INDEX idx_messages_forwarded_by_group_member_id (forwarded_by_group_member_id=?)
+SEARCH messages USING COVERING INDEX idx_messages_author_group_member_id (author_group_member_id=?)
+SEARCH connections USING COVERING INDEX idx_connections_group_member_id (group_member_id=?)
+SEARCH rcv_files USING COVERING INDEX idx_rcv_files_group_member_id (group_member_id=?)
+SEARCH snd_files USING COVERING INDEX idx_snd_files_group_member_id (group_member_id=?)
+SEARCH group_member_intros USING COVERING INDEX idx_group_member_intros_to_group_member_id (to_group_member_id=?)
+SEARCH group_member_intros USING COVERING INDEX idx_group_member_intros_re_group_member_id (re_group_member_id=?)
+SEARCH group_members USING COVERING INDEX idx_group_members_invited_via_group_member_id (invited_via_group_member_id=?)
+SEARCH group_members USING COVERING INDEX idx_group_members_invited_by_group_member_id (invited_by_group_member_id=?)
+SEARCH contacts USING COVERING INDEX idx_contacts_grp_direct_inv_from_group_member_id (grp_direct_inv_from_group_member_id=?)
+SEARCH contacts USING COVERING INDEX idx_contacts_contact_group_member_id (contact_group_member_id=?)
+
+Query: INSERT INTO group_profiles (display_name, full_name, properties, created_at, updated_at, image, user_id, preferences, description, member_admission, short_descr, group_type, group_link, public_group_id, group_web_page, group_domain, domain_web_page, allow_embedding, group_domain_proof, preferences_json, chat_layout) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+Plan:
+
 Query: INSERT INTO group_profiles (display_name, full_name, short_descr, description, image, user_id, member_admission, chat_layout, created_at, updated_at, preferences, preferences_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
 Plan:
 
@@ -8201,6 +8785,9 @@ Query: INSERT INTO group_profiles (display_name, full_name, short_descr, image, 
 Plan:
 
 Query: INSERT INTO group_snd_item_statuses (chat_item_id, group_member_id, group_snd_item_status) VALUES (?,?,?)
+Plan:
+
+Query: INSERT INTO groups (user_id, local_display_name, group_profile_id, inv_queue_info, created_at, updated_at, chat_item_id, enable_ntfs, unread_chat, chat_ts, favorite, send_rcpts, via_group_link_uri_hash, user_member_profile_sent_at, custom_data, ui_themes, business_member_id, business_chat, business_xcontact_id, customer_member_id, chat_item_ttl, local_alias, members_require_attention, conn_full_link_to_connect, conn_short_link_to_connect, conn_link_started_connection, welcome_shared_msg_id, request_shared_msg_id, conn_link_prepared_connection, via_group_link_uri, summary_current_members_count, member_index, use_relays, creating_in_progress, relay_own_status, relay_request_inv_id, relay_request_group_link, relay_request_peer_chat_min_version, relay_request_peer_chat_max_version, relay_request_failed, relay_request_err_reason, root_priv_key, root_pub_key, member_priv_key, public_member_count, relay_request_retries, relay_request_delay, relay_request_execute_at, relay_inactive_at, relay_sent_web_domain, roster_version, roster_msg_body, roster_msg_chat_binding, roster_msg_signatures, roster_sending_owner_gm_id, roster_broker_ts, roster_blob, group_domain_verified, stored_roster_version, applied_complete_roster_version, relay_request_public_group_id, silently_removed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 Plan:
 
 Query: INSERT INTO note_folders (user_id) VALUES (?)
@@ -8249,13 +8836,205 @@ Plan:
 Query: INSERT INTO xftp_file_descriptions (user_id, file_descr_text, file_descr_part_no, file_descr_complete, created_at, updated_at) VALUES (?,?,?,?,?,?)
 Plan:
 
+Query: INSERT OR IGNORE INTO device_group_file_descrs (user_id, group_id, file_id, connection_id) VALUES (?,?,?,?)
+Plan:
+
+Query: INSERT OR IGNORE INTO device_group_fwd_descrs (message_id, user_id, group_id, group_member_id, shared_msg_id) VALUES (?,?,?,?,?)
+Plan:
+
+Query: INSERT OR REPLACE INTO device_pending_copies (pending_uid, user_id, device_id, contact_id, group_id, chat_item_id, msg_text, composed_msg, as_group, sign) VALUES (?,?,?,?,?,?,?,?,?,?)
+Plan:
+
+Query: PRAGMA table_info(connections)
+Plan:
+
+Query: PRAGMA table_info(contact_profiles)
+Plan:
+
+Query: PRAGMA table_info(group_members)
+Plan:
+
+Query: PRAGMA table_info(group_profiles)
+Plan:
+
+Query: PRAGMA table_info(groups)
+Plan:
+
+Query: SELECT (SELECT COUNT(1) FROM device_history WHERE complete = 0 OR req_id IS NOT NULL) + (SELECT COUNT(1) FROM device_history_chats WHERE complete = 0 OR req_id IS NOT NULL)
+Plan:
+SCAN CONSTANT ROW
+SCALAR SUBQUERY 1
+SCAN device_history
+SCALAR SUBQUERY 2
+SCAN device_history_chats
+
+Query: SELECT (SELECT COUNT(1) FROM device_history h JOIN users u ON u.user_id = h.user_id WHERE u.local_display_name = 'alice' AND h.complete = 0) + (SELECT COUNT(1) FROM device_history_chats h JOIN users u ON u.user_id = h.user_id WHERE u.local_display_name = 'alice' AND h.complete = 0)
+Plan:
+SCAN CONSTANT ROW
+SCALAR SUBQUERY 1
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH h USING INDEX sqlite_autoindex_device_history_1 (user_id=?)
+SCALAR SUBQUERY 2
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH h USING INDEX sqlite_autoindex_device_history_chats_1 (user_id=?)
+
 Query: SELECT 1 FROM badge_store_receipts WHERE badge_store_receipt_id = ? AND user_id = ? AND hold_kind = ? AND payment IS NOT NULL
 Plan:
 SEARCH badge_store_receipts USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: SELECT 1 FROM chat_item_messages WHERE chat_item_id = ? LIMIT 1
+Plan:
+SEARCH chat_item_messages USING COVERING INDEX sqlite_autoindex_chat_item_messages_2 (chat_item_id=?)
+
+Query: SELECT 1 FROM connections c JOIN group_members m ON m.group_member_id = c.group_member_id LEFT JOIN device_leases l ON l.agent_conn_id = c.agent_conn_id WHERE m.group_id = ? AND c.conn_status != 'deleted' AND COALESCE(l.held, 1) = 1 LIMIT 1
+Plan:
+SEARCH m USING COVERING INDEX idx_group_members_group_id_index_in_group (group_id=?)
+SEARCH c USING INDEX idx_connections_group_member_id (group_member_id=?)
+SEARCH l USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?) LEFT-JOIN
+
+Query: SELECT 1 FROM device_gaps WHERE user_id = ? AND req_id IS NOT NULL UNION ALL SELECT 1 FROM devices WHERE user_id = ? AND rcv_copy = 1 LIMIT 1
+Plan:
+COMPOUND QUERY
+LEFT-MOST SUBQUERY
+SEARCH device_gaps USING INDEX sqlite_autoindex_device_gaps_1 (user_id=?)
+UNION ALL
+SEARCH devices USING INDEX idx_devices_user_id (user_id=?)
+
+Query: SELECT 1 FROM device_gave_waiting WHERE agent_conn_id = ? AND to_device_id = ?
+Plan:
+SEARCH device_gave_waiting USING INDEX sqlite_autoindex_device_gave_waiting_1 (agent_conn_id=?)
+
+Query: SELECT 1 FROM device_intro_removed WHERE user_id = ? AND from_device_id = ? AND intro_id = ?
+Plan:
+SEARCH device_intro_removed USING COVERING INDEX sqlite_autoindex_device_intro_removed_1 (user_id=? AND from_device_id=? AND intro_id=?)
+
+Query: SELECT 1 FROM device_leases WHERE agent_conn_id = ? AND held = 0 AND (holder_device_id IS NULL OR holder_device_id = ?)
+Plan:
+SEARCH device_leases USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?)
+
+Query: SELECT 1 FROM device_mirror_pending WHERE user_id = ? AND contact_id = ? AND shared_msg_id = ? LIMIT 1
+Plan:
+SEARCH device_mirror_pending USING INDEX idx_device_mirror_pending_user (user_id=?)
+
+Query: SELECT 1 FROM device_mirror_pending WHERE user_id = ? AND group_id = ? AND group_member_id IS NULL AND shared_msg_id = ? LIMIT 1
+Plan:
+SEARCH device_mirror_pending USING INDEX idx_device_mirror_pending_user (user_id=?)
+
+Query: SELECT 1 FROM device_pending_group_sends p JOIN chat_items i ON i.user_id = p.user_id AND i.group_id = p.group_id WHERE p.pending_id = ? AND p.user_id = ? AND p.group_id = ? AND p.sending_after IS NOT NULL AND i.chat_item_id > p.sending_after AND i.item_sent = 1 AND i.item_text = p.msg_text AND i.chat_item_id != p.chat_item_id LIMIT 1
+Plan:
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH i USING INDEX idx_chat_items_group_id (group_id=? AND rowid>?)
+
+Query: SELECT 1 FROM device_pending_sends WHERE pending_uid = ? UNION ALL SELECT 1 FROM device_pending_group_sends WHERE pending_uid = ? LIMIT 1
+Plan:
+COMPOUND QUERY
+LEFT-MOST SUBQUERY
+SCAN device_pending_sends
+UNION ALL
+SCAN device_pending_group_sends
+
+Query: SELECT 1 FROM device_pending_sends p JOIN chat_items i ON i.user_id = p.user_id AND i.contact_id = p.contact_id WHERE p.pending_id = ? AND p.user_id = ? AND p.contact_id = ? AND p.sending_after IS NOT NULL AND i.chat_item_id > p.sending_after AND i.item_sent = 1 AND i.item_text = p.msg_text AND i.chat_item_id != p.chat_item_id LIMIT 1
+Plan:
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH i USING INDEX idx_chat_items_contact_id (contact_id=? AND rowid>?)
+
+Query: SELECT 1 FROM device_snd_bundles WHERE file_id = ? AND sent = 0
+Plan:
+SEARCH device_snd_bundles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT 1 FROM device_snd_bundles b JOIN devices d ON d.device_id = b.device_id WHERE d.user_id = ? LIMIT 1
+Plan:
+SEARCH d USING COVERING INDEX idx_devices_user_id (user_id=?)
+SEARCH b USING COVERING INDEX idx_device_snd_bundles_device (device_id=?)
+
+Query: SELECT 1 FROM devices WHERE device_id = ? AND can_reset = 1 AND rebuild_at IS NULL
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT 1 FROM devices WHERE device_id = ? AND rcv_epoch < ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT 1 FROM devices WHERE device_id = ? AND rebuild_at IS NOT NULL
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT 1 FROM devices WHERE device_id = ? AND reset_sent_at IS NOT NULL AND rebuild_at IS NOT NULL AND snd_epoch = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT 1 FROM devices d WHERE d.device_id = ? AND d.can_reset = 1 AND d.rebuild_at IS NULL AND ((d.snd_seq - d.snd_acked > ? AND COALESCE(d.last_seen_at, d.created_at) < ?) OR (SELECT o.created_at FROM device_outbox o WHERE o.device_id = d.device_id ORDER BY o.seq LIMIT 1) < ?)
+Plan:
+SEARCH d USING INTEGER PRIMARY KEY (rowid=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH o USING PRIMARY KEY (device_id=?)
+
+Query: SELECT 1 FROM devices d WHERE d.device_id = ? AND d.snd_seq - d.snd_acked > ? AND NOT EXISTS (SELECT 1 FROM device_snd_bundles b WHERE b.device_id = d.device_id)
+Plan:
+SEARCH d USING INTEGER PRIMARY KEY (rowid=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH b USING COVERING INDEX idx_device_snd_bundles_device (device_id=?)
+
+Query: SELECT 1 FROM files WHERE user_id = ? AND chat_item_id = ? AND COALESCE(ci_file_status, '') != ? LIMIT 1
+Plan:
+SEARCH files USING INDEX idx_files_user_id (user_id=?)
+
+Query: SELECT 1 FROM msg_deliveries WHERE connection_id = ? AND agent_msg_id = ? LIMIT 1
+Plan:
+SEARCH msg_deliveries USING COVERING INDEX idx_msg_deliveries_agent_msg_id (connection_id=? AND agent_msg_id=?)
+
+Query: SELECT 1 FROM msg_deliveries WHERE message_id = ? LIMIT 1
+Plan:
+SEARCH msg_deliveries USING COVERING INDEX idx_msg_deliveries_message_id (message_id=?)
+
 Query: SELECT 1 FROM settings WHERE user_id = ? LIMIT 1
 Plan:
 SEARCH settings USING COVERING INDEX idx_settings_user_id (user_id=?)
+
+Query: SELECT COALESCE((SELECT dv.device_uid FROM devices dv WHERE dv.device_id = p.main_device_id), p.device_uid) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'
+Plan:
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH dv USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COALESCE((SELECT l.held FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath'), 1)
+Plan:
+SCAN CONSTANT ROW
+SCALAR SUBQUERY 1
+SCAN ct USING COVERING INDEX sqlite_autoindex_contacts_1
+SEARCH c USING INDEX idx_connections_contact_id (contact_id=?)
+SEARCH l USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?)
+
+Query: SELECT COALESCE((SELECT p.join_gate FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'), 0)
+Plan:
+SCAN CONSTANT ROW
+SCALAR SUBQUERY 1
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COALESCE((SELECT p.list_wait FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'), 0)
+Plan:
+SCAN CONSTANT ROW
+SCALAR SUBQUERY 1
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'device_pending_sends'), 0)
+Plan:
+SCAN CONSTANT ROW
+SCALAR SUBQUERY 1
+SCAN sqlite_sequence
+
+Query: SELECT COALESCE(MAX(c), 0) FROM (SELECT COUNT(1) c FROM device_outbox WHERE agent_msg_id IS NOT NULL GROUP BY device_id)
+Plan:
+CO-ROUTINE (subquery-1)
+SCAN device_outbox
+SEARCH (subquery-1)
+
+Query: SELECT COALESCE(MAX(sent), 0) FROM device_notices WHERE kind = 'lm-removed'
+Plan:
+SEARCH device_notices
 
 Query: SELECT COALESCE(SUM(CASE WHEN item_priority < 0 THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN item_priority > 0 THEN 1 ELSE 0 END), 0) FROM chat_items WHERE user_id = ? AND group_id = ?  AND group_scope_tag = ? AND group_scope_group_member_id IS NOT DISTINCT FROM ? AND  item_status = ? AND item_priority <> 0 
 Plan:
@@ -8264,6 +9043,24 @@ SEARCH chat_items USING COVERING INDEX idx_chat_items_groups_priority (user_id=?
 Query: SELECT COALESCE(SUM(CASE WHEN item_priority < 0 THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN item_priority > 0 THEN 1 ELSE 0 END), 0) FROM chat_items WHERE user_id = ? AND group_id = ?  AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND  item_status = ? AND item_priority <> 0 
 Plan:
 SEARCH chat_items USING COVERING INDEX idx_chat_items_groups_priority (user_id=? AND item_status=? AND group_id=? AND group_scope_tag=? AND group_scope_group_member_id=?)
+
+Query: SELECT COALESCE(SUM(applied), 0) FROM device_rcv_bundles
+Plan:
+SCAN device_rcv_bundles
+
+Query: SELECT COALESCE(item_edited, 0) FROM chat_items WHERE item_text = ?
+Plan:
+SCAN chat_items
+
+Query: SELECT COALESCE(p.main_seq, 0) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'
+Plan:
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(*) > 0 FROM chat_items i JOIN groups g ON g.group_id = i.group_id WHERE g.local_display_name = 'club' AND i.item_content_tag = 'rcvGroupEvent'
+Plan:
+SCAN i
+SEARCH g USING INTEGER PRIMARY KEY (rowid=?)
 
 Query: SELECT COUNT(*) FROM badge_code_redemptions
 Plan:
@@ -8277,21 +9074,203 @@ Query: SELECT COUNT(*) FROM badge_store_receipts WHERE payment IS NOT NULL
 Plan:
 SCAN badge_store_receipts
 
+Query: SELECT COUNT(*) FROM chat_items WHERE contact_id IS NOT NULL
+Plan:
+SEARCH chat_items USING COVERING INDEX idx_chat_items_contact_id (contact_id>?)
+
 Query: SELECT COUNT(*) FROM chat_items WHERE item_sent = 0 AND item_text LIKE ?
 Plan:
 SCAN chat_items
+
+Query: SELECT COUNT(*) FROM chat_items WHERE item_text = 'to delete'
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(*) FROM chat_items WHERE item_text LIKE '%alice%'
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(*) FROM chat_items WHERE item_text LIKE '%dan%'
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(*) FROM connections WHERE contact_id IS NOT NULL AND security_code IS NOT NULL
+Plan:
+SCAN connections
+
+Query: SELECT COUNT(*) FROM contacts WHERE local_display_name = 'cath'
+Plan:
+SCAN contacts USING COVERING INDEX sqlite_autoindex_contacts_1
+
+Query: SELECT COUNT(*) FROM devices
+Plan:
+SCAN devices USING COVERING INDEX idx_devices_user_id
 
 Query: SELECT COUNT(*) FROM groups WHERE relay_own_status IS NOT NULL
 Plan:
 SCAN groups
 
+Query: SELECT COUNT(*) FROM groups WHERE user_id = ?
+Plan:
+SEARCH groups USING COVERING INDEX sqlite_autoindex_groups_2 (user_id=?)
+
+Query: SELECT COUNT(1) > 0 FROM e9h5h_seen WHERE status = 'snd_complete' AND attached = 1
+Error: SQLite3 returned ErrorError while attempting to perform prepare "explain query plan SELECT COUNT(1) > 0 FROM e9h5h_seen WHERE status = 'snd_complete' AND attached = 1": no such table: e9h5h_seen
+
+Query: SELECT COUNT(1) > 0 FROM e9h5h_seen WHERE status LIKE 'rcv_error%' AND attached = 0 AND device_row = 1
+Error: SQLite3 returned ErrorError while attempting to perform prepare "explain query plan SELECT COUNT(1) > 0 FROM e9h5h_seen WHERE status LIKE 'rcv_error%' AND attached = 0 AND device_row = 1": no such table: e9h5h_seen
+
+Query: SELECT COUNT(1) > 0 FROM e9h5h_seen WHERE status LIKE 'rcv_transfer%' AND attached = 0 AND device_row = 1
+Error: SQLite3 returned ErrorError while attempting to perform prepare "explain query plan SELECT COUNT(1) > 0 FROM e9h5h_seen WHERE status LIKE 'rcv_transfer%' AND attached = 0 AND device_row = 1": no such table: e9h5h_seen
+
+Query: SELECT COUNT(1) FROM chat_item_reactions
+Plan:
+SCAN chat_item_reactions USING COVERING INDEX idx_chat_item_reactions_created_by_msg_id
+
+Query: SELECT COUNT(1) FROM chat_item_reactions WHERE reaction_sent = 1
+Plan:
+SCAN chat_item_reactions
+
+Query: SELECT COUNT(1) FROM chat_item_reactions WHERE reaction_sent = ?
+Plan:
+SCAN chat_item_reactions
+
+Query: SELECT COUNT(1) FROM chat_item_reactions r JOIN chat_items i ON i.shared_msg_id = r.shared_msg_id AND i.contact_id = r.contact_id WHERE (i.item_text = 'm-2' AND r.reaction_sent = 0) OR (i.item_text = 'm-3' AND r.reaction_sent = 1)
+Plan:
+SCAN r
+SEARCH i USING INDEX idx_chat_items_contact_id (contact_id=?)
+
 Query: SELECT COUNT(1) FROM chat_item_versions WHERE chat_item_id = ?
 Plan:
 SEARCH chat_item_versions USING COVERING INDEX idx_chat_item_versions_chat_item_id (chat_item_id=?)
 
+Query: SELECT COUNT(1) FROM chat_items
+Plan:
+SCAN chat_items USING COVERING INDEX idx_chat_items_item_signed_by_group_member_id
+
+Query: SELECT COUNT(1) FROM chat_items WHERE contact_id IS NOT NULL AND (item_text LIKE 'm-%' OR item_text LIKE 'c-%')
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE contact_id IS NOT NULL AND item_text LIKE 'u-%'
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE group_id IS NOT NULL AND item_sent = 1 AND item_text LIKE 'g-%'
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_content_tag = 'rcvDecryptionError'
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_edited = 1 OR item_text LIKE 'edited in%'
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_status = 'rcv_new'
+Plan:
+SEARCH chat_items USING COVERING INDEX idx_chat_items_item_status (item_status=?)
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_status = 'rcv_new' AND group_id IS NOT NULL
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_item_status (item_status=?)
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_status = 'rcv_new' AND item_text LIKE 'u-%'
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_item_status (item_status=?)
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text = 'f-ch' AND item_sent = 0 AND show_group_as_sender = 1
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text = 'from the second' AND item_sent = 0
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text = 'hello' AND item_sent = 1 AND group_id IS NOT NULL
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text = 'hi there' AND item_sent = 0
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text = 'psst' AND item_sent = 1 AND contact_id IS NOT NULL
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text = 'who is it' AND item_sent = 0
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text = ?
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text = ? AND item_deleted = 0
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text = ? AND item_sent = 0
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text = ? AND item_sent = 0 AND forwarded_by_group_member_id IS NOT NULL
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text = ? AND item_sent = 1
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text IN ('to edit', 'to delete', 'to react', 'group to edit', 'group to delete', 'group to react') AND item_deleted = 0
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text LIKE 'h-%' OR item_text LIKE 'c-%'
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text LIKE 'take %' AND item_sent = 0
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text LIKE 'take %' AND item_sent = 1
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text LIKE ?
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text LIKE ? AND item_sent = 1
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE item_text LIKE ? AND item_sent = ?
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(1) FROM chat_items WHERE note_folder_id IS NOT NULL AND item_text = ?
+Plan:
+SCAN chat_items
+
 Query: SELECT COUNT(1) FROM chat_items WHERE user_id = ? AND group_id = ? AND msg_content_tag = ? AND item_deleted = ? AND item_sent = 0
 Plan:
 SEARCH chat_items USING COVERING INDEX idx_chat_items_groups_msg_content_tag_deleted (user_id=? AND msg_content_tag=? AND item_deleted=? AND group_id=? AND item_sent=?)
+
+Query: SELECT COUNT(1) FROM chat_items a JOIN chat_items b ON b.chat_item_id > a.chat_item_id WHERE a.item_text LIKE 'away-%' AND b.item_text LIKE 'away-%' AND CAST(substr(b.item_text, 6) AS INTEGER) < CAST(substr(a.item_text, 6) AS INTEGER)
+Plan:
+SCAN a
+SEARCH b USING INTEGER PRIMARY KEY (rowid>?)
+
+Query: SELECT COUNT(1) FROM chat_items i JOIN files f ON f.chat_item_id = i.chat_item_id JOIN rcv_files r ON r.file_id = f.file_id JOIN xftp_file_descriptions fd ON fd.file_descr_id = r.file_descr_id WHERE i.item_sent = 0 AND i.item_text = ? AND fd.file_descr_complete = 1
+Plan:
+SCAN f USING COVERING INDEX idx_files_chat_item_id
+SEARCH r USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH i USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH fd USING INTEGER PRIMARY KEY (rowid=?)
 
 Query: SELECT COUNT(1) FROM commands WHERE command_function = 'set_short_link'
 Plan:
@@ -8305,14 +9284,452 @@ Query: SELECT COUNT(1) FROM connections WHERE conn_type = 'contact' AND conn_sta
 Plan:
 SCAN connections
 
+Query: SELECT COUNT(1) FROM connections WHERE contact_id IS NOT NULL AND conn_status = 'ready'
+Plan:
+SCAN connections
+
 Query: SELECT COUNT(1) FROM connections c JOIN group_members m ON m.group_member_id = c.group_member_id WHERE m.local_display_name = ? AND c.conn_status != 'deleted'
 Plan:
 SCAN m USING COVERING INDEX idx_group_members_user_id_local_display_name
 SEARCH c USING INDEX idx_connections_group_member_id (group_member_id=?)
 
+Query: SELECT COUNT(1) FROM connections c JOIN users u ON u.user_id = c.user_id WHERE u.local_display_name = 'alice'
+Plan:
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH c USING COVERING INDEX idx_connections_to_subscribe (user_id=?)
+
+Query: SELECT COUNT(1) FROM contact_profiles WHERE display_name = 'alice'
+Plan:
+SEARCH contact_profiles USING COVERING INDEX contact_profiles_index (display_name=?)
+
+Query: SELECT COUNT(1) FROM contacts WHERE local_display_name = 'cath'
+Plan:
+SCAN contacts USING COVERING INDEX sqlite_autoindex_contacts_1
+
+Query: SELECT COUNT(1) FROM contacts WHERE local_display_name = 'dan'
+Plan:
+SCAN contacts USING COVERING INDEX sqlite_autoindex_contacts_1
+
+Query: SELECT COUNT(1) FROM contacts WHERE local_display_name = 'dan' AND deleted = 0
+Plan:
+SCAN contacts
+
 Query: SELECT COUNT(1) FROM contacts WHERE user_id = ? AND chat_item_ttl > 0
 Plan:
 SEARCH contacts USING INDEX idx_contacts_chat_ts (user_id=?)
+
+Query: SELECT COUNT(1) FROM contacts WHERE user_id = ? AND local_display_name = ? AND deleted = 0
+Plan:
+SEARCH contacts USING INDEX sqlite_autoindex_contacts_1 (user_id=? AND local_display_name=?)
+
+Query: SELECT COUNT(1) FROM contacts c JOIN users u ON u.user_id = c.user_id WHERE u.local_display_name = 'alice' AND c.local_display_name = 'cath'
+Plan:
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH c USING COVERING INDEX sqlite_autoindex_contacts_1 (user_id=? AND local_display_name=?)
+
+Query: SELECT COUNT(1) FROM contacts ct JOIN connections c ON c.contact_id = ct.contact_id WHERE ct.local_display_name = 'dan' AND ct.deleted = 0 AND c.conn_status = 'ready'
+Plan:
+SCAN c
+SEARCH ct USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(1) FROM device_file_reqs WHERE user_id = ? AND state = 'unavailable'
+Plan:
+SEARCH device_file_reqs USING INDEX idx_device_file_reqs_item (user_id=?)
+
+Query: SELECT COUNT(1) FROM device_file_uploads
+Plan:
+SCAN device_file_uploads
+
+Query: SELECT COUNT(1) FROM device_files
+Plan:
+SCAN device_files USING COVERING INDEX idx_device_files_file
+
+Query: SELECT COUNT(1) FROM device_gaps
+Plan:
+SCAN device_gaps USING COVERING INDEX sqlite_autoindex_device_gaps_1
+
+Query: SELECT COUNT(1) FROM device_gave_waiting
+Plan:
+SCAN device_gave_waiting USING COVERING INDEX sqlite_autoindex_device_gave_waiting_1
+
+Query: SELECT COUNT(1) FROM device_group_file_descrs
+Plan:
+SCAN device_group_file_descrs USING COVERING INDEX idx_device_group_file_descrs_group
+
+Query: SELECT COUNT(1) FROM device_group_fwd_descrs
+Plan:
+SCAN device_group_fwd_descrs USING COVERING INDEX idx_device_group_fwd_descrs_msg
+
+Query: SELECT COUNT(1) FROM device_group_fwds
+Plan:
+SCAN device_group_fwds USING COVERING INDEX idx_device_group_fwds_group
+
+Query: SELECT COUNT(1) FROM device_history
+Plan:
+SCAN device_history USING COVERING INDEX sqlite_autoindex_device_history_1
+
+Query: SELECT COUNT(1) FROM device_history WHERE complete = 1
+Plan:
+SCAN device_history
+
+Query: SELECT COUNT(1) FROM device_history WHERE req_id IS NOT NULL
+Plan:
+SCAN device_history
+
+Query: SELECT COUNT(1) FROM device_history_chats
+Plan:
+SCAN device_history_chats USING COVERING INDEX sqlite_autoindex_device_history_chats_1
+
+Query: SELECT COUNT(1) FROM device_history_chats WHERE complete = 1 AND chat_type = ?
+Plan:
+SCAN device_history_chats
+
+Query: SELECT COUNT(1) FROM device_history_chats WHERE req_id IS NOT NULL
+Plan:
+SCAN device_history_chats
+
+Query: SELECT COUNT(1) FROM device_history_files
+Plan:
+SCAN device_history_files
+
+Query: SELECT COUNT(1) FROM device_intro_removed
+Plan:
+SCAN device_intro_removed USING COVERING INDEX sqlite_autoindex_device_intro_removed_1
+
+Query: SELECT COUNT(1) FROM device_join_uids j WHERE j.user_id = ? AND COALESCE(j.aged, 0) = 0 AND NOT EXISTS (SELECT 1 FROM device_removed_uids r WHERE r.user_id = j.user_id AND r.device_uid = j.device_uid) AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.user_id = j.user_id AND d.device_uid = j.device_uid AND d.device_status = ?)
+Plan:
+SEARCH j USING INDEX sqlite_autoindex_device_join_uids_1 (user_id=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH r USING COVERING INDEX sqlite_autoindex_device_removed_uids_1 (user_id=? AND device_uid=?)
+CORRELATED SCALAR SUBQUERY 2
+SEARCH d USING INDEX idx_devices_user_id (user_id=?)
+
+Query: SELECT COUNT(1) FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'dan' AND l.held = 0
+Plan:
+SCAN ct USING COVERING INDEX sqlite_autoindex_contacts_1
+SEARCH c USING INDEX idx_connections_contact_id (contact_id=?)
+SEARCH l USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?)
+
+Query: SELECT COUNT(1) FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id WHERE c.group_member_id IS NOT NULL AND l.held = 0
+Plan:
+SCAN l
+SEARCH c USING INDEX sqlite_autoindex_connections_1 (agent_conn_id=?)
+
+Query: SELECT COUNT(1) FROM device_mirror_pending
+Plan:
+SCAN device_mirror_pending USING COVERING INDEX idx_device_mirror_pending_user
+
+Query: SELECT COUNT(1) FROM device_notices WHERE agent_msg_id = 999999
+Plan:
+SCAN device_notices USING COVERING INDEX idx_device_notices_device
+
+Query: SELECT COUNT(1) FROM device_notices WHERE kind = 'abandoned'
+Plan:
+SCAN device_notices
+
+Query: SELECT COUNT(1) FROM device_notices WHERE kind = 'ask' AND agent_msg_id IS NULL
+Plan:
+SCAN device_notices
+
+Query: SELECT COUNT(1) FROM device_notices WHERE kind = 'ask' AND sent = 1
+Plan:
+SCAN device_notices
+
+Query: SELECT COUNT(1) FROM device_notices WHERE kind = 'main'
+Plan:
+SCAN device_notices
+
+Query: SELECT COUNT(1) FROM device_notices WHERE kind IN ('main', 'handover', 'list')
+Plan:
+SCAN device_notices
+
+Query: SELECT COUNT(1) FROM device_outbox
+Plan:
+SCAN device_outbox
+
+Query: SELECT COUNT(1) FROM device_outbox WHERE device_id = 1
+Plan:
+SEARCH device_outbox USING PRIMARY KEY (device_id=?)
+
+Query: SELECT COUNT(1) FROM device_outbox WHERE device_id = 1 AND agent_msg_id IS NULL
+Plan:
+SEARCH device_outbox USING PRIMARY KEY (device_id=?)
+
+Query: SELECT COUNT(1) FROM device_outbox WHERE device_id IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)
+Plan:
+SEARCH device_outbox USING PRIMARY KEY (device_id=?)
+LIST SUBQUERY 1
+SCAN device_profiles
+
+Query: SELECT COUNT(1) FROM device_pending_copies
+Plan:
+SCAN device_pending_copies USING COVERING INDEX idx_device_pending_copies_device
+
+Query: SELECT COUNT(1) FROM device_pending_group_sends
+Plan:
+SCAN device_pending_group_sends USING COVERING INDEX idx_device_pending_group_sends_group
+
+Query: SELECT COUNT(1) FROM device_pending_sends
+Plan:
+SCAN device_pending_sends USING COVERING INDEX idx_device_pending_sends_contact
+
+Query: SELECT COUNT(1) FROM device_profiles WHERE pending_change IS NOT NULL
+Plan:
+SCAN device_profiles
+
+Query: SELECT COUNT(1) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice' AND p.main_device_id = 1
+Plan:
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(1) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice' AND p.main_device_id IS NULL
+Plan:
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(1) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice' AND p.pending_change IS NOT NULL
+Plan:
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(1) FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice' AND p.removed_at IS NOT NULL
+Plan:
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(1) FROM device_rcv_bundles
+Plan:
+SCAN device_rcv_bundles
+
+Query: SELECT COUNT(1) FROM device_rcv_bundles WHERE applied IS NOT NULL AND applied <= to_seq - 6
+Plan:
+SCAN device_rcv_bundles
+
+Query: SELECT COUNT(1) FROM device_rcv_bundles WHERE applied IS NULL
+Plan:
+SCAN device_rcv_bundles
+
+Query: SELECT COUNT(1) FROM device_removed_uids
+Plan:
+SCAN device_removed_uids USING COVERING INDEX sqlite_autoindex_device_removed_uids_1
+
+Query: SELECT COUNT(1) FROM device_removed_uids WHERE user_id = ? AND device_uid = ?
+Plan:
+SEARCH device_removed_uids USING COVERING INDEX sqlite_autoindex_device_removed_uids_1 (user_id=? AND device_uid=?)
+
+Query: SELECT COUNT(1) FROM device_snd_bundles
+Plan:
+SCAN device_snd_bundles USING COVERING INDEX idx_device_snd_bundles_device
+
+Query: SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 0
+Plan:
+SCAN device_snd_bundles
+
+Query: SELECT COUNT(1) FROM device_snd_bundles WHERE sent = 1
+Plan:
+SCAN device_snd_bundles
+
+Query: SELECT COUNT(1) FROM device_snd_file_mirrors
+Plan:
+SCAN device_snd_file_mirrors USING COVERING INDEX idx_device_snd_file_mirrors_user
+
+Query: SELECT COUNT(1) FROM device_tombstones WHERE agent_conn_id IS NOT NULL
+Plan:
+SCAN device_tombstones USING COVERING INDEX idx_device_tombstones_conn
+
+Query: SELECT COUNT(1) FROM device_tombstones WHERE group_key IS NOT NULL
+Plan:
+SCAN device_tombstones USING COVERING INDEX idx_device_tombstones_group
+
+Query: SELECT COUNT(1) FROM devices
+Plan:
+SCAN devices USING COVERING INDEX idx_devices_user_id
+
+Query: SELECT COUNT(1) FROM devices WHERE can_reset = 0 AND snd_epoch = 0
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE can_reset = 1
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE device_id = 1
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NOT NULL
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NOT NULL AND reset_sent_at IS NOT NULL AND snd_epoch = 1
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NOT NULL AND reset_sent_at IS NULL
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NOT NULL AND snd_epoch = 1
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NULL AND reset_sent_at IS NULL AND snd_epoch = 1
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(1) FROM devices WHERE device_id = 1 AND rebuild_at IS NULL AND snd_epoch = 1
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(1) FROM devices WHERE device_id = 1 AND snd_epoch = 1 AND rebuild_at IS NULL
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(1) FROM devices WHERE device_id = 2 AND rebuild_at IS NULL
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(1) FROM devices WHERE device_status = 'forgotten'
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE device_status = 'removing'
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE device_uid = ?
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE device_uid IS NOT NULL
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE flow = 1
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE flow = 1 AND can_reset = 1
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE handover_ack IS NOT NULL
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE join_pending = 1
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE rcv_copy = 1
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE rcv_epoch = 1
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE rcv_epoch = 1 AND rcv_copy = 0
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL AND device_id IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+LIST SUBQUERY 1
+SCAN device_profiles
+
+Query: SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL AND device_id NOT IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)
+Plan:
+SCAN devices
+LIST SUBQUERY 1
+SCAN device_profiles
+
+Query: SELECT COUNT(1) FROM devices WHERE rebuild_at IS NOT NULL AND snd_epoch = 0
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE rebuild_at IS NULL AND snd_epoch = 1
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE snd_epoch = 1 AND rebuild_at IS NULL
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE snd_epoch = 1 AND rebuild_at IS NULL AND reset_sent_at IS NULL
+Plan:
+SCAN devices
+
+Query: SELECT COUNT(1) FROM devices WHERE user_id = ? AND intro_pending = ? AND device_status = ?
+Plan:
+SEARCH devices USING INDEX idx_devices_user_id (user_id=?)
+
+Query: SELECT COUNT(1) FROM devices d JOIN device_profiles p ON p.user_id = d.user_id WHERE p.pending_change = 'main' AND d.handover_ack = p.handover_seq
+Plan:
+SCAN p
+SEARCH d USING INDEX idx_devices_user_id (user_id=?)
+
+Query: SELECT COUNT(1) FROM devices d JOIN users u ON u.user_id = d.user_id WHERE u.local_display_name = 'alice' AND d.device_status = 'active'
+Plan:
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH d USING INDEX idx_devices_user_id (user_id=?)
+
+Query: SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle'
+Plan:
+SCAN files
+
+Query: SELECT COUNT(1) FROM files WHERE file_name = 'device-bundle' AND COALESCE(cancelled, 0) = 0
+Plan:
+SCAN files
+
+Query: SELECT COUNT(1) FROM files WHERE file_name = 'r-file.bin'
+Plan:
+SCAN files
+
+Query: SELECT COUNT(1) FROM files WHERE file_name = 'r-file.bin' AND contact_id IS NOT NULL AND chat_item_id IS NULL
+Plan:
+SEARCH files USING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT COUNT(1) FROM files WHERE file_name = 's-file.bin' AND private_snd_file_descr IS NOT NULL
+Plan:
+SCAN files
+
+Query: SELECT COUNT(1) FROM files WHERE file_name = 'u-file.bin'
+Plan:
+SCAN files
+
+Query: SELECT COUNT(1) FROM files WHERE file_name = 'u-file.bin' AND contact_id IS NOT NULL AND chat_item_id IS NULL
+Plan:
+SEARCH files USING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT COUNT(1) FROM files WHERE user_id = ? AND ci_file_status LIKE 'rcv%' AND ci_file_status NOT LIKE 'rcv_complete%' AND ci_file_status NOT LIKE 'rcv_accepted%' AND ci_file_status NOT LIKE 'rcv_transfer%' AND ci_file_status NOT LIKE 'rcv_warning%' AND (chat_item_id IS NOT NULL OR file_id IN (SELECT file_id FROM device_files WHERE user_id = ?))
+Plan:
+SEARCH files USING INDEX idx_files_user_id (user_id=?)
+LIST SUBQUERY 1
+SEARCH device_files USING COVERING INDEX idx_device_files_file (user_id=?)
+
+Query: SELECT COUNT(1) FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.contact_id IS NOT NULL AND i.item_sent = ? AND f.ci_file_status = ?
+Plan:
+SCAN f
+SEARCH i USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(1) FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = 'f1' AND i.item_sent = 0
+Plan:
+SCAN i
+SEARCH f USING COVERING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT COUNT(1) FROM group_members WHERE member_category != 'user' AND member_status = 'connected'
+Plan:
+SCAN group_members
+
+Query: SELECT COUNT(1) FROM group_members WHERE member_id = ?
+Plan:
+SCAN group_members USING COVERING INDEX sqlite_autoindex_group_members_1
 
 Query: SELECT COUNT(1) FROM group_members WHERE member_role = 'owner' AND member_pub_key IS NOT NULL
 Plan:
@@ -8323,6 +9740,20 @@ Plan:
 SEARCH m USING INDEX idx_group_members_group_id_index_in_group (group_id=?)
 SEARCH sp USING INDEX sqlite_autoindex_group_member_status_predicates_1 (member_status=?)
 
+Query: SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name = 'cath'
+Plan:
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH m USING COVERING INDEX idx_group_members_user_id_local_display_name (user_id=? AND local_display_name=?)
+
+Query: SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')
+Plan:
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH m USING COVERING INDEX idx_group_members_user_id_local_display_name (user_id=? AND local_display_name=?)
+
+Query: SELECT COUNT(1) FROM groups WHERE local_display_name = 'team'
+Plan:
+SCAN groups USING COVERING INDEX sqlite_autoindex_groups_1
+
 Query: SELECT COUNT(1) FROM groups WHERE use_relays = 1 AND roster_version IS NULL
 Plan:
 SCAN groups
@@ -8331,11 +9762,22 @@ Query: SELECT COUNT(1) FROM groups WHERE user_id = ? AND chat_item_ttl > 0
 Plan:
 SEARCH groups USING INDEX sqlite_autoindex_groups_2 (user_id=?)
 
+Query: SELECT COUNT(1) FROM groups g JOIN users u ON u.user_id = g.user_id WHERE u.local_display_name = 'alice'
+Plan:
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH g USING COVERING INDEX sqlite_autoindex_groups_2 (user_id=?)
+
 Query: SELECT COUNT(1) FROM groups g WHERE g.use_relays = 1 AND g.roster_version IS NULL AND EXISTS (SELECT 1 FROM group_members r WHERE r.group_id = g.group_id AND r.member_role = 'relay' AND r.member_status = 'connected')
 Plan:
 SCAN g
 CORRELATED SCALAR SUBQUERY 1
 SEARCH r USING INDEX idx_group_members_group_id_index_in_group (group_id=?)
+
+Query: SELECT COUNT(1) FROM messages m WHERE m.msg_sent = 1 AND m.chat_msg_event = 'x.msg.new' AND NOT EXISTS (SELECT 1 FROM msg_deliveries dl WHERE dl.message_id = m.message_id)
+Plan:
+SCAN m
+CORRELATED SCALAR SUBQUERY 1
+SEARCH dl USING COVERING INDEX idx_msg_deliveries_message_id (message_id=?)
 
 Query: SELECT COUNT(1), COALESCE(SUM(user_mention), 0) FROM chat_items WHERE user_id = ? AND group_id = ?  AND group_scope_tag = ? AND group_scope_group_member_id IS NOT DISTINCT FROM ? AND  item_status = ? 
 Plan:
@@ -8344,6 +9786,74 @@ SEARCH chat_items USING COVERING INDEX idx_chat_items_group_scope_stats_all (use
 Query: SELECT COUNT(1), COALESCE(SUM(user_mention), 0) FROM chat_items WHERE user_id = ? AND group_id = ?  AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND  item_status = ? 
 Plan:
 SEARCH chat_items USING COVERING INDEX idx_chat_items_group_scope_stats_all (user_id=? AND item_status=? AND group_id=? AND group_scope_tag=? AND group_scope_group_member_id=?)
+
+Query: SELECT COUNT(1), COUNT(shared_msg_id) FROM chat_items WHERE item_text = ?
+Plan:
+SCAN chat_items
+
+Query: SELECT COUNT(DISTINCT c.contact_id) FROM connections c JOIN contacts ct ON ct.contact_id = c.contact_id WHERE c.user_id = ? AND c.conn_status IN ('ready', 'snd-ready') AND ct.deleted = 0 AND ct.contact_id != (SELECT contact_id FROM users WHERE user_id = ?)
+Plan:
+USE TEMP B-TREE FOR count(DISTINCT)
+SEARCH c USING INDEX idx_connections_to_subscribe (user_id=?)
+SEARCH ct USING INTEGER PRIMARY KEY (rowid=?)
+SCALAR SUBQUERY 1
+SEARCH users USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT COUNT(DISTINCT device_id) FROM device_outbox
+Plan:
+SCAN device_outbox
+
+Query: SELECT COUNT(DISTINCT item_ts) FROM chat_items WHERE group_id IS NOT NULL AND item_text LIKE 'g-%'
+Plan:
+USE TEMP B-TREE FOR count(DISTINCT)
+SCAN chat_items
+
+Query: SELECT COUNT(DISTINCT item_ts) FROM chat_items WHERE note_folder_id IS NOT NULL AND item_text LIKE 'note-%'
+Plan:
+USE TEMP B-TREE FOR count(DISTINCT)
+SCAN chat_items
+
+Query: SELECT COUNT(DISTINCT user_id), COUNT(*) FROM devices
+Plan:
+USE TEMP B-TREE FOR count(DISTINCT)
+SCAN devices USING COVERING INDEX idx_devices_user_id
+
+Query: SELECT DISTINCT agent_conn_id FROM device_group_fwds WHERE user_id = ? AND group_id = ?
+Plan:
+SEARCH device_group_fwds USING INDEX idx_device_group_fwds_group (user_id=? AND group_id=?)
+USE TEMP B-TREE FOR DISTINCT
+
+Query: SELECT DISTINCT c.contact_id FROM connections c JOIN device_leases l ON l.agent_conn_id = c.agent_conn_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE c.user_id = ? AND l.held = 0 AND c.conn_status != 'deleted' AND ct.deleted = 0
+Plan:
+SEARCH c USING INDEX idx_connections_to_subscribe (user_id=?)
+SEARCH l USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?)
+SEARCH ct USING INTEGER PRIMARY KEY (rowid=?)
+USE TEMP B-TREE FOR DISTINCT
+
+Query: SELECT DISTINCT contact_id FROM device_pending_sends WHERE user_id = ?
+Plan:
+SEARCH device_pending_sends USING COVERING INDEX idx_device_pending_sends_contact (user_id=?)
+
+Query: SELECT DISTINCT ct.contact_id FROM contacts ct JOIN connections c ON c.contact_id = ct.contact_id WHERE ct.user_id = ? AND ct.deleted = 0 AND c.conn_status != 'deleted' ORDER BY ct.contact_id
+Plan:
+SEARCH ct USING INDEX idx_contacts_chat_ts (user_id=?)
+SEARCH c USING INDEX idx_connections_contact_id (contact_id=?)
+USE TEMP B-TREE FOR DISTINCT
+
+Query: SELECT DISTINCT group_id FROM device_group_fwds WHERE user_id = ?
+Plan:
+SEARCH device_group_fwds USING COVERING INDEX idx_device_group_fwds_group (user_id=?)
+
+Query: SELECT DISTINCT group_id FROM device_pending_group_sends WHERE user_id = ?
+Plan:
+SEARCH device_pending_group_sends USING COVERING INDEX idx_device_pending_group_sends_group (user_id=?)
+
+Query: SELECT DISTINCT m.group_id FROM connections c JOIN device_leases l ON l.agent_conn_id = c.agent_conn_id JOIN group_members m ON m.group_member_id = c.group_member_id WHERE c.user_id = ? AND l.held = 0 AND c.conn_status != 'deleted' AND m.member_status NOT IN ('left', 'removed', 'deleted', 'rejected')
+Plan:
+SEARCH c USING INDEX idx_connections_to_subscribe (user_id=?)
+SEARCH l USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?)
+SEARCH m USING INTEGER PRIMARY KEY (rowid=?)
+USE TEMP B-TREE FOR DISTINCT
 
 Query: SELECT DISTINCT msg_content_tag FROM chat_items WHERE user_id = ? AND  contact_id = ?  AND msg_content_tag IS NOT NULL ORDER BY msg_content_tag
 Plan:
@@ -8357,11 +9867,56 @@ Query: SELECT DISTINCT msg_content_tag FROM chat_items WHERE user_id = ? AND  no
 Plan:
 SEARCH chat_items USING COVERING INDEX idx_chat_items_note_folder_msg_content_tag_created_at (user_id=? AND note_folder_id=? AND msg_content_tag>?)
 
+Query: SELECT DISTINCT n.device_id FROM device_notices n JOIN devices d ON d.device_id = n.device_id WHERE n.user_id = ? AND n.kind = 'removed' AND d.device_status = ? ORDER BY n.device_id
+Plan:
+SCAN n USING INDEX idx_device_notices_device
+SEARCH d USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT DISTINCT n.device_id FROM device_notices n JOIN devices d ON d.device_id = n.device_id WHERE n.user_id = ? AND n.sent = 0 AND d.device_status = ? ORDER BY n.device_id
+Plan:
+SCAN n USING INDEX idx_device_notices_device
+SEARCH d USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT DISTINCT w.group_id FROM device_group_file_descrs w JOIN files f ON f.file_id = w.file_id AND f.group_id = w.group_id JOIN snd_files s ON s.file_id = w.file_id AND s.connection_id = w.connection_id JOIN xftp_file_descriptions d ON d.file_descr_id = s.file_descr_id JOIN chat_items i ON i.chat_item_id = f.chat_item_id JOIN connections c ON c.connection_id = w.connection_id WHERE w.user_id = ? AND COALESCE(f.cancelled, 0) = 0 AND d.file_descr_complete = 1 AND i.item_sent = 1 AND i.shared_msg_id IS NOT NULL AND i.item_deleted = 0
+Plan:
+SEARCH w USING INDEX idx_device_group_file_descrs_group (user_id=?)
+SEARCH f USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH s USING PRIMARY KEY (file_id=? AND connection_id=?)
+SEARCH i USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH d USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH c USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT EXISTS (SELECT 1 FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_ts > ?)
+Plan:
+SCAN CONSTANT ROW
+SCALAR SUBQUERY 1
+SEARCH chat_items USING INDEX idx_chat_items_contacts_item_viewed (user_id=? AND contact_id=?)
+
 Query: SELECT EXISTS (SELECT 1 FROM chat_items WHERE user_id = ? AND contact_id = ?)
 Plan:
 SCAN CONSTANT ROW
 SCALAR SUBQUERY 1
 SEARCH chat_items USING COVERING INDEX idx_chat_items_contacts_item_viewed (user_id=? AND contact_id=?)
+
+Query: SELECT EXISTS (SELECT 1 FROM chat_items WHERE user_id = ? AND note_folder_id IS NOT NULL AND item_text = ? AND item_ts = ?)
+Plan:
+SCAN CONSTANT ROW
+SCALAR SUBQUERY 1
+SEARCH chat_items USING INDEX idx_chat_items_note_folder_has_link_created_at (user_id=? AND note_folder_id>?)
+
+Query: SELECT EXISTS (SELECT 1 FROM connections WHERE agent_conn_id = ?)
+Plan:
+SCAN CONSTANT ROW
+SCALAR SUBQUERY 1
+SEARCH connections USING COVERING INDEX sqlite_autoindex_connections_1 (agent_conn_id=?)
+
+Query: SELECT EXISTS (SELECT 1 FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN group_members m ON m.group_member_id = c.group_member_id WHERE m.group_id = ? AND l.held = 0)
+Plan:
+SCAN CONSTANT ROW
+SCALAR SUBQUERY 1
+SEARCH m USING COVERING INDEX idx_group_members_group_id_index_in_group (group_id=?)
+SEARCH c USING INDEX idx_connections_group_member_id (group_member_id=?)
+SEARCH l USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?)
 
 Query: SELECT EXISTS (SELECT 1 FROM group_members WHERE group_id = ? AND member_id = ?)
 Plan:
@@ -8375,17 +9930,59 @@ SCAN CONSTANT ROW
 SCALAR SUBQUERY 1
 SEARCH group_relays USING COVERING INDEX idx_group_relays_chat_relay_id (chat_relay_id=?)
 
+Query: SELECT MAX(chat_item_id) FROM chat_items WHERE item_text LIKE 's1-%' OR item_text LIKE 'note-%'
+Plan:
+SEARCH chat_items
+
+Query: SELECT MAX(chat_item_id) FROM chat_items WHERE user_id = ? AND contact_id = ?
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_contact_id (contact_id=?)
+
+Query: SELECT MAX(chat_item_id) FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_content_tag IN ('sndCall', 'rcvCall')
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_contact_id (contact_id=?)
+
+Query: SELECT MAX(sent) FROM device_notices WHERE device_id = ? AND kind = ? AND COALESCE(ref_id, 0) = ?
+Plan:
+SEARCH device_notices USING INDEX idx_device_notices_device (device_id=?)
+
+Query: SELECT MIN(chat_item_id) FROM chat_items WHERE group_id IS NOT NULL AND (item_text LIKE 'g-%' OR item_text LIKE 'c-%')
+Plan:
+SEARCH chat_items
+
+Query: SELECT a.item_ts = b.item_ts FROM chat_items a, chat_items b WHERE a.item_text = ? AND b.item_text = ? AND a.item_sent = 0 AND b.item_sent = 0
+Plan:
+SCAN a
+SEARCH b USING AUTOMATIC PARTIAL COVERING INDEX (item_text=? AND item_sent=?)
+
 Query: SELECT accepted_at FROM operator_usage_conditions WHERE server_operator_id = ? AND conditions_commit = ?
 Plan:
 SEARCH operator_usage_conditions USING INDEX idx_operator_usage_conditions_conditions_commit (conditions_commit=? AND server_operator_id=?)
+
+Query: SELECT action_ts FROM device_action_times WHERE user_id = ? AND chat_key = ? AND kind = ?
+Plan:
+SEARCH device_action_times USING INDEX sqlite_autoindex_device_action_times_1 (user_id=? AND chat_key=? AND kind=?)
 
 Query: SELECT agent_conn_id FROM connections
 Plan:
 SCAN connections USING COVERING INDEX sqlite_autoindex_connections_1
 
+Query: SELECT agent_conn_id FROM connections WHERE contact_id = ? AND conn_type = 'contact' ORDER BY connection_id DESC LIMIT 1
+Plan:
+SEARCH connections USING INDEX idx_connections_contact_id (contact_id=?)
+
 Query: SELECT agent_conn_id FROM connections WHERE user_id = ? AND conn_req_inv IN (?,?) LIMIT 1
 Plan:
 SEARCH connections USING INDEX idx_connections_conn_req_inv (user_id=? AND conn_req_inv=?)
+
+Query: SELECT agent_conn_id FROM device_tombstones WHERE user_id = ? AND agent_conn_id IS NOT NULL AND deleted_at >= ? ORDER BY deleted_at
+Plan:
+SEARCH device_tombstones USING INDEX idx_device_tombstones_conn (user_id=? AND agent_conn_id>?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT agent_user_id FROM users WHERE local_display_name = 'alice'
+Plan:
+SEARCH users USING INDEX sqlite_autoindex_users_2 (local_display_name=?)
 
 Query: SELECT alert_acked_kind, alert_acked_episode FROM badge_purchases
 Plan:
@@ -8399,9 +9996,32 @@ Query: SELECT applied_complete_roster_version FROM groups WHERE group_id = ?
 Plan:
 SEARCH groups USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: SELECT archive_limit FROM device_archive
+Plan:
+SCAN device_archive
+
+Query: SELECT archive_limit FROM device_archive WHERE user_id = ?
+Plan:
+SEARCH device_archive USING INTEGER PRIMARY KEY (rowid=?)
+
 Query: SELECT auth_err_counter FROM connections WHERE user_id = ? AND connection_id = ?
 Plan:
 SEARCH connections USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT b.device_id, d.agent_conn_id, b.from_seq, b.to_seq, d.snd_acked FROM device_snd_bundles b JOIN devices d ON d.device_id = b.device_id WHERE b.file_id = ?
+Plan:
+SEARCH b USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH d USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT b.file_id, b.sent FROM device_snd_bundles b JOIN devices d ON d.device_id = b.device_id WHERE d.user_id = ? AND b.created_at < ?
+Plan:
+SEARCH d USING COVERING INDEX idx_devices_user_id (user_id=?)
+SEARCH b USING INDEX idx_device_snd_bundles_device (device_id=?)
+
+Query: SELECT b.file_id, r.agent_rcv_file_id FROM device_rcv_bundles b LEFT JOIN rcv_files r ON r.file_id = b.file_id WHERE b.device_id = ? AND b.to_seq <= ? AND b.applied IS NULL
+Plan:
+SCAN b
+SEARCH r USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 
 Query: SELECT badge_expiry, contact_profile_id FROM contact_profiles WHERE badge_proof IS NOT NULL ORDER BY contact_profile_id
 Plan:
@@ -8448,21 +10068,104 @@ Query: SELECT balance_checked FROM badge_ledger ORDER BY entry_id
 Plan:
 SCAN badge_ledger
 
+Query: SELECT before_msg_id, before_ts, complete, req_id, req_device_id, req_count, tried FROM device_history WHERE user_id = ? AND ? = 'direct' AND contact_id = ?
+Plan:
+SEARCH device_history USING INDEX sqlite_autoindex_device_history_1 (user_id=? AND contact_id=?)
+
+Query: SELECT before_msg_id, before_ts, complete, req_id, req_device_id, req_count, tried FROM device_history_chats WHERE user_id = ? AND chat_type = ? AND chat_id = ?
+Plan:
+SEARCH device_history_chats USING INDEX sqlite_autoindex_device_history_chats_1 (user_id=? AND chat_type=? AND chat_id=?)
+
+Query: SELECT c.agent_conn_id FROM chat_tags_chats t JOIN connections c ON c.contact_id = t.contact_id WHERE t.chat_tag_id = ? AND c.user_id = ?
+Plan:
+SEARCH c USING INDEX idx_connections_to_subscribe (user_id=?)
+SEARCH t USING COVERING INDEX idx_chat_tags_chats_chat_tag_id_contact_id (contact_id=? AND chat_tag_id=?)
+
+Query: SELECT c.agent_conn_id FROM connections c JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath'
+Plan:
+SCAN ct USING COVERING INDEX sqlite_autoindex_contacts_1
+SEARCH c USING INDEX idx_connections_contact_id (contact_id=?)
+
+Query: SELECT c.agent_conn_id FROM connections c JOIN group_members m ON m.group_member_id = c.group_member_id WHERE m.group_id = ?
+Plan:
+SEARCH m USING COVERING INDEX idx_group_members_group_id_index_in_group (group_id=?)
+SEARCH c USING INDEX idx_connections_group_member_id (group_member_id=?)
+
 Query: SELECT c.agent_conn_id FROM connections c JOIN group_members m ON m.group_member_id = c.group_member_id WHERE m.local_display_name = ?
 Plan:
 SCAN m USING COVERING INDEX idx_group_members_user_id_local_display_name
 SEARCH c USING INDEX idx_connections_group_member_id (group_member_id=?)
+
+Query: SELECT c.agent_conn_id FROM connections c JOIN group_members m ON m.group_member_id = c.group_member_id WHERE m.local_display_name = ? AND c.conn_status != 'deleted' ORDER BY c.connection_id DESC
+Plan:
+SCAN c
+SEARCH m USING INTEGER PRIMARY KEY (rowid=?)
 
 Query: SELECT c.agent_conn_id FROM connections c JOIN user_contact_links l ON l.user_contact_link_id = c.user_contact_link_id WHERE l.group_id IS NOT NULL
 Plan:
 SCAN c
 SEARCH l USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: SELECT c.agent_conn_id FROM connections c LEFT JOIN device_leases l ON l.agent_conn_id = c.agent_conn_id LEFT JOIN group_members m ON m.group_member_id = c.group_member_id WHERE c.user_id = ? AND (c.contact_id IS NOT NULL OR c.group_member_id IS NOT NULL) AND c.conn_status IN ('ready', 'snd-ready') AND (l.held IS NULL OR l.held = 1) AND (m.group_member_id IS NULL OR m.member_status NOT IN ('left', 'removed', 'deleted', 'rejected'))
+Plan:
+SEARCH c USING INDEX idx_connections_to_subscribe (user_id=?)
+SEARCH l USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?) LEFT-JOIN
+SEARCH m USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
+
+Query: SELECT c.agent_conn_id FROM files f JOIN connections c ON c.contact_id = f.contact_id WHERE f.user_id = ? AND f.created_at > ? AND (f.ci_file_status = 'snd_stored' OR f.ci_file_status LIKE 'snd_transfer%')
+Plan:
+SEARCH f USING INDEX idx_files_user_id (user_id=?)
+SEARCH c USING INDEX idx_connections_contact_id (contact_id=?)
+
+Query: SELECT c.agent_conn_id FROM files f JOIN group_members m ON m.group_id = f.group_id JOIN connections c ON c.group_member_id = m.group_member_id WHERE f.user_id = ? AND f.created_at > ? AND (f.ci_file_status = 'snd_stored' OR f.ci_file_status LIKE 'snd_transfer%')
+Plan:
+SEARCH f USING INDEX idx_files_user_id (user_id=?)
+SEARCH m USING COVERING INDEX idx_group_members_group_id_index_in_group (group_id=?)
+SEARCH c USING INDEX idx_connections_group_member_id (group_member_id=?)
+
 Query: SELECT c.agent_conn_id, d.agent_msg_id FROM chat_items i JOIN msg_deliveries d ON d.message_id = i.created_by_msg_id JOIN connections c ON c.connection_id = d.connection_id WHERE i.chat_item_id = ?
 Plan:
 SEARCH i USING INTEGER PRIMARY KEY (rowid=?)
 SEARCH d USING INDEX idx_msg_deliveries_message_id (message_id=?)
 SEARCH c USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT c.connection_id, c.agent_conn_id, m.message_id, (SELECT COALESCE(MAX(d.agent_msg_id), 0) FROM msg_deliveries d WHERE d.connection_id = c.connection_id AND d.message_id <= p.sending_after_msg) FROM device_pending_sends p JOIN connections c ON c.contact_id = p.contact_id AND c.user_id = p.user_id JOIN messages m ON m.connection_id = c.connection_id WHERE p.sending_after_msg IS NOT NULL AND m.message_id > p.sending_after_msg AND m.msg_sent = 1 AND m.chat_msg_event = 'x.msg.new' AND NOT EXISTS (SELECT 1 FROM msg_deliveries d2 WHERE d2.message_id = m.message_id) AND p.pending_id = ? ORDER BY m.message_id DESC LIMIT 1
+Plan:
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH c USING INDEX idx_connections_contact_id (contact_id=?)
+SEARCH m USING INDEX idx_messages_connection_id (connection_id=? AND rowid>?)
+CORRELATED SCALAR SUBQUERY 2
+SEARCH d2 USING COVERING INDEX idx_msg_deliveries_message_id (message_id=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH d USING INDEX idx_msg_deliveries_agent_msg_id (connection_id=?)
+
+Query: SELECT c.contact_id, MAX(d.device_name) FROM connections c JOIN device_leases l ON l.agent_conn_id = c.agent_conn_id JOIN devices d ON d.device_id = l.holder_device_id WHERE c.user_id = ? AND l.held = 0 AND c.contact_id IS NOT NULL GROUP BY c.contact_id
+Plan:
+SEARCH c USING INDEX idx_connections_to_subscribe (user_id=?)
+SEARCH l USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?)
+SEARCH d USING INTEGER PRIMARY KEY (rowid=?)
+USE TEMP B-TREE FOR GROUP BY
+
+Query: SELECT c.local_display_name FROM chat_tags_chats t JOIN contacts c ON c.contact_id = t.contact_id JOIN chat_tags g ON g.chat_tag_id = t.chat_tag_id WHERE g.chat_tag_text = 'friends'
+Plan:
+SCAN t USING COVERING INDEX idx_chat_tags_chats_chat_tag_id_contact_id
+SEARCH c USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH g USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT c.local_display_name FROM device_history h JOIN contacts c ON c.contact_id = h.contact_id ORDER BY c.chat_ts DESC, h.contact_id DESC
+Plan:
+SCAN h USING COVERING INDEX sqlite_autoindex_device_history_1
+SEARCH c USING INTEGER PRIMARY KEY (rowid=?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT c.security_code, c.security_code_verified_at FROM connections c JOIN group_members m ON m.group_member_id = c.group_member_id WHERE c.conn_type = 'member' AND m.member_category != 'user' AND m.local_display_name = ?
+Plan:
+SCAN c
+SEARCH m USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT change FROM device_pending_changes WHERE user_id = ? AND shared_msg_id = ? ORDER BY pending_change_id
+Plan:
+SEARCH device_pending_changes USING INDEX idx_device_pending_changes_msg (user_id=? AND shared_msg_id=?)
 
 Query: SELECT chat_deleted FROM contacts WHERE contact_id = 2
 Plan:
@@ -8476,13 +10179,53 @@ Query: SELECT chat_item_id FROM chat_items WHERE item_sent = 0 AND item_text LIK
 Plan:
 SCAN chat_items
 
+Query: SELECT chat_item_id FROM chat_items WHERE item_text = 'a note' AND note_folder_id IS NOT NULL
+Plan:
+SCAN chat_items
+
+Query: SELECT chat_item_id FROM chat_items WHERE item_text = 'c-1'
+Plan:
+SCAN chat_items
+
+Query: SELECT chat_item_id FROM chat_items WHERE item_text = ?
+Plan:
+SCAN chat_items
+
+Query: SELECT chat_item_id FROM chat_items WHERE item_text = ? AND item_sent = 0
+Plan:
+SCAN chat_items
+
 Query: SELECT chat_item_id FROM chat_items WHERE item_text LIKE '%' || ? || '%' ORDER BY chat_item_id DESC LIMIT 1
 Plan:
 SCAN chat_items
 
+Query: SELECT chat_item_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id = ?
+Plan:
+SEARCH chat_items USING COVERING INDEX idx_chat_items_direct_shared_msg_id (user_id=? AND contact_id=? AND shared_msg_id=?)
+
 Query: SELECT chat_item_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id = ? AND item_sent = ?
 Plan:
 SEARCH chat_items USING INDEX idx_chat_items_direct_shared_msg_id (user_id=? AND contact_id=? AND shared_msg_id=?)
+
+Query: SELECT chat_item_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id = ? ORDER BY chat_item_id LIMIT 1
+Plan:
+SEARCH chat_items USING COVERING INDEX idx_chat_items_direct_shared_msg_id (user_id=? AND contact_id=? AND shared_msg_id=?)
+
+Query: SELECT chat_item_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id IS NOT NULL AND item_deleted IN (0, 1) AND item_content_tag IN ('sndMsgContent', 'rcvMsgContent') AND (created_at < (SELECT created_at FROM chat_items WHERE chat_item_id = ?) OR (created_at = (SELECT created_at FROM chat_items WHERE chat_item_id = ?) AND chat_item_id < ?)) ORDER BY created_at DESC, chat_item_id DESC LIMIT ?
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_contacts_created_at (user_id=? AND contact_id=?)
+SCALAR SUBQUERY 1
+SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
+SCALAR SUBQUERY 2
+SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT chat_item_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id IS NOT NULL AND item_deleted IN (0, 1) AND item_content_tag IN ('sndMsgContent', 'rcvMsgContent') AND item_ts < ? ORDER BY created_at DESC, chat_item_id DESC LIMIT ?
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_contacts_created_at (user_id=? AND contact_id=?)
+
+Query: SELECT chat_item_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id IS NOT NULL AND item_deleted IN (0, 1) AND item_content_tag IN ('sndMsgContent', 'rcvMsgContent') ORDER BY created_at DESC, chat_item_id DESC LIMIT ?
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_contacts_created_at (user_id=? AND contact_id=?)
 
 Query: SELECT chat_item_id FROM chat_items WHERE user_id = ? AND group_id = ?  AND group_scope_tag = ? AND group_scope_group_member_id IS NOT DISTINCT FROM ? AND  item_status = ?  ORDER BY item_ts ASC, chat_item_id ASC LIMIT 1
 Plan:
@@ -8504,6 +10247,34 @@ Query: SELECT chat_item_id FROM chat_items WHERE user_id = ? AND group_id = ? AN
 Plan:
 SEARCH chat_items USING COVERING INDEX idx_chat_items_group_shared_msg_id (user_id=? AND group_id=? AND group_member_id=?)
 
+Query: SELECT chat_item_id FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND shared_msg_id = ? ORDER BY chat_item_id LIMIT 1
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_group_id_shared_msg_id (group_id=? AND shared_msg_id=?)
+
+Query: SELECT chat_item_id FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND shared_msg_id IS NOT NULL AND item_deleted IN (0, 1) AND item_content_tag IN ('sndMsgContent', 'rcvMsgContent') AND (item_ts < (SELECT item_ts FROM chat_items WHERE chat_item_id = ?) OR (item_ts = (SELECT item_ts FROM chat_items WHERE chat_item_id = ?) AND chat_item_id < ?)) ORDER BY item_ts DESC, chat_item_id DESC LIMIT ?
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_group_scope_item_ts (user_id=? AND group_id=? AND group_scope_tag=? AND group_scope_group_member_id=?)
+SCALAR SUBQUERY 1
+SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
+SCALAR SUBQUERY 2
+SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT chat_item_id FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND shared_msg_id IS NOT NULL AND item_deleted IN (0, 1) AND item_content_tag IN ('sndMsgContent', 'rcvMsgContent') AND item_ts < (SELECT item_ts FROM chat_items WHERE chat_item_id = ?) LIMIT 1
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_group_scope_item_ts (user_id=? AND group_id=? AND group_scope_tag=? AND group_scope_group_member_id=? AND item_ts<?)
+SCALAR SUBQUERY 1
+SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT chat_item_id FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND shared_msg_id IS NOT NULL AND item_deleted IN (0, 1) AND item_content_tag IN ('sndMsgContent', 'rcvMsgContent') AND item_ts = (SELECT item_ts FROM chat_items WHERE chat_item_id = ?) AND chat_item_id < ? ORDER BY chat_item_id DESC
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_group_scope_item_ts (user_id=? AND group_id=? AND group_scope_tag=? AND group_scope_group_member_id=? AND item_ts=? AND rowid<?)
+SCALAR SUBQUERY 1
+SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT chat_item_id FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND shared_msg_id IS NOT NULL AND item_deleted IN (0, 1) AND item_content_tag IN ('sndMsgContent', 'rcvMsgContent') ORDER BY item_ts DESC, chat_item_id DESC LIMIT ?
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_group_scope_item_ts (user_id=? AND group_id=? AND group_scope_tag=? AND group_scope_group_member_id=?)
+
 Query: SELECT chat_item_id FROM chat_items WHERE user_id = ? AND group_id = ? AND shared_msg_id = ? AND item_sent = ? AND group_member_id = ?
 Plan:
 SEARCH chat_items USING INDEX idx_chat_items_group_shared_msg_id (user_id=? AND group_id=? AND group_member_id=? AND shared_msg_id=?)
@@ -8511,6 +10282,26 @@ SEARCH chat_items USING INDEX idx_chat_items_group_shared_msg_id (user_id=? AND 
 Query: SELECT chat_item_id FROM chat_items WHERE user_id = ? AND group_id = ? AND shared_msg_id = ? AND item_sent = ? AND group_member_id IS NULL
 Plan:
 SEARCH chat_items USING INDEX idx_chat_items_group_shared_msg_id (user_id=? AND group_id=? AND group_member_id=? AND shared_msg_id=?)
+
+Query: SELECT chat_item_id FROM chat_items WHERE user_id = ? AND note_folder_id IS NOT NULL AND item_ts = ? AND item_text = ?
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_note_folder_has_link_created_at (user_id=? AND note_folder_id>?)
+
+Query: SELECT chat_item_id FROM device_files WHERE user_id = ? AND file_id = ?
+Plan:
+SEARCH device_files USING COVERING INDEX idx_device_files_file (user_id=? AND file_id=?)
+
+Query: SELECT chat_item_id FROM files WHERE user_id = ? AND file_id = ?
+Plan:
+SEARCH files USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT chat_item_id, item_ts, shared_msg_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_status = 'rcv_new'
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_contacts (user_id=? AND item_status=? AND contact_id=?)
+
+Query: SELECT chat_item_id, item_ts, shared_msg_id FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_status = 'rcv_new'
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_group_scope_stats_all (user_id=? AND item_status=? AND group_id=? AND group_scope_tag=? AND group_scope_group_member_id=?)
 
 Query: SELECT chat_item_id, shared_msg_id FROM chat_items WHERE user_id = ? AND group_id = ? AND group_member_id = ?
 Plan:
@@ -8524,9 +10315,21 @@ Query: SELECT chat_item_ttl FROM contacts WHERE contact_id = ? LIMIT 1
 Plan:
 SEARCH contacts USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: SELECT chat_item_ttl FROM contacts WHERE local_display_name = 'cath'
+Plan:
+SCAN contacts
+
 Query: SELECT chat_item_ttl FROM settings WHERE user_id = ? LIMIT 1
 Plan:
 SEARCH settings USING INDEX idx_settings_user_id (user_id=?)
+
+Query: SELECT chat_kind, chat_id, device_id, before_msg_id, before_ts FROM device_gaps WHERE user_id = ? ORDER BY chat_kind, chat_id LIMIT 1
+Plan:
+SEARCH device_gaps USING INDEX sqlite_autoindex_device_gaps_1 (user_id=?)
+
+Query: SELECT chat_kind, chat_id, reached FROM device_gaps WHERE user_id = ? AND req_id = ?
+Plan:
+SEARCH device_gaps USING INDEX sqlite_autoindex_device_gaps_1 (user_id=?)
 
 Query: SELECT chat_relay_id FROM chat_relays WHERE user_id = ? AND address = ? AND deleted = 1 LIMIT 1
 Plan:
@@ -8539,6 +10342,15 @@ SEARCH chat_tags_chats USING COVERING INDEX idx_chat_tags_chats_chat_tag_id_cont
 Query: SELECT chat_tag_id FROM chat_tags_chats WHERE group_id = ?
 Plan:
 SEARCH chat_tags_chats USING COVERING INDEX idx_chat_tags_chats_chat_tag_id_group_id (group_id=?)
+
+Query: SELECT chat_tag_id, chat_tag_text, chat_tag_emoji FROM chat_tags WHERE user_id = ? ORDER BY tag_order
+Plan:
+SEARCH chat_tags USING INDEX idx_chat_tags_user_id (user_id=?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT chat_type, chat_id, before_msg_id, before_ts, complete, req_id, req_device_id, req_count, tried FROM device_history_chats WHERE user_id = ? AND req_id = ?
+Plan:
+SEARCH device_history_chats USING INDEX sqlite_autoindex_device_history_chats_1 (user_id=?)
 
 Query: SELECT chunk_number FROM rcv_file_chunks WHERE file_id = ? ORDER BY chunk_number DESC LIMIT 1
 Plan:
@@ -8564,6 +10376,34 @@ Query: SELECT connection_id FROM connections WHERE user_id = ? AND group_member_
 Plan:
 SEARCH connections USING INDEX idx_connections_group_member_id (group_member_id=?)
 
+Query: SELECT connection_id, agent_conn_id, conn_level, via_contact, conn_status, conn_type, user_contact_link_id, contact_id, group_member_id, snd_file_id, rcv_file_id, created_at, user_id, updated_at, via_contact_uri_hash, xcontact_id, via_user_contact_link, custom_user_profile_id, conn_req_inv, local_alias, via_group_link, group_link_id, security_code, security_code_verified_at, auth_err_counter, peer_chat_min_version, peer_chat_max_version, to_subscribe, contact_conn_initiated, conn_chat_version, pq_support, pq_encryption, pq_snd_enabled, pq_rcv_enabled, quota_err_counter, short_link_inv, via_short_link_contact, via_contact_uri, relay_test, pres_header FROM connections WHERE group_member_id = ? AND conn_type = 'member' ORDER BY connection_id DESC LIMIT 1
+Plan:
+SEARCH connections USING INDEX idx_connections_group_member_id (group_member_id=?)
+
+Query: SELECT contact_id FROM connections WHERE agent_conn_id = ?
+Plan:
+SEARCH connections USING INDEX sqlite_autoindex_connections_1 (agent_conn_id=?)
+
+Query: SELECT contact_id FROM connections WHERE user_id = ? AND agent_conn_id = ? AND contact_id IS NOT NULL
+Plan:
+SEARCH connections USING INDEX sqlite_autoindex_connections_1 (agent_conn_id=?)
+
+Query: SELECT contact_id FROM contacts WHERE local_display_name = 'alice'
+Plan:
+SCAN contacts USING COVERING INDEX sqlite_autoindex_contacts_1
+
+Query: SELECT contact_id FROM contacts WHERE local_display_name = 'cath'
+Plan:
+SCAN contacts USING COVERING INDEX sqlite_autoindex_contacts_1
+
+Query: SELECT contact_id FROM contacts WHERE local_display_name = 'cath' AND is_user = 0
+Plan:
+SCAN contacts
+
+Query: SELECT contact_id FROM contacts WHERE local_display_name = ?
+Plan:
+SCAN contacts USING COVERING INDEX sqlite_autoindex_contacts_1
+
 Query: SELECT contact_id FROM contacts WHERE user_id = ? AND (chat_item_ttl > 0 OR chat_item_ttl IS NULL)
 Plan:
 SEARCH contacts USING INDEX idx_contacts_chat_ts (user_id=?)
@@ -8580,9 +10420,36 @@ Query: SELECT contact_id FROM contacts WHERE user_id = ? AND local_display_name 
 Plan:
 SEARCH contacts USING INDEX sqlite_autoindex_contacts_1 (user_id=? AND local_display_name=?)
 
+Query: SELECT contact_id FROM device_pending_sends WHERE user_id = ? UNION SELECT f.contact_id FROM files f JOIN snd_files s ON s.file_id = f.file_id JOIN xftp_file_descriptions d ON d.file_descr_id = s.file_descr_id JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE f.user_id = ? AND f.contact_id IS NOT NULL AND f.protocol = 'xftp' AND f.private_snd_file_descr IS NOT NULL AND COALESCE(f.cancelled, 0) = 0 AND s.file_inline IS NULL AND s.last_inline_msg_delivery_id IS NULL AND d.file_descr_complete = 1 AND i.item_sent = 1 AND i.shared_msg_id IS NOT NULL AND i.item_deleted = 0
+Plan:
+COMPOUND QUERY
+LEFT-MOST SUBQUERY
+SEARCH device_pending_sends USING COVERING INDEX idx_device_pending_sends_contact (user_id=?)
+UNION USING TEMP B-TREE
+SEARCH s USING INDEX idx_snd_files_last_inline_msg_delivery_id (last_inline_msg_delivery_id=?)
+SEARCH f USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH i USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH d USING INTEGER PRIMARY KEY (rowid=?)
+
 Query: SELECT contact_id FROM group_members WHERE contact_id = ? LIMIT 1
 Plan:
 SEARCH group_members USING COVERING INDEX idx_group_members_contact_id (contact_id=?)
+
+Query: SELECT contact_id, before_msg_id, before_ts, complete, req_id, req_device_id, req_count, tried FROM device_history WHERE user_id = ? AND req_id = ?
+Plan:
+SEARCH device_history USING INDEX sqlite_autoindex_device_history_1 (user_id=?)
+
+Query: SELECT contact_id, chat_item_id FROM chat_items WHERE item_text = 'react to this' AND item_sent = 0
+Plan:
+SCAN chat_items
+
+Query: SELECT contact_id, chat_item_id FROM chat_items WHERE item_text = ?
+Plan:
+SCAN chat_items
+
+Query: SELECT contact_id, chat_item_id FROM device_pending_sends WHERE user_id = ? AND pending_uid IS NOT NULL AND composed_msg IS NOT NULL
+Plan:
+SEARCH device_pending_sends USING INDEX idx_device_pending_sends_contact (user_id=?)
 
 Query: SELECT contact_id, conn_full_link_to_connect FROM contacts WHERE user_id = ? AND conn_short_link_to_connect = ?
 Plan:
@@ -8591,6 +10458,14 @@ SEARCH contacts USING INDEX idx_contacts_chat_ts (user_id=?)
 Query: SELECT contact_id, group_id FROM chat_items WHERE user_id = ? AND chat_item_id = ?
 Plan:
 SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT contact_profile_id FROM group_members WHERE group_member_id = ? AND contact_id IS NULL
+Plan:
+SEARCH group_members USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT contact_profile_id, display_name, full_name, properties, created_at, updated_at, image, user_id, incognito, local_alias, preferences, contact_link, short_descr, chat_peer_type, badge_proof, badge_pres_header, badge_expiry, badge_type, badge_verified, badge_extra, badge_master_key, badge_signature, badge_key_idx, contact_domain, contact_domain_proof, contact_domain_verified, description, preferences_json FROM contact_profiles WHERE contact_profile_id = ?
+Plan:
+SEARCH contact_profiles USING INTEGER PRIMARY KEY (rowid=?)
 
 Query: SELECT contact_request_id FROM contact_requests WHERE user_id = ? AND local_display_name = ?
 Plan:
@@ -8653,9 +10528,130 @@ Query: SELECT credit_error FROM badge_store_receipts WHERE payment IS NOT NULL A
 Plan:
 SCAN badge_store_receipts
 
+Query: SELECT ct.contact_id, ct.local_display_name, ct.contact_profile_id FROM connections c JOIN contacts ct ON ct.contact_id = c.contact_id WHERE c.user_id = ? AND c.agent_conn_id = ? AND ct.deleted = 0
+Plan:
+SEARCH c USING INDEX sqlite_autoindex_connections_1 (agent_conn_id=?)
+SEARCH ct USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT ct.local_display_name FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE l.held = 1 ORDER BY ct.contact_id LIMIT 1
+Plan:
+SCAN l
+SEARCH c USING INDEX sqlite_autoindex_connections_1 (agent_conn_id=?)
+SEARCH ct USING INTEGER PRIMARY KEY (rowid=?)
+USE TEMP B-TREE FOR ORDER BY
+
 Query: SELECT current_badge_type FROM badge_purchases ORDER BY badge_purchase_id
 Plan:
 SCAN badge_purchases
+
+Query: SELECT device_action_id, action FROM device_actions WHERE user_id = ? ORDER BY device_action_id
+Plan:
+SEARCH device_actions USING INDEX idx_device_actions_user_id (user_id=?)
+
+Query: SELECT device_id FROM devices WHERE device_uid = ?
+Plan:
+SCAN devices
+
+Query: SELECT device_id FROM devices WHERE user_id = ? AND intro_from_id = ? AND intro_new_id = ? AND device_status NOT IN (?,?,?) ORDER BY device_id LIMIT 1
+Plan:
+SEARCH devices USING INDEX idx_devices_user_id (user_id=?)
+
+Query: SELECT device_id, agent_conn_id FROM devices WHERE device_uid = ?
+Plan:
+SCAN devices
+
+Query: SELECT device_id, agent_conn_id FROM devices WHERE user_id = ? AND intro_pending = ? AND device_status = ? ORDER BY device_id
+Plan:
+SEARCH devices USING INDEX idx_devices_user_id (user_id=?)
+
+Query: SELECT device_id, agent_conn_id, device_name, device_status, local_verified, peer_verified, initiator, created_at, last_seen_at, (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id) FROM devices WHERE user_id = ? AND device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH o USING PRIMARY KEY (device_id=?)
+
+Query: SELECT device_id, agent_conn_id, device_name, device_status, local_verified, peer_verified, initiator, created_at, last_seen_at, (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id) FROM devices WHERE user_id = ? AND device_status = ? AND device_id IN (SELECT device_id FROM device_notices WHERE kind = 'lm-removed' AND COALESCE(ref_id, 0) = 0 GROUP BY device_id HAVING MAX(sent) = 0) ORDER BY device_id
+Plan:
+SEARCH devices USING INDEX idx_devices_user_id (user_id=? AND rowid=?)
+LIST SUBQUERY 2
+SCAN device_notices USING INDEX idx_device_notices_device
+CORRELATED SCALAR SUBQUERY 1
+SEARCH o USING PRIMARY KEY (device_id=?)
+
+Query: SELECT device_id, agent_conn_id, device_name, device_status, local_verified, peer_verified, initiator, created_at, last_seen_at, (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id) FROM devices WHERE user_id = ? AND device_status = ? ORDER BY device_id
+Plan:
+SEARCH devices USING INDEX idx_devices_user_id (user_id=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH o USING PRIMARY KEY (device_id=?)
+
+Query: SELECT device_id, agent_conn_id, device_name, device_status, local_verified, peer_verified, initiator, created_at, last_seen_at, (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id) FROM devices WHERE user_id = ? AND device_status NOT IN (?,?) ORDER BY device_id
+Plan:
+SEARCH devices USING INDEX idx_devices_user_id (user_id=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH o USING PRIMARY KEY (device_id=?)
+
+Query: SELECT device_id, agent_conn_id, device_name, device_status, local_verified, peer_verified, initiator, created_at, last_seen_at, (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id) FROM devices WHERE user_id = ? AND device_uid = ?
+Plan:
+SEARCH devices USING INDEX idx_devices_user_id (user_id=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH o USING PRIMARY KEY (device_id=?)
+
+Query: SELECT device_id, agent_conn_id, device_name, device_status, local_verified, peer_verified, initiator, created_at, last_seen_at, (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id) FROM devices WHERE user_id = ? ORDER BY device_id
+Plan:
+SEARCH devices USING INDEX idx_devices_user_id (user_id=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH o USING PRIMARY KEY (device_id=?)
+
+Query: SELECT device_id, flow FROM devices WHERE agent_conn_id = ?
+Plan:
+SEARCH devices USING INDEX sqlite_autoindex_devices_1 (agent_conn_id=?)
+
+Query: SELECT device_id, req_json, file_name, file_size, file_digest, uploaded FROM device_file_uploads WHERE file_id = ?
+Plan:
+SEARCH device_file_uploads USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT device_id, to_seq FROM device_rcv_bundles WHERE file_id = ?
+Plan:
+SEARCH device_rcv_bundles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT device_uid FROM device_list_uids WHERE user_id = ? ORDER BY device_uid
+Plan:
+SEARCH device_list_uids USING COVERING INDEX sqlite_autoindex_device_list_uids_1 (user_id=?)
+
+Query: SELECT device_uid FROM device_profiles WHERE user_id = ? AND device_uid IS NOT NULL
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT device_uid FROM device_removed_uids ORDER BY device_uid
+Plan:
+SCAN device_removed_uids USING COVERING INDEX sqlite_autoindex_device_removed_uids_1
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT device_uid FROM device_removed_uids WHERE user_id = ? ORDER BY created_at, device_uid
+Plan:
+SEARCH device_removed_uids USING INDEX sqlite_autoindex_device_removed_uids_1 (user_id=?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT device_uid FROM devices WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT df.chat_item_id FROM device_files df JOIN files f ON f.file_id = df.file_id WHERE df.user_id = ? AND df.file_id = ? AND f.chat_item_id IS NULL
+Plan:
+SEARCH f USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH df USING COVERING INDEX idx_device_files_file (user_id=? AND file_id=?)
+
+Query: SELECT display_name FROM contact_profiles WHERE incognito = 1
+Plan:
+SCAN contact_profiles
+
+Query: SELECT enable_ntfs FROM contacts WHERE local_display_name = 'cath'
+Plan:
+SCAN contacts
+
+Query: SELECT enabled FROM device_profiles WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
 
 Query: SELECT entry_id FROM badge_ledger WHERE badge_purchase_id = ? AND entry_uuid = ?
 Plan:
@@ -8675,9 +10671,138 @@ Plan:
 SCAN badge_issuances
 USE TEMP B-TREE FOR ORDER BY
 
+Query: SELECT f.ci_file_status FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = ? AND i.contact_id IS NOT NULL
+Plan:
+SCAN i
+SEARCH f USING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT f.ci_file_status FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = ? AND i.group_id IS NOT NULL
+Plan:
+SCAN i USING COVERING INDEX idx_chat_items_groups_msg_content_tag_deleted
+SEARCH f USING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT f.ci_file_status FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = ?
+Plan:
+SCAN i
+SEARCH f USING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT f.ci_file_status, f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.contact_id IS NOT NULL AND i.item_sent = 1 AND i.item_text = ?
+Plan:
+SCAN i
+SEARCH f USING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT f.ci_file_status, f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.group_id IS NOT NULL AND i.item_text = ?
+Plan:
+SCAN i
+SEARCH f USING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT f.ci_file_status, f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = 0 AND i.item_text = ?
+Plan:
+SCAN i
+SEARCH f USING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT f.ci_file_status, f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = 1 AND i.item_text = ?
+Plan:
+SCAN i
+SEARCH f USING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT f.ci_file_status, f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = ?
+Plan:
+SCAN i
+SEARCH f USING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT f.file_id FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = ?
+Plan:
+SCAN i
+SEARCH f USING COVERING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT f.file_id FROM files f JOIN rcv_files r ON r.file_id = f.file_id LEFT JOIN xftp_file_descriptions d ON d.file_descr_id = r.file_descr_id WHERE f.user_id = ? AND f.chat_item_id = ? AND f.protocol = 'xftp' AND COALESCE(f.cancelled, 0) = 0 AND (r.file_descr_id IS NULL OR (d.file_descr_part_no = 0 AND d.file_descr_text = ''))
+Plan:
+SEARCH f USING INDEX idx_files_user_id (user_id=?)
+SEARCH r USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
+
+Query: SELECT f.file_id, s.connection_id, i.shared_msg_id, d.file_descr_text, f.file_expires_at FROM files f JOIN snd_files s ON s.file_id = f.file_id JOIN xftp_file_descriptions d ON d.file_descr_id = s.file_descr_id JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE f.user_id = ? AND f.contact_id IS NOT NULL AND f.protocol = 'xftp' AND f.private_snd_file_descr IS NOT NULL AND COALESCE(f.cancelled, 0) = 0 AND s.file_inline IS NULL AND s.last_inline_msg_delivery_id IS NULL AND d.file_descr_complete = 1 AND i.item_sent = 1 AND i.shared_msg_id IS NOT NULL AND i.item_deleted = 0 AND f.contact_id = ? ORDER BY f.file_id
+Plan:
+SEARCH s USING INDEX idx_snd_files_last_inline_msg_delivery_id (last_inline_msg_delivery_id=?)
+SEARCH f USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH i USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH d USING INTEGER PRIMARY KEY (rowid=?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.contact_id IS NOT NULL
+Plan:
+SCAN f
+SEARCH i USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = ? AND i.contact_id IS NOT NULL
+Plan:
+SCAN i
+SEARCH f USING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_sent = ? AND i.group_id IS NOT NULL
+Plan:
+SCAN i USING COVERING INDEX idx_chat_items_groups_msg_content_tag_deleted
+SEARCH f USING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT f.file_path, f.file_crypto_key, f.file_crypto_nonce FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = ? AND f.ci_file_status = 'rcv_complete'
+Plan:
+SCAN f
+SEARCH i USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT f.file_size FROM device_history_files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE i.item_text = 'm-6' AND f.file_name = 'photo.jpg' AND f.file_sent = 1 AND f.source_has = 1
+Plan:
+SCAN i
+SEARCH f USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT f.user_id, f.chat_item_id, i.contact_id, i.group_id FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id JOIN device_history_files h ON h.chat_item_id = f.chat_item_id JOIN rcv_files r ON r.file_id = f.file_id LEFT JOIN xftp_file_descriptions d ON d.file_descr_id = r.file_descr_id WHERE f.file_id = ? AND f.ci_file_status = 'rcv_invitation' AND COALESCE(f.cancelled, 0) = 0 AND (r.file_descr_id IS NULL OR (d.file_descr_part_no = 0 AND d.file_descr_text = ''))
+Plan:
+SEARCH f USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH i USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH h USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH r USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
+
+Query: SELECT f.user_id, f.chat_item_id, i.contact_id, i.group_id FROM files f JOIN chat_items i ON i.chat_item_id = f.chat_item_id WHERE f.file_id = ? AND f.ci_file_status = ?
+Plan:
+SEARCH f USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH i USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT file_id FROM device_file_uploads WHERE user_id = ? AND device_id = ? AND req_id = ?
+Plan:
+SCAN device_file_uploads
+
+Query: SELECT file_id FROM device_file_uploads WHERE user_id = ? AND updated_at < ?
+Plan:
+SCAN device_file_uploads
+
+Query: SELECT file_id FROM device_files WHERE user_id = ? AND chat_item_id = ?
+Plan:
+SEARCH device_files USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT file_id FROM device_snd_bundles WHERE device_id = ? AND to_seq <= ?
+Plan:
+SEARCH device_snd_bundles USING INDEX idx_device_snd_bundles_device (device_id=?)
+
+Query: SELECT file_id FROM device_snd_bundles WHERE device_id = ? AND to_seq = ? AND sent = 1
+Plan:
+SEARCH device_snd_bundles USING INDEX idx_device_snd_bundles_device (device_id=?)
+
+Query: SELECT file_id FROM files WHERE user_id = ? AND chat_item_id = ? ORDER BY file_id DESC LIMIT 1
+Plan:
+SEARCH files USING INDEX idx_files_user_id (user_id=?)
+
 Query: SELECT file_id FROM files WHERE user_id = ? AND redirect_file_id = ?
 Plan:
 SEARCH files USING INDEX idx_files_redirect_file_id (redirect_file_id=?)
+
+Query: SELECT file_id, agent_snd_file_id FROM files WHERE user_id = ? AND contact_id = ? AND chat_item_id IS NULL AND redirect_file_id IS NULL AND agent_snd_file_id IS NOT NULL AND created_at >= ?
+Plan:
+SEARCH files USING INDEX idx_files_contact_id (contact_id=?)
+
+Query: SELECT file_id, file_name, file_size, file_digest, ci_file_status, file_path, file_crypto_key, file_crypto_nonce, file_expires_at, created_at FROM files WHERE user_id = ? AND file_id = ?
+Plan:
+SEARCH files USING INTEGER PRIMARY KEY (rowid=?)
 
 Query: SELECT file_id, file_path FROM files WHERE roster_transfer_id = ?
 Plan:
@@ -8687,6 +10812,17 @@ Query: SELECT file_id, file_path FROM files WHERE user_id = ? AND group_id = ? A
 Plan:
 SEARCH files USING INDEX idx_files_group_id (group_id=?)
 
+Query: SELECT file_id, status, attached, device_row FROM e9h5h_seen WHERE status LIKE 'rcv_complete%'
+Error: SQLite3 returned ErrorError while attempting to perform prepare "explain query plan SELECT file_id, status, attached, device_row FROM e9h5h_seen WHERE status LIKE 'rcv_complete%'": no such table: e9h5h_seen
+
+Query: SELECT file_name, file_size, file_digest FROM device_history_files WHERE user_id = ? AND chat_item_id = ?
+Plan:
+SEARCH device_history_files USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT file_name, file_size, file_digest, ci_file_status, file_path FROM files WHERE user_id = ? AND chat_item_id = ? ORDER BY file_id LIMIT 1
+Plan:
+SEARCH files USING INDEX idx_files_user_id (user_id=?)
+
 Query: SELECT file_type FROM files WHERE user_id = ? AND group_id = ? AND shared_msg_id = ? LIMIT 1
 Plan:
 SEARCH files USING INDEX idx_files_group_id_shared_msg_id (group_id=? AND shared_msg_id=?)
@@ -8695,17 +10831,34 @@ Query: SELECT g.inv_queue_info FROM groups g WHERE g.group_id = ? AND g.user_id 
 Plan:
 SEARCH g USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: SELECT group_fwd_id, agent_conn_id, notification, msg_body FROM device_group_fwds WHERE user_id = ? AND group_id = ? ORDER BY group_fwd_id
+Plan:
+SEARCH device_group_fwds USING INDEX idx_device_group_fwds_group (user_id=? AND group_id=?)
+
 Query: SELECT group_id FROM group_members WHERE group_member_id = ?
 Plan:
 SEARCH group_members USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT group_id FROM group_members WHERE user_id = ? AND member_category = 'user' AND member_id = ?
+Plan:
+SEARCH group_members USING INDEX idx_group_members_user_id (user_id=?)
 
 Query: SELECT group_id FROM groups WHERE inv_queue_info = ? AND user_id = ? LIMIT 1
 Plan:
 SEARCH groups USING INDEX sqlite_autoindex_groups_2 (user_id=?)
 
+Query: SELECT group_id FROM groups WHERE local_display_name = 'team'
+Plan:
+SCAN groups USING COVERING INDEX sqlite_autoindex_groups_1
+
 Query: SELECT group_id FROM groups WHERE user_id = ? AND (chat_item_ttl > 0 OR chat_item_ttl IS NULL)
 Plan:
 SEARCH groups USING INDEX sqlite_autoindex_groups_2 (user_id=?)
+
+Query: SELECT group_id FROM groups WHERE user_id = ? AND created_at >= ? ORDER BY group_id
+Plan:
+SEARCH groups USING INDEX sqlite_autoindex_groups_2 (user_id=?)
+USE TEMP B-TREE FOR ORDER BY
 
 Query: SELECT group_id FROM groups WHERE user_id = ? AND creating_in_progress = 1 AND created_at <= ?
 Plan:
@@ -8719,9 +10872,34 @@ Query: SELECT group_id FROM user_contact_links WHERE user_id = ? AND user_contac
 Plan:
 SEARCH user_contact_links USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: SELECT group_id, chat_item_id FROM device_pending_group_sends WHERE user_id = ? AND pending_uid IS NOT NULL
+Plan:
+SEARCH device_pending_group_sends USING INDEX idx_device_pending_group_sends_group (user_id=?)
+
+Query: SELECT group_id, member_id FROM group_members WHERE user_id = ? AND member_category = 'user' ORDER BY group_id
+Plan:
+SEARCH group_members USING INDEX idx_group_members_group_id (user_id=?)
+
 Query: SELECT group_id, relay_own_status FROM groups WHERE relay_own_status IS NOT NULL ORDER BY group_id
 Plan:
 SCAN groups
+
+Query: SELECT group_id, user_id, local_display_name, group_profile_id, inv_queue_info, created_at, updated_at, chat_item_id, enable_ntfs, unread_chat, chat_ts, favorite, send_rcpts, via_group_link_uri_hash, user_member_profile_sent_at, custom_data, ui_themes, business_member_id, business_chat, business_xcontact_id, customer_member_id, chat_item_ttl, local_alias, members_require_attention, conn_full_link_to_connect, conn_short_link_to_connect, conn_link_started_connection, welcome_shared_msg_id, request_shared_msg_id, conn_link_prepared_connection, via_group_link_uri, summary_current_members_count, member_index, use_relays, creating_in_progress, relay_own_status, relay_request_inv_id, relay_request_group_link, relay_request_peer_chat_min_version, relay_request_peer_chat_max_version, relay_request_failed, relay_request_err_reason, root_priv_key, root_pub_key, member_priv_key, public_member_count, relay_request_retries, relay_request_delay, relay_request_execute_at, relay_inactive_at, relay_sent_web_domain, roster_version, roster_msg_body, roster_msg_chat_binding, roster_msg_signatures, roster_sending_owner_gm_id, roster_broker_ts, roster_blob, group_domain_verified, stored_roster_version, applied_complete_roster_version, relay_request_public_group_id, silently_removed FROM groups WHERE user_id = ?
+Plan:
+SEARCH groups USING INDEX sqlite_autoindex_groups_2 (user_id=?)
+
+Query: SELECT group_id, user_id, local_display_name, group_profile_id, inv_queue_info, created_at, updated_at, chat_item_id, enable_ntfs, unread_chat, chat_ts, favorite, send_rcpts, via_group_link_uri_hash, user_member_profile_sent_at, custom_data, ui_themes, business_member_id, business_chat, business_xcontact_id, customer_member_id, chat_item_ttl, local_alias, members_require_attention, conn_full_link_to_connect, conn_short_link_to_connect, conn_link_started_connection, welcome_shared_msg_id, request_shared_msg_id, conn_link_prepared_connection, via_group_link_uri, summary_current_members_count, member_index, use_relays, creating_in_progress, relay_own_status, relay_request_inv_id, relay_request_group_link, relay_request_peer_chat_min_version, relay_request_peer_chat_max_version, relay_request_failed, relay_request_err_reason, root_priv_key, root_pub_key, member_priv_key, public_member_count, relay_request_retries, relay_request_delay, relay_request_execute_at, relay_inactive_at, relay_sent_web_domain, roster_version, roster_msg_body, roster_msg_chat_binding, roster_msg_signatures, roster_sending_owner_gm_id, roster_broker_ts, roster_blob, group_domain_verified, stored_roster_version, applied_complete_roster_version, relay_request_public_group_id, silently_removed FROM groups WHERE user_id = ? AND group_id = ?
+Plan:
+SEARCH groups USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT group_key FROM device_tombstones WHERE user_id = ? AND group_key IS NOT NULL AND deleted_at >= ? ORDER BY deleted_at
+Plan:
+SEARCH device_tombstones USING INDEX idx_device_tombstones_group (user_id=? AND group_key>?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT group_member_id FROM group_members WHERE group_id = ? AND member_id = ?
+Plan:
+SEARCH group_members USING COVERING INDEX sqlite_autoindex_group_members_1 (group_id=? AND member_id=?)
 
 Query: SELECT group_member_id FROM group_members WHERE local_display_name = 'bob'
 Plan:
@@ -8747,17 +10925,120 @@ Query: SELECT group_member_id FROM group_members WHERE user_id = ? AND group_id 
 Plan:
 SEARCH group_members USING INDEX idx_group_members_group_id (user_id=? AND group_id=?)
 
+Query: SELECT group_member_id, group_id, member_id, member_role, member_category, member_status, invited_by, sent_inv_queue_info, group_queue_info, direct_queue_info, user_id, local_display_name, contact_profile_id, contact_id, created_at, updated_at, member_profile_id, show_messages, xgrplinkmem_received, invited_by_group_member_id, peer_chat_min_version, peer_chat_max_version, member_restriction, support_chat_ts, support_chat_items_unread, support_chat_items_member_attention, support_chat_items_mentions, support_chat_last_msg_from_member_ts, member_xcontact_id, member_welcome_shared_msg_id, index_in_group, member_relations_vector, relay_link, member_pub_key, removed_at, roster_served_version, member_security_code, member_security_code_verified_at, invited_via_group_member_id FROM group_members WHERE group_id = ? ORDER BY group_member_id
+Plan:
+SEARCH group_members USING INDEX idx_group_members_group_id_index_in_group (group_id=?)
+USE TEMP B-TREE FOR ORDER BY
+
 Query: SELECT group_member_id, member_category FROM group_members WHERE user_id = ? AND group_id = ? AND member_id = ?
 Plan:
 SEARCH group_members USING INDEX sqlite_autoindex_group_members_1 (group_id=? AND member_id=?)
+
+Query: SELECT group_profile_id FROM groups WHERE group_id = ?
+Plan:
+SEARCH groups USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT group_profile_id, display_name, full_name, properties, created_at, updated_at, image, user_id, preferences, description, member_admission, short_descr, group_type, group_link, public_group_id, group_web_page, group_domain, domain_web_page, allow_embedding, group_domain_proof, preferences_json, chat_layout FROM group_profiles WHERE group_profile_id = ?
+Plan:
+SEARCH group_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT handover_ack FROM devices WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT handover_seq FROM device_profiles WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT held FROM device_leases WHERE agent_conn_id = ?
+Plan:
+SEARCH device_leases USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?)
+
+Query: SELECT hex(l.agent_conn_id) FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id WHERE l.held = 1 AND c.contact_id IS NOT NULL ORDER BY 1
+Plan:
+SCAN l
+SEARCH c USING INDEX sqlite_autoindex_connections_1 (agent_conn_id=?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT hs.chat_type, hs.chat_id, hs.req_device_id, hs.req_at FROM (SELECT 'direct' AS chat_type, h.contact_id AS chat_id, h.req_device_id AS req_device_id, h.req_at AS req_at, h.asked_at AS asked_at, c.chat_ts AS chat_ts FROM device_history h JOIN contacts c ON c.contact_id = h.contact_id WHERE h.user_id = ? AND h.complete = 0 UNION ALL SELECT h.chat_type AS chat_type, h.chat_id AS chat_id, h.req_device_id AS req_device_id, h.req_at AS req_at, h.asked_at AS asked_at, COALESCE(g.chat_ts, n.chat_ts) AS chat_ts FROM device_history_chats h LEFT JOIN groups g ON h.chat_type = 'group' AND g.group_id = h.chat_id LEFT JOIN note_folders n ON h.chat_type = 'local' AND n.note_folder_id = h.chat_id WHERE h.user_id = ? AND h.complete = 0) AS hs ORDER BY hs.asked_at IS NULL, hs.asked_at DESC, hs.chat_type = 'group', hs.chat_ts DESC, hs.chat_type ASC, hs.chat_id DESC
+Plan:
+CO-ROUTINE hs
+COMPOUND QUERY
+LEFT-MOST SUBQUERY
+SEARCH h USING INDEX sqlite_autoindex_device_history_1 (user_id=?)
+SEARCH c USING INTEGER PRIMARY KEY (rowid=?)
+UNION ALL
+SEARCH h USING INDEX sqlite_autoindex_device_history_chats_1 (user_id=?)
+SEARCH g USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
+SEARCH n USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
+SCAN hs
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT i.chat_item_id, i.item_ts FROM chat_items i WHERE i.user_id = ? AND i.note_folder_id = ? AND i.item_content_tag = 'sndMsgContent' AND NOT EXISTS (SELECT 1 FROM files f WHERE f.chat_item_id = i.chat_item_id) AND i.item_ts < ? LIMIT 1
+Plan:
+SEARCH i USING INDEX idx_chat_items_note_folder_has_link_created_at (user_id=? AND note_folder_id=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH f USING COVERING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT i.chat_item_id, i.item_ts FROM chat_items i WHERE i.user_id = ? AND i.note_folder_id = ? AND i.item_content_tag = 'sndMsgContent' AND NOT EXISTS (SELECT 1 FROM files f WHERE f.chat_item_id = i.chat_item_id) AND i.item_ts < ? ORDER BY i.item_ts DESC, i.chat_item_id DESC LIMIT ?
+Plan:
+SEARCH i USING INDEX idx_chat_items_note_folder_has_link_created_at (user_id=? AND note_folder_id=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH f USING COVERING INDEX idx_files_chat_item_id (chat_item_id=?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT i.chat_item_id, i.item_ts FROM chat_items i WHERE i.user_id = ? AND i.note_folder_id = ? AND i.item_content_tag = 'sndMsgContent' AND NOT EXISTS (SELECT 1 FROM files f WHERE f.chat_item_id = i.chat_item_id) AND i.item_ts = ? AND i.chat_item_id < ? ORDER BY i.item_ts DESC, i.chat_item_id DESC
+Plan:
+SEARCH i USING INDEX chat_items_note_folder_id (note_folder_id=? AND rowid<?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH f USING COVERING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT i.chat_item_id, i.item_ts FROM chat_items i WHERE i.user_id = ? AND i.note_folder_id = ? AND i.item_content_tag = 'sndMsgContent' AND NOT EXISTS (SELECT 1 FROM files f WHERE f.chat_item_id = i.chat_item_id) AND i.item_ts = ? ORDER BY i.item_ts DESC, i.chat_item_id DESC
+Plan:
+SEARCH i USING INDEX chat_items_note_folder_id (note_folder_id=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH f USING COVERING INDEX idx_files_chat_item_id (chat_item_id=?)
+
+Query: SELECT i.chat_item_id, i.item_ts FROM chat_items i WHERE i.user_id = ? AND i.note_folder_id = ? AND i.item_content_tag = 'sndMsgContent' AND NOT EXISTS (SELECT 1 FROM files f WHERE f.chat_item_id = i.chat_item_id) ORDER BY i.item_ts DESC, i.chat_item_id DESC LIMIT ?
+Plan:
+SEARCH i USING INDEX idx_chat_items_note_folder_has_link_created_at (user_id=? AND note_folder_id=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH f USING COVERING INDEX idx_files_chat_item_id (chat_item_id=?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT i.item_text FROM chat_items i JOIN contacts ct ON ct.contact_id = i.contact_id WHERE ct.local_display_name = 'cath' AND i.item_sent = 1 AND i.item_content_tag = 'sndMsgContent' ORDER BY i.created_at, i.chat_item_id
+Plan:
+SCAN i USING INDEX idx_chat_items_groups_msg_content_tag_deleted
+SEARCH ct USING INTEGER PRIMARY KEY (rowid=?)
+USE TEMP B-TREE FOR ORDER BY
 
 Query: SELECT image FROM contact_profiles WHERE display_name = ? LIMIT 1
 Plan:
 SEARCH contact_profiles USING INDEX contact_profiles_index (display_name=?)
 
+Query: SELECT index_in_group FROM group_members WHERE local_display_name = 'dan'
+Plan:
+SCAN group_members
+
+Query: SELECT index_in_group, member_relations_vector FROM group_members WHERE local_display_name = 'cath'
+Plan:
+SCAN group_members
+
+Query: SELECT index_in_group, member_relations_vector FROM group_members WHERE local_display_name = 'dan'
+Plan:
+SCAN group_members
+
 Query: SELECT index_in_group, member_relations_vector FROM group_members WHERE local_display_name = ?
 Plan:
 SCAN group_members
+
+Query: SELECT intro_pending FROM devices WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT introduced FROM devices WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
 
 Query: SELECT issue_error_at FROM badge_purchases
 Plan:
@@ -8775,6 +11056,14 @@ Query: SELECT item_deleted FROM chat_items WHERE chat_item_id = ?
 Plan:
 SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: SELECT item_deleted FROM chat_items WHERE item_text = ?
+Plan:
+SCAN chat_items
+
+Query: SELECT item_floor FROM device_gaps WHERE user_id = ? AND req_id = ?
+Plan:
+SEARCH device_gaps USING INDEX sqlite_autoindex_device_gaps_1 (user_id=?)
+
 Query: SELECT item_status FROM chat_items WHERE chat_item_id IN (SELECT chat_item_id FROM files)
 Plan:
 SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
@@ -8786,6 +11075,18 @@ Plan:
 SCAN chat_items
 
 Query: SELECT item_status FROM chat_items WHERE item_text = ?
+Plan:
+SCAN chat_items
+
+Query: SELECT item_status FROM chat_items WHERE item_text = ? AND item_sent = 0
+Plan:
+SCAN chat_items
+
+Query: SELECT item_status FROM chat_items WHERE item_text = ? AND item_sent = 1
+Plan:
+SCAN chat_items
+
+Query: SELECT item_status FROM chat_items WHERE item_text = ? AND item_sent = ?
 Plan:
 SCAN chat_items
 
@@ -8801,13 +11102,162 @@ Query: SELECT item_text FROM chat_items WHERE chat_item_id = ?
 Plan:
 SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: SELECT item_text FROM chat_items WHERE group_id IS NOT NULL AND (item_text LIKE 'g-%' OR item_text LIKE 'c-%') ORDER BY item_ts, chat_item_id
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_group_id (group_id>?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT item_text FROM chat_items WHERE item_text LIKE 'g3-fwd-%' AND item_sent = 0 AND forwarded_by_group_member_id IS NOT NULL ORDER BY chat_item_id
+Plan:
+SCAN chat_items
+
+Query: SELECT item_text FROM chat_items WHERE item_text LIKE 'h-%' OR item_text LIKE 'c-%' ORDER BY created_at, chat_item_id
+Plan:
+SCAN chat_items
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT item_text FROM chat_items WHERE item_text LIKE 'incoming call:%' ORDER BY chat_item_id DESC LIMIT 1
+Plan:
+SCAN chat_items
+
+Query: SELECT item_text FROM chat_items WHERE item_text LIKE 's1-%' OR item_text LIKE 'live-%' ORDER BY created_at, chat_item_id
+Plan:
+SCAN chat_items
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT item_text FROM chat_items WHERE item_text LIKE 'short %' AND item_sent = 0 ORDER BY chat_item_id
+Plan:
+SCAN chat_items
+
+Query: SELECT item_text FROM chat_items WHERE item_text LIKE ? AND item_sent = ? ORDER BY item_ts, chat_item_id
+Plan:
+SCAN chat_items
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT item_text FROM chat_items WHERE item_text LIKE ? ORDER BY created_at, chat_item_id
+Plan:
+SCAN chat_items
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT item_text FROM chat_items WHERE note_folder_id IS NOT NULL AND item_text LIKE 'note-%' ORDER BY created_at, chat_item_id
+Plan:
+SEARCH chat_items USING INDEX chat_items_note_folder_id (note_folder_id>?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT item_text, item_status FROM chat_items WHERE item_text LIKE 'h-%' OR item_text LIKE 'c-%' ORDER BY created_at, chat_item_id
+Plan:
+SCAN chat_items
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT item_ts FROM chat_items WHERE user_id = ? AND note_folder_id = ? ORDER BY item_ts ASC, chat_item_id ASC LIMIT 1
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_note_folder_has_link_created_at (user_id=? AND note_folder_id=?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT item_ts, item_text FROM chat_items WHERE user_id = ? AND chat_item_id = ? AND note_folder_id IS NOT NULL
+Plan:
+SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT item_ts, shared_msg_id FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_sent = 0 AND item_status = 'rcv_read' AND item_ts = (SELECT MAX(item_ts) FROM chat_items WHERE user_id = ? AND contact_id = ? AND item_sent = 0 AND item_status = 'rcv_read')
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_contacts (user_id=? AND item_status=? AND contact_id=?)
+SCALAR SUBQUERY 1
+SEARCH chat_items USING INDEX idx_chat_items_contacts (user_id=? AND item_status=? AND contact_id=?)
+
+Query: SELECT item_ts, shared_msg_id FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_sent = 0 AND item_status = 'rcv_read' AND item_ts = (SELECT MAX(item_ts) FROM chat_items WHERE user_id = ? AND group_id = ? AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL AND item_sent = 0 AND item_status = 'rcv_read')
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_group_scope_item_status (user_id=? AND group_id=? AND group_scope_tag=? AND group_scope_group_member_id=? AND item_status=? AND item_ts=?)
+SCALAR SUBQUERY 1
+SEARCH chat_items USING INDEX idx_chat_items_group_scope_item_status (user_id=? AND group_id=? AND group_scope_tag=? AND group_scope_group_member_id=? AND item_status=?)
+
+Query: SELECT j.device_uid FROM device_join_uids j WHERE j.user_id = ? AND COALESCE(j.aged, 0) = 1 AND NOT EXISTS (SELECT 1 FROM device_removed_uids r WHERE r.user_id = j.user_id AND r.device_uid = j.device_uid) AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.user_id = j.user_id AND d.device_uid = j.device_uid AND d.device_status = ?) ORDER BY j.device_uid
+Plan:
+SEARCH j USING INDEX sqlite_autoindex_device_join_uids_1 (user_id=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH r USING COVERING INDEX sqlite_autoindex_device_removed_uids_1 (user_id=? AND device_uid=?)
+CORRELATED SCALAR SUBQUERY 2
+SEARCH d USING INDEX idx_devices_user_id (user_id=?)
+
+Query: SELECT join_gate FROM device_profiles WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT join_main FROM device_profiles WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT join_pending FROM devices WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT l.agent_conn_id FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id JOIN group_members m ON m.group_member_id = c.group_member_id WHERE m.group_id = ? AND l.held = 0
+Plan:
+SEARCH m USING COVERING INDEX idx_group_members_group_id_index_in_group (group_id=?)
+SEARCH c USING INDEX idx_connections_group_member_id (group_member_id=?)
+SEARCH l USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?)
+
+Query: SELECT l.agent_conn_id FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id LEFT JOIN group_members m ON m.group_member_id = c.group_member_id WHERE c.user_id = ? AND l.held = 0 AND c.conn_status != 'deleted' AND (m.group_member_id IS NULL OR m.member_status NOT IN ('left', 'removed', 'deleted', 'rejected'))
+Plan:
+SEARCH c USING INDEX idx_connections_to_subscribe (user_id=?)
+SEARCH l USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?)
+SEARCH m USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
+
+Query: SELECT l.agent_conn_id FROM device_leases l JOIN connections c ON c.agent_conn_id = l.agent_conn_id WHERE c.user_id = ? AND l.held = 0 AND l.holder_device_id = ?
+Plan:
+SEARCH c USING INDEX idx_connections_to_subscribe (user_id=?)
+SEARCH l USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?)
+
 Query: SELECT last_insert_rowid()
 Plan:
 SCAN CONSTANT ROW
 
+Query: SELECT list_wait FROM device_profiles WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
 Query: SELECT local_display_name FROM group_members
 Plan:
 SCAN group_members USING COVERING INDEX idx_group_members_user_id_local_display_name
+
+Query: SELECT m.group_id, MAX(d.device_name) FROM connections c JOIN device_leases l ON l.agent_conn_id = c.agent_conn_id JOIN devices d ON d.device_id = l.holder_device_id JOIN group_members m ON m.group_member_id = c.group_member_id WHERE c.user_id = ? AND l.held = 0 GROUP BY m.group_id
+Plan:
+SEARCH c USING INDEX idx_connections_to_subscribe (user_id=?)
+SEARCH l USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?)
+SEARCH d USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH m USING INTEGER PRIMARY KEY (rowid=?)
+USE TEMP B-TREE FOR GROUP BY
+
+Query: SELECT m.member_id FROM chat_tags_chats t JOIN group_members m ON m.group_id = t.group_id WHERE t.chat_tag_id = ? AND m.user_id = ? AND m.member_category = 'user'
+Plan:
+SEARCH m USING INDEX idx_group_members_user_id (user_id=?)
+SEARCH t USING COVERING INDEX idx_chat_tags_chats_chat_tag_id_group_id (group_id=? AND chat_tag_id=?)
+
+Query: SELECT m.member_role FROM group_members m JOIN groups g ON g.group_id = m.group_id WHERE g.local_display_name = 'club' AND m.local_display_name = 'cath'
+Plan:
+SCAN m
+SEARCH g USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT m.member_status FROM group_members m JOIN groups g ON g.group_id = m.group_id WHERE g.local_display_name = 'club' AND m.local_display_name = 'cath'
+Plan:
+SCAN m
+SEARCH g USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT m.message_id, m.shared_msg_id FROM device_pending_sends p JOIN connections c ON c.contact_id = p.contact_id AND c.user_id = p.user_id JOIN msg_deliveries d ON d.connection_id = c.connection_id JOIN messages m ON m.message_id = d.message_id WHERE p.pending_id = ? AND p.sending_after_msg IS NOT NULL AND m.message_id > p.sending_after_msg AND m.msg_sent = 1 AND m.chat_msg_event = 'x.msg.new' AND d.agent_msg_id IS NOT NULL AND m.message_id NOT IN (SELECT message_id FROM chat_item_messages) ORDER BY m.message_id LIMIT 1
+Plan:
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH c USING INDEX idx_connections_contact_id (contact_id=?)
+SEARCH d USING INDEX idx_msg_deliveries_agent_msg_id (connection_id=? AND agent_msg_id>?)
+SEARCH m USING INTEGER PRIMARY KEY (rowid=?)
+USING INDEX sqlite_autoindex_chat_item_messages_1 FOR IN-OPERATOR
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT main_device_id FROM device_profiles WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT main_seq, main_uid FROM device_profiles WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
 
 Query: SELECT max(active_order) FROM users
 Plan:
@@ -8861,7 +11311,15 @@ Query: SELECT member_restriction FROM group_members WHERE local_display_name = '
 Plan:
 SCAN group_members
 
+Query: SELECT member_role FROM group_members WHERE local_display_name = 'cath'
+Plan:
+SCAN group_members
+
 Query: SELECT member_role FROM group_members WHERE local_display_name = ?
+Plan:
+SCAN group_members
+
+Query: SELECT member_role FROM group_members WHERE member_category = 'user'
 Plan:
 SCAN group_members
 
@@ -8897,9 +11355,17 @@ Query: SELECT member_xcontact_id, member_welcome_shared_msg_id FROM group_member
 Plan:
 SEARCH group_members USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: SELECT message_id FROM device_group_fwd_descrs WHERE user_id = ? AND group_id = ? AND group_member_id = ? AND shared_msg_id = ? ORDER BY message_id
+Plan:
+SEARCH device_group_fwd_descrs USING COVERING INDEX idx_device_group_fwd_descrs_msg (user_id=? AND group_id=? AND group_member_id=? AND shared_msg_id=?)
+
 Query: SELECT message_id FROM messages WHERE msg_sent = 0 AND hex(shared_msg_id) = ?
 Plan:
 SCAN messages
+
+Query: SELECT mirror_pending_id, contact_id, group_id, group_member_id, file_id, shared_msg_id FROM device_mirror_pending WHERE user_id = ? AND created_at < ? ORDER BY mirror_pending_id
+Plan:
+SEARCH device_mirror_pending USING INDEX idx_device_mirror_pending_user (user_id=?)
 
 Query: SELECT msg_body FROM messages WHERE msg_sent = 1 AND chat_msg_event = ? ORDER BY message_id DESC LIMIT 1
 Plan:
@@ -8921,13 +11387,62 @@ Query: SELECT note_folder_id FROM note_folders WHERE user_id = ? LIMIT 1
 Plan:
 SEARCH note_folders USING COVERING INDEX note_folders_user_id (user_id=?)
 
+Query: SELECT notice_id, body FROM device_notices WHERE device_id = ? AND agent_msg_id IS NULL ORDER BY notice_id
+Plan:
+SEARCH device_notices USING INDEX idx_device_notices_device (device_id=? AND agent_msg_id=?)
+
 Query: SELECT notification FROM delivery_jobs ORDER BY delivery_job_id DESC LIMIT 1
 Plan:
 SCAN delivery_jobs
 
+Query: SELECT o.seq, o.body FROM device_outbox o JOIN devices d ON d.device_id = o.device_id WHERE o.device_id = ? AND o.seq <= d.snd_acked + ? AND (o.agent_msg_id IS NULL OR o.handed_at < ?) AND NOT EXISTS (SELECT 1 FROM device_snd_bundles b WHERE b.device_id = o.device_id AND o.seq <= b.to_seq AND b.hold_until > ?) ORDER BY o.seq
+Plan:
+SEARCH d USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH o USING PRIMARY KEY (device_id=? AND seq<?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH b USING INDEX idx_device_snd_bundles_device (device_id=?)
+
 Query: SELECT p.contact_link, p.chat_peer_type FROM group_members m JOIN contact_profiles p ON p.contact_profile_id = m.contact_profile_id WHERE m.local_display_name = ?
 Plan:
 SCAN m
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT p.device_uid FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'
+Plan:
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT p.display_name FROM connections c JOIN contact_profiles p ON p.contact_profile_id = c.custom_user_profile_id JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath' AND p.incognito = 1
+Plan:
+SCAN ct USING COVERING INDEX sqlite_autoindex_contacts_1
+SEARCH c USING INDEX idx_connections_contact_id (contact_id=?)
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT p.display_name FROM group_members m JOIN contact_profiles p ON p.contact_profile_id = m.member_profile_id JOIN groups g ON g.group_id = m.group_id WHERE g.local_display_name = 'team' AND m.member_category = 'user' AND p.incognito = 1
+Plan:
+SCAN m
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH g USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT p.local_alias FROM contacts c JOIN contact_profiles p ON p.contact_profile_id = c.contact_profile_id WHERE c.local_display_name = 'cath'
+Plan:
+SCAN c
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT p.main_device_id FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'
+Plan:
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT p.pending_uid, c.agent_conn_id, p.composed_msg, p.msg_text FROM device_pending_sends p JOIN connections c ON c.contact_id = p.contact_id AND c.user_id = p.user_id WHERE p.user_id = ? AND p.pending_uid IS NOT NULL AND p.composed_msg IS NOT NULL ORDER BY p.pending_id
+Plan:
+SEARCH p USING INDEX idx_device_pending_sends_contact (user_id=?)
+SEARCH c USING INDEX idx_connections_contact_id (contact_id=?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT p.rebuild_wanted FROM device_profiles p JOIN users u ON u.user_id = p.user_id WHERE u.local_display_name = 'alice'
+Plan:
+SEARCH u USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
 SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
 
 Query: SELECT payment, credit_error FROM badge_store_receipts WHERE user_id = ? AND payment IS NOT NULL
@@ -8938,6 +11453,44 @@ Query: SELECT payment, next_attempt_at FROM badge_store_receipts WHERE payment I
 Plan:
 SCAN badge_store_receipts
 
+Query: SELECT pending_change, pending_device_id, pending_at FROM device_profiles WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT pending_id, chat_item_id, msg_text, composed_msg FROM device_pending_sends WHERE user_id = ? AND contact_id = ? ORDER BY pending_id
+Plan:
+SEARCH device_pending_sends USING INDEX idx_device_pending_sends_contact (user_id=? AND contact_id=?)
+
+Query: SELECT pending_id, chat_item_id, msg_text, composed_msg, as_group, sign FROM device_pending_group_sends WHERE user_id = ? AND group_id = ? ORDER BY pending_id
+Plan:
+SEARCH device_pending_group_sends USING INDEX idx_device_pending_group_sends_group (user_id=? AND group_id=?)
+
+Query: SELECT pending_uid FROM device_pending_group_sends WHERE pending_id = ?
+Plan:
+SEARCH device_pending_group_sends USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT pending_uid FROM device_pending_sends WHERE pending_id = ?
+Plan:
+SEARCH device_pending_sends USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT pending_uid FROM device_profiles WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT pending_uid, contact_id, group_id, chat_item_id, msg_text, composed_msg, as_group, sign FROM device_pending_copies WHERE device_id = ? ORDER BY created_at, rowid
+Plan:
+SEARCH device_pending_copies USING INDEX idx_device_pending_copies_device (device_id=?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT pending_uid, contact_id, group_id, chat_item_id, msg_text, composed_msg, as_group, sign FROM device_pending_copies WHERE pending_uid = ?
+Plan:
+SEARCH device_pending_copies USING INDEX sqlite_autoindex_device_pending_copies_1 (pending_uid=?)
+
+Query: SELECT pending_uid, group_id, composed_msg, msg_text, as_group, sign FROM device_pending_group_sends WHERE user_id = ? AND pending_uid IS NOT NULL ORDER BY pending_id
+Plan:
+SEARCH device_pending_group_sends USING INDEX idx_device_pending_group_sends_group (user_id=?)
+USE TEMP B-TREE FOR ORDER BY
+
 Query: SELECT purchase_key FROM badge_code_redemptions
 Plan:
 SCAN badge_code_redemptions
@@ -8945,6 +11498,39 @@ SCAN badge_code_redemptions
 Query: SELECT quota_err_counter FROM connections WHERE user_id = ? AND connection_id = ?
 Plan:
 SEARCH connections USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT r.reaction, r.reaction_sent, r.reaction_ts, NULL, r.item_member_id FROM chat_item_reactions r WHERE r.contact_id = ? AND r.shared_msg_id = ? ORDER BY r.chat_item_reaction_id
+Plan:
+SEARCH r USING INDEX idx_chat_item_reactions_contact (contact_id=? AND shared_msg_id=?)
+
+Query: SELECT r.reaction, r.reaction_sent, r.reaction_ts, m.member_id, r.item_member_id FROM chat_item_reactions r LEFT JOIN group_members m ON m.group_member_id = r.group_member_id WHERE r.group_id = ? AND r.shared_msg_id = ? ORDER BY r.chat_item_reaction_id
+Plan:
+SEARCH r USING INDEX idx_chat_item_reactions_group (group_id=? AND shared_msg_id=?)
+SEARCH m USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
+
+Query: SELECT rcv_copy FROM devices WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT rcv_seq FROM devices
+Plan:
+SCAN devices
+
+Query: SELECT rcv_seq FROM devices WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT rcv_seq, rcv_epoch FROM devices WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT rebuild_at, reset_sent_at, snd_epoch FROM devices WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT rebuild_wanted FROM device_profiles WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
 
 Query: SELECT relay_own_status FROM groups
 Plan:
@@ -8965,6 +11551,27 @@ SCAN group_relays
 Query: SELECT relay_status FROM group_relays WHERE group_relay_id = ?
 Plan:
 SEARCH group_relays USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT removed_at FROM device_profiles WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT req_id FROM device_file_reqs
+Plan:
+SCAN device_file_reqs USING COVERING INDEX sqlite_autoindex_device_file_reqs_1
+
+Query: SELECT req_id, chat_item_id, state, device_id, tried, file_id, req_json, asked_at FROM device_file_reqs WHERE user_id = ? AND chat_item_id = ? ORDER BY updated_at DESC LIMIT 1
+Plan:
+SEARCH device_file_reqs USING INDEX idx_device_file_reqs_item (user_id=? AND chat_item_id=?)
+USE TEMP B-TREE FOR ORDER BY
+
+Query: SELECT req_id, chat_item_id, state, device_id, tried, file_id, req_json, asked_at FROM device_file_reqs WHERE user_id = ? AND file_id = ? AND state = 'answered'
+Plan:
+SEARCH device_file_reqs USING INDEX idx_device_file_reqs_file (file_id=?)
+
+Query: SELECT req_id, chat_item_id, state, device_id, tried, file_id, req_json, asked_at FROM device_file_reqs WHERE user_id = ? AND req_id = ?
+Plan:
+SEARCH device_file_reqs USING INDEX sqlite_autoindex_device_file_reqs_1 (req_id=?)
 
 Query: SELECT retry_count FROM badge_store_receipts
 Plan:
@@ -9002,9 +11609,17 @@ Query: SELECT roster_version FROM rcv_roster_transfers WHERE group_id = ? AND fr
 Plan:
 SEARCH rcv_roster_transfers USING INDEX idx_rcv_roster_transfers_group_id_from_member_id (group_id=? AND from_member_id=?)
 
+Query: SELECT security_code FROM connections WHERE contact_id IS NOT NULL AND security_code IS NOT NULL
+Plan:
+SCAN connections
+
 Query: SELECT sent_inv_queue_info FROM group_members WHERE group_member_id = ? AND user_id = ?
 Plan:
 SEARCH group_members USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT seq, body FROM device_outbox WHERE device_id = ? ORDER BY seq LIMIT ?
+Plan:
+SEARCH device_outbox USING PRIMARY KEY (device_id=?)
 
 Query: SELECT service_created_at, balance_start_ts FROM badge_ledger ORDER BY entry_id
 Plan:
@@ -9013,6 +11628,18 @@ SCAN badge_ledger
 Query: SELECT shared_msg_id FROM chat_items WHERE shared_msg_id IS NOT NULL ORDER BY chat_item_id DESC LIMIT 1
 Plan:
 SCAN chat_items
+
+Query: SELECT shared_msg_id FROM chat_items WHERE user_id = ? AND chat_item_id = ? AND shared_msg_id IS NOT NULL
+Plan:
+SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT shared_msg_id, item_ts FROM chat_items WHERE user_id = ? AND contact_id = ? AND shared_msg_id IS NOT NULL ORDER BY created_at ASC, chat_item_id ASC LIMIT 1
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_contacts_created_at (user_id=? AND contact_id=?)
+
+Query: SELECT shared_msg_id, item_ts FROM chat_items WHERE user_id = ? AND group_id = ? AND shared_msg_id IS NOT NULL AND group_scope_tag IS NULL AND group_scope_group_member_id IS NULL ORDER BY item_ts ASC, chat_item_id ASC LIMIT 1
+Plan:
+SEARCH chat_items USING INDEX idx_chat_items_group_scope_item_ts (user_id=? AND group_id=? AND group_scope_tag=? AND group_scope_group_member_id=?)
 
 Query: SELECT short_descr FROM contact_profiles WHERE display_name = ? LIMIT 1
 Plan:
@@ -9038,6 +11665,30 @@ Query: SELECT silently_removed FROM groups WHERE group_id = ?
 Plan:
 SEARCH groups USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: SELECT snd_epoch FROM devices WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT snd_file_mirror_id, file_id, device_id, file_descr_text FROM device_snd_file_mirrors WHERE user_id = ? AND created_at < ? ORDER BY snd_file_mirror_id
+Plan:
+SEARCH device_snd_file_mirrors USING INDEX idx_device_snd_file_mirrors_user (user_id=?)
+
+Query: SELECT snd_seq - snd_acked FROM devices WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT snd_seq FROM devices WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT snd_seq, snd_acked FROM devices WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT state, COALESCE(device_id, 0), tried FROM device_file_reqs
+Plan:
+SCAN device_file_reqs
+
 Query: SELECT stored_roster_version FROM groups WHERE group_id = ?
 Plan:
 SEARCH groups USING INTEGER PRIMARY KEY (rowid=?)
@@ -9049,6 +11700,11 @@ SCAN badge_purchases
 Query: SELECT summary_current_members_count FROM groups WHERE group_id = ?
 Plan:
 SEARCH groups USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT to_device_id, agent_conn_id FROM device_gave_waiting WHERE user_id = ? ORDER BY to_device_id
+Plan:
+SCAN device_gave_waiting
+USE TEMP B-TREE FOR ORDER BY
 
 Query: SELECT unrenewed_since, last_unrenewed_at FROM badge_purchases
 Plan:
@@ -9066,9 +11722,25 @@ Query: SELECT user_id FROM contacts WHERE send_rcpts IS NOT NULL
 Plan:
 SCAN contacts
 
+Query: SELECT user_id FROM device_profiles WHERE removed_at IS NOT NULL ORDER BY user_id
+Plan:
+SCAN device_profiles
+
+Query: SELECT user_id FROM devices WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
 Query: SELECT user_id FROM groups WHERE send_rcpts IS NOT NULL
 Plan:
 SCAN groups
+
+Query: SELECT user_id FROM users WHERE local_display_name = 'alice'
+Plan:
+SEARCH users USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+
+Query: SELECT user_id FROM users WHERE local_display_name = 'cath'
+Plan:
+SEARCH users USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
 
 Query: SELECT user_id FROM users WHERE local_display_name = ?
 Plan:
@@ -9077,6 +11749,12 @@ SEARCH users USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?
 Query: SELECT user_id, badge_store_receipt_id IS NOT NULL FROM badge_purchases ORDER BY badge_purchase_id
 Plan:
 SCAN badge_purchases
+
+Query: SELECT user_id, device_id, device_name, device_status, local_verified, peer_verified, initiator, created_at, last_seen_at, (SELECT COUNT(1) FROM device_outbox o WHERE o.device_id = devices.device_id) FROM devices WHERE agent_conn_id = ?
+Plan:
+SEARCH devices USING INDEX sqlite_autoindex_devices_1 (agent_conn_id=?)
+CORRELATED SCALAR SUBQUERY 1
+SEARCH o USING PRIMARY KEY (device_id=?)
 
 Query: SELECT user_id, hold_kind FROM badge_store_receipts ORDER BY badge_store_receipt_id
 Plan:
@@ -9105,6 +11783,16 @@ SEARCH connections USING INTEGER PRIMARY KEY (rowid=?)
 Query: SELECT via_group_link_uri_hash FROM groups WHERE group_id = ? AND via_group_link_uri_hash IS NOT NULL
 Plan:
 SEARCH groups USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: SELECT w.file_id, w.connection_id, c.agent_conn_id, i.shared_msg_id, d.file_descr_text, f.file_expires_at FROM device_group_file_descrs w JOIN files f ON f.file_id = w.file_id AND f.group_id = w.group_id JOIN snd_files s ON s.file_id = w.file_id AND s.connection_id = w.connection_id JOIN xftp_file_descriptions d ON d.file_descr_id = s.file_descr_id JOIN chat_items i ON i.chat_item_id = f.chat_item_id JOIN connections c ON c.connection_id = w.connection_id WHERE w.user_id = ? AND COALESCE(f.cancelled, 0) = 0 AND d.file_descr_complete = 1 AND i.item_sent = 1 AND i.shared_msg_id IS NOT NULL AND i.item_deleted = 0 AND w.group_id = ? ORDER BY w.file_id, w.connection_id
+Plan:
+SEARCH w USING INDEX idx_device_group_file_descrs_group (user_id=? AND group_id=?)
+SEARCH f USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH s USING PRIMARY KEY (file_id=? AND connection_id=?)
+SEARCH d USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH i USING INTEGER PRIMARY KEY (rowid=?)
+SEARCH c USING INTEGER PRIMARY KEY (rowid=?)
+USE TEMP B-TREE FOR ORDER BY
 
 Query: SELECT xcontact_id FROM contacts WHERE local_display_name = 'bob'
 Plan:
@@ -9192,6 +11880,14 @@ Query: UPDATE chat_items SET item_content = ?, item_text = ?, updated_at = ? WHE
 Plan:
 SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: UPDATE chat_items SET item_deleted = 1, item_deleted_ts = ?, item_deleted_by_group_member_id = ? WHERE chat_item_id = ?
+Plan:
+SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE chat_items SET item_edited = 1 WHERE chat_item_id = ?
+Plan:
+SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
+
 Query: UPDATE chat_items SET item_msg_body = ?, item_chat_binding = ?, item_signatures = ?, item_signed_by_group_member_id = ? WHERE chat_item_id = ? AND include_in_history = 1
 Plan:
 SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
@@ -9208,6 +11904,12 @@ Query: UPDATE chat_items SET item_status = ?, updated_at = ? WHERE user_id = ? A
 Plan:
 SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: UPDATE chat_items SET item_ts = (SELECT item_ts FROM chat_items WHERE item_text = ? AND item_sent = 0) WHERE item_text = ? AND item_sent = 0
+Plan:
+SCAN chat_items
+SCALAR SUBQUERY 1
+SCAN chat_items
+
 Query: UPDATE chat_items SET item_ts = ? WHERE chat_item_id = ?
 Plan:
 SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
@@ -9220,11 +11922,23 @@ Query: UPDATE chat_items SET item_ts = ?, item_status = ?, item_viewed = 0 WHERE
 Plan:
 SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: UPDATE chat_items SET quoted_shared_msg_id = ?, quoted_sent_at = ?, quoted_content = ?, quoted_sent = ?, quoted_member_id = ? WHERE chat_item_id = ?
+Plan:
+SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE chat_items SET shared_msg_id = ? WHERE chat_item_id = ?
+Plan:
+SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
+
 Query: UPDATE chat_items SET timed_delete_at = ? WHERE user_id = ? AND contact_id = ? AND chat_item_id = ?
 Plan:
 SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
 
 Query: UPDATE chat_items SET timed_delete_at = ? WHERE user_id = ? AND group_id = ? AND chat_item_id = ?
+Plan:
+SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE chat_items SET timed_ttl = ?, timed_delete_at = ? WHERE chat_item_id = ?
 Plan:
 SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
 
@@ -9243,6 +11957,12 @@ SEARCH chat_relays USING INTEGER PRIMARY KEY (rowid=?)
 Query: UPDATE connections SET auth_err_counter = ?, updated_at = ? WHERE user_id = ? AND connection_id = ?
 Plan:
 SEARCH connections USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE connections SET conn_status = 'deleted' WHERE group_member_id IN (SELECT group_member_id FROM group_members WHERE local_display_name = ?)
+Plan:
+SEARCH connections USING INDEX idx_connections_group_member_id (group_member_id=?)
+LIST SUBQUERY 1
+SCAN group_members USING COVERING INDEX idx_group_members_user_id_local_display_name
 
 Query: UPDATE connections SET conn_status = ?, updated_at = ? WHERE connection_id = ?
 Plan:
@@ -9263,6 +11983,20 @@ SEARCH connections USING INTEGER PRIMARY KEY (rowid=?)
 Query: UPDATE connections SET quota_err_counter = ?, updated_at = ? WHERE user_id = ? AND connection_id = ?
 Plan:
 SEARCH connections USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE connections SET security_code = ?, security_code_verified_at = ? WHERE connection_id = ?
+Plan:
+SEARCH connections USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE connections SET security_code = ?, security_code_verified_at = ?, updated_at = ? WHERE user_id = ? AND agent_conn_id = ?
+Plan:
+SEARCH connections USING INDEX sqlite_autoindex_connections_1 (agent_conn_id=?)
+
+Query: UPDATE connections SET security_code = ?, security_code_verified_at = ?, updated_at = ? WHERE user_id = ? AND agent_conn_id = ? AND conn_type = 'member' AND group_member_id IN (SELECT group_member_id FROM group_members WHERE user_id = ? AND group_id = ? AND member_id = ?)
+Plan:
+SEARCH connections USING INDEX sqlite_autoindex_connections_1 (agent_conn_id=?)
+LIST SUBQUERY 1
+SEARCH group_members USING INDEX sqlite_autoindex_group_members_1 (group_id=? AND member_id=?)
 
 Query: UPDATE connections SET security_code = ?, security_code_verified_at = ?, updated_at = ? WHERE user_id = ? AND connection_id = ?
 Plan:
@@ -9304,6 +12038,10 @@ Query: UPDATE contact_requests SET contact_id = ? WHERE contact_request_id = ?
 Plan:
 SEARCH contact_requests USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: UPDATE contacts SET chat_deleted = ? WHERE contact_id = ?
+Plan:
+SEARCH contacts USING INTEGER PRIMARY KEY (rowid=?)
+
 Query: UPDATE contacts SET chat_deleted = ?, updated_at = ? WHERE user_id = ? AND contact_id = ?
 Plan:
 SEARCH contacts USING INTEGER PRIMARY KEY (rowid=?)
@@ -9311,6 +12049,10 @@ SEARCH contacts USING INTEGER PRIMARY KEY (rowid=?)
 Query: UPDATE contacts SET chat_item_ttl = ?, updated_at = ? WHERE contact_id = ?
 Plan:
 SEARCH contacts USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE contacts SET chat_ts = ?
+Plan:
+SCAN contacts
 
 Query: UPDATE contacts SET chat_ts = ?, chat_deleted = 0 WHERE user_id = ? AND contact_id = ?
 Plan:
@@ -9325,6 +12067,10 @@ Plan:
 SEARCH contacts USING INTEGER PRIMARY KEY (rowid=?)
 SCALAR SUBQUERY 1
 SEARCH users USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE contacts SET contact_used = ? WHERE contact_id = ?
+Plan:
+SEARCH contacts USING INTEGER PRIMARY KEY (rowid=?)
 
 Query: UPDATE contacts SET contact_used = ? WHERE user_id = ? AND contact_id = ?
 Plan:
@@ -9386,6 +12132,337 @@ Query: UPDATE delivery_tasks SET task_status = ?, task_err_reason = ?, updated_a
 Plan:
 SEARCH delivery_tasks USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: UPDATE device_file_uploads SET updated_at = ?, uploaded = MAX(uploaded, ?) WHERE file_id = ?
+Plan:
+SEARCH device_file_uploads USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE device_gaps SET before_msg_id = ?, before_ts = ?, req_id = NULL, reached = 0 WHERE user_id = ? AND chat_kind = ? AND chat_id = ?
+Plan:
+SEARCH device_gaps USING INDEX sqlite_autoindex_device_gaps_1 (user_id=? AND chat_kind=? AND chat_id=?)
+
+Query: UPDATE device_gaps SET reached = 1 WHERE user_id = ? AND req_id = ?
+Plan:
+SEARCH device_gaps USING INDEX sqlite_autoindex_device_gaps_1 (user_id=?)
+
+Query: UPDATE device_gaps SET req_id = ?, reached = 0 WHERE user_id = ? AND chat_kind = ? AND chat_id = ?
+Plan:
+SEARCH device_gaps USING INDEX sqlite_autoindex_device_gaps_1 (user_id=? AND chat_kind=? AND chat_id=?)
+
+Query: UPDATE device_gaps SET req_id = NULL, reached = 0 WHERE user_id = ?
+Plan:
+SEARCH device_gaps USING INDEX sqlite_autoindex_device_gaps_1 (user_id=?)
+
+Query: UPDATE device_history SET asked_at = ? WHERE user_id = ? AND ? = 'direct' AND contact_id = ?
+Plan:
+SEARCH device_history USING INDEX sqlite_autoindex_device_history_1 (user_id=? AND contact_id=?)
+
+Query: UPDATE device_history SET req_at = ? WHERE user_id = ? AND req_id IS NOT NULL
+Plan:
+SEARCH device_history USING INDEX sqlite_autoindex_device_history_1 (user_id=?)
+
+Query: UPDATE device_history SET req_id = NULL, req_device_id = NULL, req_count = NULL, req_at = NULL WHERE user_id = ? AND ? = 'direct' AND contact_id = ?
+Plan:
+SEARCH device_history USING INDEX sqlite_autoindex_device_history_1 (user_id=? AND contact_id=?)
+
+Query: UPDATE device_history_chats SET req_at = ? WHERE user_id = ? AND req_id IS NOT NULL
+Plan:
+SEARCH device_history_chats USING INDEX sqlite_autoindex_device_history_chats_1 (user_id=?)
+
+Query: UPDATE device_history_chats SET req_id = NULL, req_device_id = NULL, req_count = NULL, req_at = NULL WHERE user_id = ? AND chat_type = ? AND chat_id = ?
+Plan:
+SEARCH device_history_chats USING INDEX sqlite_autoindex_device_history_chats_1 (user_id=? AND chat_type=? AND chat_id=?)
+
+Query: UPDATE device_leases SET held = 1 WHERE agent_conn_id IN (SELECT c.agent_conn_id FROM connections c JOIN contacts ct ON ct.contact_id = c.contact_id WHERE ct.local_display_name = 'cath')
+Plan:
+SEARCH device_leases USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?)
+LIST SUBQUERY 1
+SCAN ct USING COVERING INDEX sqlite_autoindex_contacts_1
+SEARCH c USING INDEX idx_connections_contact_id (contact_id=?)
+
+Query: UPDATE device_leases SET holder_device_id = ? WHERE agent_conn_id = ? AND held = 0
+Plan:
+SEARCH device_leases USING INDEX sqlite_autoindex_device_leases_1 (agent_conn_id=?)
+
+Query: UPDATE device_notices SET agent_msg_id = ? WHERE notice_id = ?
+Plan:
+SEARCH device_notices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE device_notices SET agent_msg_id = NULL WHERE device_id = ? AND sent = 0 AND agent_msg_id IS NOT NULL
+Plan:
+SEARCH device_notices USING INDEX idx_device_notices_device (device_id=? AND agent_msg_id>?)
+
+Query: UPDATE device_notices SET agent_msg_id = NULL, sent = 0 WHERE kind = ?
+Plan:
+SCAN device_notices
+
+Query: UPDATE device_notices SET sent = 1 WHERE device_id = ? AND agent_msg_id = ? AND kind IN ('ask','lm-removed')
+Plan:
+SEARCH device_notices USING INDEX idx_device_notices_device (device_id=? AND agent_msg_id=?)
+
+Query: UPDATE device_outbox SET agent_msg_id = ?, handed_at = ? WHERE device_id = ? AND seq = ?
+Plan:
+SEARCH device_outbox USING PRIMARY KEY (device_id=? AND seq=?)
+
+Query: UPDATE device_outbox SET agent_msg_id = NULL, handed_at = NULL WHERE device_id = ?
+Plan:
+SEARCH device_outbox USING PRIMARY KEY (device_id=?)
+
+Query: UPDATE device_outbox SET agent_msg_id = NULL, handed_at = NULL WHERE device_id = ? AND agent_msg_id = ?
+Plan:
+SEARCH device_outbox USING PRIMARY KEY (device_id=?)
+
+Query: UPDATE device_outbox SET created_at = '2020-01-01 00:00:00'
+Plan:
+SCAN device_outbox
+
+Query: UPDATE device_outbox SET created_at = '2020-01-01 00:00:00' WHERE device_id = 1
+Plan:
+SEARCH device_outbox USING PRIMARY KEY (device_id=?)
+
+Query: UPDATE device_pending_group_sends SET sending_after = (SELECT COALESCE(MAX(chat_item_id), 0) FROM chat_items WHERE user_id = ? AND group_id = ?) WHERE pending_id = ?
+Plan:
+SEARCH device_pending_group_sends USING INTEGER PRIMARY KEY (rowid=?)
+SCALAR SUBQUERY 1
+SEARCH chat_items USING INDEX idx_chat_items_group_id (group_id=?)
+
+Query: UPDATE device_pending_sends SET sending_after = (SELECT COALESCE(MAX(chat_item_id), 0) FROM chat_items WHERE user_id = ? AND contact_id = ?), sending_after_msg = (SELECT COALESCE(MAX(message_id), 0) FROM messages) WHERE pending_id = ?
+Plan:
+SEARCH device_pending_sends USING INTEGER PRIMARY KEY (rowid=?)
+SCALAR SUBQUERY 1
+SEARCH chat_items USING INDEX idx_chat_items_contact_id (contact_id=?)
+SCALAR SUBQUERY 2
+SEARCH messages
+
+Query: UPDATE device_pending_sends SET sending_after_msg = (SELECT COALESCE(MAX(message_id), 0) FROM messages) WHERE pending_id = ? AND sending_after_msg IS NOT NULL
+Plan:
+SEARCH device_pending_sends USING INTEGER PRIMARY KEY (rowid=?)
+SCALAR SUBQUERY 1
+SEARCH messages
+
+Query: UPDATE device_profiles SET handover_seq = ? WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE device_profiles SET join_gate = 0, join_main = NULL WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE device_profiles SET join_gate = 1, join_main = NULL WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE device_profiles SET join_gate = 2 WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE device_profiles SET list_wait = ? WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE device_profiles SET main_device_id = -1 WHERE main_device_id = ?
+Plan:
+SCAN device_profiles
+
+Query: UPDATE device_profiles SET main_device_id = ? WHERE user_id IN (SELECT user_id FROM users WHERE local_display_name = 'alice')
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+LIST SUBQUERY 1
+SEARCH users USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+
+Query: UPDATE device_profiles SET main_device_id = NULL, main_seq = ?, main_uid = device_uid WHERE user_id IN (SELECT user_id FROM users WHERE local_display_name = 'alice')
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+LIST SUBQUERY 1
+SEARCH users USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+
+Query: UPDATE device_profiles SET main_seq = ?, main_uid = ? WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE device_profiles SET pending_change = 'remove', pending_device_id = (SELECT device_id FROM devices WHERE device_uid = ?), pending_at = ? WHERE user_id IN (SELECT user_id FROM users WHERE local_display_name = 'alice')
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+LIST SUBQUERY 2
+SEARCH users USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
+SCALAR SUBQUERY 1
+SCAN devices
+
+Query: UPDATE device_profiles SET pending_change = ?, pending_device_id = ?, pending_at = ? WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE device_profiles SET pending_change = NULL, pending_device_id = NULL, pending_at = NULL, pending_uid = NULL WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE device_profiles SET pending_device_id = ? WHERE user_id = ? AND pending_change IS NOT NULL
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE device_profiles SET pending_uid = ? WHERE user_id = ? AND pending_change IS NOT NULL
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE device_profiles SET rebuild_wanted = 1
+Plan:
+SCAN device_profiles
+
+Query: UPDATE device_profiles SET rebuild_wanted = ? WHERE user_id = ?
+Plan:
+SEARCH device_profiles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE device_rcv_bundles SET applied = ? WHERE file_id = ?
+Plan:
+SEARCH device_rcv_bundles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE device_snd_bundles SET hold_until = ? WHERE device_id = ? AND to_seq = ? AND sent = 1
+Plan:
+SEARCH device_snd_bundles USING INDEX idx_device_snd_bundles_device (device_id=?)
+
+Query: UPDATE device_snd_bundles SET hold_until = NULL WHERE hold_until IS NOT NULL AND device_id IN (SELECT device_id FROM devices WHERE user_id = ?)
+Plan:
+SEARCH device_snd_bundles USING INDEX idx_device_snd_bundles_device (device_id=?)
+LIST SUBQUERY 1
+SEARCH devices USING COVERING INDEX idx_devices_user_id (user_id=?)
+
+Query: UPDATE device_snd_bundles SET sent = 1 WHERE file_id = ?
+Plan:
+SEARCH device_snd_bundles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE device_snd_bundles SET sent = 2, hold_until = NULL WHERE file_id = ?
+Plan:
+SEARCH device_snd_bundles USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET can_reset = 0
+Plan:
+SCAN devices
+
+Query: UPDATE devices SET can_reset = ? WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET device_name = ?, updated_at = ? WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET device_status = 'removing' WHERE device_uid = ?
+Plan:
+SCAN devices
+
+Query: UPDATE devices SET device_status = ?, updated_at = ? WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET device_uid = ? WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET device_uid = NULL WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET flow = 1 WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET handover_ack = ? WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET handover_ack = NULL WHERE user_id = ?
+Plan:
+SEARCH devices USING INDEX idx_devices_user_id (user_id=?)
+
+Query: UPDATE devices SET intro_from_id = ?, intro_new_id = ? WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET intro_pending = ? WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET introduced = 1, local_verified = 1, peer_verified = 1, updated_at = ? WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET join_pending = ? WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET last_seen_at = '2020-01-01 00:00:00'
+Plan:
+SCAN devices
+
+Query: UPDATE devices SET last_seen_at = '2020-01-01 00:00:00' WHERE device_id = 1
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET last_seen_at = '2020-01-01 00:00:00' WHERE device_id IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+LIST SUBQUERY 1
+SCAN device_profiles
+
+Query: UPDATE devices SET last_seen_at = '2020-01-01 00:00:00' WHERE device_id NOT IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)
+Plan:
+SCAN devices
+LIST SUBQUERY 1
+SCAN device_profiles
+
+Query: UPDATE devices SET last_seen_at = ? WHERE device_id = ? AND (last_seen_at IS NULL OR last_seen_at < ?)
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET local_verified = ?, updated_at = ? WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET peer_verified = ?, updated_at = ? WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET rcv_copy = ? WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET rcv_epoch = ?, rcv_seq = 0, rcv_copy = ? WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET rcv_seq = ? WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET reset_sent_at = ? WHERE device_id = ? AND rebuild_at IS NOT NULL
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET snd_acked = ? WHERE device_id = ? AND snd_acked < ? AND snd_seq >= ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET snd_acked = snd_seq, rebuild_at = ? WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET snd_acked = snd_seq, rebuild_at = datetime('now') WHERE device_id IN (SELECT main_device_id FROM device_profiles WHERE main_device_id IS NOT NULL)
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+LIST SUBQUERY 1
+SCAN device_profiles
+
+Query: UPDATE devices SET snd_epoch = snd_epoch + 1 WHERE device_id = ? AND rebuild_at IS NOT NULL AND reset_sent_at IS NULL
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET snd_seq = 0, snd_acked = 0, rebuild_at = NULL, reset_sent_at = NULL WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE devices SET snd_seq = snd_seq + 1 WHERE device_id = ?
+Plan:
+SEARCH devices USING INTEGER PRIMARY KEY (rowid=?)
+
 Query: UPDATE files SET agent_snd_file_deleted = 1, updated_at = ? WHERE user_id = ? AND file_id = ?
 Plan:
 SEARCH files USING INTEGER PRIMARY KEY (rowid=?)
@@ -9394,9 +12471,31 @@ Query: UPDATE files SET cancelled = 1, ci_file_status = ?, updated_at = ? WHERE 
 Plan:
 SEARCH files USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: UPDATE files SET chat_item_id = ? WHERE user_id = ? AND file_id = ?
+Plan:
+SEARCH files USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE files SET chat_item_id = ?, ci_file_status = 'snd_complete', updated_at = ? WHERE user_id = ? AND file_id = ?
+Plan:
+SEARCH files USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE files SET chat_item_id = ?, file_digest = COALESCE(file_digest, ?) WHERE user_id = ? AND file_id = ?
+Plan:
+SEARCH files USING INTEGER PRIMARY KEY (rowid=?)
+
 Query: UPDATE files SET chat_item_id = ?, updated_at = ? WHERE file_id = ?
 Plan:
 SEARCH files USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE files SET chat_item_id = NULL WHERE file_name = 'u-file.bin'
+Plan:
+SCAN files
+
+Query: UPDATE files SET ci_file_status = ? WHERE chat_item_id IN (SELECT chat_item_id FROM chat_items WHERE item_text = ?)
+Plan:
+SEARCH files USING INDEX idx_files_chat_item_id (chat_item_id=?)
+LIST SUBQUERY 1
+SCAN chat_items
 
 Query: UPDATE files SET ci_file_status = ?, updated_at = ? WHERE user_id = ? AND file_id = ?
 Plan:
@@ -9407,6 +12506,10 @@ Plan:
 SEARCH files USING INTEGER PRIMARY KEY (rowid=?)
 
 Query: UPDATE files SET file_expires_at = ?, updated_at = ? WHERE user_id = ? AND file_id = ?
+Plan:
+SEARCH files USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE files SET file_path = ?, ci_file_status = 'rcv_accepted', updated_at = ? WHERE user_id = ? AND file_id = ?
 Plan:
 SEARCH files USING INTEGER PRIMARY KEY (rowid=?)
 
@@ -9433,6 +12536,12 @@ SEARCH group_members USING INDEX idx_group_members_user_id (user_id=?)
 Query: UPDATE group_members SET local_display_name = ?, updated_at = ? WHERE user_id = ? AND group_member_id = ?
 Plan:
 SEARCH group_members USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE group_members SET member_id = ? WHERE local_display_name = 'cath' AND user_id = (SELECT user_id FROM users WHERE local_display_name = 'alice')
+Plan:
+SEARCH group_members USING COVERING INDEX idx_group_members_user_id_local_display_name (user_id=? AND local_display_name=?)
+SCALAR SUBQUERY 1
+SEARCH users USING COVERING INDEX sqlite_autoindex_users_2 (local_display_name=?)
 
 Query: UPDATE group_members SET member_id = ?, member_role = ? WHERE group_member_id = ?
 Plan:
@@ -9466,6 +12575,14 @@ Query: UPDATE group_members SET member_pub_key = NULL WHERE member_category = 'u
 Plan:
 SCAN group_members
 
+Query: UPDATE group_members SET member_relations_vector = ? WHERE local_display_name = 'cath'
+Plan:
+SCAN group_members
+
+Query: UPDATE group_members SET member_relations_vector = ? WHERE local_display_name = 'dan'
+Plan:
+SCAN group_members
+
 Query: UPDATE group_members SET member_relations_vector = set_member_vector_new_relation(member_relations_vector, ?, ?, ?), updated_at = ? WHERE group_member_id = ?
 Plan:
 SEARCH group_members USING INTEGER PRIMARY KEY (rowid=?)
@@ -9482,9 +12599,21 @@ Query: UPDATE group_members SET member_role = ?, member_pub_key = NULL WHERE loc
 Plan:
 SCAN group_members
 
+Query: UPDATE group_members SET member_role = ?, member_status = ? WHERE group_id = ? AND member_category = 'user'
+Plan:
+SEARCH group_members USING INDEX idx_group_members_group_id_index_in_group (group_id=?)
+
+Query: UPDATE group_members SET member_role = ?, member_status = ?, member_category = ? WHERE group_member_id = ?
+Plan:
+SEARCH group_members USING INTEGER PRIMARY KEY (rowid=?)
+
 Query: UPDATE group_members SET member_security_code = ?, member_security_code_verified_at = ?, updated_at = ? WHERE user_id = ? AND group_member_id = ?
 Plan:
 SEARCH group_members USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE group_members SET member_status = 'deleted' WHERE user_id = ? AND group_id = ? AND member_category = 'user'
+Plan:
+SEARCH group_members USING INDEX idx_group_members_group_id (user_id=? AND group_id=?)
 
 Query: UPDATE group_members SET roster_served_version = ?, updated_at = ? WHERE group_member_id = ?
 Plan:
@@ -9513,6 +12642,10 @@ SEARCH group_members USING INTEGER PRIMARY KEY (rowid=?)
 Query: UPDATE group_profiles SET description = ? WHERE display_name = ?
 Plan:
 SCAN group_profiles
+
+Query: UPDATE group_profiles SET display_name = ?, full_name = ?, properties = ?, updated_at = ?, image = ?, preferences = ?, description = ?, member_admission = ?, short_descr = ?, group_type = ?, group_link = ?, public_group_id = ?, group_web_page = ?, group_domain = ?, domain_web_page = ?, allow_embedding = ?, group_domain_proof = ?, preferences_json = ?, chat_layout = ? WHERE group_profile_id = ?
+Plan:
+SEARCH group_profiles USING INTEGER PRIMARY KEY (rowid=?)
 
 Query: UPDATE group_profiles SET group_link = (SELECT group_link FROM group_profiles WHERE display_name = 'news') WHERE display_name = 'team'
 Plan:
@@ -9559,6 +12692,10 @@ SEARCH groups USING INTEGER PRIMARY KEY (rowid=?)
 Query: UPDATE groups SET chat_item_id = ?, updated_at = ? WHERE user_id = ? AND group_id = ?
 Plan:
 SEARCH groups USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE groups SET chat_ts = ?
+Plan:
+SCAN groups
 
 Query: UPDATE groups SET chat_ts = ? WHERE user_id = ? AND group_id = ?
 Plan:
@@ -9664,6 +12801,10 @@ Query: UPDATE groups SET via_group_link_uri = ?, via_group_link_uri_hash = ?, co
 Plan:
 SEARCH groups USING INTEGER PRIMARY KEY (rowid=?)
 
+Query: UPDATE note_folders SET chat_ts = ?
+Plan:
+SCAN note_folders
+
 Query: UPDATE note_folders SET chat_ts = ? WHERE user_id = ? AND note_folder_id = ?
 Plan:
 SEARCH note_folders USING INTEGER PRIMARY KEY (rowid=?)
@@ -9685,6 +12826,10 @@ Plan:
 SEARCH rcv_files USING INTEGER PRIMARY KEY (rowid=?)
 
 Query: UPDATE rcv_files SET file_status = ?, updated_at = ? WHERE file_id = ?
+Plan:
+SEARCH rcv_files USING INTEGER PRIMARY KEY (rowid=?)
+
+Query: UPDATE rcv_files SET user_approved_relays = 1, file_status = 'accepted', updated_at = ? WHERE file_id = ?
 Plan:
 SEARCH rcv_files USING INTEGER PRIMARY KEY (rowid=?)
 

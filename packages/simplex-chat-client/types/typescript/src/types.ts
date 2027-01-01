@@ -2334,9 +2334,16 @@ export type ConnectionErrorType =
   | ConnectionErrorType.SIMPLEX
   | ConnectionErrorType.NOT_ACCEPTED
   | ConnectionErrorType.NOT_AVAILABLE
+  | ConnectionErrorType.NOT_HELD
 
 export namespace ConnectionErrorType {
-  export type Tag = "NOT_FOUND" | "DUPLICATE" | "SIMPLEX" | "NOT_ACCEPTED" | "NOT_AVAILABLE"
+  export type Tag = 
+    | "NOT_FOUND"
+    | "DUPLICATE"
+    | "SIMPLEX"
+    | "NOT_ACCEPTED"
+    | "NOT_AVAILABLE"
+    | "NOT_HELD"
 
   interface Interface {
     type: Tag
@@ -2360,6 +2367,10 @@ export namespace ConnectionErrorType {
 
   export interface NOT_AVAILABLE extends Interface {
     type: "NOT_AVAILABLE"
+  }
+
+  export interface NOT_HELD extends Interface {
+    type: "NOT_HELD"
   }
 }
 

@@ -2076,6 +2076,9 @@ NOT_ACCEPTED:
 NOT_AVAILABLE:
 - type: "NOT_AVAILABLE"
 
+NOT_HELD:
+- type: "NOT_HELD"
+
 
 ---
 

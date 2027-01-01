@@ -1658,15 +1658,19 @@ class ConnectionErrorType_NOT_ACCEPTED(TypedDict):
 class ConnectionErrorType_NOT_AVAILABLE(TypedDict):
     type: Literal["NOT_AVAILABLE"]
 
+class ConnectionErrorType_NOT_HELD(TypedDict):
+    type: Literal["NOT_HELD"]
+
 ConnectionErrorType = (
     ConnectionErrorType_NOT_FOUND
     | ConnectionErrorType_DUPLICATE
     | ConnectionErrorType_SIMPLEX
     | ConnectionErrorType_NOT_ACCEPTED
     | ConnectionErrorType_NOT_AVAILABLE
+    | ConnectionErrorType_NOT_HELD
 )
 
-ConnectionErrorType_Tag = Literal["NOT_FOUND", "DUPLICATE", "SIMPLEX", "NOT_ACCEPTED", "NOT_AVAILABLE"]
+ConnectionErrorType_Tag = Literal["NOT_FOUND", "DUPLICATE", "SIMPLEX", "NOT_ACCEPTED", "NOT_AVAILABLE", "NOT_HELD"]
 
 ConnectionMode = Literal["INV", "CON"]
 
