@@ -1341,14 +1341,14 @@ clearSndBundleHolds db userId =
 deleteBundleFileRow :: DB.Connection -> Int64 -> IO ()
 deleteBundleFileRow db fileId = DB.execute db "DELETE FROM files WHERE file_id = ?" (Only fileId)
 
--- | E9h7c: the uploads of files of the contact that have no item (the file of a message that was not sent, see
--- withUnsentUploadsCancelled): the file and the file of the agent.
-getUnsentSndFiles :: DB.Connection -> User -> Int64 -> IO [(Int64, AgentSndFileId)]
-getUnsentSndFiles db User {userId} contactId =
+-- | E9h7c: the uploads of files of the contact that have no item and were made since the time (the file of a message
+-- that was not sent, see withUnsentUploadsCancelled): the file and the file of the agent.
+getUnsentSndFiles :: DB.Connection -> User -> Int64 -> UTCTime -> IO [(Int64, AgentSndFileId)]
+getUnsentSndFiles db User {userId} contactId since =
   DB.query
     db
-    "SELECT file_id, agent_snd_file_id FROM files WHERE user_id = ? AND contact_id = ? AND chat_item_id IS NULL AND redirect_file_id IS NULL AND agent_snd_file_id IS NOT NULL"
-    (userId, contactId)
+    "SELECT file_id, agent_snd_file_id FROM files WHERE user_id = ? AND contact_id = ? AND chat_item_id IS NULL AND redirect_file_id IS NULL AND agent_snd_file_id IS NOT NULL AND created_at >= ?"
+    (userId, contactId, since)
 
 -- | A bundle that this device downloads from the device. The rows of the bundles that were processed are kept for
 -- two days (the number of their messages is what shows that a bundle carried messages), without their files. A
