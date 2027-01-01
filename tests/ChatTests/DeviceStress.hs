@@ -55,8 +55,12 @@ import Simplex.Chat.Devices.Types (Device (deviceStatus, routerQueueFull), Devic
 import Simplex.Chat.Devices.Types (Device (deviceId, unreachable))
 import Simplex.Chat.Controller (ChatController (smpAgent))
 import Simplex.Chat.Controller (ChatController (currentCalls))
+import Simplex.Chat.Controller (ChatController (currentUser))
+import Simplex.Chat.Messages (CChatItem (..))
+import Simplex.Chat.Store.Messages (getDirectChatItem)
 import Control.Concurrent.STM (readTVarIO)
 import Simplex.Messaging.Agent (deleteConnection)
+import Simplex.Messaging.Agent (requestConnection)
 import Simplex.Messaging.Client (NetworkRequestMode (..))
 import qualified Data.Aeson as J
 import Data.Int (Int64)
@@ -242,6 +246,8 @@ chatDeviceStressTests = do
     -- E9h7: E9h6's open questions 3 and 5
     longIt 300 "should ask the other devices for a file only when the router does not have it" testDeviceFileAskOnlyGone
     longIt 300 "should get the file of a group message from the main device when the router of the member does not have it any more" testDeviceFileGroupFromMain
+    -- E9h8: E9h6's open question 4
+    longIt 300 "should offer a received file that the device knows only from the history, and get it from another device when the user taps it" testDeviceFileFromHistory
     -- E9h5h: the download of a file that the user sent from another device ends as the file of its message
     longIt 300 "should make a file that the user sent from another device the file of its message when its download ends, never a received file" testDeviceSentFileAttached
     longIt 300 "should show no received file when the download of a file that the user sent from another device fails, and get it from that device" testDeviceSentFileFails
@@ -273,6 +279,9 @@ chatDeviceStressTests = do
     longIt 600 "should forward a relayed description of a file of a member to a member that depends on the host, when the message is on the device" $ testDeviceGroupFileDescrForwarded False
     longIt 600 "should forward a relayed description of a file of a member to a member that depends on the host, when the message is not on the device" $ testDeviceGroupFileDescrForwarded True
     longIt 600 "should give and forward a relayed description of a file of a message that an owner sent as the group" testDeviceGroupChannelFileDescrForwarded
+  -- E9h5g3: the host forwards to a member whose connection another device of the user has
+  describe "group forwards" $
+    longIt 600 "should forward every message of a member once and in order to a member that depends on the host, when another device of the user has the connection of that member" testDeviceGroupFwdNotHeld
   -- E9h7b: the upload of the file of a message that was not sent (the agent refused it: another device had the
   -- conversation) is not a standalone upload
   describe "unsent files" $
@@ -293,6 +302,9 @@ chatDeviceStressTests = do
     longIt 600 "should give a file that the user sent to a group to every device when the device stopped before the copies of the item" $ testDeviceStopWhileCopyingSentFile True StopBeforeItem
     longIt 600 "should give a file that the user sent to a group to every device when the device stopped during the upload" $ testDeviceStopWhileCopyingSentFile True StopInUpload
     longIt 600 "should give a file that the user sent to a group to every device when the device stopped before the copies of the description" $ testDeviceStopWhileCopyingSentFile True StopBeforeDescr
+    -- E9d5b: the stop between the agent's SFDONE and the chat's record of the descriptions
+    longIt 600 "should give a file that the user sent to the contact and to every device when the device stopped before it kept the descriptions of the upload" $ testDeviceStopAfterSentFileDone False
+    longIt 600 "should give a file that the user sent to a group and to every device when the device stopped before it kept the descriptions of the upload" $ testDeviceStopAfterSentFileDone True
   describe "stop after the agent took a message" $ do
     longIt 600 "should not send a waiting message twice when the device stops before it records that the agent took it" $ testDeviceStopAfterTaken False
     longIt 600 "should not send a waiting message twice when its receipt comes before the device starts again" $ testDeviceStopAfterTaken True
@@ -543,6 +555,89 @@ testDeviceFileGroupFromMain ps = withXFTPServer ps $ flip (withDevicesX 2 (\o ->
   labelledFor 60 73 (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
   labelledFor 60 73 (listDirectory (xftpServerFiles ps)) []
   forM_ (zip [cath, dan] counts) $ \(c, n) -> labelled 74 (query_' c "SELECT COUNT(1) FROM chat_items") n
+
+-- | E9h8 (E9h6's open question 4): a received file that a device knows only from the history of another device is
+-- offered, and the tap on it (/freceive, what the apps send) gets it from the device that has it. The first device
+-- is alone in the profile and downloads two files of cath (350): fA, then 35 messages, then fB. The second device
+-- joins: fB comes with the copy of the profile (its last 30 messages), fA with a page of the history. On the second
+-- device each has a record of its file that the apps show as a file to download: offered (rcv_invitation), and the
+-- item as the apps get it has the file with the name and the size that the history gave, by XFTP (351 for fB, 352
+-- for fA); nothing was asked for yet (353). /freceive of fA asks the first device (354: the answer is that of
+-- /_device file, "asking, device <id>"), which uploads the file again: the second device has it with its content,
+-- from that device ("downloading, device <id>", then "completed receiving file" of the new record; 355), and nothing
+-- of the request or the upload is left (356). The same for fB (357-359). cath got nothing new (360).
+testDeviceFileFromHistory :: HasCallStack => TestParams -> IO ()
+testDeviceFileFromHistory ps = withXFTPServer ps $ flip (withDevicesK 1 2 (\o -> o {autoAcceptFileSize = 1000000}) [cathProfile] withCath) ps $ \Devs {dev} os -> do
+  let cath = head os
+  src <- B.readFile "./tests/fixtures/test.pdf"
+  d1 <- dev 1
+  d2 <- dev 2
+  forM_ (zip [1 :: Int ..] [d1, d2, cath]) $ \(i, cc) -> do
+    createDirectoryIfMissing True (h3Folder ps i)
+    cc `send` ("/_files_folder " <> h3Folder ps i)
+  B.writeFile (h3Folder ps 3 </> "test.pdf") src
+  withoutHistorySync d2 $ do
+    h3SendFile cath "fA"
+    labelledFor 60 350 (h3FileState d1 "fA") ["rcv_complete"]
+    forM_ [1 .. 35 :: Int] $ \i -> d1 `send` ("@cath h8-" <> show i)
+    labelledFor 120 350 (rcvd cath "h8-35") [Only 1]
+    h3SendFile cath "fB"
+    labelledFor 60 350 (h3FileState d1 "fB") ["rcv_complete"]
+    pairDevice d1 1 d2
+    forM_ [d1, d2] $ \d -> labelledFor 30 350 (activeDevices d) [Only 1]
+    -- the copy of the profile has fB, not fA
+    labelledFor 60 351 (rcvd d2 "fB") [Only 1]
+    labelled 351 (rcvd d2 "fA") [Only 0]
+    labelled 351 (h3FileState d2 "fB") ["rcv_invitation"]
+    labelled 351 (h8NotOffered d2 "fB" (B.length src)) []
+    d2 `send` "/device history @cath"
+    labelledFor 60 352 (rcvd d2 "fA") [Only 1]
+    labelledFor 30 352 (h3FileState d2 "fA") ["rcv_invitation"]
+    labelled 352 (h8NotOffered d2 "fA" (B.length src)) []
+    labelled 353 (h3Req d2) []
+    cathItems <- query_' cath "SELECT COUNT(1) FROM chat_items"
+    d1Id <- h3DeviceId d2 d1
+    forM_ [(354, "fA"), (357, "fB")] $ \(k, t) -> do
+      [Only iId] <- withCCTransaction d2 (\db -> DB.query db "SELECT chat_item_id FROM chat_items WHERE item_text = ?" (Only t)) :: IO [Only Int]
+      fId <- h4FileId d2 t
+      void $ allLines d2
+      d2 `send` ("/freceive " <> show fId)
+      -- all lines since the command (one read can hold several of them)
+      seen <- newIORef []
+      let linesSeen = allLines d2 >>= \ls -> modifyIORef seen (<> ls) >> readIORef seen
+          itemLine st = "file of item " <> show iId <> ": " <> st <> ", device " <> show d1Id
+          fileLines = filter (\l -> ("file of item " <> show iId <> ": ") `isPrefixOf` l || "completed receiving file " `isPrefixOf` l) <$> linesSeen
+      -- the answer of /freceive is that of /_device file: the first device is asked
+      labelledClock 30 k (take 1 <$> fileLines) [itemLine "asking"]
+        `onException` (readIORef seen >>= \ls -> h8Diag d2 fId ls >> h3FileDiag [d1, d2])
+      labelledFor 90 (k + 1) (h3FileState d2 t) ["rcv_complete"] `onException` h3FileDiag [d1, d2]
+      labelled (k + 1) (h3Content ps 2 d2 t) (Just src)
+      -- the file comes from the first device (its record is new: the answer replaced the offer)
+      fId' <- h4FileId d2 t
+      labelledClock 30 (k + 1) fileLines [itemLine "asking", itemLine "downloading", "completed receiving file " <> show fId' <> " (test.pdf) from cath"]
+      labelledFor 60 (k + 2) (h3Req d2) []
+      labelledFor 60 (k + 2) (query_' d1 "SELECT COUNT(1) FROM device_file_uploads") [Only 0]
+    labelled 360 (query_' cath "SELECT COUNT(1) FROM chat_items") cathItems
+
+-- | E9h8, for check 354/357: the lines that the device showed after /freceive, what the record of the file, its
+-- description and device_history_files say (the conditions of getHistoryRcvFile), and the users with their flags.
+h8Diag :: TestCC -> Int -> [String] -> IO ()
+h8Diag cc fId ls = handle (\e -> putStrLn ("DIAG e9h8 not read: " <> show (e :: SomeException))) $ do
+  rows <- withCCTransaction cc (\db -> DB.query db "SELECT f.user_id, f.chat_item_id, f.ci_file_status, COALESCE(f.cancelled, 0), r.file_descr_id, d.file_descr_part_no, length(d.file_descr_text), (SELECT COUNT(1) FROM device_history_files h WHERE h.chat_item_id = f.chat_item_id) FROM files f LEFT JOIN rcv_files r ON r.file_id = f.file_id LEFT JOIN xftp_file_descriptions d ON d.file_descr_id = r.file_descr_id WHERE f.file_id = ?" (Only fId)) :: IO [(Int, Maybe Int, Maybe String, Int, Maybe Int, Maybe Int, Maybe Int, Int)]
+  users <- withCCTransaction cc (`DB.query_` "SELECT user_id, local_display_name, active_user, show_ntfs, view_pwd_hash IS NOT NULL FROM users") :: IO [(Int, String, Int, Int, Int)]
+  putStrLn $ "DIAG e9h8 file " <> show fId <> " (user, item, status, cancelled, descr id, part, text length, history rows) " <> show rows <> ", users (id, name, active, ntfs, hidden) " <> show users <> ", lines " <> show (map (take 200) ls)
+
+-- | E9h8: what the item of the received message with the text lacks, as the apps get it (its JSON), to be shown as a
+-- file to download: the file with its name and size, offered (rcvInvitation), by XFTP. [] when it has all of it.
+h8NotOffered :: TestCC -> String -> Int -> IO [B.ByteString]
+h8NotOffered cc t size = do
+  user <- readTVarIO (currentUser $ chatController cc) >>= maybe (error "no current user") pure
+  [(ctId, iId)] <- withCCTransaction cc (\db -> DB.query db "SELECT contact_id, chat_item_id FROM chat_items WHERE item_text = ?" (Only t)) :: IO [(Int64, Int64)]
+  withCCTransaction cc (\db -> runExceptT $ getDirectChatItem db user ctId iId) >>= \case
+    Right (CChatItem _ ci) -> do
+      let j = LB.toStrict $ J.encode ci
+      pure $ filter (not . (`B.isInfixOf` j)) ["\"fileName\":\"test.pdf\"", "\"fileSize\":" <> B.pack (show size), "\"type\":\"rcvInvitation\"", "\"fileProtocol\":\"xftp\""]
+    Left e -> error $ "the item " <> t <> ": " <> show e
 
 -- | E9h5h: the second device downloads the file that the user sent from the first device (it is linked to its message
 -- only through device_files while it downloads). The download ends in one transaction with the file as the file of
@@ -3955,6 +4050,82 @@ testDeviceStopWhileCopyingSentFile inGroup stop ps = withServer $ flip (withDevi
     setup :: HasCallStack => TestCC -> [TestCC] -> IO ()
     setup d1 os = if inGroup then createGroup3 "team" d1 (head os) (os !! 1) else withCath d1 os
 
+-- | E9d5b. The first device sends a file (s-file.bin, 20000 bytes) to cath (or to the group "team" of cath and dan) and
+-- stops after the agent gave the descriptions of the upload (SFDONE) and before the chat kept any of them: a trigger
+-- makes the first write of SFDONE fail (the description of the sender), as when the chat stops there. Before, the upload
+-- was deleted in the agent then, and its descriptions were lost for the contact (or the members) and for the devices.
+-- Now the agent keeps it until the chat processed SFDONE, and the chat processes it again when it starts
+-- (redoSndFilesDone): the contacts get the description, and every device has the file.
+testDeviceStopAfterSentFileDone :: HasCallStack => Bool -> TestParams -> IO ()
+testDeviceStopAfterSentFileDone inGroup ps = withXFTPServer ps $ flip (withDevicesX 3 id profiles setup) ps $ \Devs {dev, stopDev, startDev, devs} os -> do
+  let t = "s-file"
+      src = groupTestContent t 20000
+      contacts = take (length profiles) os
+  ds0 <- devs
+  forM_ ds0 $ \d -> do
+    labelled 1 (activeDevices d) [Only 2]
+    labelledFor 30 2 (query_' d "SELECT COUNT(1) FROM devices WHERE flow = 1") [Only 2]
+    when inGroup $ labelledFor 60 3 (query_' d "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+  d1 <- dev 1
+  d2 <- dev 2
+  d3 <- dev 3
+  -- the first device has the conversation
+  labelled 4 (if inGroup then groupConnsNotHeld d1 else map (\(Only h) -> Only (1 - h)) <$> held d1) [Only 0]
+  historiesCopied ds0
+  folders <- groupFileFolders ps (ds0 <> contacts)
+  B.writeFile (head folders </> "s-file.bin") src
+  chatRef <-
+    if inGroup
+      then ("#" <>) <$> groupIdOf d1
+      else do
+        [Only ctId] <- query_' d1 "SELECT contact_id FROM contacts WHERE local_display_name = 'cath'"
+        pure ("@" <> show ctId)
+  -- the stop: the first write of SFDONE for this file fails (the triggers end with the connection)
+  withCCTransaction d1 (`DB.execute_` "CREATE TEMP TRIGGER e9d5b_done BEFORE UPDATE OF private_snd_file_descr ON files WHEN NEW.private_snd_file_descr IS NOT NULL AND OLD.file_name = 's-file.bin' BEGIN SELECT RAISE(ABORT, 'E9d5b: the chat stops here'); END")
+  d1 `send` ("/_send " <> chatRef <> " json [{\"filePath\": \"s-file.bin\", \"msgContent\": {\"type\": \"file\", \"text\": \"" <> t <> "\"}}]")
+  forM_ contacts $ \c -> labelledFor 60 5 (rcvd c t) [Only 1]
+  forM_ [d2, d3] $ \d -> labelledFor 60 6 (sent d t) [Only 1]
+  -- the upload is complete in the agent of the first device, and SFDONE was processed (and failed at the trigger)
+  labelledFor 120 7 (completeUploads d1) [Only 1]
+  threadDelay 3000000
+  -- the agent still has the complete upload: the chat did not delete it
+  labelled 8 (completeUploads d1) [Only 1]
+  -- the stop was where it was meant: nothing of SFDONE was kept, and no one has the description
+  labelled 9 (query_' d1 "SELECT COUNT(1) FROM files WHERE file_name = 's-file.bin' AND private_snd_file_descr IS NOT NULL") [Only 0]
+  forM_ [(2, d2), (3, d3)] $ \(i, d) -> labelled 10 (sentFileState (folders !! (i - 1)) d t) []
+  forM_ contacts $ \c -> labelled 11 (rcvdDescrs c t) [Only 0]
+  stopDev 1
+  startDev 1
+  d1' <- dev 1
+  d1' `send` ("/_files_folder " <> head folders)
+  -- SFDONE again: the contacts get the description, and every device has the file
+  forM_ contacts $ \c -> labelledFor 120 12 (rcvdDescrs c t) [Only 1]
+  let complete k i d = labelledFor 120 k (sentFileState (folders !! (i - 1)) d t) [("snd_complete", Just (digestB src))]
+  complete 13 1 d1'
+  complete 13 2 d2
+  complete 13 3 d3 `onException` copyDiag [d1', d2, d3] t
+  -- once on every device, with one file; the message was not sent again
+  threadDelay 3000000
+  forM_ (zip [1 ..] [d1', d2, d3]) $ \(i, d) -> do
+    labelled 14 (sent d t) [Only 1]
+    labelled 15 (sentFileState (folders !! (i - 1)) d t) [("snd_complete", Just (digestB src))]
+  forM_ contacts $ \c -> do
+    labelled 16 (rcvd c t) [Only 1]
+    labelled 16 (rcvdDescrs c t) [Only 1]
+  -- the upload is deleted in the agent once SFDONE was processed, and no record of a copy is left
+  labelledFor 30 17 (completeUploads d1') [Only 0]
+  labelledFor 30 17 ((,) <$> mirrorsPending d1' <*> sndFileMirrors d1') ([Only 0], [Only 0])
+  where
+    profiles = if inGroup then [cathProfile, danProfile] else [cathProfile]
+    setup :: HasCallStack => TestCC -> [TestCC] -> IO ()
+    setup d1 os = if inGroup then createGroup3 "team" d1 (head os) (os !! 1) else withCath d1 os
+    -- the complete uploads of s-file.bin that the agent keeps
+    completeUploads :: TestCC -> IO [Only Int]
+    completeUploads d = withCCAgentTransaction d (`DB.query_` "SELECT COUNT(1) FROM snd_files WHERE status = 'complete' AND path LIKE '%s-file.bin'")
+    -- the received items with the text whose file has its whole description
+    rcvdDescrs :: TestCC -> String -> IO [Only Int]
+    rcvdDescrs c text = withCCTransaction c $ \db -> DB.query db "SELECT COUNT(1) FROM chat_items i JOIN files f ON f.chat_item_id = i.chat_item_id JOIN rcv_files r ON r.file_id = f.file_id JOIN xftp_file_descriptions fd ON fd.file_descr_id = r.file_descr_id WHERE i.item_sent = 0 AND i.item_text = ? AND fd.file_descr_complete = 1" (Only text)
+
 -- | E9d5: the status of the file of the message that the user sent with the text, and the digest of its content when
 -- it is complete (read from the folder of the client): one for each file of the message. A device has the file of a
 -- message that the user sent from another device when it downloaded it.
@@ -4307,6 +4478,85 @@ testDeviceGroupChannelFileDescrForwarded ps = flip (withDevicesX 2 (\o -> o {aut
     labelledFor 120 8 (groupFileState (folders !! 3) dan "f-ch") [("rcv_complete", Just (digestB src))]
     labelledFor 60 9 (query_' d2 "SELECT COUNT(1) FROM device_group_fwd_descrs") [Only 0]
   noErrors [d1, d2, dan]
+
+-- | E9h5g3. Cath and dan are not connected, and the user (the host) forwards the messages of each to the other
+-- (hostForwards, 2). The connections of the group are split between the devices: the second device takes them all
+-- (3), then the first device asks for the connection of cath only (4), so the first device has cath's connection and
+-- the second one dan's (5). Cath sends six messages: they come to the first device (6), whose delivery job forwards
+-- them to dan on a connection that the second device has, and the agent refuses them (CONN NOT_HELD). Before, the
+-- job ignored the refusals and dan never got them (a host with one device forwards them). Now they wait on the first
+-- device for dan's connection, which it asks for and gets, and dan gets each message once, forwarded (7), in the
+-- order cath sent them (8); nothing waits (9), the first device has dan's connection now (10), and the refusals are
+-- not shown (11). A message after that comes to dan once too (12), and nothing came twice meanwhile (13).
+testDeviceGroupFwdNotHeld :: HasCallStack => TestParams -> IO ()
+testDeviceGroupFwdNotHeld ps = flip (withDevicesX 2 id [cathProfile, danProfile] (\d1 os -> createGroup3 "team" d1 (head os) (os !! 1))) ps $ \Devs {dev} os -> do
+  let cath = head os
+      dan = os !! 1
+      msgs = ["g3-fwd-" <> show i | i <- [1 :: Int .. 6]]
+      danFwds = map fromOnly <$> withCCTransaction dan (\db -> DB.query_ db "SELECT item_text FROM chat_items WHERE item_text LIKE 'g3-fwd-%' AND item_sent = 0 AND forwarded_by_group_member_id IS NOT NULL ORDER BY chat_item_id") :: IO [String]
+      fwdRows d = query_' d "SELECT COUNT(1) FROM device_group_fwds"
+  d1 <- dev 1
+  d2 <- dev 2
+  -- check 1: the second device has the group with both members
+  labelled 1 (query_' d2 "SELECT COUNT(1) FROM group_members m JOIN users u ON u.user_id = m.user_id WHERE u.local_display_name = 'alice' AND m.local_display_name IN ('cath', 'dan')") [Only 2]
+  -- check 2: the members got a message of the host, then they depend on it for each other's messages
+  d1 `send` "#team before"
+  forM_ [cath, dan] $ \c -> labelledFor 60 2 (rcvd c "before") [Only 1]
+  hostForwards [d1, d2] cath dan
+  cath `send` "#team g3-first"
+  labelledFor 60 2 (forwardedRcvd dan "g3-first") [Only 1]
+  cathConn <- memberConnOn d1 "cath"
+  danConn <- memberConnOn d1 "dan"
+  -- check 3: the second device takes the connections of the group
+  d2 `send` "#team taken"
+  forM_ [cath, dan] $ \c -> labelledFor 60 3 (rcvd c "taken") [Only 1]
+  labelledFor 60 3 (groupConnsNotHeld d1) [Only 2]
+  -- check 4: the first device asks for the connection of cath only
+  [Only auId] <- withCCTransaction d1 (\db -> DB.query_ db "SELECT agent_user_id FROM users WHERE local_display_name = 'alice'") :: IO [Only Int64]
+  runExceptT (requestConnection (smpAgent $ chatController d1) auId cathConn) >>= either (\e -> expectationFailure $ "check 4: the first device could not ask for the connection of cath: " <> show e) pure
+  labelledFor 120 4 (agentHolds d1 cathConn) True `onException` leaseDiag [d1, d2]
+  -- check 5: the first device has cath's connection and not dan's, the second device dan's and not cath's
+  labelledFor 60 5 (mapM (agentHolds d1) [cathConn, danConn]) [True, False]
+  labelledFor 60 5 (mapM (agentHolds d2) [cathConn, danConn]) [False, True]
+  labelledFor 60 5 (groupConnsNotHeld d1) [Only 1]
+  -- check 6: cath's messages come to the first device
+  forM_ msgs $ \m -> cath `send` ("#team " <> m)
+  forM_ msgs $ \m -> labelledFor 60 6 (rcvd d1 m) [Only 1]
+  -- check 7: dan gets each one, forwarded, once
+  forM_ msgs $ \m -> labelledFor 120 7 (forwardedRcvd dan m) [Only 1] `onException` leaseDiag [d1, d2]
+  -- check 8: in the order cath sent them
+  labelled 8 danFwds msgs
+  -- check 9: nothing waits on the first device
+  labelledFor 60 9 (fwdRows d1) [Only 0]
+  labelled 9 (fwdRows d2) [Only 0]
+  -- check 10: the first device took dan's connection to forward them
+  labelledFor 60 10 (agentHolds d1 danConn) True
+  -- check 11: the refusals of the agent are not shown
+  labelled 11 (filter ("NOT_HELD" `isInfixOf`) <$> allLines d1) []
+  -- check 12: a message after that comes to dan once
+  cath `send` "#team g3-after"
+  labelledFor 60 12 (forwardedRcvd dan "g3-after") [Only 1]
+  -- check 13: nothing came twice meanwhile
+  threadDelay 3000000
+  labelled 13 danFwds msgs
+  labelled 13 (forwardedRcvd dan "g3-after") [Only 1]
+  noErrors [d1, d2, dan]
+
+-- | E9h5g3. The agent connection of the user with the member on the device.
+memberConnOn :: TestCC -> String -> IO B.ByteString
+memberConnOn d name = do
+  rs <- withCCTransaction d (\db -> DB.query db "SELECT c.agent_conn_id FROM connections c JOIN group_members m ON m.group_member_id = c.group_member_id WHERE m.local_display_name = ? AND c.conn_status != 'deleted' ORDER BY c.connection_id DESC" (Only name)) :: IO [Only AgentConnId]
+  case rs of
+    Only (AgentConnId c) : _ -> pure c
+    [] -> error $ "no connection with " <> name
+
+-- | E9h5g3. The agent of the device has the connection (no lease row: it has it).
+agentHolds :: TestCC -> B.ByteString -> IO Bool
+agentHolds d c = do
+  rs <- withCCAgentTransaction d (\db -> DB.query db "SELECT holds FROM conn_leases WHERE conn_id = ?" (Only c)) :: IO [Only Int]
+  pure $ case rs of
+    Only h : _ -> h /= 0
+    [] -> True
 
 -- | E9h5g2. Cath and dan are not connected (as setupGroupForwarding in the group tests): each device of the user, the
 -- host, forwards the messages of one to the other (the relations of the members on that device).
