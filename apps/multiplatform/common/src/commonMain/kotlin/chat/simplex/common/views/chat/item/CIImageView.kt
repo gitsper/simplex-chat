@@ -44,6 +44,8 @@ fun CIImageView(
   imageProvider: () -> ImageGalleryProvider,
   showMenu: MutableState<Boolean>,
   smallView: Boolean,
+  // E9h8c: the item, for a tap that asks the other devices for the file (null in the chat list)
+  itemId: Long? = null,
   receiveFile: (Long) -> Unit
 ) {
   val blurred = remember { mutableStateOf(appPrefs.privacyMediaBlurRadius.get() > 0) }
@@ -104,6 +106,16 @@ fun CIImageView(
             if (fileOnOtherDevice(file)) fileIcon(painterResource(MR.images.ic_arrow_downward), MR.strings.icon_descr_asked_to_receive)
             else fileIcon(painterResource(MR.images.ic_question_mark), MR.strings.icon_descr_file)
         }
+      }
+    } else if (canAskOtherDevices(null, itemId)) {
+      // E9h8c: a message without a record of its file: a tap asks the other devices for it
+      Box(
+        Modifier
+          .padding(if (smallView) 0.dp else 8.dp)
+          .size(20.dp),
+        contentAlignment = Alignment.Center
+      ) {
+        fileIcon(painterResource(MR.images.ic_arrow_downward), MR.strings.icon_descr_asked_to_receive)
       }
     }
   }
@@ -235,6 +247,8 @@ fun CIImageView(
       SimpleAndAnimatedImageView(data, imageBitmap, file, imageProvider, smallView, blurred, @Composable { painter, onClick -> ImageView(painter, image, onClick) })
     } else {
       imageView(previewBitmap, onClick = {
+        // E9h8c: a message without a record of its file: the other devices are asked for it
+        if (file == null && itemId != null && canAskOtherDevices(null, itemId)) askOtherDevices(itemId)
         if (file != null) {
           when {
             file.fileStatus is CIFileStatus.RcvInvitation || file.fileStatus is CIFileStatus.RcvAborted ->
@@ -258,6 +272,9 @@ fun CIImageView(
                   )
                 FileProtocol.LOCAL -> {}
               }
+            // E9h8c: the file servers no longer have the file: the other devices are asked for it, as the file view does
+            file.fileStatus is CIFileStatus.RcvError && itemId != null && canAskOtherDevices(file, itemId) ->
+              askOtherDevices(itemId)
             file.fileStatus is CIFileStatus.RcvError ->
               showFileErrorAlert(file.fileStatus.rcvFileError, file)
             file.fileStatus is CIFileStatus.RcvWarning ->
