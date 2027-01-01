@@ -78,6 +78,8 @@ fun CIFileView(
   }
 
   fun fileAction() {
+    // E9h8c: a message without a record of its file: the other devices are asked for it
+    if (file == null && canAskOtherDevices(null, meta.itemId)) askOtherDevices(meta.itemId)
     if (file != null) {
       when {
         file.fileStatus is CIFileStatus.RcvInvitation || file.fileStatus is CIFileStatus.RcvAborted -> {
@@ -284,11 +286,26 @@ fun fileSizeValid(file: CIFile): Boolean = file.fileProhibited == null
 // a status of its own, which the app reads as Invalid; the tap on it (/freceive) asks the other devices for it.
 fun fileOnOtherDevice(file: CIFile?): Boolean = (file?.fileStatus as? CIFileStatus.Invalid)?.text == "snd_other_device"
 
+// E9h8c: the other devices of the user are asked for the file of the item (/_device file, H3) when this device has the
+// message without any record of its file (the copy of the profile and the pages of the history of earlier builds gave
+// no files; the download of a file that the user sent from another device that never ended has no record on the
+// item either), or when the file servers no longer have the file (the file view asks then too, E9h6/E9h7).
+// The image and video views did nothing on a tap in the first case and showed the error in the second.
+fun canAskOtherDevices(file: CIFile?, itemId: Long?): Boolean =
+  itemId != null && DeviceState.activeDevices.value > 0 && chatModel.chatId.value != null && chatModel.remoteHostId() == null &&
+    (file == null || (file.fileStatus is CIFileStatus.RcvError && DeviceState.canAskFile(file.fileStatus.rcvFileError, itemId)))
+
+fun askOtherDevices(itemId: Long) {
+  val chatId = chatModel.chatId.value ?: return
+  DeviceState.askFile(chatId, itemId)
+}
+
 // E9h8b: the line of the other devices ("Getting from <device>…", H3) over an image or a video, as the file view shows it,
 // until the file is here
 @Composable
 fun BoxScope.DeviceFileLineOverlay(itemId: Long, file: CIFile?) {
-  if (file == null || file.loaded) return
+  // E9h8c: also for an item without a record of its file, which the devices were asked for
+  if (file?.loaded == true) return
   val line = DeviceState.fileLine(itemId) ?: return
   Text(
     line,
