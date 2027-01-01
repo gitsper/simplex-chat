@@ -66,7 +66,7 @@ import qualified Data.Aeson as J
 import Data.Int (Int64)
 import Simplex.Chat.Devices.Store (addRemovedUid, ageJoinUid, endJoinGate, isRemovedUid, joinGateReady, setJoinUids, startJoinGate)
 import Simplex.Chat.Options (ChatOpts (..))
-import Simplex.Chat.Store.Profiles (getUsers)
+import Simplex.Chat.Store.Profiles (getUser, getUsers)
 import Simplex.Chat.Types (AgentConnId (..), Profile)
 import System.Timeout (timeout)
 import Test.Hspec hiding (it)
@@ -691,15 +691,19 @@ testDeviceSentFileFromHistory ps = withXFTPServer ps $ flip (withDevicesK 1 2 (\
 -- | E9h8b: what the item of the sent message with the text lacks, as the apps get it (its JSON), to be shown as a file
 -- on another device: the file with its name and size, in the status snd_other_device (read as "invalid" with that
 -- text), by XFTP. [] when it has all of it.
+-- The user is the one of the item, as the database has it (the current user of the client can be a record from before
+-- the copy of the profile). An item that cannot be read is a failed check (its error is in the list), not an exception.
 h8bNotShown :: TestCC -> String -> Int -> IO [B.ByteString]
 h8bNotShown cc t size = do
-  user <- readTVarIO (currentUser $ chatController cc) >>= maybe (error "no current user") pure
-  [(ctId, iId)] <- withCCTransaction cc (\db -> DB.query db "SELECT contact_id, chat_item_id FROM chat_items WHERE item_text = ?" (Only t)) :: IO [(Int64, Int64)]
-  withCCTransaction cc (\db -> runExceptT $ getDirectChatItem db user ctId iId) >>= \case
-    Right (CChatItem _ ci) -> do
-      let j = LB.toStrict $ J.encode ci
-      pure $ filter (not . (`B.isInfixOf` j)) ["\"fileName\":\"test.pdf\"", "\"fileSize\":" <> B.pack (show size), "\"type\":\"invalid\"", "\"text\":\"snd_other_device\"", "\"fileProtocol\":\"xftp\""]
-    Left e -> error $ "the item " <> t <> ": " <> show e
+  rows <- withCCTransaction cc (\db -> DB.query db "SELECT user_id, contact_id, chat_item_id FROM chat_items WHERE item_text = ?" (Only t)) :: IO [(Int64, Int64, Int64)]
+  case rows of
+    [(uId, ctId, iId)] -> do
+      withCCTransaction cc (\db -> runExceptT $ getUser db uId >>= \user -> getDirectChatItem db user ctId iId) >>= \case
+        Right (CChatItem _ ci) -> do
+          let j = LB.toStrict $ J.encode ci
+          pure $ filter (not . (`B.isInfixOf` j)) ["\"fileName\":\"test.pdf\"", "\"fileSize\":" <> B.pack (show size), "\"type\":\"invalid\"", "\"text\":\"snd_other_device\"", "\"fileProtocol\":\"xftp\""]
+        Left e -> pure ["the item is not read: " <> B.pack (show e)]
+    _ -> pure ["items with the text: " <> B.pack (show rows)]
 
 -- | E9h8, for check 354/357: the lines that the device showed after /freceive, what the record of the file, its
 -- description and device_history_files say (the conditions of getHistoryRcvFile), and the users with their flags.
