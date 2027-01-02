@@ -105,7 +105,12 @@ fun CIVoiceView(
     } else if (smallView) {
       VoiceMsgIndicator(null, false, sent, hasText, null, null, false, sizeMultiplier, {}, {}, longClick, receiveFile)
     } else {
-      VoiceMsgIndicator(null, false, sent, hasText, null, null, false, 1f, {}, {}, longClick, receiveFile)
+      // E9h8d: a voice message without a record of its file: a tap asks the other devices for it
+      VoiceMsgIndicator(null, false, sent, hasText, null, null, false, 1f, {}, {}, longClick, receiveFile, itemId = ci.meta.itemId)
+      // E9h8d: the line of the other devices ("Getting from <device>…", H3) for it
+      DeviceState.fileLine(ci.meta.itemId)?.let {
+        Text(it, Modifier.align(Alignment.CenterVertically).padding(start = 6.dp), color = MaterialTheme.colors.secondary, fontSize = 12.sp, maxLines = 2)
+      }
       val metaReserve = if (edited)
         "                     "
       else
@@ -235,7 +240,7 @@ private fun VoiceLayout(
       val sliderPadding = PaddingValues(horizontal = DEFAULT_PADDING_HALF)
       VoiceControlsLayout(sliderPadding, keepsSliderLine = false) {
         Spacer(Modifier.width(6.sp.toDp() * sizeMultiplier))
-        VoiceMsgIndicator(file, audioPlaying.value, sent, hasText, progress, duration, brokenAudio, 1f, play, pause, longClick, receiveFile)
+        VoiceMsgIndicator(file, audioPlaying.value, sent, hasText, progress, duration, brokenAudio, 1f, play, pause, longClick, receiveFile, itemId = ci.meta.itemId)
         DurationText(text, PaddingValues(start = 12.sp.toDp() * sizeMultiplier))
         Row { Slider(if (ci.chatDir.sent) sentColor else receivedColor, sliderPadding) }
       }
@@ -248,7 +253,7 @@ private fun VoiceLayout(
             Slider(MaterialTheme.colors.background, PaddingValues(end = DEFAULT_PADDING_HALF + 3.dp))
             DurationText(text, PaddingValues(end = 12.sp.toDp() * sizeMultiplier))
           }
-          VoiceMsgIndicator(file, audioPlaying.value, sent, hasText, progress, duration, brokenAudio, 1f, play, pause, longClick, receiveFile)
+          VoiceMsgIndicator(file, audioPlaying.value, sent, hasText, progress, duration, brokenAudio, 1f, play, pause, longClick, receiveFile, itemId = ci.meta.itemId)
         }
         Row(Modifier.padding(top = 6.sp.toDp() * sizeMultiplier, end = 6.sp.toDp() * sizeMultiplier), verticalAlignment = Alignment.CenterVertically) {
           if (playback.inProgress) {
@@ -267,7 +272,7 @@ private fun VoiceLayout(
             { AllSpeeds() }
           } else null
           VoiceControlsLayout(sliderPadding, keepsSliderLine = LocalChatLayout.current == ChatLayoutMode.Terminal && !hasText, metaGrowth) {
-            VoiceMsgIndicator(file, audioPlaying.value, sent, false, progress, duration, brokenAudio, 1f, play, pause, longClick, receiveFile)
+            VoiceMsgIndicator(file, audioPlaying.value, sent, false, progress, duration, brokenAudio, 1f, play, pause, longClick, receiveFile, itemId = ci.meta.itemId)
             DurationText(text, PaddingValues(start = 12.sp.toDp() * sizeMultiplier))
             Row { Slider(MaterialTheme.colors.background, sliderPadding) }
           }
@@ -572,10 +577,15 @@ private fun VoiceMsgIndicator(
   pause: () -> Unit,
   longClick: () -> Unit,
   receiveFile: (Long) -> Unit,
+  // E9h8d: the item, for a tap that asks the other devices for the file (null in the chat list)
+  itemId: Long? = null,
 ) {
   val strokeWidth = with(LocalDensity.current) { 3.sp.toPx() } * sizeMultiplier
   val strokeColor = MaterialTheme.colors.primary
   when {
+    // E9h8d: a voice message without a record of its file: a tap asks the other devices for it
+    file == null && itemId != null && canAskOtherDevices(null, itemId) ->
+      PlayPauseButton(audioPlaying, sent, 0f, strokeWidth, strokeColor, true, error, sizeMultiplier, { askOtherDevices(itemId) }, {}, longClick = longClick, icon = MR.images.ic_arrow_downward)
     file?.fileStatus is CIFileStatus.SndStored ->
       if (file.fileProtocol == FileProtocol.LOCAL && progress != null && duration != null) {
         PlayablePlayPauseButton(audioPlaying, sent, hasText, progress, duration, strokeWidth, strokeColor, error, sizeMultiplier, play, pause, longClick = longClick)
@@ -617,7 +627,9 @@ private fun VoiceMsgIndicator(
         sizeMultiplier,
         longClick,
         onClick = {
-          showFileErrorAlert(file.fileStatus.rcvFileError, file)
+          // E9h8d: the file servers no longer have the file: the other devices are asked for it, as the file view does
+          if (itemId != null && canAskOtherDevices(file, itemId)) askOtherDevices(itemId)
+          else showFileErrorAlert(file.fileStatus.rcvFileError, file)
         }
       )
     file != null && file.fileStatus is CIFileStatus.RcvWarning ->
