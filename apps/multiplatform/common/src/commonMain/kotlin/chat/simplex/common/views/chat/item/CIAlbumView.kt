@@ -146,13 +146,22 @@ private fun AlbumTile(item: ChatItem, album: AlbumContext, receiveFile: (Long) -
       Box(Modifier.align(Alignment.TopEnd).padding(5.dp)) {
         AlbumTileStatus(file)
       }
+    } else if (file == null && !hidden && canAskOtherDevices(null, item.id)) {
+      // E9h8d: an item without a record of its file: a tap asks the other devices for it
+      Box(Modifier.align(Alignment.TopEnd).padding(5.dp)) {
+        AlbumTileAskIcon()
+      }
     }
+    // E9h8d: the line of the other devices ("Getting from <device>…", H3), as a single image shows it
+    if (!hidden) DeviceFileLineOverlay(item.id, file)
     album.tileMenu?.invoke(item, showMenu)
   }
 }
 
 private fun onTileClick(item: ChatItem, album: AlbumContext, receiveFile: (Long) -> Unit) {
-  val file = item.file ?: return
+  // E9h8d: an item without a record of its file (the copy and the history pages of earlier builds): the other devices
+  // are asked for it, as a single image is (E9h8c)
+  val file = item.file ?: run { if (canAskOtherDevices(null, item.id)) askOtherDevices(item.id); return }
   val video = item.content.msgContent is MsgContent.MCVideo
   when (val status = file.fileStatus) {
     is CIFileStatus.RcvInvitation, is CIFileStatus.RcvAborted ->
@@ -169,10 +178,13 @@ private fun onTileClick(item: ChatItem, album: AlbumContext, receiveFile: (Long)
         )
         FileProtocol.LOCAL -> {}
       }
-    is CIFileStatus.RcvError -> showFileErrorAlert(status.rcvFileError, file)
+    // E9h8d: the file servers no longer have the file: the other devices are asked for it, as a single image does
+    is CIFileStatus.RcvError -> if (canAskOtherDevices(file, item.id)) askOtherDevices(item.id) else showFileErrorAlert(status.rcvFileError, file)
     is CIFileStatus.RcvWarning -> showFileErrorAlert(status.rcvFileError, temporary = true)
     is CIFileStatus.SndError -> showFileErrorAlert(status.sndFileError)
     is CIFileStatus.SndWarning -> showFileErrorAlert(status.sndFileError, temporary = true)
+    // E9h8d: an item that the user sent from another device (E9h8b): the other devices are asked for it
+    is CIFileStatus.Invalid -> if (fileOnOtherDevice(file)) receiveFile(file.fileId)
     else ->
       if (file.loaded) {
         val provider = album.provider(item.id)
@@ -207,8 +219,17 @@ private fun AlbumTileStatus(file: CIFile) {
     is CIFileStatus.RcvTransfer -> progress()
     is CIFileStatus.RcvAborted -> icon(MR.images.ic_sync_problem)
     is CIFileStatus.RcvCancelled, is CIFileStatus.RcvError -> icon(MR.images.ic_close)
-    is CIFileStatus.Invalid -> icon(MR.images.ic_question_mark)
+    // E9h8d: the download arrow for an item that the user sent from another device (E9h8b)
+    is CIFileStatus.Invalid -> icon(if (fileOnOtherDevice(file)) MR.images.ic_arrow_downward else MR.images.ic_question_mark)
     is CIFileStatus.SndComplete, is CIFileStatus.RcvComplete -> {}
+  }
+}
+
+// E9h8d: the download arrow of an item without a record of its file, drawn as [AlbumTileStatus] draws its icons
+@Composable
+private fun AlbumTileAskIcon() {
+  Box(Modifier.size(22.dp).background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(percent = 50)), contentAlignment = Alignment.Center) {
+    Icon(painterResource(MR.images.ic_arrow_downward), stringResource(MR.strings.icon_descr_asked_to_receive), Modifier.size(16.dp), tint = Color.White)
   }
 }
 
