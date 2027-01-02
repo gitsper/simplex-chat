@@ -108,9 +108,15 @@ object NtfManager {
       else -> base64ToBitmap(image)
     }
 
-    displayNotificationViaLib(user.userId, chatId, title, content, prepareIconPath(largeIcon), allowedActions(actions).map { it.first.name to it.second }) {
+    displayNotificationViaLib(user.userId, chatId, title, content, prepareIconPath(largeIcon), allowedActions(actions).map { actionLabel(it.first) to it.second }) {
       ntfManager.openChatAction(user.userId, chatId)
     }
+  }
+
+  internal fun actionLabel(action: NotificationAction): String = when (action) {
+    NotificationAction.ACCEPT_CONTACT_REQUEST -> generalGetString(MR.strings.accept)
+    NotificationAction.REPLY -> generalGetString(MR.strings.reply_verb)
+    NotificationAction.MARK_READ -> generalGetString(MR.strings.mark_read)
   }
 
   // Accept on a contact request is offered only when contactRequestActions() allows it (not under SimpleX Lock), and checked again when clicked,
