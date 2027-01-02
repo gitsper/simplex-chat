@@ -15,4 +15,5 @@
   "https://github.com/gitsper/simplexmq.git"."d067b4c3e87737fd21f46e0bf624f28f552032cf" = "12qbsqxq03pbhqkcr134p2xadwzx0nm5s8yqi83blxl03ir4cj3a";
   "https://github.com/gitsper/simplexmq.git"."7fa4fb179e723181ed957597cf09efebf29953bb" = "0r2vr8y8qynav1a4fg8jxwvgddlwb7m2wczqvy7ynz7cax22npvh";
   "https://github.com/gitsper/simplexmq.git"."79f503433694e6ac9ddaaabcf6bee1a7cb1e27d6" = "13dhkpjp0brl4qnjpgflz7afpqhihq7ad7dg4mg7q823a0ckxrjb";
+  "https://github.com/gitsper/simplexmq.git"."98630a6d8c2509d227cfdec070ee4619447b96e5" = "18nlvvq00ryslrfhv89l6dnkssfd8lwqkyzmqdr6imlscly93qax";
 }
