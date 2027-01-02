@@ -51,7 +51,7 @@ actual fun ChatTagInput(name: MutableState<String>, showError: State<Boolean>, e
 }
 
 @Composable
-private fun EmojiPicker(close: (String?) -> Unit) {
+internal fun EmojiPicker(close: (String?) -> Unit) {
   val oneHandUI = remember { appPrefs.oneHandUI.state }
   val topPaddingToContent = topPaddingToContent(false)
 

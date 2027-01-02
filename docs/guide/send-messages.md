@@ -23,9 +23,22 @@ message (right-click on desktop) and choose the action. On iOS and Android, you
 can also swipe a message to the left to reply to it. You can edit a message for
 24 hours after you send it.
 
+On Android and desktop, to react with an emoji that is not in the reaction
+menu, tap "+" in the menu and choose it. "+" is shown in direct chats, and in
+groups whose owners allow any emoji reactions.
+
+When a reaction is the latest event in a conversation,
+the list of chats shows it with the message it was added to.
+In a group, it shows your reactions and the reactions to your messages.
+
 To save a message for yourself, forward it to "Private notes".
 
 In a group, type @ and choose a member to mention them.
+
+On desktop, the emoji button next to the paperclip opens an emoji picker. Type
+to search, use the arrow keys and Enter to insert an emoji, and choose a skin
+tone with the hand button. Recently used emoji are shown first; for privacy,
+they are not saved and are forgotten when the app is stopped.
 
 You can format messages with markdown. The formats are listed in the [app
 settings](./app-settings.md#opening-the-app-settings), in "Help & support" >
@@ -51,6 +64,17 @@ On desktop, you can also paste images and files, or drag them into the chat.
 
 Files can be up to 1 GB, or larger with a [supporter
 badge](./supporter-badges.md).
+
+### Media, files and links of a chat
+
+On Android and desktop, the "Media, files and links" page shows what was sent and received in a chat:
+photos and videos as a grid grouped by month, and lists of files, links and voice messages.
+Open it with the gallery button at the top of the chat (in the menu of direct chats on Android),
+or from the chat's info page.
+Tap a photo or video to view it full screen. Tap a file, a link or a voice message,
+or long-press a photo and choose "Show in chat", to go to its message in the chat.
+
+To see only the messages of one type inside the chat, open the search and tap the gallery button in the search field.
 
 ### Sending voice messages
 

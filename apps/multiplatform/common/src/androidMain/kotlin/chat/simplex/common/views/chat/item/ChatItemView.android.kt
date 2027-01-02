@@ -13,12 +13,16 @@ import chat.simplex.common.model.ChatItem
 import chat.simplex.common.model.MsgContent
 import chat.simplex.common.platform.FileChooserLauncher
 import chat.simplex.common.platform.saveImage
+import chat.simplex.common.platform.saveMediaToGallery
 import chat.simplex.common.views.helpers.*
 import chat.simplex.res.*
 import com.google.accompanist.permissions.PermissionStatus
 import com.google.accompanist.permissions.rememberPermissionState
 import dev.icerock.moko.resources.compose.painterResource
 import dev.icerock.moko.resources.compose.stringResource
+import chat.simplex.common.platform.showToast
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 actual fun ReactionIcon(text: String, fontSize: TextUnit) {
@@ -46,4 +50,20 @@ actual fun SaveContentItemAction(cItem: ChatItem, saveFileLauncher: FileChooserL
 
 actual fun copyItemToClipboard(cItem: ChatItem, clipboard: ClipboardManager) {
   clipboard.setText(AnnotatedString(cItem.content.text))
+}
+
+@Composable
+actual fun SaveAllAlbumAction(items: List<ChatItem>, showMenu: MutableState<Boolean>) {
+  val writePermissionState = rememberPermissionState(permission = Manifest.permission.WRITE_EXTERNAL_STORAGE)
+  ItemAction(stringResource(MR.strings.save_all), painterResource(MR.images.ic_download), onClick = {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R || writePermissionState.status == PermissionStatus.Granted) {
+      withLongRunningApi {
+        val saved = items.count { ci -> ci.file != null && saveMediaToGallery(ci.file, video = ci.content.msgContent is MsgContent.MCVideo) }
+        withContext(Dispatchers.Main) { showToast(String.format(generalGetString(MR.strings.album_items_saved), saved, items.size)) }
+      }
+    } else {
+      writePermissionState.launchPermissionRequest()
+    }
+    showMenu.value = false
+  })
 }

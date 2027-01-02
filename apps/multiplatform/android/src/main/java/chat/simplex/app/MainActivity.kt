@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.*
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -56,6 +57,9 @@ class MainActivity: FragmentActivity() {
     enableEdgeToEdge()
     setContent {
       AppScreen()
+    }
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+      addFocusSink()
     }
     SimplexApp.context.schedulePeriodicServiceRestartWorker()
     SimplexApp.context.schedulePeriodicWakeUp()
@@ -115,6 +119,21 @@ class MainActivity: FragmentActivity() {
         finish()
       }
     }
+  }
+
+  // Before Android 9, clearing focus gives it to the first focusable view of the window even in touch mode.
+  // That was the ComposeView, which passed it on to the first text field and so re-opened the keyboard
+  // right after Back closed it. This invisible view takes that focus instead.
+  private fun addFocusSink() {
+    val content = findViewById<ViewGroup>(android.R.id.content) ?: return
+    val sink = View(this).apply {
+      isFocusable = true
+      isFocusableInTouchMode = true
+      isFocusedByDefault = true
+      defaultFocusHighlightEnabled = false
+      importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+    content.addView(sink, 0, ViewGroup.LayoutParams(1, 1))
   }
 }
 

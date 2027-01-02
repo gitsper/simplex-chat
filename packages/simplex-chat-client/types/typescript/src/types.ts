@@ -10,6 +10,7 @@ export interface AChat {
   chatInfo: ChatInfo
   chatItems: ChatItem[]
   chatStats: ChatStats
+  lastReaction?: CIReaction
 }
 
 export interface AChatItem {
@@ -1080,6 +1081,7 @@ export interface CIMeta {
   itemLive?: boolean
   userMention: boolean
   priority?: number // int
+  album?: MsgAlbum
   hasLink: boolean
   deletable: boolean
   editable: boolean
@@ -3003,6 +3005,7 @@ export interface FullGroupPreferences {
   signMessages: GroupPreference
   msgPriority: RoleGroupPreference
   editing: EditingGroupPreference
+  anyEmojiReactions: GroupPreference
   commands: ChatBotCommand[]
 }
 
@@ -3080,6 +3083,7 @@ export enum GroupFeature {
   SignMessages = "signMessages",
   MsgPriority = "msgPriority",
   Editing = "editing",
+  AnyEmojiReactions = "anyEmojiReactions",
 }
 
 export enum GroupFeatureEnabled {
@@ -3304,6 +3308,7 @@ export interface GroupPreferences {
   signMessages?: GroupPreference
   msgPriority?: RoleGroupPreference
   editing?: EditingGroupPreference
+  anyEmojiReactions?: GroupPreference
   commands?: ChatBotCommand[]
 }
 
@@ -3639,6 +3644,12 @@ export interface MemberDeliveryStatus {
   groupMemberId: number // int64
   memberDeliveryStatus: GroupSndStatus
   sentViaProxy?: boolean
+}
+
+export interface MsgAlbum {
+  albumId: string
+  albumIdx: number // int
+  albumSize: number // int
 }
 // Connection link sent in a message - only short links are allowed.
 

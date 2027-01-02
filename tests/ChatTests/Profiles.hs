@@ -4236,6 +4236,7 @@ testGroupChatLayout =
     alice <## "group preferences:"
     mapM_ (\((_, feature), _, _) -> alice <## feature) $ groupFeatures_ 0 False
     alice <## "Message priority: on for admins"
+    alice <## "Any emoji reactions: off"
     bob ##> ("/_connect plan 1 " <> shortLink)
     bob <## "group link: ok to connect directly"
     groupSLinkData <- getTermLine bob

@@ -96,4 +96,11 @@ class NotificationActionsTest {
     assertEquals(2, read)
     assertEquals(listOf(NotificationAction.MARK_READ), chat.simplex.common.model.NtfManager.allowedActions(actions).map { it.first })
   }
+
+  @Test
+  fun desktopActionButtonsAreLabelledWithTheirText() {
+    assertEquals("Accept", chat.simplex.common.model.NtfManager.actionLabel(NotificationAction.ACCEPT_CONTACT_REQUEST))
+    assertEquals("Reply", chat.simplex.common.model.NtfManager.actionLabel(NotificationAction.REPLY))
+    assertEquals("Mark read", chat.simplex.common.model.NtfManager.actionLabel(NotificationAction.MARK_READ))
+  }
 }

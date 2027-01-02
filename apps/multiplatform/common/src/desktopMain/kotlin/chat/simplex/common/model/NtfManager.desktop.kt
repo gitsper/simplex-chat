@@ -105,19 +105,22 @@ object NtfManager {
     }
   }
 
-  fun displayNotification(user: UserLike, chatId: String, displayName: String, msgText: String, image: String?, actions: List<Pair<NotificationAction, () -> Unit>>) {
+  fun displayReactionNotification(user: UserLike, chatId: String, displayName: String, msgText: String) =
+    displayNotification(user, chatId, displayName, msgText, null, emptyList(), generalGetString(MR.strings.notification_preview_new_reaction))
+
+  fun displayNotification(user: UserLike, chatId: String, displayName: String, msgText: String, image: String?, actions: List<Pair<NotificationAction, () -> Unit>>, hiddenText: String = generalGetString(MR.strings.notification_preview_new_message)) {
     if (!user.showNotifications) return
     Log.d(TAG, "notifyMessageReceived $chatId")
     val previewMode = appPreferences.notificationPreviewMode.get()
     val title = if (previewMode == NotificationPreviewMode.HIDDEN.name) generalGetString(MR.strings.notification_preview_somebody) else displayName
-    val content = if (previewMode != NotificationPreviewMode.MESSAGE.name) generalGetString(MR.strings.notification_preview_new_message) else msgText
+    val content = if (previewMode != NotificationPreviewMode.MESSAGE.name) hiddenText else msgText
     val largeIcon = when {
       actions.isEmpty() -> null
       image == null || previewMode == NotificationPreviewMode.HIDDEN.name -> MR.images.icon_foreground_common.image.toComposeImageBitmap()
       else -> base64ToBitmap(image)
     }
 
-    displayNotificationViaLib(user.userId, chatId, title, content, prepareIconPath(largeIcon), allowedActions(actions).map { it.first.name to it.second }) {
+    displayNotificationViaLib(user.userId, chatId, title, content, prepareIconPath(largeIcon), allowedActions(actions).map { actionLabel(it.first) to it.second }) {
       ntfManager.openChatAction(user.userId, chatId)
     }
   }
@@ -198,6 +201,12 @@ object NtfManager {
         }
       }
     }
+  }
+
+  internal fun actionLabel(action: NotificationAction): String = when (action) {
+    NotificationAction.ACCEPT_CONTACT_REQUEST -> generalGetString(MR.strings.accept)
+    NotificationAction.REPLY -> generalGetString(MR.strings.reply_verb)
+    NotificationAction.MARK_READ -> generalGetString(MR.strings.mark_read)
   }
 
   // Accept on a contact request is offered only when contactRequestActions() allows it (not under SimpleX Lock), and checked again when clicked,

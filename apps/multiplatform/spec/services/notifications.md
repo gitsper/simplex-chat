@@ -41,32 +41,34 @@ The global `ntfManager` instance is declared at [line 18](../../common/src/commo
 
 | Method | Line | Description |
 |---|---|---|
-| `notifyContactConnected` | [L21](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L21) | Displays "contact connected" notification for a `Contact` |
-| `notifyContactRequestReceived` | [L28](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L28) | Shows contact request notification with an "Accept" action button |
-| `notifyMessageReceived` | [L39](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L39) | Conditionally shows message notification based on `ntfsEnabled`, `showNotification`, and whether user is viewing that chat; `showNotification` is false for a silent item (`CIMeta.silent`, priority -1). A high priority item has `userMention`, so it notifies also in mode "Mentions". For `chatItemUpdated`, `chatItemUpdateNotify` calls it for a raise to high priority (the new item is high priority and the previous one is not) and for an update as new (`ChatItem.isAsNew`: `itemTs` differs from the previous item), and in the active profile also when the update added the chat; a raise and an update as new notify once, for an unread and for a read item |
-| `chatActions` | [L59](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L59) | Actions of a message notification: none under SimpleX Lock (`performLA`), for a remote host, for a profile that is not active, for a chat other than a direct chat or the main scope of a group; `MARK_READ`, and `REPLY` when the preview mode is `MESSAGE` and the user can send to the chat |
-| `contactRequestActions` | [L73](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L73) | Actions of a contact request notification: `ACCEPT_CONTACT_REQUEST`, none under SimpleX Lock (`performLA`). Used on Android and desktop |
-| `replyAction` | [L77](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L77) | Sends the text of a notification reply with `apiSendMessages` and adds the sent item to the chat model, after `chatActions` of the chat in the model allow `REPLY` again; when sent, marks the chat read and cancels its notifications, as `markReadAction` does |
-| `markReadAction` | [L107](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L107) | Marks the chat read with `markChatRead`, as the chat list does, and cancels its notifications |
-| `acceptContactRequestAction` | [L52](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L52) | Accepts a contact request from a notification action |
-| `openChatAction` | [L59](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L59) | Opens a specific chat from a notification tap, switching user if needed |
-| `showChatsAction` | [L74](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L74) | Opens the chat list, switching user if needed |
-| `acceptCallAction` | [L88](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L88) | Accepts a call invitation from a notification action |
+| `notifyContactConnected` | [L27](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L27) | Displays "contact connected" notification for a `Contact` |
+| `notifyContactRequestReceived` | [L34](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L34) | Shows contact request notification with an "Accept" action button |
+| `notifyMessageReceived` | [L45](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L45) | Conditionally shows message notification based on `ntfsEnabled`, `showNotification`, and whether user is viewing that chat; `showNotification` is false for a silent item (`CIMeta.silent`, priority -1). A high priority item has `userMention`, so it notifies also in mode "Mentions". For `chatItemUpdated`, `chatItemUpdateNotify` calls it for a raise to high priority (the new item is high priority and the previous one is not) and for an update as new (`ChatItem.isAsNew`: `itemTs` differs from the previous item), and in the active profile also when the update added the chat; a raise and an update as new notify once, for an unread and for a read item |
+| `chatActions` | [L61](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L61) | Actions of a message notification: none under SimpleX Lock (`performLA`), for a remote host, for a profile that is not active, for a chat other than a direct chat or the main scope of a group; `MARK_READ`, and `REPLY` when the preview mode is `MESSAGE` and the user can send to the chat |
+| `contactRequestActions` | [L75](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L75) | Actions of a contact request notification: `ACCEPT_CONTACT_REQUEST`, none under SimpleX Lock (`performLA`). Used on Android and desktop |
+| `replyAction` | [L79](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L79) | Sends the text of a notification reply with `apiSendMessages` and adds the sent item to the chat model, after `chatActions` of the chat in the model allow `REPLY` again; when sent, marks the chat read and cancels its notifications, as `markReadAction` does |
+| `markReadAction` | [L109](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L109) | Marks the chat read with `markChatRead`, as the chat list does, and cancels its notifications |
+| `notifyReactionReceived` | [L232](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L232) | Shows a notification for a reaction that `reactionNotifies` accepts (added by another party to a message of the user that is not deleted; not by a blocked member; not to a post sent as a channel; the chat not muted, and "Mentions" counts it as a reply), under the same condition on the open chat as `notifyMessageReceived`. The text is "reacted 👍 to: text" with secrets hidden, with the member's name in a group; platforms show "new reaction" when the preview mode hides the text (`displayReactionNotification`). No unread counter changes. It replaces the notification of the chat and records the reaction in `reactionNtfs` |
+| `reactionRemoved` | [L254](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L254) | When the removed reaction is the one recorded for the chat (a message notification clears the record) and the chat has a notification, cancels it and shows the last item of the chat again if it is unread |
+| `acceptContactRequestAction` | [L120](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L120) | Accepts a contact request from a notification action |
+| `openChatAction` | [L138](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L138) | Opens a specific chat from a notification tap, switching user if needed |
+| `showChatsAction` | [L153](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L153) | Opens the chat list, switching user if needed |
+| `acceptCallAction` | [L167](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L167) | Accepts a call invitation from a notification action |
 
 ### Abstract methods
 
 | Method | Line | Description |
 |---|---|---|
-| `notifyCallInvitation` | [L98](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L98) | Show call notification; returns `true` if notification was shown |
-| `displayMessageNotification` | [L182](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L182) | Open; displays a message notification with `chatActions`. The default calls `displayNotification` without actions; Android adds the actions, and desktop adds the reply field on Linux ([displayMessageNotification](#displaymessagenotification)) |
-| `displayNotification` | [L102](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L102) | Display a message notification with optional image and action buttons |
-| `cancelCallNotification` | [L103](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L103) | Cancel the active call notification |
-| `hasNotificationsForChat` | [L99](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L99) | Check if notifications exist for a given chat |
-| `cancelNotificationsForChat` | [L100](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L100) | Cancel all notifications for a specific chat |
-| `cancelNotificationsForUser` | [L101](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L101) | Cancel all notifications for a user profile |
-| `cancelAllNotifications` | [L104](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L104) | Cancel all notifications |
-| `showMessage` | [L105](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L105) | Show a simple title+text notification |
-| `androidCreateNtfChannelsMaybeShowAlert` | [L107](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L107) | Android-only: create notification channels (triggers permission prompt on Android 13+) |
+| `notifyCallInvitation` | [L178](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L178) | Show call notification; returns `true` if notification was shown |
+| `displayMessageNotification` | [L184](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L184) | Open; displays a message notification with `chatActions`. The default calls `displayNotification` without actions; Android adds the actions, and desktop adds the reply field on Linux ([displayMessageNotification](#displaymessagenotification)) |
+| `displayNotification` | [L182](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L182) | Display a message notification with optional image and action buttons |
+| `cancelCallNotification` | [L186](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L186) | Cancel the active call notification |
+| `hasNotificationsForChat` | [L179](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L179) | Check if notifications exist for a given chat |
+| `cancelNotificationsForChat` | [L180](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L180) | Cancel all notifications for a specific chat |
+| `cancelNotificationsForUser` | [L181](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L181) | Cancel all notifications for a user profile |
+| `cancelAllNotifications` | [L187](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L187) | Cancel all notifications |
+| `showMessage` | [L188](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L188) | Show a simple title+text notification |
+| `androidCreateNtfChannelsMaybeShowAlert` | [L190](../../common/src/commonMain/kotlin/chat/simplex/common/platform/NtfManager.kt#L190) | Android-only: create notification channels (triggers permission prompt on Android 13+) |
 
 ### Private helpers
 
@@ -275,6 +277,7 @@ enum class NotificationPreviewMode {
 Privacy mode affects:
 - **Notification title**: `HIDDEN` uses `"Somebody"` instead of contact name.
 - **Notification content**: Only `MESSAGE` mode shows actual message text.
+- **Reaction notifications**: Only `MESSAGE` mode shows the emoji and the text of the message; the other modes show "new reaction".
 - **Large icon**: `HIDDEN` uses the app icon instead of the contact's profile image.
 - **Call notifications**: `HIDDEN` hides the caller's name and profile image.
 
