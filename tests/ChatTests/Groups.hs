@@ -256,6 +256,7 @@ chatGroupTests = do
     it "forward message reaction (x.msg.react)" testGroupMsgForwardReaction
     it "forward message deletion (x.msg.del)" testGroupMsgForwardDeletion
     it "forward file (x.msg.file.descr)" testGroupMsgForwardFile
+    it "send file description to member connected before upload completes" testGroupMsgForwardFileConnectedBeforeUpload
     it "forward role change (x.grp.mem.role)" testGroupMsgForwardChangeRole
     it "forward new member announcement (x.grp.mem.new)" testGroupMsgForwardNewMember
     it "forward member leaving (x.grp.leave)" testGroupMsgForwardLeave
@@ -314,6 +315,7 @@ chatGroupTests = do
     it "app fixtures: channel subscribers" testBlockChannelFixtures
   describe "group member inactivity" $ do
     it "mark member inactive on reaching quota" testGroupMemberInactive
+    it "send file description to member with inactive connection, and in group history" testGroupFileDescrInactiveMember
   describe "group member reports" $ do
     it "should send report to group owner, admins and moderators, but not other users" testGroupMemberReports
   describe "group member mentions" $ do
@@ -7698,6 +7700,58 @@ testGroupMsgForwardFile =
       dest <- B.readFile (tmpFile cath "test.jpg")
       dest `shouldBe` src
 
+testGroupMsgForwardFileConnectedBeforeUpload :: HasCallStack => TestParams -> IO ()
+testGroupMsgForwardFileConnectedBeforeUpload =
+  testChat3 aliceProfile bobProfile cathProfile $
+    \alice bob cath -> do
+      createGroup3 "team" alice bob cath
+      threadDelay 1000000
+      setMemberConnStatus bob "cath" "joined"
+      setMemberConnStatus cath "bob" "joined"
+      setupGroupForwardingVectors alice bob cath
+
+      bob #> "/f #team ./tests/fixtures/test.jpg"
+      bob <## "use /fc 1 to cancel sending"
+      concurrentlyN_
+        [ do
+            alice <# "#team bob> sends file test.jpg (136.5 KiB / 139737 bytes)"
+            alice <## "use /fr 1 [<dir>/ | <path>] to receive it",
+          do
+            cath <# "#team bob> sends file test.jpg (136.5 KiB / 139737 bytes) [>>]"
+            cath <## "use /fr 1 [<dir>/ | <path>] to receive it [>>]"
+        ]
+
+      setMemberConnStatus bob "cath" "ready"
+      setMemberConnStatus cath "bob" "ready"
+      updateGroupForwardingVectors alice "bob" "cath" MRConnected
+
+      withXFTPServer alice $ do
+        bob `skipUploadWarnings` "completed uploading file 1 (test.jpg) for #team"
+        cath ##> ("/fr 1 " <> tmpDir cath)
+        cath
+          <### [ ConsoleString $ "saving file 1 from bob to " <> tmpFile cath "test.jpg",
+                 "started receiving file 1 (test.jpg) from bob"
+               ]
+        cath <## "completed receiving file 1 (test.jpg) from bob"
+        src <- B.readFile "./tests/fixtures/test.jpg"
+        dest <- B.readFile (tmpFile cath "test.jpg")
+        dest `shouldBe` src
+  where
+    setMemberConnStatus cc memberName status =
+      void $ withCCTransaction cc $ \db ->
+        DB.execute
+          db
+          [sql|
+            UPDATE connections SET conn_status = ?
+            WHERE group_member_id IN (SELECT group_member_id FROM group_members WHERE local_display_name = ?)
+          |]
+          (status :: String, memberName :: String)
+    skipUploadWarnings cc line = do
+      l <- getTermLine cc
+      if l == "warning:  uploading file 1 (test.jpg) for #team"
+        then getTermLine cc >> skipUploadWarnings cc line
+        else l `shouldBe` line
+
 testGroupMsgForwardChangeRole :: HasCallStack => TestParams -> IO ()
 testGroupMsgForwardChangeRole =
   testChat3 aliceProfile bobProfile cathProfile $
@@ -10129,6 +10183,108 @@ testGroupMemberInactive ps = do
         bob <# "#team alice> hi"
         bob #> "#team hey"
         alice <# "#team bob> hey"
+  where
+    serverCfg' =
+      (smpServerCfg ps)
+        { transports = [(smpTestPort2 ps, transport @TLS, False)],
+          msgQueueQuota = 2
+        }
+    fastRetryInterval = defaultReconnectInterval {initialInterval = 50_000} -- same as in agent tests
+    cfg' =
+      testCfg
+        { agentConfig =
+            testAgentCfg
+              { quotaExceededTimeout = 1,
+                messageRetryInterval = RetryInterval2 {riFast = fastRetryInterval, riSlow = fastRetryInterval}
+              }
+        }
+    opts' =
+      testOpts
+        { coreOptions =
+            testCoreOpts
+              { smpServers = ["smp://LcJUMfVhwD8yxjAiSaDzzGF3-kLG4Uh0Fl_ZIjrRwjI=:server_password@localhost:7003"]
+              }
+        }
+
+testGroupFileDescrInactiveMember :: HasCallStack => TestParams -> IO ()
+testGroupFileDescrInactiveMember ps = do
+  withSmpServer' serverCfg' . withXFTPServer ps $ do
+    withNewTestChatCfgOpts ps cfg' testOpts "alice" aliceProfile $ \alice -> do
+      withNewTestChatCfgOpts ps cfg' opts' "bob" bobProfile $ \bob -> do
+        createGroup2 "team" alice bob
+
+        alice #> "#team hi"
+        bob <# "#team alice> hi"
+        bob #> "#team hey"
+        alice <# "#team bob> hey"
+        threadDelay 1000000
+
+      -- bob is offline
+      alice #> "#team 1"
+      alice #> "#team 2"
+      alice #> "#team 3"
+      alice <## "[#team bob] connection is marked as inactive"
+
+      alice #> "/f #team ./tests/fixtures/test.jpg"
+      alice <## "use /fc 1 to cancel sending"
+      alice <## "completed uploading file 1 (test.jpg) for #team"
+
+      -- the file message and its description wait for bob
+      pgmCount <- withCCTransaction alice $ \db ->
+        DB.query_ db "SELECT count(1) FROM pending_group_messages" :: IO [[Int]]
+      pgmCount `shouldBe` [[2]]
+
+      threadDelay 1500000
+
+      withTestChatCfgOpts ps cfg' opts' "bob" $ \bob -> do
+        bob
+          <### [ "subscribed 2 connections on server localhost",
+                 WithTime "#team alice> 1"
+               ]
+        bob <# "#team alice> 2"
+        bob <#. "#team alice> skipped message ID"
+        alice <## "[#team bob] inactive connection is marked as active"
+
+        bob <# "#team alice> sends file test.jpg (136.5 KiB / 139737 bytes)"
+        bob <## "use /fr 1 [<dir>/ | <path>] to receive it"
+        bob ##> ("/fr 1 " <> tmpFile bob "test_bob.jpg")
+        bob
+          <### [ ConsoleString $ "saving file 1 from alice to " <> tmpFile bob "test_bob.jpg",
+                 "started receiving file 1 (test.jpg) from alice"
+               ]
+        bob <## "completed receiving file 1 (test.jpg) from alice"
+        src <- B.readFile "./tests/fixtures/test.jpg"
+        B.readFile (tmpFile bob "test_bob.jpg") `shouldReturn` src
+
+        -- the description sent to bob is in the history that alice sends
+        withNewTestChat ps "cath" cathProfile $ \cath -> do
+          connectUsers alice cath
+          addMember "team" alice cath GRAdmin
+          cath ##> "/j team"
+          concurrentlyN_
+            [ alice <## "#team: cath joined the group",
+              cath
+                <### [ "#team: you joined the group",
+                       WithTime "#team alice> hi [>>]",
+                       WithTime "#team bob> hey [>>]",
+                       WithTime "#team alice> 1 [>>]",
+                       WithTime "#team alice> 2 [>>]",
+                       WithTime "#team alice> 3 [>>]",
+                       WithTime "#team alice> sends file test.jpg (136.5 KiB / 139737 bytes) [>>]",
+                       "use /fr 1 [<dir>/ | <path>] to receive it [>>]",
+                       "#team: member bob (Bob) is connected"
+                     ],
+              do
+                bob <## "#team: alice added cath (Catherine) to the group (connecting...)"
+                bob <## "#team: new member cath is connected"
+            ]
+          cath ##> ("/fr 1 " <> tmpFile cath "test_cath.jpg")
+          cath
+            <### [ ConsoleString $ "saving file 1 from alice to " <> tmpFile cath "test_cath.jpg",
+                   "started receiving file 1 (test.jpg) from alice"
+                 ]
+          cath <## "completed receiving file 1 (test.jpg) from alice"
+          B.readFile (tmpFile cath "test_cath.jpg") `shouldReturn` src
   where
     serverCfg' =
       (smpServerCfg ps)
