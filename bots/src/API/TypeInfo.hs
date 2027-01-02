@@ -183,6 +183,7 @@ toTypeInfo tr =
       "ServerOperator'" -> ST "ServerOperator" []
       "UserServer'" -> ST "UserServer" []
       "CChatItem" -> ST "ChatItem" []
+      "CCIReaction" -> ST "CIReaction" []
       "FormatColor" -> ST "Color" []
       "CustomData" -> ST "JSONObject" []
       "KeyMap" -> ST "JSONObject" []
@@ -251,7 +252,8 @@ toTypeInfo tr =
         "ReactionsGroupPreference",
         "ReportsGroupPreference",
         "HistoryGroupPreference",
-        "SignMessagesGroupPreference"
+        "SignMessagesGroupPreference",
+        "AnyEmojiReactionsGroupPreference"
       ]
     roleGroupPrefTypes =
       [ "DirectMessagesGroupPreference",

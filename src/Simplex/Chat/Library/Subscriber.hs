@@ -36,7 +36,7 @@ import qualified Data.IntSet as IS
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe, maybeToList)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeLatin1)
@@ -221,6 +221,8 @@ processAgentMessageNoConn = \case
     errsEvent :: [(ConnId, AgentErrorType)] -> CM ()
     errsEvent = toView . CEvtChatErrors . map (\(cId, e) -> ChatErrorAgent e (AgentConnId cId) Nothing)
 
+data DescrRecipient = DRConn Connection (Maybe SndFileTransfer) | DRPending GroupMemberId (Maybe SndFileTransfer)
+
 processAgentMsgSndFile :: ACorrId -> SndFileId -> AEvent 'AESndFile -> CM ()
 processAgentMsgSndFile _ "" (SFERR e) =
   eToView $ chatErrorAgent e
@@ -267,16 +269,16 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
             Nothing -> do
               withStore' $ \db -> createExtraSndFTDescrs db user fileId (map fileDescrText rfds)
               case rfds of
-                [] -> sendFileError (FileErrOther "no receiver descriptions") "no receiver descriptions" cxt ft
+                [] -> void $ sendFileError (FileErrOther "no receiver descriptions") "no receiver descriptions" cxt ft
                 rfd : _ -> case [fd | fd@(FD.ValidFileDescription FD.FileDescription {chunks = [_]}) <- rfds] of
                   [] -> case xftpRedirectFor of
                     Nothing -> xftpSndFileRedirect user fileId rfd >>= toView . CEvtSndFileRedirectStartXFTP user ft
-                    Just _ -> sendFileError (FileErrOther "chaining redirects") "Prohibit chaining redirects" cxt ft
+                    Just _ -> void $ sendFileError (FileErrOther "chaining redirects") "Prohibit chaining redirects" cxt ft
                   rfds' -> do
                     -- we have 1 chunk - use it as URI whether it is redirect or not
                     ft' <- maybe (pure ft) (\fId -> withStore $ \db -> getFileTransferMeta db user fId) xftpRedirectFor
                     toView $ CEvtSndStandaloneFileComplete user ft' $ map (decodeLatin1 . strEncode . FD.fileDescriptionURI) rfds'
-            Just (AChatItem _ d cInfo _ci@ChatItem {meta = CIMeta {itemSharedMsgId = msgId_, itemDeleted, showGroupAsSender}}) ->
+            Just (AChatItem _ d cInfo _ci@ChatItem {meta = CIMeta {itemId, itemSharedMsgId = msgId_, itemDeleted, showGroupAsSender}}) ->
               case (msgId_, itemDeleted) of
                 (Just sharedMsgId, Nothing) -> do
                   when (length rfds < length sfts) $ throwChatError $ CEInternalError "not enough XFTP file descriptions to send"
@@ -293,7 +295,7 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
                       withStore' $ \db -> do
                         createExtraSndFTDescrs db user fileId (map fileDescrText extraRFDs)
                         forM_ descrBadge $ createFileBadgeProof db fileId BPKDescription
-                      sendFileDescriptions (ConnectionId connId) ((conn, sft, fileDescrText rfd) :| []) sharedMsgId fileExpires descrBadge >>= \case
+                      sendFileDescriptions (ConnectionId connId) ((fileDescrText rfd, DRConn conn (Just sft) :| []) :| []) sharedMsgId fileExpires descrBadge >>= \case
                         Just rs -> case L.last rs of
                           Right ([msgDeliveryId], _) ->
                             withStore' $ \db -> updateSndFTDeliveryXFTP db sft msgDeliveryId
@@ -303,8 +305,17 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
                     (_, _, SMDSnd, GroupChat g@GroupInfo {groupId} _scope) -> do
                       -- TODO [relays] single description for all recipients
                       ms <- getRecipients
-                      let rfdsMemberFTs = zipWith (\rfd (conn, sft) -> (conn, sft, fileDescrText rfd)) rfds (memberFTs ms)
-                          extraRFDs = drop (length rfdsMemberFTs) rfds
+                      statuses <- M.fromList . map (\MemberDeliveryStatus {groupMemberId, memberDeliveryStatus} -> (groupMemberId, memberDeliveryStatus)) <$> withStore' (`getGroupSndStatuses` itemId)
+                      let mFTs = memberFTs ms
+                          (fwdMs, lateMs)
+                            | memberRemoved (membership g) = ([], [])
+                            | otherwise = partitionEithers $ mapMaybe (lateMember mFTs statuses) ms
+                      lateRcps <- mapM lateRecipient lateMs
+                      let ownRcps = M.map (\(conn, sft) -> DRConn conn (Just sft)) mFTs <> M.fromList (zip (map groupMemberId' lateMs) lateRcps)
+                          (fwdAttached, fwdOwners) = partitionEithers $ map (fwdOwner ownRcps) fwdMs
+                          owners = M.toList ownRcps <> fwdOwners
+                          rcpsDescrs = concat $ zipWith (ownerDescrs $ M.fromListWith (<>) fwdAttached) owners (map fileDescrText rfds)
+                          extraRFDs = drop (length owners) rfds
                           FileTransferMeta {fileSize} = ft
                       needsBadge <- fileNeedsBadge fileSize
                       let binding_ = if needsBadge && not (incognitoMembership g) then sndGroupChatBinding g showGroupAsSender else Nothing
@@ -314,8 +325,8 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
                       withStore' $ \db -> do
                         createExtraSndFTDescrs db user fileId (map fileDescrText extraRFDs)
                         forM_ descrBadge $ createFileBadgeProof db fileId BPKDescription
-                      forM_ (L.nonEmpty rfdsMemberFTs) $ \rfdsMemberFTs' ->
-                        sendFileDescriptions (GroupId groupId) rfdsMemberFTs' sharedMsgId fileExpires descrBadge
+                      forM_ (L.nonEmpty rcpsDescrs) $ \rcpsDescrs' ->
+                        sendFileDescriptions (GroupId groupId) rcpsDescrs' sharedMsgId fileExpires descrBadge
                       ci' <- withStore $ \db -> do
                         liftIO $ updateCIFileStatus db user fileId CIFSSndComplete
                         getChatItemByFileId db cxt user fileId
@@ -324,11 +335,33 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
                         getRecipients
                           | useRelays' g = withStore' $ \db -> getGroupRelayMembers db cxt user g
                           | otherwise = withStore' $ \db -> getGroupMembers db cxt user g
-                        memberFTs :: [GroupMember] -> [(Connection, SndFileTransfer)]
-                        memberFTs ms = M.elems $ M.intersectionWith (,) (M.fromList mConns') (M.fromList sfts')
+                        memberFTs :: [GroupMember] -> Map GroupMemberId (Connection, SndFileTransfer)
+                        memberFTs ms = M.intersectionWith (,) (M.fromList $ mapMaybe readyMemberConn ms) memberSFTs
+                        memberSFTs :: Map GroupMemberId SndFileTransfer
+                        memberSFTs = M.fromList $ mapMaybe (\sft@SndFileTransfer {groupMemberId} -> (,sft) <$> groupMemberId) sfts
+                        lateMember :: Map GroupMemberId (Connection, SndFileTransfer) -> Map GroupMemberId GroupSndStatus -> GroupMember -> Maybe (Either GroupMember GroupMember)
+                        lateMember mFTs statuses m@GroupMember {groupMemberId}
+                          | groupMemberId `M.member` mFTs || memberRemoved m || any connEnded (memberConn m) = Nothing
+                          | otherwise =
+                              M.lookup groupMemberId statuses >>= \case
+                                GSSForwarded -> Just $ Left m
+                                GSSError {} -> Nothing
+                                _ -> Just $ Right m
+                        lateRecipient :: GroupMember -> CM DescrRecipient
+                        lateRecipient m@GroupMember {groupMemberId} = case readyMemberConn m of
+                          Just (_, conn) -> ifM (null <$> withStore' (`getPendingGroupMessages` groupMemberId)) (pure $ DRConn conn sft_) (pure $ DRPending groupMemberId sft_)
+                          Nothing -> pure $ DRPending groupMemberId sft_
                           where
-                            mConns' = mapMaybe readyMemberConn ms
-                            sfts' = mapMaybe (\sft@SndFileTransfer {groupMemberId} -> (,sft) <$> groupMemberId) sfts
+                            -- a member with an inactive connection has a transfer record: its description is saved, so that group history has it
+                            sft_ = M.lookup groupMemberId memberSFTs
+                        fwdRecipient :: GroupMember -> DescrRecipient
+                        fwdRecipient m = maybe (DRPending (groupMemberId' m) Nothing) (\(_, conn) -> DRConn conn Nothing) (readyMemberConn m)
+                        fwdOwner :: Map GroupMemberId DescrRecipient -> GroupMember -> Either (GroupMemberId, NonEmpty DescrRecipient) (GroupMemberId, DescrRecipient)
+                        fwdOwner ownRcps m = case forwardingMemberId g m of
+                          Just fId | fId `M.member` ownRcps -> Left (fId, fwdRecipient m :| [])
+                          _ -> Right (groupMemberId' m, fwdRecipient m)
+                        ownerDescrs :: Map GroupMemberId (NonEmpty DescrRecipient) -> (GroupMemberId, DescrRecipient) -> RcvFileDescrText -> [(RcvFileDescrText, NonEmpty DescrRecipient)]
+                        ownerDescrs fwdByOwner (gmId, rcp) rfdText = map (rfdText,) $ (rcp :| []) : maybe [] pure (M.lookup gmId fwdByOwner)
                     _ -> pure ()
                 _ -> pure () -- TODO error?
         SFWARN e -> do
@@ -338,39 +371,47 @@ processAgentMsgSndFile _corrId aFileId msg = flip allFinally (when sndFileEnded 
             liftIO $ updateCIFileStatus db user fileId (CIFSSndWarning $ agentFileError e)
             lookupChatItemByFileId db cxt user fileId
           toView $ CEvtSndFileWarning user ci ft err
-        SFERR e ->
-          sendFileError (agentFileError e) (tshow e) cxt ft
+        SFERR e -> do
+          ci_ <- sendFileError (agentFileError e) (tshow e) cxt ft
+          forM_ ci_ $ \(AChatItem _ _ cInfo ChatItem {meta = CIMeta {itemSharedMsgId}}) ->
+            sendSndFileCancels user cInfo (maybeToList itemSharedMsgId)
       where
         fileDescrText :: FilePartyI p => ValidFileDescription p -> T.Text
         fileDescrText = safeDecodeUtf8 . strEncode
-        sendFileDescriptions :: ConnOrGroupId -> NonEmpty (Connection, SndFileTransfer, RcvFileDescrText) -> SharedMsgId -> Maybe UTCTime -> Maybe BadgeProof -> CM (Maybe (NonEmpty (Either ChatError ([Int64], PQEncryption))))
-        sendFileDescriptions connOrGroupId connsTransfersDescrs sharedMsgId fileExpires descrBadge = do
-          lift . void . withStoreBatch' $ \db -> L.map (\(_, sft, rfdText) -> updateSndFTDescrXFTP db user sft rfdText) connsTransfersDescrs
+        sendFileDescriptions :: ConnOrGroupId -> NonEmpty (RcvFileDescrText, NonEmpty DescrRecipient) -> SharedMsgId -> Maybe UTCTime -> Maybe BadgeProof -> CM (Maybe (NonEmpty (Either ChatError ([Int64], PQEncryption))))
+        sendFileDescriptions connOrGroupId descrsRcps sharedMsgId fileExpires descrBadge = do
+          lift . void . withStoreBatch' $ \db -> [updateSndFTDescrXFTP db user sft rfdText | (rfdText, rcps) <- L.toList descrsRcps, Just sft <- map rcpTransfer (L.toList rcps)]
           partSize <- asks $ xftpDescrPartSize . config
-          let connsIdsEvts = connDescrEvents partSize
-          sndMsgs_ <- lift $ createSndMessages $ L.map snd connsIdsEvts
-          let (errs, msgReqs) = partitionEithers . L.toList $ L.zipWith (fmap . toMsgReq) connsIdsEvts sndMsgs_
+          let rcpsIdsEvts = rcpsDescrEvents partSize
+          sndMsgs_ <- lift $ createSndMessages $ L.map snd rcpsIdsEvts
+          let (errs, rcpsMsgs) = partitionEithers . L.toList $ L.zipWith (\(rcps, _) -> fmap (rcps,)) rcpsIdsEvts sndMsgs_
+              (msgReqs, pendingMsgs) = partitionEithers [toMsgReq rcp sndMsg | (rcps, sndMsg) <- rcpsMsgs, rcp <- L.toList rcps]
+          unless (null pendingMsgs) $ withStore' $ \db -> forM_ pendingMsgs $ uncurry (createPendingGroupMessage db)
           delivered <- mapM deliverMessages (L.nonEmpty msgReqs)
           let errs' = errs <> maybe [] (lefts . L.toList) delivered
           unless (null errs') $ toView $ CEvtChatErrors errs'
           pure delivered
           where
-            connDescrEvents :: Int -> NonEmpty (Connection, (ConnOrGroupId, Maybe MsgSigning, ChatMsgEvent 'Json))
-            connDescrEvents partSize = L.fromList $ concatMap splitText (L.toList connsTransfersDescrs)
+            rcpsDescrEvents :: Int -> NonEmpty (NonEmpty DescrRecipient, (ConnOrGroupId, Maybe MsgSigning, ChatMsgEvent 'Json))
+            rcpsDescrEvents partSize = L.fromList $ concatMap splitText (L.toList descrsRcps)
               where
-                splitText :: (Connection, SndFileTransfer, RcvFileDescrText) -> [(Connection, (ConnOrGroupId, Maybe MsgSigning, ChatMsgEvent 'Json))]
-                splitText (conn, _, rfdText) =
-                  map (\fileDescr@FileDescr {fileDescrComplete} -> (conn, (connOrGroupId, Nothing, XMsgFileDescr {msgId = sharedMsgId, fileDescr, fileExpires, fileBadge = if fileDescrComplete then descrBadge else Nothing}))) (L.toList $ splitFileDescr partSize (maybe partSize (const badgeDescrPartSize) descrBadge) rfdText)
-            toMsgReq :: (Connection, (ConnOrGroupId, Maybe MsgSigning, ChatMsgEvent 'Json)) -> SndMessage -> ChatMsgReq
-            toMsgReq (conn, _) SndMessage {msgId, msgBody} =
-              (conn, MsgFlags {notification = hasNotification XMsgFileDescr_}, (vrValue msgBody, [msgId]))
-        sendFileError :: FileError -> Text -> StoreCxt -> FileTransferMeta -> CM ()
+                splitText :: (RcvFileDescrText, NonEmpty DescrRecipient) -> [(NonEmpty DescrRecipient, (ConnOrGroupId, Maybe MsgSigning, ChatMsgEvent 'Json))]
+                splitText (rfdText, rcps) =
+                  map (\fileDescr@FileDescr {fileDescrComplete} -> (rcps, (connOrGroupId, Nothing, XMsgFileDescr {msgId = sharedMsgId, fileDescr, fileExpires, fileBadge = if fileDescrComplete then descrBadge else Nothing}))) (L.toList $ splitFileDescr partSize (maybe partSize (const badgeDescrPartSize) descrBadge) rfdText)
+            toMsgReq :: DescrRecipient -> SndMessage -> Either ChatMsgReq (GroupMemberId, MessageId)
+            toMsgReq (DRConn conn _) SndMessage {msgId, msgBody} = Left (conn, MsgFlags {notification = hasNotification XMsgFileDescr_}, (vrValue msgBody, [msgId]))
+            toMsgReq (DRPending gmId _) SndMessage {msgId} = Right (gmId, msgId)
+            rcpTransfer :: DescrRecipient -> Maybe SndFileTransfer
+            rcpTransfer = \case
+              DRConn _ sft_ -> sft_
+              DRPending _ sft_ -> sft_
+        sendFileError :: FileError -> Text -> StoreCxt -> FileTransferMeta -> CM (Maybe AChatItem)
         sendFileError ferr err cxt ft = do
           logError $ "Sent file error: " <> err
           ci <- withStore $ \db -> do
             liftIO $ updateFileCancelled db user fileId (CIFSSndError ferr)
             lookupChatItemByFileId db cxt user fileId
-          toView $ CEvtSndFileError user ci ft err
+          ci <$ toView (CEvtSndFileError user ci ft err)
 
 agentFileError :: AgentErrorType -> FileError
 agentFileError = \case
@@ -1552,8 +1593,8 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
                         Nothing -> do
                           let cInfo = DirectChat ct
                               chat = AChat SCTDirect $ case aci_ of
-                                Just (AChatItem SCTDirect dir _ ci) -> Chat cInfo [CChatItem dir ci] emptyChatStats {unreadCount = 1, minUnreadItemId = chatItemId' ci}
-                                _ -> Chat cInfo [] emptyChatStats
+                                Just (AChatItem SCTDirect dir _ ci) -> Chat cInfo [CChatItem dir ci] emptyChatStats {unreadCount = 1, minUnreadItemId = chatItemId' ci} Nothing
+                                _ -> Chat cInfo [] emptyChatStats Nothing
                           toView $ CEvtReceivedContactRequest user ucr $ Just chat
                         Just AutoAccept {acceptIncognito} -> do
                           incognitoProfile <-
@@ -2225,7 +2266,7 @@ processAgentMessageConn cxt user@User {userId} entity gks_ corrId agentConnId ag
 
     groupMsgReaction :: GroupInfo -> GroupMember -> SharedMsgId -> Maybe MemberId -> Maybe MsgScope -> MsgReaction -> Bool -> RcvMessage -> UTCTime -> CM (Maybe DeliveryTaskContext)
     groupMsgReaction g m sharedMsgId itemMemberId scope_ reaction add RcvMessage {msgId} brokerTs
-      | groupFeatureAllowed SGFReactions g = do
+      | groupFeatureAllowed SGFReactions g && (not add || groupReactionAllowed g reaction) = do
           rs <- withStore' $ \db -> getGroupReactions db g m itemMemberId sharedMsgId False
           if reactionAllowed add reaction rs
             then

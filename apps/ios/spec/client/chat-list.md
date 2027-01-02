@@ -114,6 +114,7 @@ Renders a single row in the chat list. Shows:
 - Calls: phone icon + call status
 - Group events: system event description
 - Encrypted/deleted: placeholder text
+- Reaction sent after the last item (`chat.previewReaction`): "reacted 👍 to:" or "you reacted 👍 to:" (`reactionPreviewText`) and the text of the item, in place of the last item and without its media. In a group the name of the member is shown first, and only the user's reactions and the reactions to the user's items are shown. The timestamp, the unread badge and the position of the chat in the list do not change.
 
 ---
 

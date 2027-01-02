@@ -108,6 +108,15 @@ Contact request notifications have **Accept**, which accepts the request. As on
 Android, it is not shown while SimpleX Lock is on: open the app to accept the
 request.
 
+On Linux, with a desktop that supports replies in notifications (KDE Plasma),
+message notifications in direct chats and groups have **Reply**: it sends your
+reply to the chat without opening the app and marks the chat as read. If the
+reply can't be sent, a notification shows "Error sending message". As on
+Android, **Reply** is shown only when the notification shows the message text
+(see [Notification previews](#notification-previews)) and you can send messages
+to the chat, and it is not shown while SimpleX Lock is on, and for profiles
+other than the active one.
+
 To keep receiving messages after you close the window, turn on **Close to tray**
 in [Appearance](./app-settings.md#appearance), and the app keeps running in the
 system tray. The first time you close the window, the app asks **Minimize to
@@ -141,6 +150,14 @@ The option also applies to notifications of calls and contact requests. On iOS,
 you can set the lock screen preview in the system settings, and **Open
 Settings** opens them.
 
+## Notifications of reactions
+
+On Android and desktop, you get a notification when a contact or a group member
+adds a reaction to your message. With the preview **Message text** it shows the
+reaction and your message, otherwise "new reaction".
+A reaction is not counted as an unread message. If the reaction is removed, the
+Android app removes its notification.
+
 ## Mute chats and profiles
 
 When you mute a chat, its notifications are turned off. In groups and channels,
@@ -151,7 +168,7 @@ In a direct chat, **Mute** turns notifications off and **Unmute** turns them on.
 In groups and channels, the same menu item switches between three states:
 
 - **Mute**: notifications only for messages that mention you or reply to your
-  messages.
+  messages, and for reactions to your messages.
 - **Mute all**: no notifications.
 - **Unmute**: notifications for all messages.
 

@@ -152,6 +152,7 @@ This file is generated automatically.
 - [MarkdownBlock](#markdownblock)
 - [MemberCriteria](#membercriteria)
 - [MemberDeliveryStatus](#memberdeliverystatus)
+- [MsgAlbum](#msgalbum)
 - [MsgChatLink](#msgchatlink)
 - [MsgContent](#msgcontent)
 - [MsgContentTag](#msgcontenttag)
@@ -286,6 +287,7 @@ This file is generated automatically.
 - chatInfo: [ChatInfo](#chatinfo)
 - chatItems: [[ChatItem](#chatitem)]
 - chatStats: [ChatStats](#chatstats)
+- lastReaction: [CIReaction](#cireaction)?
 
 
 ---
@@ -1080,6 +1082,7 @@ GroupLink:
 - itemLive: bool?
 - userMention: bool
 - priority: int?
+- album: [MsgAlbum](#msgalbum)?
 - hasLink: bool
 - deletable: bool
 - editable: bool
@@ -2653,6 +2656,7 @@ Markup:
 - signMessages: [GroupPreference](#grouppreference)
 - msgPriority: [RoleGroupPreference](#rolegrouppreference)
 - editing: [EditingGroupPreference](#editinggrouppreference)
+- anyEmojiReactions: [GroupPreference](#grouppreference)
 - commands: [[ChatBotCommand](#chatbotcommand)]
 
 
@@ -2748,6 +2752,7 @@ MemberSupport:
 - "signMessages"
 - "msgPriority"
 - "editing"
+- "anyEmojiReactions"
 
 
 ---
@@ -3009,6 +3014,7 @@ contact=<contactId> owner=<memberId>
 - signMessages: [GroupPreference](#grouppreference)?
 - msgPriority: [RoleGroupPreference](#rolegrouppreference)?
 - editing: [EditingGroupPreference](#editinggrouppreference)?
+- anyEmojiReactions: [GroupPreference](#grouppreference)?
 - commands: [[ChatBotCommand](#chatbotcommand)]?
 
 
@@ -3353,6 +3359,16 @@ Rule:
 - groupMemberId: int64
 - memberDeliveryStatus: [GroupSndStatus](#groupsndstatus)
 - sentViaProxy: bool?
+
+
+---
+
+## MsgAlbum
+
+**Record type**:
+- albumId: string
+- albumIdx: int
+- albumSize: int
 
 
 ---

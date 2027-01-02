@@ -98,6 +98,9 @@ class ChatItemsMergerTest {
               listOf(index, listItem.item.id, listItem.item.mergeCategory)
             }
             is MergedItem.Single -> listOf(listOf(0, it.item.item.id, it.item.item.mergeCategory))
+            is MergedItem.Album -> it.items.mapIndexed { index, listItem ->
+              listOf(index, listItem.item.id, listItem.item.mergeCategory)
+            }
           }
         )
       }.toString()
@@ -147,6 +150,9 @@ class ChatItemsMergerTest {
               listOf(index, listItem.item.id, listItem.item.mergeCategory)
             }
             is MergedItem.Single -> listOf(listOf(0, it.item.item.id, it.item.item.mergeCategory))
+            is MergedItem.Album -> it.items.mapIndexed { index, listItem ->
+              listOf(index, listItem.item.id, listItem.item.mergeCategory)
+            }
           }
         )
       }.toString()
