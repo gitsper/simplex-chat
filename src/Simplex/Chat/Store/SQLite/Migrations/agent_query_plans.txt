@@ -710,6 +710,14 @@ SEARCH s USING PRIMARY KEY (conn_id=? AND internal_snd_id=?)
 SEARCH m USING PRIMARY KEY (conn_id=? AND internal_id=?)
 
 Query: 
+        SELECT snd_file_id, snd_file_entity_id, prefix_path, status, deleted
+        FROM snd_files
+        WHERE created_at < ?
+      
+Plan:
+SCAN snd_files
+
+Query: 
         SELECT x3dh_priv_key_1, x3dh_priv_key_2, pq_priv_kem
         FROM address_ratchet_keys
         WHERE conn_id = ? AND ratchet_key_id = ?

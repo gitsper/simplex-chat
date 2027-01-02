@@ -1281,6 +1281,15 @@ Plan:
 SEARCH chat_items USING INTEGER PRIMARY KEY (rowid=?)
 
 Query: 
+            UPDATE connections SET conn_status = ?
+            WHERE group_member_id IN (SELECT group_member_id FROM group_members WHERE local_display_name = ?)
+          
+Plan:
+SEARCH connections USING INDEX idx_connections_group_member_id (group_member_id=?)
+LIST SUBQUERY 1
+SCAN group_members USING COVERING INDEX idx_group_members_user_id_local_display_name
+
+Query: 
             UPDATE contact_profiles
             SET user_id = ?, updated_at = ?
             WHERE contact_profile_id = ?
